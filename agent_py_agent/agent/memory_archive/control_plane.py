@@ -271,13 +271,22 @@ def query_tool_output_refs_for_runs(
         for run_id in run_ids
     }
     prescreen = _tool_ref_prescreen_pattern(run_ids)
+    missing = set()
     if tasks is None:
         paths = tool_output_index_paths_for_lookup(workspace)
     else:
-        bound = bound_tool_indexes(workspace, {task for task, _ in tasks}, conversation_root=conversation_root)
+        from ..user_space.home_indexes import read_current_task_refs
+
+        task_ids = {task for task, _ in tasks}
+        bound = bound_tool_indexes(workspace, task_ids, read_refs=read_current_task_refs,
+                                   conversation_root=conversation_root)
+        missing = task_ids - bound.keys()
         paths = tool_output_index_paths_for_tasks(workspace, tasks, bound_indexes=bound)
     for path in paths:
         _collect_tool_output_rows(path, collected, options_by_run, prescreen)
+    if missing:
+        return {"ok": False, "status": "partial", "error_code": "TOOL_INDEX_LOCATION_INCOMPLETE",
+                "unlocated_task_ids": sorted(missing), "tool_outputs_by_run": collected}
     return {"ok": True, "tool_outputs_by_run": collected}
 
 
@@ -319,9 +328,8 @@ def _linked_index(scope, root, task_id):
 
 
 # 函数用途: 一批共用定位快照，仅点查未命中会话关联的任务，不启动旧工作区目录扫描。
-def bound_tool_indexes(owner_home, task_ids, *, conversation_root=None):
-    from ..io.readonly_sqlite import readonly_sqlite_connection
-    from ..user_space.home_indexes import lookup_task_ref, task_ref_lookup_scope
+def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=None):
+    from ..user_space.home_indexes import task_ref_lookup_scope
     from ..user_space.managed_dispatch_recovery import (
         canonical_conversation_root,
         legacy_conversation_root,
@@ -343,28 +351,16 @@ def bound_tool_indexes(owner_home, task_ids, *, conversation_root=None):
         missing = task_ids - indexes.keys()
         if not missing:
             return indexes
-        if scope.source.is_file() and scope.source.stat().st_size:
-            # 旧进程可能只追加了发布账，沿已有游标推进一片，未追平时不采信过时位置。
-            first = missing.pop()
-            result = lookup_task_ref(owner_home, first, busy_retries=0)
-            if result["status"] == "partial":
-                return indexes
+        candidates = read_refs(scope, missing)
+        if candidates is None:
+            return indexes
+        # 到这里定位事务已经关闭，逐项核验状态、属主与索引文件不占用数据库快照。
+        for task_id, result in candidates.items():
+            check_tool_output_index_deadline()
             if len(result["paths"]) == 1:
-                path = _verified_index(scope, first, result["paths"][0])
+                path = _verified_index(scope, task_id, result["paths"][0])
                 if path is not None:
-                    indexes[first] = path
-        if missing and scope.projection.is_file():
-            with readonly_sqlite_connection(scope.projection, blocking=False, stable_wal_snapshot=True,
-                                            require_private_directory=False) as conn:
-                conn.execute("BEGIN")
-                for task_id in missing:
-                    check_tool_output_index_deadline()
-                    rows = conn.execute("SELECT path,origin FROM task_refs WHERE owner_id=? AND task_id=? "
-                                        "ORDER BY origin DESC LIMIT 2", (scope.owner_id, task_id)).fetchall()
-                    if rows and (len(rows) == 1 or rows[0][1] != rows[1][1]):
-                        path = _verified_index(scope, task_id, rows[0][0])
-                        if path is not None:
-                            indexes[task_id] = path
+                    indexes[task_id] = path
     # keep: 定位库不可读时保留已经核实的任务，未核实的轮次留在待办。
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         logging.getLogger(__name__).warning("TOOL_INDEX_LOCATOR_UNREADABLE error=%s", type(exc).__name__)

@@ -307,8 +307,25 @@ class _CuratorAuditReferences(CuratorToolReferenceSource):
     def read(self, audit_events, *, limit_per_run):
         tasks = {(event.task_id, event.created_at) for event in audit_events
                  if event.run_id and event.tool_call_id and event.task_id}
-        source = CuratorToolReferenceSource(self.owner_root, partial(self.query, tasks=tasks))
-        return source.read(audit_events, limit_per_run=limit_per_run)
+        missing = set()
+
+        # 函数用途: 分开传递定位缺口与可解码的记录，避免一条未定位让整批有效引用被丢弃。
+        def query(root, run_ids, limit):
+            result = self.query(root, run_ids, limit, tasks=tasks)
+            if result.get("error_code") != "TOOL_INDEX_LOCATION_INCOMPLETE":
+                return result
+            missing.update(result["unlocated_task_ids"])
+            return {"ok": True, "tool_outputs_by_run": result["tool_outputs_by_run"]}
+
+        source = CuratorToolReferenceSource(self.owner_root, query)
+        refs, errors = source.read(audit_events, limit_per_run=limit_per_run)
+        unresolved = {(event.task_id, event.run_id) for event in audit_events
+                      if event.task_id in missing and event.run_id and event.tool_call_id
+                      and (event.run_id, event.tool_call_id) not in refs}
+        errors.extend({"context": "memory_curator.tool_reference_read", "error_type": "TaskLocationIncomplete",
+                       "error_code": "TOOL_INDEX_LOCATION_INCOMPLETE", "task_id": task_id, "run_id": run_id}
+                      for task_id, run_id in sorted(unresolved))
+        return refs, errors
 
 
 # 函数用途: 只查询审计事件指向的任务和本户公共索引，缺少任务身份时也不枚举历史。

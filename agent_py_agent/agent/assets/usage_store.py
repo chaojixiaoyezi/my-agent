@@ -14,6 +14,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 
 from ..common.cache_freshness import cache_stat_signature
@@ -246,6 +247,8 @@ def _round_days(rounds, errors):
             field = "ended_at"
             # 单独查调用的读者允许只给起始时刻，待办表始终同时提供两个值。
             end = item.get(field, start)
+            if end <= 0:
+                raise ValueError("轮次结束时间必须大于零")
             last = date.fromtimestamp(end) + timedelta(days=1)
             if end < start:
                 raise ValueError("轮次结束时间早于开始时间")
@@ -316,6 +319,18 @@ def _with_mark(entry, info, mark, *, keep, horizon_seconds=8 * 86400.0, spacing_
     return {"id": [info.st_dev, info.st_ino], "marks": marks}
 
 
+# 函数用途: 同一行可能有多个轮次编号，只交付含目标编号的完整行一次。
+def _matching_lines(data, cut, wanted):
+    previous = -1
+    for match in _RUN_ID.finditer(data, 0, cut):
+        if match.group() not in wanted:
+            continue
+        line_start = data.rfind(b"\n", 0, match.start()) + 1
+        if line_start != previous:
+            previous = line_start
+            yield data[line_start:data.find(b"\n", match.end(), cut)]
+
+
 # LLM: 按块读 [start, EOF)，用 C 层正则只在出现 srun 编号的位置定位所在行，只返回含本批编号的完整行；起点不在行首时先跳过残行，
 #   末尾还没写完的半行不读。返回 (行列表, 最后一个完整行的行末)；给了 deadline 且读到一半超时返回 (None, 已读到的行末)。
 # 函数用途: 从一个索引文件的指定偏移起找出含本批 srun 编号的行。
@@ -338,15 +353,7 @@ def _scan_index_rows(descriptor, start, size, wanted, *, deadline=None, chunk_by
         offset += len(block)
         data = carry + block if carry else block
         cut = data.rfind(b"\n") + 1
-        previous = -1
-        # 一行里可能先出现命令文本中的其它 srun 编号，所以检查全部命中而不是第一个。
-        for match in _RUN_ID.finditer(data, 0, cut):
-            if match.group() not in wanted:
-                continue
-            line_start = data.rfind(b"\n", 0, match.start()) + 1
-            if line_start != previous:
-                previous = line_start
-                found.append(data[line_start:data.find(b"\n", match.end(), cut)])
+        found.extend(_matching_lines(data, cut, wanted))
         carry, end = data[cut:], end + cut
     return found, end
 
@@ -374,23 +381,32 @@ def _page_rows(owner_home, path, run_ids, deadline):
         TOOL_OUTPUT_INDEX_DEADLINE.reset(token)
 
 
+# 函数用途: 有编号以编号为准，旧索引缺编号时按同一结构化记录在本来源的出现次序对齐。
+def _observation_key(call):
+    return call["call_id"], call.get("anonymous")
+
+
 # LLM: 修改时间早于本批下限的索引文件与整段更早的封存段直接跳过；不小于 track_bytes 的文件按扫描标记只读新追加的字节，
 #   小文件整读。读不到的文件记入 unreadable，不让一个坏文件挡住整批；同一调用在多份索引里出现时按调用身份去重。
-#   需要整份扫描的大文件只在调用方显式 allow_full_scan=True 时才读，否则本批全部轮次记入 deferred；
+#   需要整份扫描的大文件只在调用方显式 allow_full_scan=True 时才读，否则只延期用到该来源的轮次；
 #   deadline 到期时同样不再读并记 deferred。返回 (各轮调用, unreadable, 新扫描标记, deferred)。
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
 def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
                         margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None,
-                        date_errors=None):
+                        date_errors=None, unlocated=None):
     from ..common.nofollow_fs import open_readonly_file_beneath
-    from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
+    from ..common.tool_output_paths import (
+        ToolOutputIndexLookupTimeout,
+        check_tool_output_index_deadline,
+    )
     from ..memory_archive.control_plane import bound_tool_indexes
-    from ..user_space import read_packed_run_file
+    from ..user_space import read_packed_tool_index
+    from ..user_space.home_indexes import maintain_task_refs
 
     errors = {} if date_errors is None else date_errors
     days = _round_days(rounds, errors)
     wanted = frozenset(days)
-    found: dict[str, dict[str, dict]] = {run_id: {} for run_id in wanted}
+    found: dict[str, dict[tuple, dict]] = {run_id: {} for run_id in wanted}
     unreadable = [f"{error['reason']}:{error['error_type']}" for error in errors.values()]
     observed: dict[str, dict] = {}
     deferred: set[str] = set()
@@ -401,9 +417,17 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
     anchor = Path(owner_home).expanduser().resolve(strict=False)
     marks = marks if isinstance(marks, dict) else {}
 
+    # 函数用途: 外层查找预算沿用共享超时语义，扫描预算耗尽只延期未读完的来源。
+    def expired():
+        check_tool_output_index_deadline()
+        return deadline is not None and time.monotonic() >= deadline
+
     # 函数用途: 散件和已归档的同名索引都按原调用身份过滤、去重和隔离超时。
     def collect(lines):
+        occurrences = {}
         for raw in lines:
+            if expired():
+                return False
             try:
                 row = json.loads(raw)
             # absent: 破损的索引行没有可归属的结构化调用，保留原文件并继续读取。
@@ -425,22 +449,37 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
                 continue
             if parsed is not None:
                 run_id, call = parsed
-                found[run_id].setdefault(call["call_id"] or f"anon:{len(found[run_id])}", call)
+                if not call["call_id"]:
+                    digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode("ascii")).hexdigest()
+                    occurrences[digest] = occurrences.get(digest, 0) + 1
+                    call["anonymous"] = f"{digest}.{occurrences[digest]}"
+                found[run_id].setdefault(_observation_key(call), call)
+        return not expired()
 
-    bound = bound_tool_indexes(anchor, wanted)
+    if expired():
+        return {task: [] for task in wanted}, unreadable, observed, set(wanted)
+    bound = bound_tool_indexes(anchor, wanted, read_refs=maintain_task_refs)
+    if unlocated is not None:
+        unlocated.update(wanted - bound.keys())
     by_path = {path: run_id for run_id, path in bound.items()}
     for path in _round_index_paths(anchor, days, bound):
         if _sealed_before(path.name, floor):
             continue
         run_id = by_path.get(path)
+        affected = wanted if run_id is None else (run_id,)
+        if expired():
+            deferred.update(affected)
+            continue
         try:
             if run_id is not None and os.name != "nt":
                 try:
                     descriptor = open_readonly_file_beneath(anchor, path.relative_to(anchor).parts)
                 except FileNotFoundError:
-                    packed = read_packed_run_file(path)
-                    if packed is not None:
-                        collect(packed.splitlines())
+                    packed, delayed = read_packed_tool_index(
+                        path, floor=floor, max_bytes=None if allow_full_scan else track_bytes, expired=expired)
+                    if delayed or (packed is not None and not collect(
+                            _matching_lines(packed, packed.rfind(b"\n") + 1, wanted_bytes))):
+                        deferred.add(run_id)
                     continue
             else:
                 # absent: 部分平台没有禁止跟随链接的打开标志，沿用平台提供的只读标志
@@ -448,11 +487,12 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
         except FileNotFoundError:
             if run_id is not None:
                 deferred.add(run_id)
+            elif _SEALED_NAME.fullmatch(path.name):
+                deferred.update(wanted)
             continue
         except OSError as exc:
             unreadable.append(f"{path.name}:{type(exc).__name__}")
-            if run_id is not None:
-                deferred.add(run_id)
+            deferred.update(affected)
             continue
         try:
             info = os.fstat(descriptor)
@@ -464,19 +504,17 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
             start, keep = _scan_start(marks.get(key), info, descriptor, floor, rewind_bytes=rewind_bytes) if tracked \
                 else (0, False)
             if tracked and start == 0 and not allow_full_scan:
-                deferred.update(wanted)
+                deferred.update(affected)
                 continue
             lines, end = _scan_index_rows(descriptor, start, info.st_size, wanted_bytes, deadline=deadline)
-            if lines is None:
-                deferred.update(wanted)
+            if lines is None or not collect(lines):
+                deferred.update(affected)
                 continue
             if tracked:
                 observed[key] = _with_mark(marks.get(key) or {}, info, [seen_at, end, _anchor(descriptor, end)], keep=keep)
-            collect(lines)
         except OSError as exc:
             unreadable.append(f"{path.name}:{type(exc).__name__}")
-            if run_id is not None:
-                deferred.add(run_id)
+            deferred.update(affected)
         finally:
             os.close(descriptor)
     # 缺少可核实的目录且没有任何正证据时，保留原待办，不能固化成 no_calls 或 target。
@@ -527,6 +565,14 @@ def file_hasher(*, max_bytes: int = 4 * 1024 * 1024):
     return digest
 
 
+class _RegistryObservations:
+    # 函数用途: 记录当前预读页的文件身份和未能核验的登记，不持有文件句柄。
+    def __init__(self):
+        self.files = {}
+        self.batch = 0
+        self.incomplete = False
+
+
 # 函数用途: 只在确有脚本内容可比时才枚举登记项，目录读失败不影响原始指纹。
 def _script_hashes(owner_home, *, observed=None):
     from .script_store import ScriptStore
@@ -534,17 +580,23 @@ def _script_hashes(owner_home, *, observed=None):
     class ObservedScripts(ScriptStore):
         # 函数用途: 在原锁内记录正文代次，分页预读后再交给调用者时文件可能已经变化。
         def _script_digest(self, view, name):
-            entry = super()._script_digest(view, name)
-            if entry is not None and entry[1] is not None:
-                path = entry[1]
-                observed[path] = view, cache_stat_signature(os.lstat(path))
-            return entry
+            try:
+                entry = super()._script_digest(view, name)
+                if entry is not None and entry[1] is not None:
+                    path = entry[1]
+                    observed.files[path] = view, cache_stat_signature(os.lstat(path)), observed.batch
+                return entry
+            except (OSError, ValueError, TypeError, KeyError):
+                observed.incomplete = True
+                raise
 
     try:
         store = ScriptStore if observed is None else ObservedScripts
         yield from store(owner_home).iter_code_hashes()
     # keep: 仅登记归属不可用，保留本轮工具调用、内容指纹和此前已核验的条目
     except (OSError, ValueError, TypeError, KeyError) as exc:
+        if observed is not None:
+            observed.incomplete = True
         _LOGGER.warning("ASSET_USAGE_SCRIPT_REGISTRY_UNAVAILABLE error=%s", type(exc).__name__)
 
 
@@ -556,13 +608,30 @@ def registered_script_hashes(owner_home) -> dict[str, str]:
     return mapping
 
 
+# 函数用途: 正常发布看资产写代次，外部原地改写还须有子树代次作证。
+def _script_revision(root):
+    from ..capability.skill_learning_versions import managed_tree_revision
+    from . import asset_generation_marker, asset_root_generation
+
+    return (asset_root_generation(root, "scripts"), asset_generation_marker(root),
+            managed_tree_revision(root, root / "scripts", register=False))
+
+
 class _PassScripts:
     # 函数用途: 一次维护内各批共享同一个惰性迭代器，下一拍从新文件重新取证。
     def __init__(self, owner_home):
         self.owner = Path(owner_home).absolute()
-        self.seen, self.files, self.observed = {}, {}, {}
+        self.seen, self.files, self.observed = {}, {}, _RegistryObservations()
         self.entries = _script_hashes(self.owner, observed=self.observed)
         self._hash_file = file_hasher()
+        self.revisions, self.recent = {}, {}
+        self.checked = self.unverified = False
+
+    # 函数用途: 只有新批第一次需要反查陌生摘要时才付复核开销。
+    def begin_batch(self):
+        self.observed.batch += 1
+        self.checked = not self.files
+        self.unverified = False
 
     # 函数用途: 查单个命令文件时才绑定本轮登记表，维护结束不循环引用整张表。
     def hash_file(self, path):
@@ -573,8 +642,12 @@ class _PassScripts:
         for digest, asset_id, path, _size in self.entries:
             self.seen.setdefault(digest, {})[asset_id] = path
             if path is not None:
-                view, signature = self.observed.pop(path)
+                view, signature, batch = self.observed.files.pop(path)
+                if view.owner_home not in self.revisions:
+                    self.revisions[view.owner_home] = _script_revision(view.owner_home)
                 self.files[path] = digest, asset_id, view, signature
+                if batch != self.observed.batch:
+                    digest = self._current(path)
             yield digest, asset_id
 
     # 函数用途: 入口变化时撤销旧摘要的归属，用原来源重新核验这一项，保留同内容的其他登记。
@@ -593,7 +666,9 @@ class _PassScripts:
         # keep: 入口变更后无法重新读取时保留脚本和命令，撤去过期归属并记录原因
         except (OSError, ValueError, TypeError, KeyError) as exc:
             _LOGGER.warning("ASSET_USAGE_SCRIPT_CHANGED id=%s error=%s", asset_id, type(exc).__name__)
-        self.observed.pop(path, None)
+        self.observed.files.pop(path, None)
+        if not current:
+            self.observed.incomplete = True
         self.files[path] = current, asset_id, view, signature
         if current != digest:
             if digest:
@@ -617,26 +692,121 @@ class _PassScripts:
                     break
         return self._current(path, signature) if path in self.files else None
 
-    # 函数用途: 副本按摘要命中也需复核原件，失效后继续找下一个同内容的登记。
-    def lookup(self, digest):
+    # 函数用途: 优先复核曾命中的入口和已读的一页。无法证明整段未变时不签发负结论。
+    def _recheck(self):
+        from .workspace_assets import _ASSET_LIST_CHUNK_ROWS
+
+        if self.checked or not self.files:
+            return
+        self.checked = True
+        revisions = {root: _script_revision(root) for root in self.revisions}
+        changed = {root for root, revision in revisions.items()
+                   if revision[2] is None or revision != self.revisions[root]}
+        if not changed:
+            return
+        paths = dict.fromkeys(self.recent)
+        paths.update(dict.fromkeys(islice(self.files, _ASSET_LIST_CHUNK_ROWS)))
+        for path in paths:
+            if self.files[path][2].owner_home in changed:
+                self._current(path)
+        self.unverified = len(paths) < len(self.files)
+        if not self.unverified:
+            self.revisions = revisions
+
+    # 函数用途: 副本命中也要核验原件，记录最近命中的一页以便新摘要优先反查。
+    def _known(self, digest):
+        from .workspace_assets import _ASSET_LIST_CHUNK_ROWS
+
         candidates = self.seen.get(digest)
         while candidates:
             asset_id = next(iter(candidates))
             path = candidates[asset_id]
-            if path is None or self._current(path) == digest:
+            if path is None:
                 return asset_id
-        for code_hash, asset_id in self._advance():
-            if code_hash == digest:
-                path = self.seen[digest][asset_id]
-                if path is None or self._current(path) == digest:
-                    return asset_id
+            if self._current(path) == digest:
+                self.recent.pop(path, None)
+                self.recent[path] = asset_id
+                if len(self.recent) > _ASSET_LIST_CHUNK_ROWS:
+                    self.recent.pop(next(iter(self.recent)))
+                return asset_id
         return ""
+
+    # 函数用途: 新摘要也可能属于已经越过的登记。无法核全时用 None 区分未登记的空串。
+    def lookup(self, digest):
+        if asset_id := self._known(digest):
+            return asset_id
+        self._recheck()
+        if asset_id := self._known(digest):
+            return asset_id
+        if self.unverified or (digest in self.seen and self.observed.incomplete):
+            return None
+        for code_hash, _asset_id in self._advance():
+            if code_hash == digest:
+                if asset_id := self._known(digest):
+                    return asset_id
+        return None if self.observed.incomplete else ""
+
+
+# 函数用途: 旧版只有公共索引的用户，逐个根看第一项就能证明没有其他来源。
+def _only_shared_sources(owner_home):
+    from ..user_space import packed_runs_present
+
+    try:
+        if packed_runs_present(owner_home):
+            return False
+        for name in ("tasks", "runs", "audits"):
+            root = Path(owner_home) / name
+            try:
+                if not stat.S_ISDIR(root.lstat().st_mode):
+                    return False
+                with os.scandir(root) as entries:
+                    if next(entries, None) is not None:
+                        return False
+            # absent: 尚未创建的工作区根不可能有本地散件索引
+            except FileNotFoundError:
+                continue
+    # keep: 查不明工作区是否为空时保留待核状态，不能用公共调用代替
+    except OSError as exc:
+        _LOGGER.warning("ASSET_USAGE_SOURCE_UNREADABLE error=%s", type(exc).__name__)
+        return False
+    return True
+
+
+# 函数用途: 把上次已见、这次已轮转的调用按身份并回，当前可见的同一调用只取一次。
+def _merge_observations(calls, state, invocations):
+    if "observations" not in state:
+        return calls
+    seen = {_observation_key(call) for call in calls}
+    offset = 0
+    for previous in state["observations"]:
+        end = offset + previous["n"]
+        if _observation_key(previous) not in seen:
+            records = invocations[offset:end]
+            calls.append({**previous, "records": records, "cwd": records[0]["cwd"] if records else ""})
+        offset = end
+    return sorted(calls, key=lambda call: call["at"])
+
+
+# 函数用途: 只保留调用身份、工具归属和对应的明细行数，指纹与显示字段只存一份。
+def _observations(calls):
+    return [{"call_id": call["call_id"], "tool": call["tool"], "at": call["at"], "exit_code": call["exit_code"],
+             "parameters": call["parameters"] if call["tool"] in {"scripts", "workflows"} else {},
+             "anonymous": call.get("anonymous"), "n": len(call["records"])} for call in calls]
+
+
+# 函数用途: 只读取已有部分结论的轮次，复用调用明细主键，不在续点另存原始命令。
+def _observed_invocations(conn, run_id):
+    cursor = conn.execute("SELECT kind,fingerprint,path,content_sha256,args,label,cwd FROM usage_invocations "
+                          "WHERE run_id=? ORDER BY seq", (run_id,))
+    fields = [col[0] for col in cursor.description]
+    return [dict(zip(fields, row, strict=True)) for row in cursor]
 
 
 # 函数用途: 在使用账事务外完成命令分类与脚本归属，事务内再补同一快照的技能事件。
 def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
     invocations, usage, mix = [], {}, {"fixed_script": 0, "adhoc_inline": 0, "template": 0, "doc_read": 0}
     script_seen: dict[str, int] = {}
+    unverified = []
     first_exit, first_script_seen, shell_calls = None, False, 0
     base = (facts["run_id"], facts["job_id"], facts["rule_id"])
 
@@ -654,14 +824,19 @@ def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
             ref = str(params.get("workflow_id" if tool == "workflows" else "script_id") or "")
             if ref:
                 add_usage("workflow" if tool == "workflows" else "script", ref, "tool", failed=False)
-        if tool not in SHELL_TOOL_NAMES or not call["command"]:
+        if "records" not in call:
+            call["records"] = (classify_shell_call(call["command"], cwd=call["cwd"], workspace_root=call["cwd"],
+                                                   hash_file=scripts.hash_file)
+                               if tool in SHELL_TOOL_NAMES and call["command"] else [])
+        if not call["records"]:
             continue
         shell_calls += 1
-        records = classify_shell_call(call["command"], cwd=call["cwd"], workspace_root=call["cwd"],
-                                      hash_file=scripts.hash_file)
-        for index, record in enumerate(records):
+        for index, record in enumerate(call["records"]):
             asset_id = (scripts.lookup(record["content_sha256"])
                         if record["kind"] == "script" and record["content_sha256"] else "")
+            if asset_id is None:
+                unverified.append(record["content_sha256"])
+                asset_id = ""
             failed = call["exit_code"] not in (None, 0)
             if index == 0:
                 bucket = command_mix_bucket(record["kind"])
@@ -681,7 +856,7 @@ def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
     target = facts.get("target")
     if target and target["kind"] in {"script", "workflow"} and target["asset_id"]:
         add_usage(target["kind"], target["asset_id"], "scheduled_target", failed=facts["status"] != "done")
-    coverage = coverage or ("complete" if calls else ("target" if target else "no_calls"))
+    coverage = "pending" if unverified else coverage or ("complete" if calls else ("target" if target else "no_calls"))
     round_row = (facts["run_id"], facts["job_id"], facts["rule_id"], facts["status"], first_exit, facts["started_at"],
                  facts["ended_at"], facts["seconds"], len(calls), shell_calls, mix["fixed_script"], mix["adhoc_inline"],
                  mix["template"], mix["doc_read"], sum(count - 1 for count in script_seen.values()), coverage, now,
@@ -689,7 +864,8 @@ def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
     usage_rows = [(facts["run_id"], kind, ref, source, facts["job_id"], facts["rule_id"], value["count"],
                    value["failures"], facts["status"], facts["ended_at"], value["label"][:64])
                   for (kind, ref, source), value in usage.items()]
-    return {"round": round_row, "invocations": invocations, "usage": usage_rows, "outcomes": []}
+    return {"round": round_row, "invocations": invocations, "usage": usage_rows, "outcomes": [],
+            "unverified": unverified}
 
 
 # 函数用途: 在最终写入事务内聚合技能使用，主动使用按每个技能和任务只记一次效果。
@@ -723,7 +899,14 @@ def write_round_rows(conn, built_rounds) -> None:
         conn.execute(f"DELETE FROM usage_invocations WHERE run_id IN ({marks})", chunk)
         conn.execute(f"DELETE FROM run_asset_usage WHERE run_id IN ({marks})", chunk)
     for item in built_rounds:
-        conn.execute("INSERT OR REPLACE INTO usage_rounds VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", item["round"])
+        row = item["round"]
+        if row[15] == "pending":
+            # 保留 rowid，才不会在同一拍翻页时又读到自己刚写的待办。
+            conn.execute("UPDATE usage_rounds SET first_exit=?,tool_calls=?,shell_calls=?,fixed_script=?,"
+                         "adhoc_inline=?,template=?,doc_read=?,retries=?,extracted_at=?,extractor=? "
+                         "WHERE run_id=? AND coverage='pending'", (row[4], *row[8:15], row[16], row[17], row[0]))
+        else:
+            conn.execute("INSERT OR REPLACE INTO usage_rounds VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
         conn.executemany("INSERT INTO usage_invocations VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", item["invocations"])
         conn.executemany("INSERT INTO run_asset_usage VALUES(?,?,?,?,?,?,?,?,?,?,?)", item["usage"])
         conn.executemany("INSERT OR IGNORE INTO usage_skill_outcomes VALUES(?,?,?,?)", item["outcomes"])
@@ -767,10 +950,11 @@ def _still_pending(conn, rounds):
 
 def _defer_lookup(conn, run_id, now):
     key = "lookup_retry:" + run_id
-    previous = _state(conn, key, {}).get("attempts")
+    state = _state(conn, key, {})
+    previous = state.get("attempts")
     attempts = previous + 1 if type(previous) is int and previous in (1, 2) else 1
     if attempts < 3:
-        _save_state(conn, key, {"attempts": attempts, "retry_after": now + 60.0 * attempts})
+        _save_state(conn, key, {**state, "attempts": attempts, "retry_after": now + 60.0 * attempts})
         return False
     # 超时没有调用事实。保留原调度状态，不生成 no_calls、目标调用或 skill 成败记录。
     conn.execute("UPDATE usage_rounds SET coverage='error',extracted_at=? WHERE run_id=? AND coverage='pending'",
@@ -780,8 +964,7 @@ def _defer_lookup(conn, run_id, now):
 
 
 # LLM: 抽取在连接外完成（扫描索引、哈希文件），只有读标记与最后的写入进入短事务；skill 事件读与写同属一次连接。
-#   扫描标记与轮次行同一事务提交（标记只是加速提示，并发写者后写覆盖也只会多读一些字节）；deferred 的轮次不写抽取结果，
-#   只保留/补登 pending，留给维护拍。allow_full_scan / deadline 原样交给 collect_round_calls。
+#   扫描标记、已见调用和轮次行同一事务提交。来源未核全时只存已见的事实，保留 pending 供维护补齐。
 # 函数用途: 抽取并写入一批轮次，返回本批统计。
 def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadline=None, pending_only=False,
                    scripts=None) -> dict:
@@ -795,24 +978,43 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
         scripts = _PassScripts(owner_home)
     elif scripts.owner != Path(owner_home).absolute():
         raise ValueError("脚本指纹属于其他用户，未开始抽取，请按本轮用户重新建立指纹表")
+    scripts.begin_batch()
+    observations, details = {}, {}
     with usage_connection(owner_home) as conn:
         marks = _state(conn, "index_marks", {})
-    timed_out, date_errors = set(), {}
+        for item in rounds:
+            run_id = item["run_id"]
+            state = (_decode_state(item["snapshot"][1], {}) if pending_only
+                     else _state(conn, "lookup_retry:" + run_id, {}))
+            if "observations" in state:
+                observations[run_id] = state
+                details[run_id] = _observed_invocations(conn, run_id)
+    timed_out, date_errors, unlocated = set(), {}, set()
     calls, unreadable, observed, deferred = collect_round_calls(
         owner_home, rounds, marks, allow_full_scan=allow_full_scan, deadline=deadline,
-        timed_out=timed_out if pending_only else None, date_errors=date_errors)
+        timed_out=timed_out if pending_only else None, date_errors=date_errors, unlocated=unlocated)
+    if any(calls[task] for task in unlocated) and not _only_shared_sources(owner_home):
+        deferred.update(unlocated)
     timeouts = errors = 0
     if pending_only and any(calls.values()):
         # 工具索引读取期间另一拍可能已结算。先排除失效轮，再在落账时复核一次。
         with usage_connection(owner_home) as conn:
             rounds = _still_pending(conn, rounds)
-    prepared, failed = {}, set()
+    prepared, failed, partial = {}, set(), {}
     for item in rounds:
         run_id = item["run_id"]
-        if run_id in deferred or run_id in timed_out or run_id in date_errors:
+        if run_id in timed_out or run_id in date_errors or (run_id in deferred and not calls.get(run_id)):
             continue
         try:
-            prepared[run_id] = build_round_rows(item, calls.get(run_id, []), scripts, now=current)
+            merged = _merge_observations(calls[run_id], observations.get(run_id, {}), details.get(run_id, ()))
+            prepared[run_id] = build_round_rows(item, merged, scripts, now=current,
+                                                coverage="pending" if run_id in deferred else None)
+            if unverified := prepared[run_id]["unverified"]:
+                deferred.add(run_id)
+                partial[run_id] = {"reason": "script_attribution_unverified", "digests": unverified,
+                                   "observations": _observations(merged)}
+            elif run_id in deferred:
+                partial[run_id] = {"reason": "incomplete_sources", "observations": _observations(merged)}
         except ToolOutputIndexLookupTimeout:
             if not pending_only:
                 raise
@@ -838,6 +1040,18 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
                 if changed.rowcount:
                     _save_state(conn, "lookup_retry:" + run_id, date_errors[run_id])
                 continue
+            if run_id in partial:
+                if not pending_only:
+                    _insert_pending(conn, item, now=current)
+                    if not conn.execute("SELECT 1 FROM usage_rounds WHERE run_id=? AND coverage='pending'",
+                                        (run_id,)).fetchone():
+                        continue
+                key = "lookup_retry:" + run_id
+                if observations.get(run_id) == partial[run_id]:
+                    continue
+                _save_state(conn, key, partial[run_id])
+                built.append(prepared[run_id])
+                continue
             if run_id in deferred and run_id not in timed_out:
                 _insert_pending(conn, item, now=current)
                 continue
@@ -852,7 +1066,7 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
             if run_id not in failed:
                 _append_round_skills(prepared[run_id], item, skill_events[run_id])
             built.append(prepared[run_id])
-            if pending_only and item["snapshot"][1] is not None:
+            if run_id in observations or (pending_only and item["snapshot"][1] is not None):
                 conn.execute("DELETE FROM usage_state WHERE key=?", ("lookup_retry:" + run_id,))
         write_round_rows(conn, built)
         if observed:
@@ -862,7 +1076,8 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
             _save_state(conn, "index_marks", {key: value for key, value in merged.items()
                                               if isinstance(value, dict) and value.get("marks")
                                               and value["marks"][-1][0] >= fresh})
-    return {"rounds": len(built), "calls": sum(len(calls.get(item["round"][0], ())) for item in built),
+    settled = [item["round"] for item in built if item["round"][15] != "pending"]
+    return {"rounds": len(settled), "calls": sum(row[8] for row in settled),
             "unreadable": unreadable[:8], "deferred": sorted(deferred),
             **({"lookup_timeouts": timeouts, "lookup_errors": errors} if timeouts else {})}
 
@@ -991,7 +1206,7 @@ def prune_usage(conn, *, now, invocation_days=31, aggregate_days=92, limit=2000)
     position = _prune_position(conn, now)
     removed = 0
     detail = conn.execute(
-        "SELECT run_id,ended_at FROM usage_rounds WHERE (ended_at,run_id)>(?,?) AND ended_at<? "
+        "SELECT run_id,ended_at FROM usage_rounds WHERE (ended_at,run_id)>(?,?) AND ended_at>0 AND ended_at<? "
         "ORDER BY ended_at,run_id LIMIT ?",
         (*position, detail_cut, limit)).fetchall()
     for run_id, _ended in detail:
@@ -1000,7 +1215,8 @@ def prune_usage(conn, *, now, invocation_days=31, aggregate_days=92, limit=2000)
     if detail:
         state = {"ended_at": detail[-1][1], "run_id": detail[-1][0]}
         _save_state(conn, "prune", state)
-    for (run_id,) in conn.execute("SELECT run_id FROM usage_rounds WHERE ended_at<? LIMIT ?",
+    # 非正时间不能证明已到期，文本和越界的大数也不在这个时间区间内。
+    for (run_id,) in conn.execute("SELECT run_id FROM usage_rounds WHERE ended_at>0 AND ended_at<? LIMIT ?",
                                   (aggregate_cut, limit)).fetchall():
         conn.execute("DELETE FROM usage_state WHERE key=?", ("lookup_retry:" + run_id,))
         for table in ("usage_invocations", "run_asset_usage", "usage_rounds"):
@@ -1091,15 +1307,17 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
     result["partial"] = not reached
     progress.phase = "pending_extraction"
     # 按原 coverage/ended_at 索引（含 rowid）翻页，不重复扫描本拍已延期的队头。
-    after = (0.0, 0)
+    after = ()
     scripts = _PassScripts(owner_home)
     while time.monotonic() < deadline:
         if _lookup_delayed(failure, current):
             break
         with usage_connection(owner_home) as conn:
+            # 首批从索引的真实起点取，负时间也需要逐行记录错误。
+            seek = "AND (ended_at,r.rowid)>(?,?) " if after else ""
             pending = conn.execute(
                 "SELECT run_id,job_id,rule_id,status,started_at,ended_at,seconds,target,r.rowid,s.payload" +
-                _PENDING_SOURCE + "AND (ended_at,r.rowid)>(?,?) ORDER BY ended_at,r.rowid LIMIT ?",
+                _PENDING_SOURCE + seek + "ORDER BY ended_at,r.rowid LIMIT ?",
                 (*after, max_rounds)).fetchall()
         if not pending:
             break

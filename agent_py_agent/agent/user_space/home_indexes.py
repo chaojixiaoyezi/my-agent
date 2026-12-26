@@ -378,18 +378,22 @@ def _projected_task_ref(scope: TaskRefLookupScope, conn: sqlite3.Connection, tas
         ).fetchall()
         published = [path for path, origin in rows if origin == "publisher"]
         paths = published or [path for path, _ in rows]
-    coverage.update(legacy_files_scanned=0, legacy_total_scanned=int(task_ref_meta(conn, "legacy.total", "0")),
-                    legacy_complete=task_ref_meta(conn, "legacy.done") == "1",
-                    legacy_errors=int(task_ref_meta(conn, "legacy.errors", "0")))
+    if "legacy_complete" not in coverage:
+        coverage.update(legacy_files_scanned=0, legacy_total_scanned=int(task_ref_meta(conn, "legacy.total", "0")),
+                        legacy_complete=task_ref_meta(conn, "legacy.done") == "1",
+                        legacy_errors=int(task_ref_meta(conn, "legacy.errors", "0")))
     return {"status": "partial" if not coverage["index_complete"] else "found" if paths else "missing",
             "paths": paths, "coverage": coverage}
 
 
-def _read_current_task_ref(scope: TaskRefLookupScope, task_id: str) -> dict | None:
+# 函数用途: 同一批任务共用一次只读快照，未追平时不建库、不续扫。
+def read_current_task_refs(scope: TaskRefLookupScope, task_ids) -> dict | None:
     """既有缓存只读快路，只接受当前发布文件已完整消费的快照。"""
     from ..common.nofollow_fs import open_readonly_file_beneath
     from ..io.readonly_sqlite import readonly_sqlite_connection
 
+    if not scope.projection.is_file():
+        return None
     try:
         with readonly_sqlite_connection(
             scope.projection, blocking=False, stable_wal_snapshot=True, require_private_directory=False,
@@ -419,7 +423,7 @@ def _read_current_task_ref(scope: TaskRefLookupScope, task_id: str) -> dict | No
                         return None
             coverage = {"index_complete": True, "index_records_read": 0, "index_errors": 0,
                         "index_errors_total": int(task_ref_meta(conn, "index.errors", "0")), "index_offset": offset}
-            result = _projected_task_ref(scope, conn, task_id, coverage)
+            result = {task_id: _projected_task_ref(scope, conn, task_id, coverage) for task_id in task_ids}
             try:
                 latest = _task_ref_source_stamp(scope.source.stat(follow_symlinks=False))
             except FileNotFoundError:
@@ -429,6 +433,26 @@ def _read_current_task_ref(scope: TaskRefLookupScope, task_id: str) -> dict | No
             return result
     except (OSError, ValueError, sqlite3.Error):
         return None
+
+
+# 函数用途: 单任务查询与批量读使用相同的来源代次和游标校验。
+def _read_current_task_ref(scope: TaskRefLookupScope, task_id: str) -> dict | None:
+    found = read_current_task_refs(scope, (task_id,))
+    return found[task_id] if found is not None else None
+
+
+# 函数用途: 仅维护方可沿原发布游标推进一片，不在事务内打开任务目录。
+def maintain_task_refs(scope: TaskRefLookupScope, task_ids) -> dict | None:
+    if not scope.projection.is_file() and not (scope.source.is_file() and scope.source.stat().st_size):
+        return None
+    found = read_current_task_refs(scope, task_ids)
+    if found is not None:
+        return found
+    with task_ref_projection(scope.owner_root, timeout_seconds=0) as (current, conn):
+        coverage = _sync_task_ref_source(current, conn, 128)
+        if not coverage["index_complete"]:
+            return None
+        return {task_id: _projected_task_ref(current, conn, task_id, coverage) for task_id in task_ids}
 
 
 def _lookup_task_ref_once(owner_home: object, task_id: str, *, max_records: int = 128) -> dict:

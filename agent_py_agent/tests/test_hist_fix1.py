@@ -232,7 +232,8 @@ def test_task_folders(tmp_path, channel):
         with _file_calls() as reads:
             refs, errors = case.agent.memory_curator.tool_reference_source.read(events, limit_per_run=10)
         costs.append((len(calls), len(reads)))
-        assert not errors
+        assert [(error["task_id"], error["error_code"]) for error in errors] == [
+            (task, "TOOL_INDEX_LOCATION_INCOMPLETE") for task in (damaged, missing)]
         assert not any(event in ("os.scandir", "os.listdir") for event, _ in calls + reads)
         report = asset_usage.monitor_usage(root, "watch", now=now)
         outcomes.append((result["calls"], sorted(key[1] for key in refs), report["coverage"]["rounds_pending"],
