@@ -178,3 +178,62 @@ def test_large_mixed_history(tmp_path, kind):
     for counts in cost.values():
         counts.reverse()
     _bounded(cost)
+
+
+@pytest.mark.parametrize("kind", ["local", "feishu"])
+# 函数用途: 每片之间都有外部原子换名，首项会换成保留件，早排的新名字、删除和末项也必须被处理。
+def test_takeover_while_directory_keeps_changing(tmp_path, kind):
+    cost = defaultdict(list)
+    for count in (200, 2000):
+        _, authority, _, _, done = _home(tmp_path, kind, count)
+        root = authority.root
+        kept = dict(done, retain_until_consumed=True)
+        _history(root, count, kept)
+        changed = authority.record_path("bg-000")
+        changed.write_text(json.dumps(dict(done, session_id=changed.stem)))
+        _age_path(changed)
+        last = authority.record_path("bg-zz-expired")
+        last.write_text(json.dumps(dict(done, session_id=last.stem)))
+        added = authority.record_path("bg-001")
+        deleted = authority.record_path("bg-history-00001")
+        _age_path(root)
+        calls = defaultdict(list)
+        examined = []
+        original = sessions._listed_metadata
+
+        # 函数用途: 分别数各片核验和正文访问，不能只统计已经省掉的正文。
+        def metadata(folder, name, fd):
+            examined.append(name)
+            return original(folder, name, fd)
+
+        for step in range(3 * (count // 64 + 2)):
+            if step:
+                source = root / "pending"
+                source.write_text(json.dumps(dict(kept, session_id=changed.stem, command=str(step))))
+                source.replace(changed)
+                if step == 1:
+                    added.write_text(json.dumps(dict(done, session_id=added.stem)))
+                    deleted.unlink()
+            resumed = sessions.ProcessSessionStore(root)
+            before = len(examined)
+            with _measure(calls, "片"), patch.object(sessions, "_listed_metadata", metadata):
+                state, visited, _ = resumed.maintain_list_projection(max_entries=64, deadline=float("inf"))
+            calls["核验"].append(len(examined) - before)
+            assert visited <= 64
+            if state == "complete":
+                break
+            assert state == "pending"
+        print("3 接管", kind, count, step + 1, len(examined), examined.count("bg-history-00000.json"))
+        assert state == "complete" and resumed.list_projection_current()
+        assert examined.count("bg-history-00000.json") <= 2
+        assert len(examined) <= 2 * count + step * 3 + 10
+        cost["3 最大单片正文"].append(max(calls["片"]))
+        cost["3 最大单片核验"].append(max(calls["核验"]))
+        with sessions._read_process_list_db(root) as db:
+            assert not db.execute("SELECT 1 FROM sessions WHERE session_id=?", (deleted.stem,)).fetchone()
+            assert db.execute("SELECT digest FROM sessions WHERE session_id=?", (changed.stem,)).fetchone()[0] == (
+                sessions._record_digest(sessions.read_process_record(root, changed.stem)))
+        with _measure(cost, "3 接管后清理"):
+            assert set(resumed.prune_finished(due=sessions.ProcessPruneSweep())) == {added.stem, last.stem}
+        assert changed.is_file() and authority.record_path("bg-live").is_file()
+    _bounded(cost)
