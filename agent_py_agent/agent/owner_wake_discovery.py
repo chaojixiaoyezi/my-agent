@@ -4362,6 +4362,7 @@ def unfinished_task_ids_slice(
 @dataclass
 class _UnfinishedTaskCoverage:
     stop_reason: str = "complete"
+    page_busy: bool = False
 
     def changed(self) -> None:
         self.stop_reason = "source_changed"
@@ -4369,6 +4370,13 @@ class _UnfinishedTaskCoverage:
     def unreadable(self) -> None:
         if self.stop_reason == "complete":
             self.stop_reason = "source_unreadable"
+
+    # 函数用途: 只中止出错的目录页，库忙交给已有调度退避，已核实的候选照常交付。
+    def page_error(self, directory, exc):
+        self.unreadable()
+        self.page_busy |= classify_sqlite_operational_error(exc) == "bounded_backoff"
+        if _OwnerHomeDiagnosticLedger.claim(f"wake-cursor:{directory}:{type(exc).__name__}"):
+            _LOGGER.warning("WAKE_SCAN_PAGE_DEFERRED path=%s error=%s，保留原续点，下轮复核", directory, exc)
 
 
 # 函数用途: 只用单层任务名寻址，库里损坏的编号不能把读取带到关联目录外。
@@ -4496,13 +4504,16 @@ def _unfinished_task_scan_steps(cursor, queue):
                     _LOGGER.warning("WAKE_TASK_UNREADABLE path=%s error=%s，保留该任务，继续核对其它任务", path, exc)
 
     if unlocated:
-        yield from _unfinished_task_legacy(
-            cursor, reader if queue is not None else None, repo, sweep, unlocated, matches, deferred, coverage,
-        )
+        try:
+            yield from _unfinished_task_legacy(
+                cursor, reader if queue is not None else None, repo, sweep, unlocated, matches, deferred, coverage,
+            )
+        except sqlite3.Error as exc:
+            coverage.page_error(home / "tasks", exc)
 
     # 补关核对关联目录拓扑及指定任务的所有关联。无关链接和账本的写入不影响该证据。
     yield from _unfinished_task_verify_namespace(namespace, namespace_coverage)
-    if open_runs and namespace_coverage.stop_reason == "complete":
+    if open_runs and namespace_coverage.stop_reason == "complete" and not coverage.page_busy:
         page = _TaskRunCloseoutPage(link_dirs)
         for task_run in open_runs:
             if not _wake_task_name_valid(task_run["task_id"]) or task_run["task_id"] in deferred:
@@ -4529,7 +4540,8 @@ def _unfinished_task_scan_steps(cursor, queue):
             deferred.add(task_id)
             continue
         filtered.extend(_filter_by_runtime_authority(
-            home, [task_id], {task_id: link}, positive_only=namespace_coverage.stop_reason != "complete",
+            home, [task_id], {task_id: link},
+            positive_only=coverage.page_busy or namespace_coverage.stop_reason != "complete",
             busy_tasks=busy_tasks, ledger_root=state.parent.parent, reader=cursor.reader,
         ))
     reason = namespace_coverage.stop_reason
@@ -4538,7 +4550,7 @@ def _unfinished_task_scan_steps(cursor, queue):
     complete = reason == "complete"
     if busy_tasks:
         reason = "task_lock_busy"
-    elif runtime_db_busy:
+    elif runtime_db_busy or coverage.page_busy:
         reason = "runtime_db_busy"
     # 缺页时不交付完成日期。已读页的续点、待复核编号仍在本户库中，下一轮从缺页接上。
     if queue is not None and complete and not runtime_db_busy:
@@ -4843,10 +4855,11 @@ def _unfinished_task_checkpoint(reader, repo, key, directory):
                     changed = conn.execute("UPDATE metadata SET value=? WHERE key=? AND value=?", (value, key, expected))
                 current_writer = changed.rowcount == 1
             expected = value
-        # keep: 续点写失败不撤掉已经发现的正向候选，重启后从上一片再核实。
-        except (sqlite3.Error, OSError) as exc:
+        # 写失败必须停在上一页，不能让下一次成功写入越过本页。
+        except OSError as exc:
             if _OwnerHomeDiagnosticLedger.claim(f"wake-cursor:{directory}:{type(exc).__name__}"):
                 _LOGGER.warning("WAKE_SCAN_SAVE_DEFERRED path=%s key=%s error=%s，保留原续点", directory, key, exc)
+            raise
 
     return expected, persist
 
@@ -4997,6 +5010,8 @@ def _unfinished_task_names(
                     workspace_coverage.unreadable()
                 return
             page_cursor = following
+    except sqlite3.Error as exc:
+        coverage.page_error(directory, exc)
     except (FileNotFoundError, NotADirectoryError):
         coverage.changed()
         if workspace_coverage is not None:

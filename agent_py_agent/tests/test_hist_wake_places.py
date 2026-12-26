@@ -92,3 +92,108 @@ print(json.dumps(True))
     print("账本恢复 保存/找回/账本/目录页", owner, restart, results, costs)
     assert results == [(sorted(states), sorted(states), len(states), 0)] * 2
     assert costs[1] <= costs[0] + 12
+
+
+# 函数用途: 第一页已核实一个任务后，在指定的续点或批查处制造一次真实 SQLite 锁竞争。
+@pytest.mark.parametrize("owner", wakes._OWNERS)
+@pytest.mark.parametrize("stage", ["load", "inspect", "save", "legacy_load", "legacy_save"])
+def test_busy_page(tmp_path, monkeypatch, owner, stage):
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs, results = [], []
+    for count in wakes._COUNTS:
+        home, scheduler, repo = _history(tmp_path, owner, count)
+        agent = scheduler.runtime.agent
+        links = agent.conversation_store.storage.tasks_dir
+        good, _ = wakes._files(scheduler, "good", "active")
+        repo.record_run_creation(owner_id=owner, goal="继续", conversation_task_id="good", run_id="good", role="main")
+        retired, _ = wakes._files(scheduler, "retired", "completed")
+        original = dict(repo.upsert_wake(root_task_id="retired", root_thread_id="thread", next_due_at=5000))
+        if stage == "load":
+            # 配置目录在默认目录之后，先前目录的正向证据须能单独交付。
+            configured = ConversationStore(home / "configured/conversations", initialize=False)
+            configured.storage.tasks_dir.mkdir(parents=True)
+            for path in (good, retired):
+                (configured.storage.tasks_dir / path.name).write_bytes(path.read_bytes())
+            agent.conversation_store = configured
+        if stage.startswith("legacy"):
+            _, state = wakes._files(scheduler, "named", "active", address=False)
+            location = home / "tasks/2026-12-08/old-name/work/state.json"
+            location.parent.mkdir(parents=True)
+            state.rename(location)
+        execute, page = RuntimeWriteFence.execute, discovery.directory_page
+        queries, failures, pages, receipts = [], [], [], []
+        accept = scheduler._wake_reconcile_result
+
+        # 函数用途: 记录完整回执和下一拍实际接手的目录页。
+        def receive(work, receipt, now):
+            receipts.append((receipt.stop_reason, receipt.complete, sorted(receipt.task_ids)))
+            return accept(work, receipt, now)
+
+        # 函数用途: 保留每次翻页前的原始位置，检查下拍没有跨过忙页。
+        def observe(root, parts, cursor, limit, *, require_dir_fd):
+            if Path(root).joinpath(*parts) == links:
+                pages.append(dict(cursor))
+            return page(root, parts, cursor, limit, require_dir_fd=require_dir_fd)
+
+        # 函数用途: 写路径让原语句与写者竞争，读路径在同一查询位置抛出真实的忙异常。
+        def contend(conn, sql, parameters=()):
+            key = parameters[1] if sql.startswith("UPDATE metadata SET value=? WHERE key=?") else (
+                parameters[0] if parameters else None
+            )
+            if sql.startswith("SELECT j.value FROM json_each"):
+                operation = "inspect"
+            elif isinstance(key, str) and key.startswith("wake.reconcile."):
+                operation = ("legacy_" if key == "wake.reconcile.legacy" else "") + (
+                    "load" if sql.startswith("SELECT") else "save"
+                )
+            else:
+                return execute(conn, sql, parameters)
+            if operation == stage:
+                queries.append(key)
+                if len(queries) == (1 if stage.startswith("legacy") else 2):
+                    with closing(sqlite3.connect(repo.db_path, timeout=0)) as writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        try:
+                            if stage.endswith("save"):
+                                return execute(conn, sql, parameters)
+                            with closing(sqlite3.connect(repo.db_path, timeout=0)) as contender:
+                                contender.execute("BEGIN IMMEDIATE")
+                        except sqlite3.OperationalError as exc:
+                            failures.append(exc.sqlite_errorcode)
+                            raise
+            return execute(conn, sql, parameters)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(RuntimeWriteFence, "execute", contend)
+            patch.setattr(discovery, "directory_page", observe)
+            patch.setattr(scheduler, "_wake_reconcile_result", receive)
+            wakes._round(scheduler, 1000, True)
+        assert failures == [sqlite3.SQLITE_BUSY]
+        assert len(receipts) == 1
+        notes = {w["root_task_id"]: dict(w) for w in repo.list_pending_wakes()}
+        retry = scheduler.gateway_ready_planning_incomplete()
+        resumed = stage not in ("inspect", "save") or len(pages) == 2 and _place(repo, links)["page"] == pages[1]
+        before = len(pages)
+        with monkeypatch.context() as patch:
+            patch.setattr(discovery, "directory_page", observe)
+            with wakes._measure(monkeypatch, home) as (calls, _):
+                scheduler._reconcile_wake_queue(now=1001)
+            if vars(scheduler).get("_wake_reconcile_scan"):
+                wakes._round(scheduler, 1001, False)
+        if stage in ("inspect", "save"):
+            resumed = resumed and pages[before:before + 1] == pages[1:2]
+        after = {w["root_task_id"] for w in repo.list_pending_wakes()}
+        costs.append(calls["total"])
+        results.append((receipts[0], "good" in notes, notes.get("retired") == original, retry, resumed, sorted(after)))
+    print("库忙 回执/正向交付/原字条/重排/续点/下轮", owner, stage, results, costs)
+    found = ["good", "named"] if stage == "legacy_save" else ["good"]
+    final = ["good", "named"] if stage.startswith("legacy") else ["good"]
+    assert results == [(("runtime_db_busy", False, found), True, True, True, True, final)] * 2
+    assert costs[1] <= costs[0] + 15
