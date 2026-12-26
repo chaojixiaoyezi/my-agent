@@ -1617,6 +1617,14 @@ def inheritable_declared_work_roots(
     return _inheritable_root_names(raw_roots, owner_home, {})
 
 
+def inheritable_resolved_work_root(path: Path, *, owner_home: Path | None = None) -> bool:
+    """仅给本次校验刚解析过的目录用。变量展开后若换了拼写，仍须现场解析。"""
+    memo = {str(path): path}
+    if owner_home is not None:
+        memo[str(owner_home)] = owner_home
+    return bool(_inheritable_root_names((path,), owner_home, memo))
+
+
 # 函数用途: 同一批声明和 owner 使用同一份路径解析记录。原始拼写不同的链接必须先分别解析。
 def _inheritable_root_names(raw_roots: Iterable[object], owner_home: object, memo: dict[str, Path]) -> list[str]:
     # 非 POSIX 的目录联接不一定报告为符号链接，不借父级解析结果推断末级。

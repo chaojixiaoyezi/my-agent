@@ -14,20 +14,20 @@ class WorkspaceDirectoryError(ValueError):
 # LLM: 纯路径归一化不创建目录；只有原CLI初始化链可要求must_exist=False，运行时入口仍须现存目录，根级目录和文件始终拒绝。
 # 函数用途: 区分构造前的待创建目录与运行时的现存目录，保留两者共同的路径安全检查。
 def normalize_workspace_directory(value: str | Path, *, must_exist: bool = True) -> Path:
-    from ..path_access_policy import inheritable_declared_work_roots
+    from ..path_access_policy import inheritable_resolved_work_root, real_path
 
     if not isinstance(value, (str, Path)) or not str(value).strip():
         raise WorkspaceDirectoryError("工作目录必须是非空路径")
     try:
         candidate = Path(value).expanduser()
-        path = candidate.resolve(strict=must_exist)
+        path = real_path(candidate, strict=must_exist)
         if not must_exist:
             # 即使叶尚不存在，已有祖先也必须真是目录；不能把文件子路径或悬空链接当待创建目录。
             ancestor = next((item for item in (candidate, *candidate.parents)
                 if item.exists() or item.is_symlink()), None)
             if ancestor is None or not ancestor.resolve(strict=True).is_dir():
                 raise WorkspaceDirectoryError("工作目录的现存祖先必须是目录")
-        if ((must_exist or path.exists()) and not path.is_dir()) or not inheritable_declared_work_roots([str(path)]):
+        if ((must_exist or path.exists()) and not path.is_dir()) or not inheritable_resolved_work_root(path):
             raise WorkspaceDirectoryError("工作目录必须是现存且可继承的具体目录")
         return path
     except (OSError, RuntimeError) as error:
@@ -48,19 +48,19 @@ def validate_workspace_directory(
 ) -> Path:
     from ..path_access_policy import (
         HOST_STATE_OWNER_DIRS,
-        agent_home_root_for_owner,
-        inheritable_declared_work_roots,
+        _data_root_above,
+        inheritable_resolved_work_root,
+        real_path,
     )
 
     path = normalize_workspace_directory(workspace_dir, must_exist=not initializing)
-    home = owner_home.expanduser().resolve(strict=False)
+    home = real_path(owner_home.expanduser())
     if personal_workspace_only:
         personal_root = home / "workspace"
         if not path.is_relative_to(personal_root):
             raise WorkspaceDirectoryError("工作目录必须在本人个人工作区内")
-    data_root = home_root or agent_home_root_for_owner(home)
+    data_root = real_path(home_root) if home_root is not None else _data_root_above(home)
     if data_root is not None:
-        data_root = data_root.resolve(strict=False)
         if data_root.is_relative_to(path) and not path.is_relative_to(home) and (not allow_home_ancestor or path == data_root):
             raise WorkspaceDirectoryError("工作目录不能包含宿主数据根")
     if path.is_relative_to(home):
@@ -72,7 +72,7 @@ def validate_workspace_directory(
         raise WorkspaceDirectoryError("普通用户的工作目录必须在自己的家目录内")
     if data_root is not None and path.is_relative_to(data_root):
         raise WorkspaceDirectoryError("不能绑定宿主控制面或其他用户的家目录")
-    if not inheritable_declared_work_roots([str(path)], owner_home=home):
+    if not inheritable_resolved_work_root(path, owner_home=home):
         raise WorkspaceDirectoryError("该目录不能作为显式工作区")
     return path
 
