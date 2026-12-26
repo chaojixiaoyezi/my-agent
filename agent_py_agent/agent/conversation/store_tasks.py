@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Iterable
@@ -25,6 +26,7 @@ from ..common.json_io import (
     locked_json_path,
     workspace_pin_owner,
     workspace_pin_publication,
+    write_private_json_file_atomic_no_newline_unlocked,
     write_private_text_file_atomic,
 )
 from ..gateway_parts.io import (
@@ -1061,6 +1063,7 @@ class TaskStore:
     # 函数用途: 自愈长寿会话里的坏活动任务链接与幽灵历史链接，返回 (隔离数, 剔除数)。
     def heal_broken_links(
         self, thread: ConversationThread, *, cursor: dict | None = None, limit: int = 128, run_write=None,
+        max_bytes: int | None = None,
     ) -> dict:
         """维护只消费一页活动/历史定位；续点不授予删除权。"""
         if type(limit) is not int or not 0 < limit <= 128:
@@ -1071,6 +1074,7 @@ class TaskStore:
         if any(type(value) is not int or value < 0 for value in (active, history)):
             raise ValueError("invalid_task_link_heal_cursor")
         result = {"quarantined_task_links": 0, "pruned_task_ids": 0,
+                  "rebuilt_task_links": 0, "retired_active_task_ids": 0, "unresolved_task_links": 0, "bytes": 0,
                   "items": 0, "cursor": position, "complete": False}
         write = run_write or (lambda operation: operation())
         if thread.task_history_version == 0 and (thread.task_ids or thread.active_task_ids):
@@ -1092,6 +1096,32 @@ class TaskStore:
         stale_marks = []
         for task_id in thread.active_task_ids[active:active + limit]:
             link, error = self.load_report(task_id)
+            active += 1
+            result["items"] += 1
+            position["active"] = active - result["retired_active_task_ids"]
+            if link is None and error is None:
+                from .task_link_repair import link_from_run
+
+                try:
+                    def repair():
+                        proof = link_from_run(self, thread, task_id, max_bytes, result)
+                        if proof is None:
+                            return "unresolved_task_links"
+                        return self._repair_missing_link(thread, proof)
+
+                    outcome = write(repair)
+                except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError) as exc:
+                    outcome = "unresolved_task_links"
+                    _STORE_LOGGER.warning("TASK_LINK_REPAIR_UNAVAILABLE thread=%s task=%s error=%s",
+                                          thread.thread_id, task_id, exc)
+                result[outcome] += 1
+                _STORE_LOGGER.info("TASK_LINK_REPAIR thread=%s task=%s result=%s", thread.thread_id, task_id, outcome)
+                # 未核实的停放标志也保留，不能把旧的中断任务当成在跑。
+                if outcome == "retired_active_task_ids":
+                    position["active"] -= 1
+                    continue
+                if outcome == "unresolved_task_links":
+                    continue
             if (error is not None and error.get('error_type') in {
                     'JSONDecodeError', 'UnicodeDecodeError', 'DataCorruptionError'}
                     and not self.storage.task_path(task_id).is_symlink()):
@@ -1100,9 +1130,6 @@ class TaskStore:
             if (link is not None and link.thread_id == thread.thread_id
                     and link.status == "interrupted") != (task_id in marked):
                 stale_marks.append(task_id)
-            active += 1
-            result["items"] += 1
-            position["active"] = active
         if stale_marks:
             write(lambda: self._reconcile_interrupted_index(thread.thread_id, tuple(stale_marks)))
         remaining = limit - result["items"]
@@ -1119,6 +1146,39 @@ class TaskStore:
         position["history"] = next_cursor if next_cursor is not None else history + len(ids)
         result["complete"] = next_cursor is None
         return result
+
+    def _repair_missing_link(self, thread: ConversationThread, proof: ThreadTaskLink) -> str:
+        path = self.storage.task_path(proof.task_id)
+
+        def same_member(latest):
+            return (latest.thread_id == thread.thread_id and latest.owner_id == thread.owner_id
+                    and latest.owner_home == thread.owner_home and proof.task_id in latest.active_task_ids)
+
+        if proof.status == "active":
+            latest, error = self._load_thread_report(thread.thread_id)
+            if error or latest is None or not same_member(latest):
+                return "unresolved_task_links"
+            with locked_json_path(path, blocking=False):
+                if path.is_symlink() or not _no_task_link(_read_task_link(path, proof.task_id)):
+                    return "unresolved_task_links"
+                write_private_json_file_atomic_no_newline_unlocked(path, proof.to_dict(), durable=True)
+            return "rebuilt_task_links"
+
+        removed = False
+
+        def retire(data):
+            nonlocal removed
+            latest = ConversationThread.from_dict(data)
+            if not same_member(latest) or path.is_symlink() or not _no_task_link(_read_task_link(path, proof.task_id)):
+                return data
+            removed = True
+            return replace(latest,
+                           active_task_ids=tuple(key for key in latest.active_task_ids if key != proof.task_id),
+                           interrupted_task_ids=tuple(key for key in latest.interrupted_task_ids
+                                                      if key != proof.task_id)).to_dict()
+
+        _update_thread_file_atomic(self.storage.thread_path(thread.thread_id), retire, durable=True)
+        return "retired_active_task_ids" if removed else "unresolved_task_links"
 
     # LLM: 只由 heal_broken_links 经维护写入口调用：线程锁内重读给定链接，本线程且为 interrupted 才标记，缺失/坏账/其它状态摘除；
     #   只改标记，不动活动集、updated_at 和历史版本，全部一致时零写入。

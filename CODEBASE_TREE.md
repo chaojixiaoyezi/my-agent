@@ -3879,6 +3879,7 @@ agent_py_agent/
 |   |   |-- message_selection.py        # 固定EOF两遍来源校验与逐行范围/覆盖筛选，无第二消息存储
 |   |   |-- message_replay.py           # 固定原文件身份及行地址/hash的只读消息重放，切片不驻留正文
 |   |   |-- store_tasks.py              # 任务关联、活动索引、工作区状态投影及终态进度关闭
+|   |   |-- task_link_repair.py         # 维护时按同户、同会话、同一运行核对缺失的活动任务链接
 |   |   |-- task_run_closeout.py        # TaskRun唯一领域收口；准确输入退休仅cancelled执行账，未知和活动树保持
 |   |   |-- runtime_wake.py             # Count0/W共用原DB单行到期效果，quota与claim窗口保护
 |   |   |-- capability_selection_state.py # 原任务内的一次选包标记校验，不另建账
