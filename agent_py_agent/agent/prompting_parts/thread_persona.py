@@ -21,6 +21,7 @@ from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import locked_json_path, write_private_text_file_atomic_unlocked
 from ..common.nofollow_fs import ensure_private_dir
 from ..common.opaque_id import validate_path_segment
+from ..path_access_policy import resolve_access_path
 from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange
 
 # 动态人格行变化总字符预算；超出仅给数量，避免尾巴吞掉窗口。
@@ -353,7 +354,7 @@ def _copy_snapshot(saved: dict[str, Any]) -> dict[str, Any]:
 
 # 函数用途: 按规范路径失效线程快照内存缓存。
 def _invalidate_snapshot_cache(path: Path) -> None:
-    resolved_key = str(path.resolve(strict=False))
+    resolved_key = str(resolve_access_path(path))
     with _SNAPSHOT_CACHE_LOCK:
         stale_keys = [key for key in _SNAPSHOT_CACHE if key[0] == resolved_key]
         for key in stale_keys:
@@ -376,7 +377,7 @@ def _read_snapshot_cached(path: Path, *, log_invalid: bool = True) -> dict | Non
         return _read_snapshot(path, log_invalid=log_invalid)
     if info.st_size > _MAX_PERSONA_SNAPSHOT_BYTES:
         return _invalid_snapshot(path) if log_invalid else None
-    resolved_key = str(path.resolve(strict=False))
+    resolved_key = str(resolve_access_path(path))
     if cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns)):
         cache_key = (
             resolved_key,
