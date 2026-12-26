@@ -20,7 +20,7 @@ from agent_py_agent.agent.common.nofollow_fs import (
     _LAST_APPEND_PRE_STAMP,
     _portable_directory,
     _supports_dir_fd,
-    append_text_beneath,
+    append_volume_record_beneath,
     ensure_private_dir,
     last_append_pre_stamp,
     list_names_beneath,
@@ -62,6 +62,11 @@ _SEALED = re.compile(r'^tool_calls\.(\d{19})\.jsonl$')
 # 与遥测卷分开，发布预约不改变读投影观察的目录代次。
 _RETENTION_CHECK_PARTS = ("data", ".tool_calls_retention_check")
 _LOGGER = logging.getLogger(__name__)
+
+
+# 函数用途: 在原路径校验和追加锁内写统计卷，断电残尾仍由下一次追加先封存。
+def append_text_beneath(home, parts, text):
+    append_volume_record_beneath(home, parts, text, seal_bytes=TELEMETRY_VOLUME_MAX_BYTES)
 
 
 # LLM: 调用者必须持有原.telemetry.lock；换代只动同owner目录，不回写读索引或重读历史正文。

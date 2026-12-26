@@ -122,10 +122,25 @@ def append_text_beneath(
     directory_mode: int = 0o700,
     file_mode: int = 0o600,
 ) -> None:
+    append_volume_record_beneath(
+        root, relative_parts, text, seal_bytes=None, directory_mode=directory_mode, file_mode=file_mode,
+    )
+
+
+# 函数用途: 普通账本每次同步，指定封卷大小的统计卷只在首次写入和封卷前同步。
+def append_volume_record_beneath(
+    root: str | Path,
+    relative_parts: tuple[str, ...],
+    text: str | bytes,
+    *,
+    seal_bytes: int | None,
+    directory_mode: int = 0o700,
+    file_mode: int = 0o600,
+) -> None:
     _validate_relative_parts(relative_parts)
     payload = text.encode("utf-8") if isinstance(text, str) else text
     if not _supports_dir_fd():
-        _append_text_portable(root, relative_parts, payload, directory_mode, file_mode)
+        _append_text_portable(root, relative_parts, payload, directory_mode, file_mode, seal_bytes)
         return
     parent_fd = open_directory_beneath(
         root,
@@ -147,21 +162,23 @@ def append_text_beneath(
              int(pre_info.st_mtime_ns), int(pre_info.st_ctime_ns))
             if pre_info.st_nlink == 1 else None
         )
-        _write_durable_append(descriptor, payload)
+        _write_append(descriptor, payload, pre_info.st_size, seal_bytes)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
         os.close(parent_fd)
 
 
-def _write_durable_append(descriptor: int, payload: bytes) -> None:
+# 函数用途: 根据实际打开的文件判断卷首和卷尾，避免用打开前的路径快照判断是否新建。
+def _write_append(descriptor: int, payload: bytes, before: int, seal_bytes: int | None) -> None:
     view = memoryview(payload)
     while view:
         written = os.write(descriptor, view)
         if written <= 0:
             raise OSError("short write while appending managed file")
         view = view[written:]
-    os.fsync(descriptor)
+    if seal_bytes is None or not before or before + len(payload) >= seal_bytes:
+        os.fsync(descriptor)
 
 
 # LLM: 文本复用同一二进制 no-follow 链；缺失返回 None，路径违规与 UTF-8 损坏显式失败，不缓存未验证内容。
@@ -1433,6 +1450,7 @@ def _append_text_portable(
     payload: bytes,
     directory_mode: int,
     file_mode: int,
+    seal_bytes: int | None,
 ) -> None:
     _ = directory_mode
     target = _portable_path(root, parts, create=True)
@@ -1454,7 +1472,7 @@ def _append_text_portable(
         )
         if not stat.S_ISREG(pre_info.st_mode) or pre_info.st_nlink != 1:
             raise NoFollowPathError("managed file is not regular")
-        _write_durable_append(descriptor, payload)
+        _write_append(descriptor, payload, pre_info.st_size, seal_bytes)
     finally:
         os.close(descriptor)
 
@@ -1606,6 +1624,7 @@ __all__ = [
     "ManagedFileReadLimitExceeded",
     "NoFollowPathError",
     "append_text_beneath",
+    "append_volume_record_beneath",
     "last_append_pre_stamp",
     "ensure_private_dir",
     "tighten_private_dir",

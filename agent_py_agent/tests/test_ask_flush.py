@@ -463,3 +463,41 @@ def test_paged_history_work_and_unpublished_tail(tmp_path, monkeypatch):
     syncs.clear()
     task_history.add(tmp_path / "threads/empty.json", fresh, "new")
     assert 0 < len(syncs) <= 6
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
+# 函数用途: 首写与真实封卷边界同步，普通追加不等。掉电残尾照原协议保全，首批和新批都能读。
+def test_telemetry_append_tail_and_volume(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.observability import telemetry_ledger as ledger
+
+    home = tmp_path / "owners" / owner
+    home.mkdir(parents=True)
+    book = ledger.ToolTelemetryLedger(home, owner_id=owner)
+    source = home.joinpath(*ledger.PARTS, "tool_calls.jsonl")
+    calls = _sync_count(monkeypatch)
+    book.record_tool_call(dict(call_id="first", tool_name="read", started_at=1, ended_at=2))
+    assert calls
+    prefix = source.read_bytes()
+    calls.clear()
+    book.record_tool_call(dict(call_id="tail", tool_name="read", started_at=2, ended_at=3))
+    assert not calls
+    tail = source.read_bytes()[len(prefix):][:12]
+    os.truncate(source, len(prefix) + len(tail))
+    fresh = ledger.ToolTelemetryLedger(home, owner_id=owner)
+    fresh.record_tool_call(dict(call_id="next", tool_name="read", started_at=3, ended_at=4))
+    assert source.read_bytes().startswith(prefix)
+    assert [json.loads(row)["call_id"] for row in source.read_bytes().splitlines()] == ["first", "next"]
+    assert [path.read_bytes() for path in source.parent.glob(".tool_calls.jsonl.torn-*")] == [tail]
+    row = source.read_bytes().splitlines(keepends=True)[-1]
+    capacity = ledger.TELEMETRY_VOLUME_MAX_BYTES
+    with source.open("ab") as file:
+        file.write(row * ((capacity - source.stat().st_size - 1) // len(row)))
+    assert source.stat().st_size < capacity
+    calls.clear()
+    fresh.record_tool_call(dict(call_id="closing", tool_name="read", started_at=4, ended_at=5))
+    assert calls and source.read_bytes() == b""
+    sealed, = source.parent.glob("tool_calls.*.jsonl")
+    assert sealed.stat().st_size >= capacity
+    with sealed.open("rb") as file:
+        file.seek(-len(row) * 2, os.SEEK_END)
+        assert json.loads(file.read().splitlines()[-1])["call_id"] == "closing"
