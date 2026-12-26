@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from agent_py_agent.agent.scheduler.tool import ScheduleTool
+from agent_py_agent.agent.scheduler.tool import ScheduleTool, _settings_summary
 from agent_py_agent.agent.tooling.input_schema import validate_tool_input
 from agent_py_agent.tests.test_schedule_minimal_tool import _agent_for_owner
 
@@ -35,7 +35,8 @@ def test_new_monitor_default_notice(tmp_path, provider, kind, owner, default, ex
         return
     assert next(iter(answer)) == "hint"
     assert answer["hint"].startswith(notice) and "必须告诉用户" in answer["hint"]
-    assert answer["settings_summary"].startswith(notice)
+    assert result.output.count(notice) == 1 and "settings_summary" in answer["hint"]
+    assert answer["settings_summary"] == _settings_summary(agent, repository.get_job(job_id))
     assert result.result_envelope["settings_summary"] == answer["settings_summary"]
     replay = json.loads(tool.execute(params).output)
     assert replay["deduplicated"] and "next_call" not in replay
@@ -77,6 +78,10 @@ def test_local_result_does_not_silence_requested_notifications(tmp_path, monkeyp
     assert saved in data["settings_summary"] and "union_private" not in result.output
     if not explicit:
         assert data["hint"].startswith("普通结果只留档，不会发回当前聊天")
-        assert saved in data["hint"] and "必须告诉用户" in data["hint"]
+        summary = _settings_summary(agent, job)
+        assert result.output.count(summary) == 1
+        assert saved not in data["hint"] and data["job"]["notice_summary"] == saved
+        assert "settings_summary" in data["hint"] and "必须告诉用户" in data["hint"]
+        assert data["settings_summary"] == result.result_envelope["settings_summary"] == summary
     assert "不会发消息" not in result.output
     assert "next_call" not in data and "delivery.mode=origin" not in result.output
