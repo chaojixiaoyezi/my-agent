@@ -5,12 +5,14 @@ import json
 import os
 import sqlite3
 import stat
+import zlib
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ..common import cache_freshness
+from ..common.cleanup_calendar import DAY_SECONDS
 from ..common.json_io import read_json_object_report, runtime_error_report
 from ..common.nofollow_fs import ManagedFileReadLimitExceeded, read_bytes_beneath
 from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_MS
@@ -25,6 +27,9 @@ from .home_layout import MyAgentHomePaths
 from .home_runtime_query import _state_with_workspace_identity
 from .local_user_store import LocalUserStore
 from .owner_resolver import OwnerHomeResult, OwnerIdentity, resolve_owner_home
+
+# measured: 210 和 2100 条终态在日期戳未变时连续七天漏查，按约定把全量复核分摊到七天。
+_WORKSPACE_REVIEW_DAYS = 7
 
 
 @dataclass(frozen=True)
@@ -572,7 +577,8 @@ def _day_stamp(owner_root, day):
     stamp = cache_freshness.cache_stat_signature(info)
     if not cache_freshness.cache_entry_trustworthy(max(stamp[3:])):
         return ""
-    return json.dumps((present, stamp))
+    # 旧投影没有复核排期，首次遇到旧签收时沿原分页补齐。
+    return json.dumps(("weekly", present, stamp))
 
 
 class _WorkspaceChecks:
@@ -694,7 +700,7 @@ class _WorkspaceChecks:
         self.cursor["indexed"] = max(position, tail)
         return phase, generation, self.owner
 
-    # 函数用途: 未确认项保留在待核索引。终态只保留偏移和行长，日期变化后回读这行。
+    # 函数用途: 未确认项保留在待核索引。终态只留位置和下次复核日。
     def check_row(self, source, group, row, updates):
         phase, _, owner, day = group
         position, length, pending = row
@@ -716,6 +722,7 @@ class _WorkspaceChecks:
             ref = json.loads(raw)
             if ref["owner_id"] != owner:
                 raise ValueError("owner_mismatch")
+            key = ref["task_id" if phase == 0 else "run_id"].encode()
             root = _workspace_root(self.owner_root, phase, ref)
             if _workspace_day(self.owner_root, root) != day:
                 raise ValueError("day_mismatch")
@@ -750,11 +757,17 @@ class _WorkspaceChecks:
             done = False
         if done != (pending is None):
             updates.append((None if done else raw, *group, position))
+        if done:
+            # 首次签收分散到不同日。同一键的排期不随进程、索引压缩或目录改动漂移。
+            tomorrow = self.cursor["review_day"] + 1
+            due = tomorrow + (zlib.crc32(key) - tomorrow) % _WORKSPACE_REVIEW_DAYS
+            self.reviews.append((due, *group, position))
         return True
 
     # 函数用途: 日期戳在整段续片中冻结。中途目录变化不倒退位置，下轮按原戳发现变化。
     def check_days(self, conn, scope, source, updates, days):
         progress = self.cursor
+        progress.setdefault("review_day", int(self.request.now // DAY_SECONDS))
         self.packed = False
         while not self.spent():
             found = home_indexes.next_workspace_day(conn, scope, progress["after"])
@@ -763,7 +776,7 @@ class _WorkspaceChecks:
             day, = found
             group = (*scope, day)
             saved = home_indexes.workspace_day_check(conn, group)
-            if day != progress.get("day"):
+            if day != progress.get("day") or "reviewed" not in progress:
                 try:
                     stamp = _day_stamp(self.owner_root, day)
                 # keep: 原件不动，回执报日期不可核验，本轮也不复用该日签收。
@@ -771,7 +784,7 @@ class _WorkspaceChecks:
                     self.error("INDEX_DAY_UNAVAILABLE", 0, type(exc).__name__)
                     stamp = ""
                 checked = saved[1] if stamp and saved and stamp == saved[0] else 0
-                progress.update(day=day, stamp=stamp, checked=checked, position=0)
+                progress.update(day=day, stamp=stamp, checked=checked, position=0, due=0, reviewed=0)
             rows = home_indexes.workspace_day_rows(conn, group, progress["position"], progress["checked"],
                                                    progress["end"], self.limit - self.result["items"])
             visited = paused = False
@@ -784,6 +797,20 @@ class _WorkspaceChecks:
             checked = max(progress["checked"], progress["position"])
             if visited and saved != (progress["stamp"], checked):
                 days.append((*group, progress["stamp"], checked))
+            # 先处理未结和新行。只复核进入该组时就已签收的前缀，目录变动时本轮已经重查。
+            if progress["checked"] and not paused and not self.spent():
+                # 超长坏行仍留在原排期，续片用到期日和偏移越过它，不能卡住后面的行。
+                due_rows = home_indexes.due_workspace_rows(
+                    conn, group, progress["review_day"], (progress["due"], progress["reviewed"]),
+                    min(progress["checked"], progress["end"]), self.limit - self.result["items"],
+                )
+                for due, position, length, pending in due_rows:
+                    row = position, length, pending
+                    if self.spent() or not (yield from self.check_row(source, group, row, updates)):
+                        paused = True
+                        break
+                    visited = True
+                    progress.update(due=due, reviewed=position)
             if paused or self.spent():
                 yield False
                 return
@@ -823,12 +850,14 @@ class _WorkspaceChecks:
                     if self.spent():
                         return False
             updates, days = [], []
+            self.reviews = []
             with closing(self.check_days(conn, scope, source, updates, days)) as page:
                 complete = self.read_page(page)
             if _held_source_changed(source.fileno(), [opened.st_dev, opened.st_ino], self.cursor["end"], published=path):
                 raise EOFError("index changed during check")
-            if (updates or days) and not self.request.run_write(
-                    lambda: home_indexes.save_workspace_checks(conn, scope, self.cursor["token"], updates, days)):
+            if (updates or days or self.reviews) and not self.request.run_write(
+                    lambda: home_indexes.save_workspace_checks(conn, scope, self.cursor["token"], updates, days,
+                                                               self.reviews)):
                 raise EOFError("index generation changed")
             return complete
 
@@ -843,10 +872,13 @@ class _WorkspaceChecks:
                 raise ValueError("invalid_owner")
             if ((self.cursor and self.cursor.get("owner") != self.owner) or type(phase) is not int or phase not in (0, 1)
                     or any(type(self.cursor[k]) is not int or not 0 <= self.cursor[k] <= 2**63 - 1
-                           for k in ("end", "checked", "position", "retired") if k in self.cursor)
+                           for k in ("end", "checked", "position", "retired", "review_day", "due", "reviewed")
+                           if k in self.cursor)
                     or any(not isinstance(self.cursor[k], str) for k in ("token", "day", "stamp", "after") if k in self.cursor)
                     or ("token" in self.cursor and not {"end", "after"} <= self.cursor.keys())
-                    or ("day" in self.cursor and not {"stamp", "checked", "position"} <= self.cursor.keys())):
+                    or ("day" in self.cursor and not {"stamp", "checked", "position"} <= self.cursor.keys())
+                    or (("due" in self.cursor or "reviewed" in self.cursor)
+                        and not {"review_day", "due", "reviewed"} <= self.cursor.keys())):
                 raise ValueError("invalid_index_cursor")
         except ValueError as exc:
             return dict(cursor={}, complete=True, items=0, bytes=0, errors=[dict(code="INVALID_INDEX_CURSOR", reason=str(exc))])

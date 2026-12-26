@@ -865,7 +865,7 @@ def workspace_index_statuses(state: dict, run_id: str) -> tuple[str, str]:
     return task_status, run_status
 
 
-# 每种索引只存当前键的位置。新行和待核行暂存原字节，核定终态后只留位置，日期目录变化才回读原行。
+# 每种索引只存当前键的位置。新行和待核行暂存原字节，终态在日期变化或轮到复核时按位置回读。
 # 函数用途: 在共享索引目录下借用短连接，沿原写门创建可重建的对账投影。
 @contextmanager
 def workspace_checks(request):
@@ -893,7 +893,7 @@ def workspace_checks(request):
             conn = connect_projection_sqlite(path, timeout=0, budgeted=True)
             conn.execute("PRAGMA trusted_schema=OFF")
             conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-            if not conn.execute("PRAGMA user_version").fetchone()[0]:
+            if conn.execute("PRAGMA user_version").fetchone()[0] < 2:
                 request.run_write(lambda: _install_workspace_checks(conn))
             yield conn
         except sqlite3.DatabaseError as exc:
@@ -929,7 +929,21 @@ def _install_workspace_checks(conn):
         conn.execute("""CREATE TABLE IF NOT EXISTS checked_days(
             phase INTEGER NOT NULL, generation INTEGER NOT NULL, owner TEXT NOT NULL, day TEXT NOT NULL,
             stamp TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(phase,generation,owner,day))""")
-        conn.execute("PRAGMA user_version=1")
+        # 单独建空表，升级时不在旧引用全表上建索引。首次核过的页逐片排期。
+        conn.execute("""CREATE TABLE IF NOT EXISTS reviews(
+            phase INTEGER NOT NULL, generation INTEGER NOT NULL, owner TEXT NOT NULL, day TEXT NOT NULL,
+            position INTEGER NOT NULL, due INTEGER NOT NULL, PRIMARY KEY(phase,generation,position)) WITHOUT ROWID""")
+        conn.execute("""CREATE INDEX IF NOT EXISTS due_by_day ON reviews(phase,generation,owner,day,due,position)""")
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS forget_replaced_review
+            AFTER UPDATE OF position,pending ON refs WHEN OLD.pending IS NULL AND
+            (NEW.position!=OLD.position OR NEW.pending IS NOT NULL) BEGIN
+            DELETE FROM reviews WHERE phase=OLD.phase AND generation=OLD.generation AND position=OLD.position;
+            END""")
+        conn.execute("""CREATE TRIGGER IF NOT EXISTS forget_retired_review
+            AFTER DELETE ON refs WHEN OLD.pending IS NULL BEGIN
+            DELETE FROM reviews WHERE phase=OLD.phase AND generation=OLD.generation AND position=OLD.position;
+            END""")
+        conn.execute("PRAGMA user_version=2")
 
 
 # 函数用途: 拿到同一文件的共享读取进度。令牌还区分投影库被删除后从头编号的两代。
@@ -995,8 +1009,18 @@ def workspace_day_rows(conn, group, after, checked, end, limit):
                                        *group, max(after, checked), end, limit))
 
 
+# 函数用途: 先按到期日取本户一小片，再逐个按位置读行长。待核和新行已由日核查处理。
+def due_workspace_rows(conn, group, today, after, checked, limit):
+    return conn.execute("""SELECT q.due,r.position,r.length,r.pending FROM reviews q
+        CROSS JOIN refs r ON r.phase=q.phase AND r.generation=q.generation AND r.owner=q.owner
+            AND r.day=q.day AND r.position=q.position
+        WHERE q.phase=? AND q.generation=? AND q.owner=? AND q.day=?
+            AND (q.due,q.position)>(?,?) AND q.due<=? AND q.position<=?
+        ORDER BY q.due,q.position LIMIT ?""", (*group, *after, today, checked, limit))
+
+
 # 函数用途: 只收下仍指向原行的检查结果。后到的旧页不能覆盖另一个维护者刚消费的新引用。
-def save_workspace_checks(conn, scope, token, updates, days):
+def save_workspace_checks(conn, scope, token, updates, days, reviews):
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         source = workspace_source(conn, scope[0])
@@ -1004,5 +1028,8 @@ def save_workspace_checks(conn, scope, token, updates, days):
             return False
         conn.executemany("""UPDATE refs SET pending=?
             WHERE phase=? AND generation=? AND owner=? AND day=? AND position=?""", updates)
+        conn.executemany("""INSERT OR REPLACE INTO reviews
+            SELECT phase,generation,owner,day,position,? FROM refs
+            WHERE phase=? AND generation=? AND owner=? AND day=? AND position=? AND pending IS NULL""", reviews)
         conn.executemany("INSERT OR REPLACE INTO checked_days VALUES(?,?,?,?,?,?)", days)
     return True
