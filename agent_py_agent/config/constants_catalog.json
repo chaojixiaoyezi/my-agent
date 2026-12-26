@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2222,
+  "count": 2223,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10770,6 +10770,14 @@
       "unit": "字符",
       "category": "其它",
       "description": "英文关键词最短 3 个字符：太短没有区分度；只收 ASCII 词面，用于 BM25 跨语言命中。"
+    },
+    {
+      "name": "_MAX_QUERY_WINDOW_ROWS",
+      "file": "agent_py_agent/agent/memory_store/read_index.py",
+      "value": 1000,
+      "unit": "行",
+      "category": "上限预算",
+      "description": "measured: 5 万行中只有 160 行在范围外时，先探至多一个最大查询窗口，避免列出其余 49,840 个行号。"
     },
     {
       "name": "_MAX_RESUMABLE_DIGEST_ENTRIES",

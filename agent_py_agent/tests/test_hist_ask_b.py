@@ -124,7 +124,7 @@ def _measured_window(index, monkeypatch, text, scopes, *, semantic):
                 plans.append([r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)])
     if semantic:
         assert len(plans) == 1 and "SEARCH e USING INDEX entries_scope_subject" in plans[0][0]
-    print("plan", plans[:1])
+    print("plan", plans[-1:])
     return rows, coverage, counter[0] - (switches[-1][1] if semantic else 0)
 
 
@@ -279,3 +279,33 @@ def test_archived_learning_state(tmp_path, monkeypatch, provider):
     print("archived skill stats", provider, costs)
     if hasattr(os, "O_NOFOLLOW_ANY"):
         assert max(costs) <= 5
+
+
+# 函数用途: 同词只命中外部、命中本项目多页及本项目自身放大时，分别比较访问量、排序和截断。
+def test_scoped_lexical_hits(tmp_path, monkeypatch):
+    import json
+
+    from agent_py_agent.tests.test_hist_ask import _original_window
+
+    samples = []
+    for n in (5_000, 50_000):
+        index = _project_history(tmp_path / str(n), n)
+        paths = json.dumps([seg.get("index_key", seg["path"]) for seg in index.store.manifest()["segments"]])
+        earlier = [("project", "project:earlier")]
+        later = [("project", "project:later")]
+        work = []
+        for text, scopes in (("elsewhere", earlier), ("earlier elsewhere", earlier),
+                             ("elsewhere", later), ("earlier elsewhere", earlier + later)):
+            with closing(index._connect()) as conn:
+                expected, truncated, _ = _original_window(conn, paths, text, scopes, 32, False)
+            rows, coverage, cost = _measured_window(index, monkeypatch, text, scopes, semantic=False)
+            assert ([row["id"] for row in rows], coverage["result_truncated"]) == (expected, truncated)
+            if text == "elsewhere" and scopes == earlier:
+                assert not rows
+            else:
+                assert len(rows) == 32 and truncated
+            work.append(cost)
+        print("project word VM", n, work)
+        samples.append(work)
+    assert samples[1][0] <= samples[0][0] + 1000
+    assert samples[1][1] <= samples[0][1] + 1000
