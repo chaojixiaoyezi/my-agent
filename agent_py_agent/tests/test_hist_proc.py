@@ -95,6 +95,7 @@ def _fixture(tmp_path, kind, count):
     agent = scheduler.runtime.agent
     agent.process_registry = ProcessRegistry()
     params = SimpleNamespace(context_scope="conversation", task_id="task", run_id="later",
+                             root_user_prompt="查看进展", user_prompt="", executed_tools=[], active_turn_user_inputs=[],
                              task_attributes={"conversation_thread_id": thread, "conversation_task_id": "task"})
     _project(authority)
     return scheduler, authority, live, agent, params, thread
@@ -113,6 +114,12 @@ def test_active_task(tmp_path, kind):
             assert completion._active_wake_backed_process_count(agent, params) == 1
         summaries, errors = agent.process_registry.list_report(store_root=authority.root)
         assert len(summaries) == count + 1 and not errors
+        authority.record_path("bg-live").write_text("{", encoding="utf-8")
+        sessions._PROCESS_RECORDS_PROJECTION_CACHE.pop(str(authority.root), None)
+        with _measure(cost, "213.6 incomplete"):
+            facts = completion._interim_reply_facts(agent, params, tool_rounds=1)
+        assert facts["active_background_process_count_is_minimum"] is True
+        assert facts["active_background_process_count"] == 0 and "completion_wake" not in facts
     _bounded(cost)
 
 
