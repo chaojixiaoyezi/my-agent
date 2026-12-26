@@ -22,9 +22,10 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from ..common import step_looks
 from ..common.packed_body import pack, size_sql, unpack
 from ..io.sqlite_connection import sqlite_error_details
-from ..runtime_db.schema import one_read_snapshot
+from ..runtime_db.schema import RuntimeWriteFence, one_read_snapshot
 from ..runtime_errors import DataCorruptionError
 from ..user_space import kept_files
 from ..user_space.kept_file_families import extract_user_owner_root
@@ -97,8 +98,8 @@ def _family_cache_key(owner_root: Path, space: str) -> str:
 def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return (
         conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
-            (table_name,),
+            "SELECT 1 FROM pragma_table_list(?) WHERE schema='main' AND type='table' AND name=? LIMIT 1",
+            (table_name, table_name),
         ).fetchone()
         is not None
     )
@@ -869,19 +870,33 @@ def audit_window_sources(owner_root, space, since):
 def query_thread_revision(owner_root: Path, space: str, thread_id: str) -> tuple[int, ...]:
     fam_key = _family_cache_key(owner_root, space)
     with kept_files.read_leaf(owner_root, "user") as conn:
-        _require_thread_source(conn, space, thread_id)
-        if fam_key not in kept_files._ENABLED_FAMILIES and not table_exists(conn, "model_usage_events"):
-            return ()
-        row = conn.execute(
-            f"""SELECT
-                   (SELECT byte_offset FROM model_usage_events
-                     WHERE space=? AND thread_id=? ORDER BY byte_offset DESC LIMIT 1),
-                   (SELECT byte_offset + {_LINE_SIZE_SQL} FROM model_usage_events
-                     WHERE space=? AND thread_id=? ORDER BY byte_offset DESC LIMIT 1),
+        if not step_looks.in_step() or not isinstance(conn, RuntimeWriteFence) or conn.read_data_version is None:
+            return _read_revision(conn, fam_key, space, thread_id)
+        from .observation_index import _physical_conn_version
+
+        # data_version 只认同一物理连接上的外部提交。本连接的数据和表结构变动另算。
+        schema = conn.execute("SELECT schema_version FROM pragma_schema_version").fetchone()[0]
+        key = fam_key, thread_id, _physical_conn_version(conn), conn.total_changes, schema
+        previous = step_looks.known_record(query_thread_revision, key)
+        if previous is not None:
+            return previous
+        revision = _read_revision(conn, fam_key, space, thread_id)
+        step_looks.remember_record(query_thread_revision, key, revision)
+        return revision
+
+
+def _read_revision(conn, fam_key, space, thread_id):
+    _require_thread_source(conn, space, thread_id)
+    if fam_key not in kept_files._ENABLED_FAMILIES and not table_exists(conn, "model_usage_events"):
+        return ()
+    row = conn.execute(
+        f"""SELECT byte_offset, byte_offset + {_LINE_SIZE_SQL},
                    (SELECT created_at FROM model_usage_events
-                     WHERE space=? AND thread_id=? AND row_kind=0 ORDER BY created_at DESC LIMIT 1)""",
-            (space, thread_id, space, thread_id, space, thread_id),
-        ).fetchone()
+                     WHERE space=? AND thread_id=? AND row_kind=0 ORDER BY created_at DESC LIMIT 1)
+              FROM model_usage_events
+             WHERE space=? AND thread_id=? ORDER BY byte_offset DESC LIMIT 1""",
+        (space, thread_id, space, thread_id),
+    ).fetchone()
     if row is None or row[0] is None or row[1] is None:
         return ()
     return format_usage_revision(int(row[0]), int(row[1]), float(row[2]) if row[2] is not None else None)
