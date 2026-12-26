@@ -248,3 +248,85 @@ print(json.dumps(event.event_id))
         assert DailyEventIndex(store, daily).maintain(max_rows=64)["checked"] == 64
     assert all(n == rows == 0 for _, n, rows in costs)
     assert costs[1][0] <= costs[0][0] + 4
+
+
+# 函数用途: 只造两档运行历史，不为每个 SQL 行建工作目录。
+def _finished_runs(home, owner, count):
+    scheduler = wakes._scheduler(home, owner)
+    repo = scheduler.runtime.agent.subagents.runtime_db
+    with repo.transaction() as conn:
+        conn.execute(
+            "INSERT INTO tasks(task_id,owner_id,created_at,updated_at) "
+            "WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i+1<?) "
+            "SELECT 'old-'||i,?,1,1 FROM ids", (25 * count, owner))
+        conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at,closed_at) "
+                     "SELECT task_id,task_id,'done',1,2,2 FROM tasks")
+        conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,run_id,role,status,created_at,updated_at) "
+                     "SELECT task_id,task_id,task_id,'main','done',1,2 FROM tasks")
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone()
+    return scheduler.runtime.agent
+
+
+# 函数用途: 旧版进程不参与本进程的通知，实际打开同一本库挂入未结执行。
+def _old_main_run(home, owner):
+    from agent_py_agent.tests._old_release_trees import child, release_1208
+
+    assert child(release_1208(), """
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+created = RuntimeRepository(Path(sys.argv[1]) / "runtime.db").record_run_creation(
+    owner_id=sys.argv[2], goal="接手", conversation_task_id="new-1208", run_id="old-writer", role="main")
+print(json.dumps(bool(created["agent_run_id"])))
+""", home, owner)
+
+
+# 函数用途: 分开记直接使用系统接口的路径检查，防止把连接降为零误报为不再查文件。
+def _watch_metadata(patch, root):
+    calls, lstat = [], os.lstat
+
+    # 函数用途: 只数属于本批合成用户的路径。
+    def observe(path, *, dir_fd=None):
+        if os.fsdecode(path).startswith(os.fspath(root)):
+            calls.append(path)
+        return lstat(path, dir_fd=dir_fd)
+
+    patch.setattr(os, "lstat", observe)
+    return calls
+
+
+# 函数用途: 维护首拍与续拍核对同户已结历史，再从外部挂入未结执行和过期孤儿。
+def test_runtime_cleanup(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.user_space import owner_maintenance
+    from agent_py_agent.tests.support.slice_clock import module_clock
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs = []
+    for count in (200, 2000):
+        root = tmp_path / str(count) / "owners"
+        agents = [_finished_runs(root / owner, owner, count) for owner in wakes._OWNERS]
+        with wakes._measure(monkeypatch, root) as (first, _):
+            wakes.loops._cleanup_runtime_repositories(agents)
+        restarted = [wakes._scheduler(root / owner, owner).runtime.agent for owner in wakes._OWNERS]
+        with monkeypatch.context() as patch, wakes._measure(monkeypatch, root) as (again, _):
+            metadata = _watch_metadata(patch, root)
+            wakes.loops._cleanup_runtime_repositories(restarted)
+        costs.append((first["sqlite3.connect"], again["sqlite3.connect"], len(metadata)))
+        for item, owner in zip(restarted, wakes._OWNERS, strict=True):
+            repo = item.subagents.runtime_db
+            with repo.transaction() as conn:
+                conn.execute("UPDATE agent_runs SET status='created' WHERE agent_run_id='old-0'")
+            wakes.loops._cleanup_runtime_repositories([item])
+            assert repo.get_agent_run("old-0")["status"] == "cancelled"
+            wakes.loops._cleanup_runtime_repositories([item])
+            _old_main_run(root / owner, owner)
+            with wakes._measure(monkeypatch, root) as (_, plans):
+                wakes.loops._cleanup_runtime_repositories([item])
+            assert any("idx_agent_attempts_open_time" in plan for plan in plans)
+    print("运行清理 首拍连接/重建后连接/重建后lstat", costs)
+    assert all(item[1] == 0 for item in costs)
+    assert costs[1][2] <= costs[0][2] + 4
+    with repo.transaction() as conn:
+        plans = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + owner_maintenance.runtime_cleanup_candidates_sql())]
+        print("清理查询计划", plans)
+        assert any("idx_agent_runs_created_time" in plan for plan in plans)
+        assert any("idx_agent_attempts_open_time" in plan for plan in plans)

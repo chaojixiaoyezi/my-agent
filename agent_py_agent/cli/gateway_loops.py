@@ -273,6 +273,8 @@ def _check_what_the_last_process_left(agent) -> None:
 
 
 def _cleanup_runtime_repositories(agents):
+    from ..agent.user_space.owner_maintenance import runtime_cleanup_idle
+
     seen = set()
     for item in agents:
         repo = getattr(getattr(item, "subagents", None), "runtime_db", None)
@@ -280,6 +282,8 @@ def _cleanup_runtime_repositories(agents):
         if callable(cleanup) and id(repo) not in seen:
             seen.add(id(repo))
             try:
+                if runtime_cleanup_idle(repo):
+                    continue
                 with sqlite_connection_scope(True):
                     # 先核对再清理：清理会把超过一天的直接结清，接着做的那一步就不知道做过什么了。
                     if repo.recover_stale_attempts():
