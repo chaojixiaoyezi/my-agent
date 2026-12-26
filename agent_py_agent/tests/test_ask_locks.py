@@ -294,8 +294,9 @@ def test_gateway_request(tmp_path):
                     assert io.gateway_record_exists(path)
                 assert not io.gateway_record_exists(target)
                 assert not io.gateway_record_exists(done)
-                assert io.read_json_file(path)["id"] == "one"
-                assert kept_files.stat_file(path).revision > 0
+                report = io.read_json_file_report(path)
+                assert report.payload["id"] == "one"
+                assert report.kept_stamp[2] > 0
                 assert not physical.in_transaction
                 counts.append(_reads(sql))
         finally:
@@ -320,7 +321,8 @@ def test_gateway_request(tmp_path):
         other.submit(kept_files.move, path, target).result()
         assert io.gateway_record_exists(target)
         assert io.read_json_file(target)["id"] == "one"
-        other.submit(kept_files.write, target, b'{"id":"one","cancel_requested":true}').result()
+        changed = other.submit(kept_files.write, target, b'{"id":"one","cancel_requested":true}').result()
+        assert kept_files.stat_file(target).revision == changed
         assert io.read_json_file(target)["cancel_requested"]
         kept_files.move(target, path)
         assert not io.gateway_record_exists(target)

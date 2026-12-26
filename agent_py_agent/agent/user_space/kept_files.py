@@ -1535,9 +1535,7 @@ def read_with_stat(
             step_looks.forget_records(ref.family.name)
             if isinstance(saved, _GatewayRow) and saved.stored is not None and tail_bytes is None:
                 body = ref.family.plain(saved.stored)
-                info = KeptStat(len(body), int(saved.mtime_ns), int(saved.revision))
-                step_looks.remember_record(ref.family.name, ref, info)
-                return body, info
+                return body, KeptStat(len(body), int(saved.mtime_ns), int(saved.revision))
     whole = tail_bytes is None or ref.family.packed
     if whole:
         columns, params = "body, mtime_ns, revision", ()
@@ -1824,11 +1822,9 @@ def stat_file(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    if _gateway_look(ref):
-        saved = step_looks.known_record(ref.family.name, ref)
-        if isinstance(saved, KeptStat):
-            step_looks.forget_records(ref.family.name)
-            return saved
+    if ref.family.scope == "gateway" and ref.family.move_group:
+        # 单独问版本是复核或订阅水位，不能沿用查存在性时取到的行。
+        step_looks.forget_records(ref.family.name)
     with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             f"SELECT {ref.family.size_sql()}, mtime_ns, revision FROM kept_files WHERE family=? AND key=?",
