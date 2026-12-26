@@ -575,8 +575,8 @@ def _activation_identity(path: Path) -> dict[str, object]:
     """只有确实缺席才允许按新配置创建。选目录和落笔前都要核实原约定。"""
     try:
         info = path.lstat()
-    except FileNotFoundError:
-        return {}  # absent: 首次激活还没有冻结身份
+    except FileNotFoundError:  # absent: 只有初次落盘前没有身份文件时才允许采用本轮约定
+        return {}
     message = f"RUN_WORKSPACE_IDENTITY_INVALID 文件 {path} 未替换，请核对或恢复原工作区身份后再续作"
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{message}，期望普通文件")
