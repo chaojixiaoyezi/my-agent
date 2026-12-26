@@ -5,6 +5,9 @@ import hashlib
 import io
 import json
 import os
+import subprocess
+import sys
+import threading
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,7 +18,7 @@ from agent_py_agent.agent.common.tool_output_paths import (
     TOOL_OUTPUT_SEALED_MANIFEST_NAME,
     tool_output_root,
 )
-from agent_py_agent.agent.memory_archive import control_plane
+from agent_py_agent.agent.memory_archive import control_plane, tool_output_externalizer
 from agent_py_agent.agent.memory_archive.artifact import offset_index, offset_pages, reader
 from agent_py_agent.agent.user_space import storage_lanes
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
@@ -37,11 +40,14 @@ def owner(request, monkeypatch):
 @contextmanager
 def _reads(monkeypatch, paths):
     counts = Counter()
+    caller = threading.get_ident()
     inodes = {path.stat().st_ino: path.name for path in paths}
     original_open, original_pread, original_read = Path.open, os.pread, os.read
 
     # 函数用途: 记下实际返回的字节数和读取次数。
     def record(fd, size):
+        if threading.get_ident() != caller:
+            return
         name = inodes.get(os.fstat(fd).st_ino, "pages")
         counts[name, "reads"] += 1
         counts[name, "bytes"] += size
@@ -152,3 +158,88 @@ def test_run_lookup_cost(tmp_path, owner, monkeypatch, capsys):
         assert abs(small[name, "reads"] - large[name, "reads"]) <= 5
     assert abs(small["reads"] - large["reads"]) <= 5
     assert abs(small["bytes"] - large["bytes"]) <= offset_index.ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES
+
+
+# 函数用途: 只触发一次前台查询，验证整个返回值，并等它自己排入的后台任务结束。
+def _query(root, path, expected, monkeypatch):
+    with _reads(monkeypatch, (path,)) as cost:
+        result = control_plane.query_tool_output_refs_for_runs(root, run_ids=tuple(expected), limit_per_run=0)
+    reader._ARTIFACT_PAGES.drain()
+    assert result == {"ok": True, "tool_outputs_by_run": expected}
+    return cost
+
+
+# 函数用途: 确认失效当轮整读，且无需下一次请求推动建页就能恢复点查。
+def _recover(root, path, expected, monkeypatch):
+    first = _query(root, path, expected, monkeypatch)
+    assert first[path.name, "bytes"] >= path.stat().st_size
+    doc = json.loads(path.with_name(offset_pages.pages_doc_name(path.name)).read_bytes())
+    assert doc["generation"] == list(offset_index.index_generation(path.stat()))
+    assert doc["covered"] == path.stat().st_size
+    after = _query(root, path, expected, monkeypatch)
+    assert 0 < after[path.name, "bytes"] < offset_index.ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES
+    return after["reads"]
+
+
+# 函数用途: 覆盖缺清单、丢失页文件、坏页头和损坏清单，封存段同样需要主动补建。
+@pytest.mark.parametrize("leaf", ["index.jsonl", "index.sealed-20260101-20260102-000001.jsonl"])
+def test_missing_and_broken_pages(tmp_path, owner, monkeypatch, leaf):
+    costs = []
+    for count in (5_000, 50_000):
+        root = resolve_owner_home(tmp_path / str(count), owner).home_dir
+        path = tool_output_root(root) / leaf
+        expected = _write(path, count, "repair")
+        if leaf != "index.jsonl":
+            path.with_name(TOOL_OUTPUT_SEALED_MANIFEST_NAME).write_text(json.dumps({
+                "version": 1, "segments": [{"name": leaf, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}],
+            }))
+        doc = path.with_name(offset_pages.pages_doc_name(leaf))
+        _recover(root, path, expected, monkeypatch)
+        path.with_name(json.loads(doc.read_bytes())["runs"][0]["name"]).unlink()
+        _recover(root, path, expected, monkeypatch)
+        run = path.with_name(json.loads(doc.read_bytes())["runs"][0]["name"])
+        with run.open("r+b") as handle:
+            handle.write(b"broken")
+        _recover(root, path, expected, monkeypatch)
+        doc.write_bytes(b"{")
+        costs.append(_recover(root, path, expected, monkeypatch))
+    assert abs(costs[0] - costs[1]) <= 5
+
+
+# 函数用途: 有见证只读一次小尾部，超额尾部、无见证写入、替换与截断立即重核。
+def test_append_replace_and_truncate(tmp_path, owner, monkeypatch):
+    monkeypatch.setattr(tool_output_externalizer, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
+    costs = []
+    for count in (5_000, 50_000):
+        root = resolve_owner_home(tmp_path / str(count), owner).home_dir
+        path = tool_output_root(root) / "index.jsonl"
+        expected = _write(path, count, "before")
+        _build(root, [path])
+        before = _query(root, path, expected, monkeypatch)
+        original = path.stat().st_size
+        late = {"scope": {"run_id": "run-b"}, "call_id": "later"}
+        tool_output_externalizer._append_index_with_witness(path, late)
+        expected["run-b"].append(late)
+        after = _query(root, path, expected, monkeypatch)
+        assert after[path.name, "bytes"] - before[path.name, "bytes"] == path.stat().st_size - original
+        costs.append(after["reads"])
+        tool_output_externalizer._append_index_with_witness(path, {
+            "run_id": "other", "padding": "x" * offset_index.ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES,
+        })
+        tool_output_externalizer._append_index_with_witness(path, late)
+        expected["run-b"].append(late)
+        _recover(root, path, expected, monkeypatch)
+        subprocess.run([sys.executable, "-I", "-c",
+                        "import sys\nwith open(sys.argv[1], 'a') as f: print(sys.argv[2], file=f)",
+                        str(path), json.dumps(late)], check=True, timeout=30)
+        expected["run-b"].append(late)
+        _recover(root, path, expected, monkeypatch)
+        replacement = path.with_name("new.jsonl")
+        expected = _write(replacement, count, "after")
+        replacement.replace(path)
+        _recover(root, path, expected, monkeypatch)
+        with path.open("r+b") as handle:
+            handle.truncate(handle.seek(-sum(len(json.dumps(row)) + 1 for row in expected["run-a"][1:]), os.SEEK_END))
+        del expected["run-a"][1:]
+        _recover(root, path, expected, monkeypatch)
+    assert abs(costs[0] - costs[1]) <= 5

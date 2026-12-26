@@ -549,7 +549,7 @@ class ArtifactOffsetPages:
                 # 单独 CR 在通用读取器里是换行，策展只按物理 LF 切分。
                 if any(".universal." in run["name"] for run in state.doc["runs"]):
                     return None
-            if state is None and (on_missing is None or sealed):
+            if state is None and (on_missing is None or sealed or isinstance(ref, frozenset)):
                 if on_missing is not None:
                     on_missing(source, version)
                 return None
@@ -690,7 +690,11 @@ class ArtifactOffsetPages:
     # LLM: run 头按清单记录的摘要核一次（按 run 文件身份缓存），桶内容每次按桶摘要核；越界地址一律视为坏页。
     # 函数用途: 返回一个 run 中摘要命中的候选行 (偏移, 长度, sha256)。
     def _run_candidates(self, directory, run, needle, floor) -> list[tuple[int, int, bytes]]:
-        descriptor, info = _open_regular(directory, run["name"])
+        try:
+            descriptor, info = _open_regular(directory, run["name"])
+        except FileNotFoundError as exc:
+            # 仅重排构建会被清单的旧覆盖水位挡住，须和摘要损坏一样使该页失效。
+            raise _PageCorrupt(f"偏移页文件缺失 {run['name']}") from exc
         try:
             identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, run["digest"])
             bits, rows, count = run["bits"], run["rows"], run["refs"]
