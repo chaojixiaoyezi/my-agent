@@ -103,3 +103,67 @@ def test_wake_keeps_regular_review_deadline(tmp_path, monkeypatch):
             assert _round(hints, clock, deadline - clock.tick, wake=False) == len(owners)
     print("regular-drift", checks)
     assert checks == [0, 0]
+
+
+# 函数用途: 两个持有者交错发表同一行，较新的同值观察不写库，较旧的单行及整页也不能倒写。
+@pytest.mark.parametrize("database", ("gateway_state.sqlite3", "owner_activity.sqlite3"))
+def test_same_value_prevents_late_observations(tmp_path, monkeypatch, database):
+    import sqlite3
+    from contextlib import closing
+
+    costs = []
+    for count in (5_000, 50_000):
+        index = activity.OwnerActivityIndex(tmp_path / str(count) / database)
+        other = activity.OwnerActivityIndex(index.path)
+        local, user = ("local", "main", "main"), ("feishu", "user", "changed")
+        rows = [(local, False, False), (user, False, True)]
+        index.note_facts_page([(("feishu", "user", f"past-{i}"), False, False) for i in range(count)] + rows, revision=10)
+        before = [index.row(key)["facts_checked_at"] for key in (local, user)]
+        with closing(sqlite3.connect(index.path)) as reader:
+            seen = reader.execute("PRAGMA data_version").fetchone()
+            _, calls = _file_operations(monkeypatch, lambda: index.note_facts_page(rows, revision=12))
+            assert reader.execute("PRAGMA data_version").fetchone() == seen
+            costs.append(sum(calls.values()))
+            other.note_facts(local, True, False, revision=11)
+            other.note_facts_page([(user, None, None), (local, False, True)], revision=11)
+            assert reader.execute("PRAGMA data_version").fetchone() == seen
+        assert [(index.row(key)["hard_facts"], index.row(key)["soft_facts"]) for key in (local, user)] == [(0, 0), (0, 1)]
+        assert [index.row(key)["facts_checked_at"] for key in (local, user)] == before
+        other.note_facts_page([(local, True, False), (user, False, False)], revision=13)
+        assert index.row(local)["hard_facts"] == 1 and not index.row(user)["soft_facts"]
+        # 另一户的先到观察仍可发表，不能把一户的下界当成全库的。
+        index.note_facts(("feishu", "user", "past-0"), True, False, revision=11)
+        assert other.row(("feishu", "user", "past-0"))["hard_facts"] == 1
+    print("same-observation", database, costs)
+    assert costs[1] <= costs[0] + 4
+
+
+# 函数用途: 旧写者已获准但还没开始事务时，后来的省写必须留下可持久比较的修订，不能刷新正文检查时间。
+def test_inflight_fact_writer_cannot_undo_later_page(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    clock = _clock(monkeypatch)
+    results = []
+    for count in (200, 2_000):
+        index = activity.OwnerActivityIndex(tmp_path / str(count) / "gateway_state.sqlite3")
+        other = activity.OwnerActivityIndex(index.path)
+        owner = ("feishu", "user", "target")
+        index.note_facts_page([(("feishu", "user", f"past-{i}"), False, False) for i in range(count)], revision=9)
+        index.note_facts(owner, False, False, revision=10, digest="settled")
+        before = index.row(owner)["facts_checked_at"]
+        write = other._write
+
+        # 函数用途: 在进入旧事务之前按确定次序提交同值的新观察，不用线程时序碰运气。
+        @contextmanager
+        def interrupted():
+            clock.now += 1
+            index.note_facts_page([(owner, False, False)], revision=12)
+            with write() as conn:
+                yield conn
+
+        monkeypatch.setattr(other, "_write", interrupted)
+        other.note_facts(owner, True, False, revision=11)
+        row = index.row(owner)
+        results.append((row["hard_facts"], row["facts_checked_at"] - before, index.quiet_digests([owner])))
+    print("inflight-order", results)
+    assert results == [(0, 0, {owner: "settled"})] * 2
