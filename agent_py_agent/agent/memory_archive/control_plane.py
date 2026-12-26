@@ -23,6 +23,7 @@ from typing import Any
 
 from ..common.home_paths import canonical_task_root
 from ..common.nofollow_fs import read_bytes_beneath
+from ..common.step_looks import step_real_path
 from ..common.tool_index_stream import (
     _PRESCREEN_ESCAPE_PATTERN as _PRESCREEN_ESCAPE_PATTERN,
 )
@@ -36,11 +37,13 @@ from ..common.tool_output_paths import (
     check_tool_output_index_deadline,
     task_tool_output_index,
     tool_output_index_paths_for_tasks,
+    tool_output_root,
 )
 from ..user_space.tool_output_index import (
     iter_prescreened_tool_index_lines,
     tool_output_index_paths_for_lookup,
 )
+from .artifact.reader import _verified_owner_run_rows
 from .schema import (
     RuntimeMemorySchemaOptions,
     runtime_memory_schema_payload,
@@ -282,7 +285,15 @@ def query_tool_output_refs_for_runs(
                                    conversation_root=conversation_root)
         missing = task_ids - bound.keys()
         paths = tool_output_index_paths_for_tasks(workspace, tasks, bound_indexes=bound)
+    primary = tool_output_root(step_real_path(workspace.expanduser()))
+    literals = frozenset(run_id.strip() for run_id in collected)
     for path in paths:
+        if path.parent == primary:
+            rows = _verified_owner_run_rows(workspace, path, literals)
+            if rows is not None:
+                for record in rows:
+                    _collect_matching_record(record, collected, options_by_run)
+                continue
         _collect_tool_output_rows(path, collected, options_by_run, prescreen)
     if missing:
         return {"ok": False, "status": "partial", "error_code": "TOOL_INDEX_LOCATION_INCOMPLETE",

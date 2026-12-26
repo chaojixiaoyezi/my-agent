@@ -53,7 +53,7 @@ from .offset_index import (
     index_generation,
 )
 
-# 派生文件名后缀（格式版本）；清单为 .<源叶名>.offsets-v1，run 为 .<源叶名>.offsets-v1.<序号>.run。
+# 清单及二进制布局沿用 1208。run 名在原有前后缀内区分投影，旧读者照清单原名打开。
 _PAGES_SUFFIX = ".offsets-v1"
 _RUN_MAGIC = b"AOFPRUN1"
 # run 头：magic、桶位数、保留、源起止、行数、引用数；其后 16 字节头摘要。
@@ -260,13 +260,20 @@ class _RunBuild:
     lengths: array
     digests: bytearray
     partitions: list
+    lf_only: bool
+
+
+# 函数用途: 旧构建者只索引顶层字段，不能把旧页或回滚期间合并的页当成嵌套范围的完整答案。
+def _legacy_projection(doc: dict) -> bool:
+    prefix = pages_doc_name(doc["leaf"])
+    return any(not run["name"].startswith((prefix + ".scope.", prefix + ".universal.")) for run in doc["runs"])
 
 
 # LLM: 只收完整行：末行无换行（写到一半）或以 CR 结束且后面还没有字节（可能是 CRLF 的前半）都留给下次；
 #   单行超过 ARTIFACT_OFFSET_MAX_LINE_BYTES、非 UTF-8 沿原投影合同拒绝整源；数组超过原构建数组额度就在行界结束本 run。
 # 函数用途: 扫描源 [start, limit) 的完整行，返回 run 构建结果（end 为最后收入行的行尾）。
 def _scan_run(descriptor: int, start: int, limit: int, size: int, decode, references, digest) -> _RunBuild:
-    build = _RunBuild(start, start, array("Q"), array("I"), bytearray(), [array("Q") for _ in range(256)])
+    build = _RunBuild(start, start, array("Q"), array("I"), bytearray(), [array("Q") for _ in range(256)], True)
     reader = _PositionalReader(descriptor, start, digest)
     next_measurement = start + ARTIFACT_OFFSET_SCAN_CHUNK_BYTES
     for offset, raw in _raw_index_rows(reader, limit - start):
@@ -274,6 +281,8 @@ def _scan_run(descriptor: int, start: int, limit: int, size: int, decode, refere
         finish = position + len(raw)
         if not raw.endswith((b"\n", b"\r")) or (raw.endswith(b"\r") and finish == limit):
             break
+        if raw.endswith(b"\r"):
+            build.lf_only = False
         body = raw.removesuffix(b"\n").removesuffix(b"\r")
         row = decode(body.decode("utf-8"))
         refs = references(row) if isinstance(row, dict) else ()
@@ -411,10 +420,20 @@ class ArtifactOffsetPages:
         self._pool = ThreadPoolExecutor(max_workers=ARTIFACT_OFFSET_BUILD_WORKERS,
                                         thread_name_prefix="artifact-offset-pages")
 
-    # 函数用途: 返回一行登记的字面与 scope 引用集合（与进程内投影同口径）。
+    # 函数用途: 登记顶层字面与范围，并为控制面补上顶层缺值时使用的嵌套范围。
     def references(self, row: dict) -> set[str]:
+        scope = row.get("scope")
+        if not isinstance(scope, dict):
+            scope = {}
         return ({str(row.get(name) or "") for name in self.fields}
-                | {str(row.get(name) or "").strip() for name in self.scope_fields}) - {""}
+                | {str(row.get(name) or scope.get(name) or "").strip() for name in self.scope_fields}) - {""}
+
+    # 函数用途: 整批共享一次清单、源代次和尾部核对，无法证全时让调用方整份流读。
+    def lookup_runs(self, source, handle, run_ids: frozenset[str], *, source_stat: os.stat_result):
+        if "run_id" not in self.scope_fields or not run_ids or "" in run_ids:
+            return None
+        result = self._lookup(source, handle, run_ids, source_stat, 0, None, self._schedule)
+        return result[0] if result is not None else None
 
     # LLM: 大源入口：页缺失、覆盖不足或损坏时安排后台构建并返回 None（调用方据 unavailable_reason 报告 initializing）。
     # 函数用途: 用持久页回答一个字面引用；完整时返回 (行, {引用: 行})。
@@ -523,6 +542,13 @@ class ArtifactOffsetPages:
             if sealed is None:
                 return None
             state = self._state(source, directory, leaf, descriptor, source_stat, sealed)
+            if isinstance(ref, frozenset) and state is not None:
+                if _legacy_projection(state.doc):
+                    self._schedule(source, version)
+                    return None
+                # 单独 CR 在通用读取器里是换行，策展只按物理 LF 切分。
+                if any(".universal." in run["name"] for run in state.doc["runs"]):
+                    return None
             if state is None and (on_missing is None or sealed):
                 if on_missing is not None:
                     on_missing(source, version)
@@ -545,7 +571,7 @@ class ArtifactOffsetPages:
             if state is not None and (state.doc["generation"] != list(version) or state.doc["covered"] < version[2]):
                 # 见证链证明的追加（或写者已把基准前移到当前代次而覆盖还落后）：后台把页扩到当前长度，证明基准前移。
                 self._schedule(source, version)
-            return tuple(rows), ({ref: rows} if rows else {})
+            return tuple(rows), ({ref: rows} if rows and isinstance(ref, str) else {})
         except _LookupBudgetExceeded:
             if incomplete is not None:
                 incomplete.append(True)
@@ -619,17 +645,21 @@ class ArtifactOffsetPages:
             self._validated[key] = state
         return state
 
-    # LLM: 每个 run 只读两个桶表项和一个桶（平均不超过一页），候选按 run/行号保持源顺序；超过候选数或候选字节额度显式不完整。
+    # 同一行可由多个字段命中；按物理位置去重，内容相同但偏移不同的行都保留。
     # 函数用途: 汇总各 run 的候选行并核验原字节、字面引用，再直扫覆盖外的有界尾部。
     def _query(self, directory, doc, descriptor, ref, floor, size) -> list[dict]:
-        needle = _ref_hash(ref)
+        refs = ref if isinstance(ref, frozenset) else frozenset((ref,))
+        needles = {_ref_hash(value) for value in refs}
         candidates: list[tuple[int, int, bytes]] = []
         for run in doc["runs"] if doc is not None else ():
             check_tool_output_index_deadline()
             if run["end"] > floor:
-                candidates.extend(self._run_candidates(directory, run, needle, floor))
-                if len(candidates) > ARTIFACT_OFFSET_MAX_CANDIDATES:
-                    raise _LookupBudgetExceeded
+                for needle in needles:
+                    candidates.extend(self._run_candidates(directory, run, needle, floor))
+                    if len(candidates) > ARTIFACT_OFFSET_MAX_CANDIDATES:
+                        raise _LookupBudgetExceeded
+        if len(needles) > 1:
+            candidates = sorted(set(candidates))
         if sum(length for _, length, _ in candidates) > ARTIFACT_OFFSET_MAX_LOOKUP_BYTES:
             raise _LookupBudgetExceeded
         rows = []
@@ -639,17 +669,19 @@ class ArtifactOffsetPages:
             if hashlib.sha256(raw).digest() != digest:
                 raise _Unindexable("index row digest mismatch")
             row = self.decode(raw.decode("utf-8").removesuffix("\n").removesuffix("\r"))
-            if isinstance(row, dict) and ref in self.references(row):
+            if isinstance(row, dict) and not refs.isdisjoint(self.references(row)):
                 rows.append(row)
         covered = doc["covered"] if doc is not None else 0
         if size > covered:
             tail = _pread_exact(descriptor, size - covered, covered)
             for offset, raw in _raw_index_rows(_BytesReader(tail), len(tail)):
                 check_tool_output_index_deadline()
+                if isinstance(ref, frozenset) and raw.endswith(b"\r"):
+                    raise _LookupBudgetExceeded
                 if covered + offset < floor:
                     continue
                 row = self.decode(raw.decode("utf-8").removesuffix("\n").removesuffix("\r"))
-                if isinstance(row, dict) and ref in self.references(row):
+                if isinstance(row, dict) and not refs.isdisjoint(self.references(row)):
                     rows.append(row)
                     if len(rows) > ARTIFACT_OFFSET_MAX_CANDIDATES:
                         raise _LookupBudgetExceeded
@@ -902,7 +934,7 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
             info = os.fstat(descriptor)
             proof = list(index_generation(info))
             matches = _doc_matches_source(doc, info, sealed, opener, wait_for_publish=False)
-    if not matches:
+    if not matches or _legacy_projection(doc):
         retired = ([run["name"] for run in doc["runs"]] + doc["retire"]) if doc is not None else []
         doc = _fresh_doc(leaf, info, sealed, (doc["next_seq"] if doc is not None else 1))
         doc["retire"] = retired
@@ -976,7 +1008,7 @@ def _merged_build(directory: int, first: dict, second: dict) -> _RunBuild:
             chunk = refs[low:high]
             partitions[partition].extend(chunk if not delta else array("Q", (value + delta for value in chunk)))
     return _RunBuild(first["start"], second["end"], left.offsets + right.offsets, left.lengths + right.lengths,
-                     left.digests + right.digests, partitions)
+                     left.digests + right.digests, partitions, left.lf_only and right.lf_only)
 
 
 # 函数用途: 整体读入并核验一个 run（头、桶表与逐桶摘要），返回其表（引用放在 partitions[0]）。
@@ -1002,12 +1034,13 @@ def _load_run(directory: int, run: dict) -> _RunBuild:
             raise _PageCorrupt("offset page bucket digest mismatch")
     return _RunBuild(run["start"], run["end"], _le_array("Q", data[offsets_at:lengths_at]),
                      _le_array("I", data[lengths_at:digests_at]), bytearray(data[digests_at:]),
-                     [_le_array("Q", raw_refs)])
+                     [_le_array("Q", raw_refs)], ".scope." in run["name"])
 
 
 # 函数用途: 写出一个 run 文件并把它接到清单末尾（推进覆盖水位与证明基准代次）。
 def _append_run(directory, leaf, doc, build: _RunBuild, proof: list) -> int:
-    name = f"{pages_doc_name(leaf)}.{doc['next_seq']}.run"
+    projection = "scope" if build.lf_only else "universal"
+    name = f"{pages_doc_name(leaf)}.{projection}.{doc['next_seq']}.run"
     meta, chunks = _encode_run(build, name)
     written = _publish(directory, name, chunks)
     doc["runs"].append(meta)

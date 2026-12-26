@@ -1,0 +1,154 @@
+"""用合成的本机和飞书索引核对策展读取量、文件顺序与偏移页的失效边界。"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from collections import Counter
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from agent_py_agent.agent.common.tool_output_paths import (
+    TOOL_OUTPUT_SEALED_MANIFEST_NAME,
+    tool_output_root,
+)
+from agent_py_agent.agent.memory_archive import control_plane
+from agent_py_agent.agent.memory_archive.artifact import offset_index, offset_pages, reader
+from agent_py_agent.agent.user_space import storage_lanes
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+
+
+# 函数用途: 让每份样本在一个构建单元内发布，计数只包括读者本次查询。
+@pytest.fixture(params=[OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_hist_index")],
+                ids=["tui", "feishu"])
+def owner(request, monkeypatch):
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 1 << 30)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
+    try:
+        yield request.param
+    finally:
+        reader._ARTIFACT_PAGES.drain()
+
+
+# 函数用途: 分开计量主索引、封存段的实际读和所有页的定位读，包含旧读取器的缓冲填充。
+@contextmanager
+def _reads(monkeypatch, paths):
+    counts = Counter()
+    inodes = {path.stat().st_ino: path.name for path in paths}
+    original_open, original_pread, original_read = Path.open, os.pread, os.read
+
+    # 函数用途: 记下实际返回的字节数和读取次数。
+    def record(fd, size):
+        name = inodes.get(os.fstat(fd).st_ino, "pages")
+        counts[name, "reads"] += 1
+        counts[name, "bytes"] += size
+        counts["reads"] += 1
+        counts["bytes"] += size
+
+    class Raw(io.FileIO):
+        # 函数用途: 对顺序流按底层缓冲填充次数计费，不把每行都算成一次系统调用。
+        def readinto(self, buffer):
+            size = super().readinto(buffer)
+            record(self.fileno(), size)
+            return size
+
+    # 函数用途: 同时识别旧路径的文件名和安全打开后的整数描述符。
+    def opened(path, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
+        if mode == "rb" and (path.path if isinstance(path, int) else path) in paths:
+            return io.BufferedReader(Raw(path, "rb"), buffer_size=128 * 1024)
+        return original_open(path, mode, buffering, encoding, errors, newline)
+
+    # 函数用途: 计量偏移页表和命中原行的定位读。
+    def pread(fd, size, offset):
+        data = original_pread(fd, size, offset)
+        record(fd, len(data))
+        return data
+
+    # 函数用途: 把页清单的顺序读也算进去。
+    def read(fd, size):
+        data = original_read(fd, size)
+        record(fd, len(data))
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", opened)
+        patch.setattr(os, "pread", pread)
+        patch.setattr(os, "read", read)
+        yield counts
+
+
+# 函数用途: 索引两端放固定命中，中间放不同运行的历史，含跨字段碰撞、嵌套、坏行和重复行。
+def _write(path, count, label):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = [
+        {"run_id": "run-a", "call_id": label + "-first", "task_id": "run-b"},
+        {"run_id": "other", "call_id": "run-a", "scope": {"run_id": "run-b"}},
+        {"scope": {"run_id": "run-b"}, "call_id": label + "-nested"},
+        {"call_id": label + "-unbound"},
+    ]
+    tail = [
+        {"run_id": "run-b", "call_id": label + "-last"},
+        {"run_id": "run-a", "call_id": label + "-last"},
+        {"run_id": "run-a", "call_id": label + "-last"},
+    ]
+    with path.open("wb") as handle:
+        for row in prefix:
+            handle.write(json.dumps(row).encode() + b"\r\n")
+        handle.write(b'{"run_id":"run-a",broken}\n[]\n')
+        for number in range(count - len(prefix) - len(tail) - 2):
+            handle.write(b'{"run_id":"old-%06d","call_id":"call-%06d","tool":"read_file"}\n' % (number, number))
+        for row in tail:
+            handle.write(json.dumps(row).encode() + b"\n")
+    return {"run-a": [prefix[0], *tail[1:]], "run-b": [prefix[2], tail[0]], "absent": []}
+
+
+# 函数用途: 经现有后台入口预建，等待发布后再换读者，排除进程内热状态。
+def _build(root, paths):
+    for path in paths:
+        source = reader._ArtifactIndexSource(root, path, path.relative_to(root).parts)
+        reader._ARTIFACT_PAGES.schedule(source, path.stat())
+    reader._ARTIFACT_PAGES.drain()
+    for path in paths:
+        doc = json.loads(path.with_name(offset_pages.pages_doc_name(path.name)).read_bytes())
+        assert doc["covered"] == path.stat().st_size
+
+
+# 函数用途: 在两种规模下同时核对主索引与封存段命中、未命中及跨文件截断顺序。
+def test_run_lookup_cost(tmp_path, owner, monkeypatch, capsys):
+    samples = []
+    for count in (5_000, 50_000):
+        root = resolve_owner_home(tmp_path / str(count), owner).home_dir
+        directory = tool_output_root(root)
+        sealed = directory / "index.sealed-20260101-20260102-000001.jsonl"
+        main = directory / "index.jsonl"
+        old, new = _write(sealed, count, "old"), _write(main, count, "new")
+        digest = hashlib.sha256(sealed.read_bytes()).hexdigest()
+        (directory / TOOL_OUTPUT_SEALED_MANIFEST_NAME).write_text(json.dumps({
+            "version": 1, "segments": [{"name": sealed.name, "sha256": digest}],
+        }))
+        _build(root, (sealed, main))
+        fresh = offset_pages.ArtifactOffsetPages(reader._INDEX_LITERAL_FIELDS, offset_index.tolerant_json,
+                                                 scope_fields=reader._ARTIFACT_PAGES.scope_fields)
+        with monkeypatch.context() as patch, fresh._pool:
+            patch.setattr(reader, "_ARTIFACT_PAGES", fresh)
+            for limit in (0, 1, 4):
+                with _reads(monkeypatch, (sealed, main)) as costs:
+                    result = control_plane.query_tool_output_refs_for_runs(
+                        root, run_ids=("run-b", "run-a", "absent", "run-a"), limit_per_run=limit,
+                        tasks=() if limit else None,
+                    )
+                expected = {key: (old[key] + new[key])[:limit or None] for key in old}
+                assert result == {"ok": True, "tool_outputs_by_run": expected}
+                if limit == 0:
+                    samples.append(costs)
+                    with capsys.disabled():
+                        print(owner.provider, count, dict(costs))
+    small, large = samples
+    for name in (sealed.name, main.name):
+        assert 0 < large[name, "bytes"] < offset_index.ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES
+        assert abs(small[name, "reads"] - large[name, "reads"]) <= 5
+    assert abs(small["reads"] - large["reads"]) <= 5
+    assert abs(small["bytes"] - large["bytes"]) <= offset_index.ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES
