@@ -262,6 +262,7 @@ class _ActivityDiscovery:
         self.note_owner = note_owner
         self.forget_owner = forget_owner
         self.next_sweep_at = 0.0
+        self.next_review_at = math.inf
         self.on_sweep_complete = on_sweep_complete
         self._sweep_failed = False
         # 只有同一 Gateway 的两条播种车道共用游标。独立调用者仍各自按传入位置翻页。
@@ -408,17 +409,23 @@ class _ActivityDiscovery:
         now = time.time()
         priority_cursor = self._priority_cursor
         tail = None
+        review = False
         if self._shared_sweep:
             # 最后一页也可能分拍，不能只校验 SQL 续点而沿用旧库剩余的提示。
             database = self.index.wake_database_identity()
             changes = self._changes(database, started, limit)
+            # 无目录通知时，常规两次扫盘之间仍按原间隔复核已知户。提前通知只取有信号、
+            # 未判定和到期的户。磁盘页本身已覆盖安静户，不能再按旧的完整判定时间重排一遍。
+            review = (self.revisions is None and after_cursor is None
+                      and self.next_review_at <= started < self.next_sweep_at)
             if self._priority_tail and self._priority_tail[0] == database:
                 priorities = self._priority_tail[1]
             else:
                 priorities, priority_cursor = self.index.wake_priority_page(
                     now=now, facts_before=now - self.freshness_seconds, limit=limit,
                     after=priority_cursor, expected_database=database,
-                    include_stale=self.revisions is None or self.revisions.topology is None)
+                    # 订阅尚未签完首轮目录时，变更队列还不能消费，保留原有的首轮复核。
+                    include_stale=review or (self.revisions is not None and self.revisions.topology is None))
                 priorities = list(dict.fromkeys((*priorities, *changes)))
         else:
             priorities = self.index.priority_owners(now=now, facts_before=now - self.freshness_seconds, limit=limit)
@@ -495,7 +502,9 @@ class _ActivityDiscovery:
             self._sweep_cursor = cursor
             self._priority_cursor = priority_cursor
         if page is not None and cursor is None:
-            self.next_sweep_at = time.monotonic() + self.sweep_seconds
+            completed = time.monotonic()
+            self.next_sweep_at = completed + self.sweep_seconds
+            self.next_review_at = completed + self.freshness_seconds if self.revisions is None else math.inf
             if self.revisions is not None:
                 if self._sweep_failed or self._scan_stamp != _quiet_topology(self.revisions.owners):
                     self._drop_revisions()
@@ -510,6 +519,8 @@ class _ActivityDiscovery:
         # 仅余提示时也让消费方下一拍续取；不能把提示续点当成新一轮磁盘发现。
         pending = bool(self._priority_tail or self._priority_cursor
                        or (self.revisions and self.revisions.pending(started, time.time())))
+        if review and not pending:
+            self.next_review_at = time.monotonic() + self.freshness_seconds
         if cursor is None and (pending or self._priority_refresh):
             cursor = ("", "", "")
         if not pending:
@@ -538,9 +549,22 @@ class _ActivityDiscovery:
         watched = _watch_sources(home, sources, started, soft=False)
         if watched is None or digest != self._quiet_digest(key, home, stamp, watched):
             return False
-        self.renew_maintenance(key, home)
+        if not self._renew_checked(key, home):
+            return False
         now = time.monotonic()
         self._settled[key] = _SettledOwner(stamp, now, "none", math.inf, now + _SETTLED_RECHECK_SECONDS, watched)
+        return True
+
+    # 函数用途: 冷恢复和定期复核共用单户故障边界，不能让维护异常抹掉本页已发现的其他待办。
+    def _renew_checked(self, key, home):
+        try:
+            self.renew_maintenance(key, home)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            self._sweep_failed = True
+            self._settled.pop(key, None)
+            _LOGGER.warning("OWNER_MAINTENANCE_RECHECK_FAILED home=%s reason=%r "
+                            "本轮未签收，本户恢复完整登记，请检查维护记录和库权限", home, exc)
+            return False
         return True
 
     def _look(self, key, target, looks):
@@ -571,14 +595,7 @@ class _ActivityDiscovery:
                 if (due and sources is None and self.renew_maintenance is not None
                         and stamp == old.stamp and time.time() < old.until):
                     # 定期复核仍每页一户。全部来源没变且事实还没到期，只剩进程内的维护提示要核对。
-                    try:
-                        self.renew_maintenance(key, target.home_dir)
-                    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                        self._sweep_failed = True
-                        self._settled.pop(key, None)
-                        _LOGGER.warning("OWNER_MAINTENANCE_RECHECK_FAILED home=%s reason=%r "
-                                        "本轮未签收，检查维护记录和库权限，下一轮重新登记", target.home_dir, exc)
-                    else:
+                    if self._renew_checked(key, target.home_dir):
                         self._settled[key] = replace(old, expires=current + _SETTLED_RECHECK_SECONDS)
                     due = False
                 if stamp == old.stamp and time.time() < old.until and not due:
@@ -5465,6 +5482,7 @@ class _ClosedLinks:
     """只证明本户本代关联目录中，游标以前的任务都已结束。"""
 
     receipt: tuple
+    folder: tuple
     generation: tuple
     previous: dict | None
     cursor: dict = field(default_factory=dict)
@@ -5510,7 +5528,7 @@ def _closed_links(home, directory, info):
     except (OSError, ValueError, RecursionError) as exc:
         _link_receipt_error(home, receipt, exc)
         return None
-    coverage = _ClosedLinks(receipt, _directory_metadata(info), old)
+    coverage = _ClosedLinks(receipt, relative.parts, _directory_metadata(info), old)
     if old and isinstance(old.get("cursor"), dict) and type(old.get("complete")) is bool:
         if old == coverage.payload(old["cursor"], old["complete"]):
             coverage.cursor, coverage.complete = old["cursor"], old["complete"]
@@ -5602,7 +5620,8 @@ class _TaskDiscoveryScan:
     links_exhausted: bool = False
     incomplete: bool = False
     active: bool = False  # 本圈见过在册关联：结论还取决于任务账本，读源签名不覆盖那里
-    unverified: bool = False
+    # 工作区逐个读到末页才切换。记住最后一个未证目录即可，整户的未完成和活跃状态仍跨目录保留。
+    unverified_folder: tuple | None = None
     retry_at: float = 0.0
     pending_path: tuple | None = None
 
@@ -5647,7 +5666,7 @@ def _active_discovery_link(home, path, read, *, scan=None):
     if scan is not None:
         if (link is None or link.get("task_id") != source.stem
                 or not conversation_task_link_is_terminal(link.get("status"))):
-            scan.unverified = True
+            scan.unverified_folder = path[:-1]
         else:
             stamp = read.stamps[source, False]
             if cache_entry_trustworthy(max(stamp[2:4]) + step_looks.looked_ago_ns()):
@@ -5735,8 +5754,8 @@ def _probe_task_discovery_page(home, scan, read):
                 scan.links_exhausted = False
                 incomplete, scan.incomplete = scan.incomplete, False
                 active, scan.active = scan.active, False
-                scan.unverified = False
-                if active:
+                unverified, scan.unverified_folder = scan.unverified_folder, None
+                if active or unverified is not None:
                     _FACTS_UNSETTLED.set(True)
                 return None if incomplete else False
             paths = scan.legacy_paths if scan.legacy_paths is not None else scan.link_paths
@@ -5758,7 +5777,7 @@ def _probe_task_discovery_page(home, scan, read):
             if path is None:
                 continue
             if isinstance(path, _ClosedLinks):
-                if read.home is None and not (scan.active or scan.incomplete or scan.unverified):
+                if read.home is None and scan.unverified_folder != path.folder:
                     path.save(home, read.deadline)
                 continue
             scan.pending_path = path
@@ -5802,6 +5821,8 @@ def _probe_task_discovery_page(home, scan, read):
             # 到期重试同一位置，坏记录才让出本页后续健康候选。
             check_io_deadline(read.deadline)
             scan.incomplete = True
+            if scan.legacy_paths is None:
+                scan.unverified_folder = path[:-1]
         scan.pending_path = None
     return None
 

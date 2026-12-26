@@ -13,6 +13,7 @@ from collections import Counter, deque
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from .common.step_looks import step_real_path
 from .storage_backend import ensure_sqlite_wal
@@ -25,6 +26,7 @@ _DEADLINE_READY_FACTS = f"({_KNOWN_FACTS} OR facts_checked_at IS NULL)"
 _LAST_FACT_ATTEMPT = "COALESCE(facts_checked_at,0)"
 _REVISION_LOCK = threading.Lock()
 _REVISION = time.time_ns()
+_FACT_ORDERS = WeakValueDictionary()
 _GATEWAY_ROOT_BY_HOME: dict[Path, Path] = {}
 _ORPHAN_SCHEMA_READY: set[Path] = set()
 
@@ -35,6 +37,46 @@ def next_hint_revision() -> int:
     with _REVISION_LOCK:
         _REVISION += 1
         return _REVISION
+
+
+class _FactOrder:
+    """同进程分配的在途修订按库共享。只记没落盘的下界，不用它代替数据库里的实际事实。"""
+
+    # measured: 已知最大副本 11,399 户，与发现器的安静户容量一致。满了就把后来的修订落库，不淘汰仍有效的下界。
+    max_count = 16_384
+
+    # 函数用途: 最后一个库持有者退出时释放整份表。修订锁只保护内存，不跨库读写。
+    def __init__(self):
+        self.floors = {}
+        self.writers = 0
+        self.sequence = 0
+
+    # 函数用途: 读期间有事实发表，可能看到旧快照，须在原写事务里按修订排序。
+    def remember(self, rows, same, revision, sequence):
+        with _REVISION_LOCK:
+            if self.writers or self.sequence != sequence:
+                return rows
+            changed = []
+            for row in rows:
+                key = row[:3]
+                if row not in same or (key not in self.floors and len(self.floors) >= self.max_count):
+                    changed.append(row)
+                elif revision > same[row]:
+                    self.floors[key] = max(revision, self.floors.get(key, same[row]))
+            return changed
+
+    # 函数用途: 单户和分页都在进入写事务前核对省写下界。已经进入的写者由同值读者见到，双方改用库内比较。
+    @contextmanager
+    def publishing(self, rows, revision):
+        with _REVISION_LOCK:
+            accepted = [row for row in rows if row[:3] not in self.floors or self.floors[row[:3]] < revision]
+            self.writers += 1
+        try:
+            yield accepted
+        finally:
+            with _REVISION_LOCK:
+                self.writers -= 1
+                self.sequence += 1
 
 
 def register_gateway_root_for_home(home_root: Path | str, gateway_root: Path | str) -> None:
@@ -596,6 +638,9 @@ class OwnerActivityIndex:
             kept_files.after_commit(self._gateway_root, publish_revision, scope="gateway")
         else:
             publish_revision()
+        identity = self.wake_database_identity()
+        with _REVISION_LOCK:
+            self._fact_order = _FACT_ORDERS.setdefault(identity, _FactOrder())
 
     def _initialize_gateway(self):
         from .io.readonly_sqlite import _regular_file_stat
@@ -726,9 +771,11 @@ class OwnerActivityIndex:
     def quiet_digests(self, owners):
         if not self._use_gateway_db:
             return {}
+        # 运行时期限独立于事实修订。重启时有残留或将来期限的户仍须由原登记路径查库、清除或布防。
         query = ("SELECT q.digest FROM gw_owner_quiet q JOIN gw_owner_activity a "
                  "USING(provider,owner_kind,owner_id) WHERE q.provider=? AND q.owner_kind=? AND q.owner_id=? "
                  "AND a.facts_revision=q.revision AND a.hard_facts=0 AND a.soft_facts=0 "
+                 "AND a.next_wake_at IS NULL "
                  "AND a.facts_checked_at IS NOT NULL AND (a.last_activity_at IS NULL OR a.last_activity_at<=a.facts_checked_at)")
         with self._read_connection() as conn:
             return {key: row[0] for key in owners if (row := conn.execute(query, key).fetchone()) is not None}
@@ -742,20 +789,48 @@ class OwnerActivityIndex:
         if not rows:
             return
         # 另一进程可能已经改变提示，不能只凭发现器记得的结论跳过。未知、未签收的活动照常发表。
-        query = (f"SELECT 1 FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=? "
+        query = (f"SELECT facts_revision FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=? "
                  "AND hard_facts=? AND soft_facts=? AND facts_checked_at IS NOT NULL "
                  "AND (last_activity_at IS NULL OR last_activity_at<=facts_checked_at)")
+        with _REVISION_LOCK:
+            sequence = self._fact_order.sequence
         # 网关借公用读连接。独立活动投影沿用原登记租期，单纯 SELECT 不起写事务。
         with (self._read_connection() if self._use_gateway_db else self._write()) as conn:
-            changed = [row for row in rows if conn.execute(query, row).fetchone() is None]
+            same = {row: match[0] for row in rows if (match := conn.execute(query, row).fetchone()) is not None
+                    and type(match[0]) is int}
+        changed = self._fact_order.remember(rows, same, revision, sequence)
         if changed:
-            self._publish_facts(changed, revision)
+            self._publish_facts(changed, revision, same=same)
 
     # 函数用途: 完整探测、失败退避和被改过的安静行仍按各自的修订拒绝迟到结果。
-    def _publish_facts(self, rows, revision, *, digest=None):
+    def _publish_facts(self, rows, revision, *, digest=None, same=None):
+        with self._fact_order.publishing(rows, revision) as accepted:
+            if accepted:
+                self._write_facts(accepted, revision, digest, same)
+
+    # 函数用途: 并行发表或内存已满时，同值行只推进修订。若期间行已改动，仍须走原条件写入。
+    def _advance_observation(self, conn, row, previous, revision):
+        if previous >= revision:
+            return True
+        key = row[:3]
+        advanced = conn.execute(
+            f"UPDATE {self._table} SET facts_revision=? WHERE provider=? AND owner_kind=? AND owner_id=? "
+            "AND facts_revision=? AND (last_activity_at IS NULL OR last_activity_at<=facts_checked_at)",
+            (revision, *key, previous),
+        ).rowcount
+        if advanced and self._use_gateway_db:
+            conn.execute("UPDATE gw_owner_quiet SET revision=? WHERE provider=? AND owner_kind=? AND owner_id=? "
+                         "AND revision=?", (revision, *key, previous))
+        return advanced
+
+    # 函数用途: 只有写事务能确认落盘次序，不能用内存下界跳过 SQL 的修订比较。
+    def _write_facts(self, rows, revision, digest, same):
         checked = time.time()
-        params = [(*row, revision, checked) for row in rows]
         with self._write() as conn:
+            params = [(*row, revision, checked) for row in rows
+                      if not same or row not in same or not self._advance_observation(conn, row, same[row], revision)]
+            if not params:
+                return
             updated = conn.executemany(
                 f"INSERT INTO {self._table}(provider,owner_kind,owner_id,hard_facts,soft_facts,facts_revision,facts_checked_at) "
                 "VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET "

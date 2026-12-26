@@ -3924,18 +3924,30 @@ class _OwnerWakeHints:
         base = owner_identity_from_config(self.base.config)
         revision = self._scheduler_changes
         try:
+            # 先取代次再读页。1208 或另一进程提交不会推进本进程的通知序号，且可能只改了 WAL。
+            generation = _runtime_file_version(self.due_index.path)
             page = self.due_index.discovery_schedule(owners, (base.provider, base.owner_kind, base.owner_id))
-        except SourceOwnerIndexError:
-            # keep: 同一快照读不到，原逐户登记会核实各自来源，整轮不能签收。
+        except (SourceOwnerIndexError, OSError, ValueError) as exc:
             self._source_repair_failed = True
+            logging.getLogger(__name__).warning("SCHEDULER_DISCOVERY_PAGE_UNAVAILABLE path=%s reason=%r "
+                                                "改为逐户核实，请检查调度索引和日志权限", self.due_index.path, exc)
             return
-        step_looks.look_again(("discovery schedule", self), lambda: (revision, page, dict(page.dues)))
+        step_looks.look_again(("discovery schedule", self), lambda: (revision, generation, page, dict(page.dues)))
 
-    # 函数用途: 有更新的提交通知就不能再用旧页覆盖它，下一页也必定重新取快照。
-    def _discovery_schedule(self):
+    # 函数用途: 页内布防前现查主库及日志，代次不符就让原读口按本人主键取值，不能用同一步缓存的元数据。
+    def _discovery_schedule(self, *, generation=None):
         saved = step_looks.once(("discovery schedule", self), lambda: None)
         if saved is not None and self._scheduler_changes == saved[0]:
-            return saved[1], saved[2]
+            try:
+                if generation is None:
+                    generation = _runtime_file_version(self.due_index.path)
+                if generation == saved[1]:
+                    return saved[2], saved[3]
+            except (OSError, ValueError) as exc:
+                self._source_repair_failed = True
+                logging.getLogger(__name__).warning("SCHEDULER_DISCOVERY_GENERATION_UNREADABLE path=%s reason=%r "
+                                                    "本页未复用，请检查调度库及日志权限", self.due_index.path, exc)
+            step_looks.forget(("discovery schedule", self))
         return None, {}
 
     def note_owner(self, owner, home):
@@ -3989,12 +4001,33 @@ class _OwnerWakeHints:
             if self._closed or not owners:
                 return {}
             try:
-                page, scheduled = self._discovery_schedule()
+                generation = _runtime_file_version(self.due_index.path)
+                page, scheduled = self._discovery_schedule(generation=generation)
                 dues = (self.due_index.quiet_due_page(owners) if page is None
                         else {owner: scheduled[owner] for owner in owners if owner in scheduled})
-            except SourceOwnerIndexError:
+            except (SourceOwnerIndexError, OSError, ValueError) as exc:
+                self._source_repair_failed = True
+                logging.getLogger(__name__).warning("SCHEDULER_QUIET_PAGE_UNAVAILABLE path=%s reason=%r "
+                                                    "改为逐户登记，请检查调度索引和日志权限", self.due_index.path, exc)
                 return {}
-            for owner, due in dues.items():
+            # 空且未布防的行在批读处已核完。真正要布防或撤销时，上一户写活动库期间可能又有提交。
+            for owner in owners:
+                if owner not in dues or (dues[owner] is None and (owner, "scheduler_due") not in self._armed):
+                    continue
+                try:
+                    if generation != _runtime_file_version(self.due_index.path):
+                        current = self.due_index.quiet_due_page((owner,))
+                        if owner not in current:
+                            del dues[owner]
+                            continue
+                        dues[owner] = current[owner]
+                except (SourceOwnerIndexError, OSError, ValueError) as exc:
+                    del dues[owner]
+                    self._source_repair_failed = True
+                    logging.getLogger(__name__).warning("SCHEDULER_QUIET_ROW_UNAVAILABLE path=%s owner=%r reason=%r "
+                                                        "本户重新登记，请检查调度索引和日志权限", self.due_index.path, owner, exc)
+                    continue
+                due = dues[owner]
                 self._publish(owner, "scheduler_due", due)
             return dues
 
@@ -6798,7 +6831,14 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             record_discovery_page(self._registry, page)
         next_cursor = page.next_cursor
         self._wake_discovery_cursor = next_cursor
-        self._next_wake_rescan_at = _next_owner_discovery_at(time.monotonic(), interval, next_cursor)
+        now = time.monotonic()
+        self._next_wake_rescan_at = _next_owner_discovery_at(now, interval, next_cursor)
+        hints = getattr(self, "_wake_hints", None)
+        if hints is not None and next_cursor is None:
+            # 提前通知及其续页不重置常规检查。已过期的故障页仍由原退避负责，不能据此空转。
+            regular = min(hints.discovery.next_sweep_at, hints.discovery.next_review_at)
+            if now < regular < self._next_wake_rescan_at:
+                self._next_wake_rescan_at = regular
         if records.seeded:
             print(f"[gateway-background-main] wake-pending owners seeded from disk: {records.seeded}", flush=True)
 
