@@ -280,7 +280,8 @@ def test_artifact_target(tmp_path, identity):
         primary = owner / "blobs/tool_outputs/index.jsonl"
         old_paths = (primary, index)
         samples = []
-        for query in (request, replace(request, artifact_ref=str(path)), replace(request, run_id="", task_id="", scope_mode="")):
+        unscoped = replace(request, run_id="", task_id="", scope_mode="")
+        for query in (request, replace(request, artifact_ref=str(path)), unscoped, replace(unscoped, artifact_ref=str(path))):
             with patch.object(reader, "_index_path_generation", wraps=reader._index_path_generation) as probes:
                 result = reader.read_tool_output_artifact(query)
             samples.append(probes.call_count)

@@ -468,15 +468,26 @@ def _run_index_hints(scope, run_id, task_id):
 
 # 函数用途: 定位线索不授予读取权，复核原状态、户根、规范目录及唯一性后才读索引。
 def _target_run_index(root, trusted_root, request, query):
-    from ...conversation.task_locator import validate_task_location
+    from ...conversation.task_locator import _read_candidate, validate_task_location
     from ...user_space.home_indexes import task_ref_lookup_scope
 
-    run_id = query.artifact_ref.partition(":")[0] if query.resolved_ref is None else request.run_id
-    if not run_id or trusted_root != root or _verify_trusted_artifact_root(trusted_root):
+    if trusted_root != root or _verify_trusted_artifact_root(trusted_root):
         return None
-    task_id = request.task_id if run_id in (request.run_id, request.task_id) else ""
     try:
         scope = task_ref_lookup_scope(trusted_root)
+        if query.resolved_ref is not None:
+            # 物理引用本身已有日期和任务目录，只接受原样的绝对路径；别名仍由全来源裁决。
+            wrapper = query.resolved_ref
+            parts = wrapper.relative_to(root).parts
+            if (wrapper != Path(query.artifact_ref) or len(parts) != 7 or parts[0] not in ("runs", "tasks")
+                    or parts[3:6] != ("work", "blobs", "tool_outputs")):
+                return None
+            folder, state, _ = _read_candidate(scope, root.joinpath(*parts[:3]), request.task_id)
+            if folder is None or not state.get("run_id"):
+                return None
+            return wrapper.with_name("index.jsonl"), state["task_id"], state["run_id"]
+        run_id = query.artifact_ref.partition(":")[0]
+        task_id = request.task_id if run_id in (request.run_id, request.task_id) else ""
         hints = _run_index_hints(scope, run_id, task_id)
         if hints is None:
             return None
@@ -518,7 +529,7 @@ def _target_run_record(scan, root, trusted_root, request):
     if scan.query.resolved_ref is None:
         if record.get("scoped_call_id") != scan.query.artifact_ref:
             return None
-    elif registered != scan.query.resolved_ref or not _exact_scope_matches([record], request):
+    elif registered != scan.query.resolved_ref or (_request_has_scope(request) and not _exact_scope_matches([record], request)):
         return None
     return path, deepcopy(record)
 
