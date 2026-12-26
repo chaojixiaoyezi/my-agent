@@ -647,6 +647,43 @@ def test_apply_rescans_when_legacy_dir_reappears_after_complete_marker(tmp_path:
     assert report.applied is True
 
 
+# 函数用途: 上次查过以后没添过任务的日期不再逐个打开任务，次数不随旧任务变多；新添的任务照样查到。
+def test_settled_days_are_not_opened_again(tmp_path: Path, monkeypatch):
+    import os
+    import time
+
+    from agent_py_agent.agent.memory_store import migration as migration_module
+
+    costs = []
+    for count in (20, 200):
+        home, _candidates, _long_term, _daily, _lessons, migration = _runtime(tmp_path / str(count))
+        for i in range(count):
+            (home.owner_tasks_dir / f"2026-08-{i % 4 + 1:02}" / f"task-{i}" / "work").mkdir(parents=True)
+        assert migration.apply().ok is True
+        listed = []
+        scan = os.scandir
+
+        # 函数用途: 记下这一次打开过的任务目录。
+        def counted(path, listed=listed, tasks=home.owner_tasks_dir):
+            if Path(path).is_relative_to(tasks):
+                listed.append(path)
+            return scan(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(migration_module.os, "scandir", counted)
+            assert migration.apply(checked_at=time.time() + 60).already_current is True
+        costs.append(len(listed))
+        gate = home.owner_tasks_dir / "2026-09-12" / "task-late" / "work" / "memory_gate"
+        checked = time.time() - 1
+        for day in home.owner_tasks_dir.iterdir():
+            os.utime(day, (1, 1))
+        _write_jsonl(gate / "candidates.jsonl", {"content": "查过之后又出现的旧发现。"})
+        report = migration.apply(checked_at=checked)
+        assert report.applied is True
+        assert "task_memory_gate" in {finding.category for finding in report.findings}
+    assert costs == [1, 1]
+
+
 # LLM: schema 版本不同的 marker 不构成稳态事实，必须照旧完整扫描。
 # 函数用途: 验证 marker schema_version 不匹配时不会跳过扫描。
 def test_apply_rescans_when_marker_schema_version_differs(tmp_path: Path, monkeypatch):

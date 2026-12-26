@@ -476,7 +476,7 @@ def test_curator_preflight_migration_failure_does_not_block(tmp_path: Path):
     backend = _StaticStructuredBackend(_valid_output(thread.thread_id, message.message_id))
 
     class _FailingMigration:
-        def apply(self):
+        def apply(self, *, checked_at):
             raise OSError("probe: backup disk unavailable")
 
     service = _curator_service(

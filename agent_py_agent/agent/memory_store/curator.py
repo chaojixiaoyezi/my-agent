@@ -1395,7 +1395,9 @@ class _CuratorExecutionMixin:
         if self.migration_service is None:
             return ()
         try:
-            report = self.migration_service.apply()
+            # 上一次成功的策展已经查过那时候的全部任务。
+            checked = _parse_time(self.state_store.load().last_success_at)
+            report = self.migration_service.apply(checked_at=checked.timestamp() if checked is not None else 0.0)
         except BoundedCallExitUnconfirmedError:
             raise
         except Exception as exc:

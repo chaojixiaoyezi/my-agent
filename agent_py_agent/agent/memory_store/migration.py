@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -218,8 +219,9 @@ class _MigrationServiceCore:
     #   删除未提交的失败按备份恢复；删除可能已提交时热备份不得覆盖永久墓碑，日志保持 pending，下次 apply 向前收敛。
     # 稳态短路：marker 已是同一迁移版本的 complete 且契约位置无遗留目录时，跳过整棵 owner home 的递归遍历
     # （该遍历在真实 owner home 上是分钟级：agents/ 42 万条、tasks/ 17 万条、data/ 16 万条）。
+    # checked_at 是上一次查过契约位置并走完策展的时刻，从没查过是 0；那以后没添过任务的日期不再逐个打开任务。
     # 函数用途: 显式应用 Memory v2 迁移并返回可恢复归档位置。
-    def apply(self) -> MemoryMigrationReport:
+    def apply(self, *, checked_at: float = 0.0) -> MemoryMigrationReport:
         lock_path = self.memory_dir / ".migration-v2"
         with locked_json_path(lock_path):
             recovered, recovery_errors = self._recover_unfinished()
@@ -233,7 +235,7 @@ class _MigrationServiceCore:
                     marker_path=str(self.marker_path),
                 )
             marker, marker_error = self._read_marker()
-            if recovered is None and self._steady_state_current(marker, marker_error):
+            if recovered is None and self._steady_state_current(marker, marker_error, checked_at):
                 return MemoryMigrationReport(
                     schema_version=MEMORY_MIGRATION_SCHEMA_VERSION,
                     applied=False,
@@ -345,6 +347,7 @@ class _MigrationServiceCore:
         self,
         marker: dict[str, object],
         marker_error: MemoryMigrationError | None,
+        checked_at: float,
     ) -> bool:
         if marker_error is not None:
             return False
@@ -363,6 +366,7 @@ class _MigrationServiceCore:
             recorded_gate_dirs=marker.get("legacy_gate_dirs"),
             recorded_learning_dirs=marker.get("learning_dirs"),
             explicit_learning_dirs=self.legacy_learning_dirs,
+            checked_at=checked_at,
         )
 
 
@@ -1005,6 +1009,7 @@ class MemoryMigrationService(
 # LLM: 遗留来源的廉价探针只按已知写入形状点名检查（owner home 根、data/、tasks/<date>/<task>/work/、
 # 管理员显式传入的工作区根、以及上次 complete 扫描记录过的位置），命中即回落到完整递归扫描。
 # 这里不枚举"所有可能深度"：memory_gate / learning_drafts 的写入方已被删除，稳态下不存在新来源。
+# 旧写入方只在自己新建的任务里留这种目录，1117 和 1208 都已经没有它；所以只看添过任务的日期。
 # 函数用途: 用几十次 stat 代替一次整棵 owner home 的递归遍历，判断是否还有遗留目录需要迁移。
 def _legacy_sources_at_contract_paths(
     *,
@@ -1014,6 +1019,7 @@ def _legacy_sources_at_contract_paths(
     recorded_gate_dirs: object = None,
     recorded_learning_dirs: object = None,
     explicit_learning_dirs: Iterable[str | Path] = (),
+    checked_at: float,
 ) -> bool:
     candidates: list[Path] = [
         *((owner_home / name) for name in _LEGACY_SOURCE_NAMES),
@@ -1021,12 +1027,30 @@ def _legacy_sources_at_contract_paths(
     ]
     if tasks_dir.is_dir():
         # 历史写入方的真实形状：<tasks>/<date>/<task>/work/<legacy-name>（迁移测试同形状）。
-        for name in _LEGACY_SOURCE_NAMES:
-            candidates.extend(tasks_dir.glob(f"*/*/work/{name}"))
+        for day in _task_days_changed_since(tasks_dir, checked_at):
+            for name in _LEGACY_SOURCE_NAMES:
+                candidates.extend(day.glob(f"*/work/{name}"))
     candidates.extend(Path(path) for path in explicit_learning_dirs)
     candidates.extend(_recorded_paths(recorded_gate_dirs))
     candidates.extend(_recorded_paths(recorded_learning_dirs))
     return any(_path_present(path) for path in candidates)
+
+
+# 函数用途: 那个时刻以后添过、删过任务的日期目录。不是普通目录的（链接等）一律照旧查。
+def _task_days_changed_since(tasks_dir: Path, checked_at: float) -> list[Path]:
+    days = []
+    with os.scandir(tasks_dir) as entries:
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                # absent: 这一天刚被清理掉，里面不会再有旧目录。
+                continue
+            if stat.S_ISREG(info.st_mode) or (
+                    stat.S_ISDIR(info.st_mode) and max(info.st_mtime, info.st_ctime) < checked_at):
+                continue
+            days.append(Path(entry.path))
+    return days
 
 
 # LLM: marker 里的历史位置是 JSON 列表；形状不对时按"无记录"处理，不能因此跳过扫描。
