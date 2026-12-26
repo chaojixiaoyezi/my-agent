@@ -56,6 +56,11 @@ CREATE INDEX IF NOT EXISTS usage_skill_events_task ON usage_skill_events(task_id
 CREATE TABLE IF NOT EXISTS usage_skill_outcomes(skill_id TEXT NOT NULL, task_key TEXT NOT NULL, outcome TEXT NOT NULL,
     at REAL NOT NULL, PRIMARY KEY(skill_id, task_key));
 CREATE INDEX IF NOT EXISTS usage_skill_outcomes_time ON usage_skill_outcomes(skill_id, at);
+CREATE INDEX IF NOT EXISTS usage_rounds_expiry ON usage_rounds(ended_at, run_id);
+CREATE INDEX IF NOT EXISTS usage_skill_events_expiry ON usage_skill_events(at);
+CREATE INDEX IF NOT EXISTS usage_skill_outcomes_expiry ON usage_skill_outcomes(at);
+CREATE INDEX IF NOT EXISTS run_asset_summary_expiry ON run_asset_usage(ended_at)
+    WHERE run_id>='summary:' AND run_id<'summary;';
 """
 
 
@@ -99,9 +104,12 @@ def usage_connection(owner_home):
     from ..workflows.run_summary_index import RunSummaryIndex
 
     with RunSummaryIndex(owner_home).connection() as conn:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='usage_skill_outcomes_time'").fetchone() is None:
+        # 老库或建索引中断后只补缺项；补列与补索引可在同一次打开完成。
+        if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ("
+                        "'usage_rounds_expiry','usage_skill_events_expiry','usage_skill_outcomes_expiry',"
+                        "'run_asset_summary_expiry','usage_skill_outcomes_time')").fetchone()[0] != 5:
             conn.executescript(_DDL)
-        elif not any(row[1] == "cwd" for row in conn.execute("PRAGMA table_info(usage_invocations)")):
+        if not any(row[1] == "cwd" for row in conn.execute("PRAGMA table_info(usage_invocations)")):
             # 早期构建建的调用表没有 cwd 列：补上（旧行为空串，S5 找源文件时退回其它根）。
             conn.execute("ALTER TABLE usage_invocations ADD COLUMN cwd TEXT NOT NULL DEFAULT ''")
         yield conn
@@ -773,18 +781,31 @@ def mirror_runner_runs(conn, *, limit=512) -> dict:
     return {"copied": len(values)}
 
 
+# 函数用途: 只续有效的时间和编号；坏续点在本事务撤销，从索引起点按原批量重查明细。
+def _prune_position(conn, now):
+    row = conn.execute("SELECT payload FROM usage_state WHERE key='prune'").fetchone()
+    if row is not None:
+        state = _decode_state(row[0], {})
+        ended, run_id = state.get("ended_at"), state.get("run_id")
+        if type(ended) in (float, int) and 0 <= ended <= now and isinstance(run_id, str):
+            return ended, run_id
+        _LOGGER.warning("ASSET_USAGE_INVALID_CURSOR key=prune action=restart_from_oldest")
+        conn.execute("DELETE FROM usage_state WHERE key='prune'")
+    return 0.0, ""
+
+
 # LLM: 明细（单轮调用序列与逐指纹使用行）保留 invocation_days，按 (结束时间, run_id) 续点逐轮用主键删除；
 #   轮次、资产使用行与 skill 事件/效果保留 aggregate_days，删轮次时一并删掉它残留的全部明细。
-#   只扫小表 usage_rounds 定位轮次，大表全走 run_id 主键前缀；每拍每类最多 limit 轮/行。
+#   按时间索引定位过期行，同秒轮次从上一条的主键之后开始；每拍每类最多 limit 轮/行。
 # 函数用途: 有界清理过期使用账。
 def prune_usage(conn, *, now, invocation_days=31, aggregate_days=92, limit=2000) -> int:
     detail_cut, aggregate_cut = now - invocation_days * 86400.0, now - aggregate_days * 86400.0
-    state = _state(conn, "prune", {"ended_at": 0.0, "run_id": ""})
+    position = _prune_position(conn, now)
     removed = 0
     detail = conn.execute(
-        "SELECT run_id,ended_at FROM usage_rounds WHERE (ended_at>? OR (ended_at=? AND run_id>?)) AND ended_at<? "
+        "SELECT run_id,ended_at FROM usage_rounds WHERE (ended_at,run_id)>(?,?) AND ended_at<? "
         "ORDER BY ended_at,run_id LIMIT ?",
-        (state["ended_at"], state["ended_at"], state["run_id"], detail_cut, limit)).fetchall()
+        (*position, detail_cut, limit)).fetchall()
     for run_id, _ended in detail:
         removed += conn.execute("DELETE FROM usage_invocations WHERE run_id=?", (run_id,)).rowcount
         removed += conn.execute("DELETE FROM run_asset_usage WHERE run_id=? AND kind='fingerprint'", (run_id,)).rowcount
@@ -796,9 +817,10 @@ def prune_usage(conn, *, now, invocation_days=31, aggregate_days=92, limit=2000)
         conn.execute("DELETE FROM usage_state WHERE key=?", ("lookup_retry:" + run_id,))
         for table in ("usage_invocations", "run_asset_usage", "usage_rounds"):
             removed += conn.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,)).rowcount
-    # 执行器/引擎镜像行没有轮次行：按 run_id 前缀范围走主键索引。
+    # 镜像没有轮次行。指定只含镜像的时间索引，避免无统计信息时按前缀重扫全部镜像。
     removed += conn.execute(
-        "DELETE FROM run_asset_usage WHERE rowid IN (SELECT rowid FROM run_asset_usage WHERE run_id>='summary:' "
+        "DELETE FROM run_asset_usage WHERE rowid IN (SELECT rowid FROM run_asset_usage "
+        "INDEXED BY run_asset_summary_expiry WHERE run_id>='summary:' "
         "AND run_id<'summary;' AND ended_at<? LIMIT ?)", (aggregate_cut, limit)).rowcount
     for table in ("usage_skill_events", "usage_skill_outcomes"):
         removed += conn.execute(f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE at<? LIMIT ?)",
