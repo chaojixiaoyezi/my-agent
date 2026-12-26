@@ -298,7 +298,7 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
             if isinstance(checkpoint := request.params.get("checkpoint"), dict):
                 return _cursor_source_changed("read_file", _CursorSourceChanged("file_id", _checkpoint_last_line(checkpoint)))
             return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", read_only_call=True,
-                                      next_action=reread_file_hint(request.raw_path))
+                                      next_action=reread_file_hint(request.raw_path, read_params=request.params))
         except OSError as exc:
             return os_error_outcome("read_file", exc, action_label="读取文件", effect_outcome="not_started",
                                     stage="read", is_mutating=False)
@@ -344,7 +344,7 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
             expected_kind="file",
             retry_tool="read_file",
             decide_access=request.tool.check_path_access,
-        ))
+        ), read_params=request.params)
     if not target.is_file():
         if isinstance(checkpoint := request.params.get("checkpoint"), dict):
             return _cursor_source_changed(
@@ -365,7 +365,7 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
         if checkpoint := request.params.get("checkpoint"):
             return _cursor_source_changed("read_file", _CursorSourceChanged("file_id", str(checkpoint["line"] - 1)))
         return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", read_only_call=True,
-                                  next_action=reread_file_hint(request.raw_path))
+                                  next_action=reread_file_hint(request.raw_path, read_params=request.params))
     except OSError as exc:
         return os_error_outcome(
             "read_file",
