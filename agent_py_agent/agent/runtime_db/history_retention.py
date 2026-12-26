@@ -810,21 +810,28 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
                     conn.execute("PRAGMA auto_vacuum=INCREMENTAL").fetchall()
                     conn.commit()
                     conn.execute("VACUUM").fetchall()
-                else:
-                    if incremental:
-                        conn.execute(f"PRAGMA incremental_vacuum({LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT})").fetchall()
-                        # 页回收沿原代际写事务提交，checkpoint 必须在该事务结束后执行。
-                        conn.commit()
-                    timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
-                    conn.execute("PRAGMA busy_timeout=0").fetchall()
-                    try:
-                        checkpoint_wal(conn)
-                    finally:
-                        conn.execute(f"PRAGMA busy_timeout={timeout}").fetchall()
+                elif incremental:
+                    conn.execute(f"PRAGMA incremental_vacuum({LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT})").fetchall()
+                    # 页回收沿原代际写事务提交，checkpoint 必须在该事务结束后执行。
+                    conn.commit()
+                timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                conn.execute("PRAGMA busy_timeout=0").fetchall()
+                try:
+                    result = checkpoint_wal(conn)
+                finally:
+                    conn.execute(f"PRAGMA busy_timeout={timeout}").fetchall()
                 after = _local_store_vacuum_state(conn)
                 if ((after[0] == 2 and after[1] >= LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT)
                         or _local_store_checkpoint_pending(db_path, after)):
                     defer("vacuum_pending")
+                elif not result.truncated:
+                    if result.busy and result.frames == result.copied and result.frames >= 0:
+                        defer("wal_truncate_busy")
+                    else:
+                        defer("wal_checkpoint_busy" if result.busy else "wal_checkpoint_pending")
+                elif wal_checkpoint_due(db_path):
+                    # 交还写权后另一连接可能已写出下一本大日志。
+                    defer("wal_checkpoint_pending")
 
         request.run_write(vacuum)
         return max(0, before - os.stat(db_path).st_size)

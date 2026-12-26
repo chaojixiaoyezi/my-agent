@@ -1730,12 +1730,23 @@ def _storage_retirement_clock_locked():
     return _EXTERNAL_IDLE_CLOCK
 
 
-def checkpoint_wal(conn: sqlite3.Connection) -> bool:
-    """不等读者或写者。只有全部回填且 SQLite 允许截短才销账。"""
+@dataclass(frozen=True)
+class WalCheckpoint:
+    busy: int
+    frames: int
+    copied: int
+    truncated: bool
+
+
+def checkpoint_wal(conn: sqlite3.Connection) -> WalCheckpoint:
+    """保留 PASSIVE 的帧数。成功截短时 SQLite 返回的两个零不能代替实际工作量。"""
     busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
     if busy or frames != copied or frames < 0:
-        return False
-    return conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+        return WalCheckpoint(busy, frames, copied, False)
+    busy, remaining, written = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if busy:
+        return WalCheckpoint(busy, remaining, written, False)
+    return WalCheckpoint(busy, frames, copied, remaining == written == 0)
 
 
 def _wal_bytes(path: Path) -> int:

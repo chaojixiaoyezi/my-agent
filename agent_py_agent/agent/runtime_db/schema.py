@@ -1848,7 +1848,7 @@ class RuntimeSchemaMixin:
     def _checkpoint_runtime(cls, path: Path) -> bool:
         # 只把打开方式和路径交给后台，不能带走问答的仓储实例、连接或租约。
         with cls(path, existing_only=True)._runtime_connection() as conn:
-            return sqlite_pool.checkpoint_wal(conn)
+            return sqlite_pool.checkpoint_wal(conn).truncated
 
     def _heal_runtime_db_before_open(self) -> None:
         if self.read_only or self.existing_only or runtime_db_exclusive_owned(self.db_path):

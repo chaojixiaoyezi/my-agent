@@ -378,7 +378,7 @@ def _checkpoint_gateway(path: Path) -> bool | None:
         if identity is None or _stat_db_identity(path) != identity:
             return
         with sqlite_attempt_busy_timeout(conn, 0):
-            complete = sqlite_pool.checkpoint_wal(conn)
+            complete = sqlite_pool.checkpoint_wal(conn).truncated
         reusable = True
         return complete
     finally:

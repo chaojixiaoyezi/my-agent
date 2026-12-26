@@ -290,7 +290,7 @@ def _checkpoint_search(path: Path) -> bool | None:
     conn = guarded_runtime_connect(path, connect, admission_wait_seconds=0)
     try:
         conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-        return sqlite_pool.checkpoint_wal(conn)
+        return sqlite_pool.checkpoint_wal(conn).truncated
     finally:
         close_runtime_connection(conn)
 
