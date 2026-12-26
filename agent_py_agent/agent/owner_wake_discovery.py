@@ -350,7 +350,7 @@ class _ActivityDiscovery:
         if old is not None:
             old.close()
 
-    def _cover_sources(self, home, watched):
+    def _cover_sources(self, key, home, watched):
         # 共享目录、外部目录与 SQLite 文件照旧现查。打开再关掉 SQLite 文件可能撤销本进程的锁。
         if watched is None or not self._can_subscribe or len(watched.paths) <= 4:
             return watched
@@ -375,7 +375,7 @@ class _ActivityDiscovery:
         from .user_space.admin_binding_publication import _darwin_local_volume
 
         stamp = _stamps_digest(_watched_stamp(os.path.join(home, path)) for path in live)
-        subscription = feed.cover(home, paths, tuple(live), stamp, local_volume=_darwin_local_volume,
+        subscription = feed.cover(key, home, paths, tuple(live), stamp, local_volume=_darwin_local_volume,
                                   entry=step_looks.entry)
         return replace(watched, subscription=subscription) if subscription is not None else watched
 
@@ -387,7 +387,7 @@ class _ActivityDiscovery:
 
     def _poll_sources(self, feed):
         try:
-            step_looks.once(("owner source events", feed), feed.poll)
+            feed.poll()
         except OSError as exc:
             # keep: 队列不完整时撤销全部订阅，本页就按原代次逐个核对。
             if feed is self.revisions:
@@ -402,9 +402,14 @@ class _ActivityDiscovery:
     def _changes(self, database, started, limit):
         feed = self.revisions
         if feed is None:
-            return []
+            # 目录布局无法整体订阅时，文件通知也要进入同一条优先路径。
+            feed = self._source_feed
+            if feed is None:
+                return []
+            self._poll_sources(feed)
+            return [] if self._priority_tail else feed.take(started, limit, time.time())
         try:
-            step_looks.once(("owner source events", feed), feed.poll)
+            feed.poll()
             if feed.database is not None and database != feed.database:
                 raise OSError("activity generation changed")
             feed.database = database
@@ -607,7 +612,8 @@ class _ActivityDiscovery:
                     pass  # 辅助恢复失败不能抹掉本页已证明的原hard/soft事实。
         # 仅余提示时也让消费方下一拍续取；不能把提示续点当成新一轮磁盘发现。
         pending = bool(self._priority_tail or self._priority_cursor
-                       or (self.revisions and self.revisions.pending(started, time.time())))
+                       or (self.revisions and self.revisions.pending(started, time.time()))
+                       or (self._source_feed and self._source_feed.dirty))
         if review and not pending:
             self.next_review_at = time.monotonic() + self.freshness_seconds
         if cursor is None and (pending or self._priority_refresh):
@@ -642,7 +648,7 @@ class _ActivityDiscovery:
             return False
         now = time.monotonic()
         self._settled[key] = _SettledOwner(stamp, now, "none", math.inf, now + _SETTLED_RECHECK_SECONDS,
-                                           self._cover_sources(home, watched))
+                                           self._cover_sources(key, home, watched))
         return True
 
     # 函数用途: 冷恢复和定期复核共用单户故障边界，不能让维护异常抹掉本页已发现的其他待办。
@@ -670,14 +676,17 @@ class _ActivityDiscovery:
                 return "none"
             if old is not None and key in looks.registered:
                 sources, started = None, time.time_ns() - step_looks.looked_ago_ns()
-                if old.watched and old.watched.subscription and old.watched.subscription.valid:
-                    self._poll_sources(old.watched.subscription.feed)
+                if old.watched and (watch := old.watched.subscription):
+                    # 页首之后也可能有外部提交。只消费即将核对的本人，其他通知保留在原优先队列。
+                    if watch.valid:
+                        self._poll_sources(watch.feed)
+                    watch.feed.dirty.pop(key, None)
                 watched = _sources_unchanged(target.home_dir, old.watched) if old.watched is not None else None
                 if watched is not None:
                     stamp = old.stamp
                     if watched.subscription and not watched.subscription.valid:
                         watched.subscription.close()
-                        watched = self._cover_sources(target.home_dir, replace(watched, subscription=None))
+                        watched = self._cover_sources(key, target.home_dir, replace(watched, subscription=None))
                     if watched is not old.watched:
                         old = self._settled[key] = replace(old, watched=watched)
                 else:
@@ -700,7 +709,7 @@ class _ActivityDiscovery:
                     if sources is not None:
                         self._forget_settled(key)
                         watched = _watch_sources(target.home_dir, sources, started, soft=old.kind == "soft")
-                        old = self._settled[key] = replace(old, watched=self._cover_sources(target.home_dir, watched))
+                        old = self._settled[key] = replace(old, watched=self._cover_sources(key, target.home_dir, watched))
                     if old.watched is not None:
                         looks.soft_revisions[key] = old.watched.soft_revision
                     looks.rows[key] = old.kind
@@ -710,6 +719,12 @@ class _ActivityDiscovery:
             return self._probe(key, target, stamp, digest=digest)
 
     def _note_quiet_facts(self, looks):
+        feed = self.revisions or self._source_feed
+        if looks.rows and feed is not None:
+            # 最后一户核完到整页登记之间也可能有写入。只过滤本页，晚到的通知留给下一页。
+            self._poll_sources(feed)
+            if feed.dirty:
+                looks.rows = {key: kind for key, kind in looks.rows.items() if key not in feed.dirty}
         if looks.rows:
             try:
                 self.index.note_facts_page([(key, False, kind == "soft") for key, kind in looks.rows.items()],

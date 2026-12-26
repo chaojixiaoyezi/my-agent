@@ -7,11 +7,15 @@ import subprocess
 import sys
 import time
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent import owner_activity_index as activity
 from agent_py_agent.agent import owner_wake_discovery as discovery
-from agent_py_agent.tests.test_hist_people import _history, _measure
+from agent_py_agent.agent.common import cache_freshness, settled_files
+from agent_py_agent.agent.user_space import owner_directory_index
+from agent_py_agent.tests.test_hist_people import _gateway, _history, _measure
 from agent_py_agent.tests.test_quiet_owner_probe import _Rig
 
 KEPT_VIEW = False
@@ -104,3 +108,86 @@ def test_subscribed_ancestor_change_and_descriptor_return(tmp_path, monkeypatch,
     finally:
         rig.hints.close()
     assert feed.queue.closed
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
+@pytest.mark.parametrize("directories", (False, True))
+@pytest.mark.parametrize("history", (45_000, 450_000))
+@pytest.mark.parametrize("after_last", (False, True))
+def test_notices_between_two_owners_on_one_page(tmp_path, monkeypatch, directories, history, after_last):
+    with _gateway(tmp_path, history, 100) as (hints, owners, _):
+        probe = hints.discovery
+        if directories:
+            probe.activate_revisions(hints._source_current)
+        stores = {}
+        for key in owners[:2]:
+            home = hints.home.owners_dir / "providers/feishu/users" / key[-1]
+            store = stores[key] = home / "data/scheduler/store.json"
+            store.parent.mkdir(parents=True)
+            store.write_text('{"jobs":{},"runs":{}}')
+            # 多个旧任务使调度账本处在订阅范围，排除每户仍逐项现查的路径。
+            for n in range(5):
+                folder = home / "agents" / f"old-{n}"
+                folder.mkdir(parents=True)
+                (folder / "state.json").write_text('{"status":"DONE"}')
+        clock = SimpleNamespace(now=time.time(), tick=time.monotonic(), perf_counter=time.perf_counter)
+        clock.time = lambda: clock.now
+        clock.time_ns = lambda: int(clock.now * 1e9)
+        clock.monotonic = lambda: clock.tick
+        for module in (discovery, activity, cache_freshness, settled_files, owner_directory_index):
+            monkeypatch.setattr(module, "time", clock)
+
+        def page():
+            return probe.page(hints.home.owners_dir, limit=16, after_cursor=None)
+
+        for _ in range(4):
+            clock.now += 121
+            clock.tick += 121
+            for _ in range(32):
+                if page().next_cursor is None:
+                    break
+            else:
+                pytest.fail("预热未完成")
+        feed = probe.revisions if directories else probe._source_feed
+        assert feed is not None and not feed.dirty
+        for key in stores:
+            watch = probe._settled[key].watched
+            assert watch.subscription.feed is feed and watch.subscription.valid
+            assert "data/scheduler/store.json" in watch.paths
+            assert "data/scheduler/store.json" not in watch.subscription.paths
+        clock.now += 121
+        clock.tick += 121
+        original, visits = probe._look, []
+        publish, published = probe.index.note_facts_page, []
+
+        def record(rows, *, revision):
+            published.extend(key for key, _, _ in rows)
+            return publish(rows, revision=revision)
+
+        def interleave(key, target, looks):
+            if key in stores:
+                visits.append(key)
+            if key not in stores or len(visits) != 2:
+                return original(key, target, looks)
+            # 第一户已核过，第二户正要核或刚核完。外部写者不登记进程内提示。
+            if after_last:
+                kind = original(key, target, looks)
+            subprocess.run([sys.executable, "-I", "-c", """
+import sys
+from pathlib import Path
+for path in sys.argv[1:]:
+    Path(path).write_text('{"jobs":{},"runs":{"new":{"status":"queued"}}}')
+""", *stores.values()], check=True)
+            return kind if after_last else original(key, target, looks)
+
+        monkeypatch.setattr(probe, "_look", interleave)
+        monkeypatch.setattr(probe.index, "note_facts_page", record)
+        current = page()
+        assert len(visits) == 2
+        previous, following = visits
+        assert [owner.owner_id for owner in current.hard_owners] == ([] if after_last else [following[-1]])
+        pending = set(visits) if after_last else {previous}
+        assert set(feed.dirty) == pending
+        assert pending.isdisjoint(published)
+        assert current.next_cursor is not None
+        assert {key[-1] for key in pending} <= {owner.owner_id for owner in page().hard_owners}

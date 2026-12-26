@@ -19,6 +19,7 @@ class SourceWatch:
     """原安静依据的一部分。一次通知即撤销，不能据此授权、打开文件或跨重启复用。"""
 
     feed: QuietOwnerRevisions
+    owner: tuple[str, str, str]
     paths: tuple[str, ...]
     stamp: bytes
     root: tuple[int, int]
@@ -115,14 +116,14 @@ class QuietOwnerRevisions:
         self.queue.control([change], 0, 0)
         return os.fstat(fd)
 
-    def cover(self, home, paths, live, stamp, *, local_volume, entry):
+    def cover(self, key, home, paths, live, stamp, *, local_volume, entry):
         """同一个零等待队列、同一份句柄额度。订阅后重新核每一级，防止把新名字签给旧内容。"""
         if len(paths) + len(self.handles) > self.capacity:
             return None
         info = entry(home)
         if info is None:
             return None
-        watch = SourceWatch(self, live, stamp, (info.st_dev, info.st_ino))
+        watch = SourceWatch(self, key, live, stamp, (info.st_dev, info.st_ino))
         complete = False
         try:
             home_fd = open_directory_beneath(self.owners, home.relative_to(self.owners).parts, require_dir_fd=True)
@@ -258,6 +259,7 @@ class QuietOwnerRevisions:
             key = self.handles[event.ident]
             if isinstance(key, SourceWatch):
                 key.valid = False
+                self.dirty[key.owner] = None
                 continue
             self.dirty[key] = None
             self.storage[key] = None

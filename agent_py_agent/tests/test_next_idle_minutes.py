@@ -109,10 +109,19 @@ def _ten_minutes(root, population, monkeypatch, capsys):
                     charges["main"] += 1
             return raw(path, dir_fd=dir_fd)
 
-        def idle():
-            start, pages, visits, laps = clock.tick, 0, 0, 0
-            at = start
-            while at < start + 600:
+        start = at = clock.tick
+        polls = 0
+        poll = discovery.QuietOwnerRevisions.poll
+
+        def count_poll(feed):
+            nonlocal polls
+            polls += 1
+            return poll(feed)
+
+        def idle_until(end):
+            nonlocal at
+            pages = visits = laps = 0
+            while at < end:
                 advance(at)
                 visit_base()
                 seen, n, hard = scan(at)
@@ -125,13 +134,25 @@ def _ten_minutes(root, population, monkeypatch, capsys):
             return visits, pages, laps
 
         patch.setattr(os, "lstat", stat)
-        (visits, pages, laps), calls = _file_operations(patch, idle)
+        patch.setattr(discovery.QuietOwnerRevisions, "poll", count_poll)
+        # 从应当扫盘的一刻起算首分钟，整轮的开销和两次扫盘之间的复查分别可见。
+        first, calls = _file_operations(patch, lambda: idle_until(start + 60))
+        with capsys.disabled():
+            print("idle-60s", population, "visits", first[0], "pages", first[1], "calls", sum(calls.values()),
+                  "polls", polls, "main", charges["main"], "peak", max(charges[k[-1]] for k in owners), flush=True)
+        assert first[0] == population and first[2] == 1
+        # 每户至多一次通知读取，另计每页首尾和单独核实的主用户。
+        assert polls <= population + 2 * first[1] + 2
+        rest, later = _file_operations(patch, lambda: idle_until(start + 600))
+        visits, pages, laps = (a + b for a, b in zip(first, rest, strict=True))
+        calls += later
         maximum = max(charges[owner[-1]] for owner in owners)
         total = sum(calls.values())
         with capsys.disabled():
             print("minutes", population, count, "visits", visits, "pages", pages, "laps", laps,
                   "owner-max", maximum / laps, "main", charges["main"], "total", total, "rate", total / 600,
-                  "per-owner", dict(Counter(charges[item[-1]] for item in owners)), dict(calls), flush=True)
+                  "polls", polls, "per-owner", dict(Counter(charges[item[-1]] for item in owners)),
+                  dict(calls), flush=True)
         assert visits == population * laps
         # 上一版的进程没有发送变更提示。下一次原定扫盘必须发现最后一户新写的调度。
         path = users / owners[-1][-1] / "data/scheduler/store.json"
