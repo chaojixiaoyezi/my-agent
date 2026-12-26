@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -111,7 +112,7 @@ def _fixture(tmp_path, kind, count):
 def test_active_task(tmp_path, kind):
     cost = defaultdict(list)
     for count in (200, 2000):
-        _, authority, live, agent, params, _ = _fixture(tmp_path, kind, count)
+        _, authority, live, agent, params, thread = _fixture(tmp_path, kind, count)
         with _measure(cost, "218.8 cold"):
             assert completion._active_wake_backed_process_count(agent, params) == 1
         assert authority.list_records(active_only=True) == ([live], [])
@@ -125,6 +126,9 @@ def test_active_task(tmp_path, kind):
             facts = completion._interim_reply_facts(agent, params, tool_rounds=1)
         assert facts["active_background_process_count_is_minimum"] is True
         assert facts["active_background_process_count"] == 0 and "completion_wake" not in facts
+        with _measure(cost, "214.9 incomplete"):
+            partial = view.list_background_processes(agent.home_paths.owner_home_dir, thread_id=thread, active_only=True)
+        assert not partial["projection_ok"] and partial["active_count_is_minimum"] and partial["active_count"] == 0
     _bounded(cost)
 
 
@@ -166,8 +170,11 @@ def test_scoped_observers(tmp_path, kind):
         _, authority, live, agent, _, thread = _fixture(tmp_path, kind, count)
         home = agent.home_paths.owner_home_dir
         archive = authority.root / "finished"
+        other = "other-thread"
         for index in range(count):
             record = dict(live, session_id=f"bg-archived-{index}", status="exited", completion_target={},
+                          access_scope=dict(live["access_scope"], conversation_id=other),
+                          execution_scope=dict(live["execution_scope"], thread_id=other),
                           finished_at=time.time(), exit_code=0)
             path = archive / (record["session_id"] + ".json")
             path.write_text(json.dumps(record), encoding="utf-8")
@@ -192,6 +199,30 @@ def test_scoped_observers(tmp_path, kind):
         with _measure(cost, "221.1 unchanged"):
             _refresh_background_watch(agent, nav, thread_id=thread)
         assert len(nav._background_rows) == 128
+        with _measure(cost, "221.1 archive"):
+            first = view.list_background_processes(home, thread_id=other, watch_limit=128)
+        assert first["active_count"] == 0 and len(first["items"]) == 128
+        with _measure(cost, "221.1 archive unchanged"):
+            assert view.list_background_processes(home, thread_id=other, watch_limit=128) == first
+        incoming = archive / "bg-000-arrived.json"
+        incoming.write_text(json.dumps(dict(record, session_id=incoming.stem)), encoding="utf-8")
+        _age_path(incoming)
+        _age_path(archive)
+        with _measure(cost, "221.1 archive changed"):
+            changed = view.list_background_processes(home, thread_id=other, watch_limit=128)
+        assert len(changed["items"]) == 128 and changed["items"][0]["session_id"] == incoming.stem
+        old = dict(live, session_id="bg-old-owner-fields", revision=0,
+                   access_scope=dict(live["access_scope"], owner_id=""))
+        authority.write(old)
+        with _measure(cost, "214.9 old fields"):
+            active = view.list_background_processes(home, thread_id=thread, active_only=True)
+        assert active["projection_ok"] and {r["session_id"] for r in active["items"]} == {"bg-live", old["session_id"]}
+        authority.write(dict(old, session_id="bg-empty-home", access_scope=dict(old["access_scope"], owner_home=""),
+                             execution_scope=dict(old["execution_scope"], owner_home="")))
+        with _measure(cost, "214.9 refused home"):
+            refused = view.list_background_processes(home, thread_id=thread, active_only=True)
+        assert not refused["projection_ok"] and refused["errors"][0]["error_code"] == "OWNER_MISMATCH"
+        assert refused["active_count"] == 2 and refused["active_count_is_minimum"]
     _bounded(cost)
 
 
@@ -275,6 +306,56 @@ def test_resume_changed_directory(tmp_path, kind):
         with _measure(cost, "restart after takeover"):
             assert not sessions.ProcessSessionStore(authority.root).prune_finished(due=sessions.ProcessPruneSweep())
         assert cost["restart after takeover"][-1] == 0
+    _bounded(cost)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="用 SIGKILL 中断本测试启动的写者")
+@pytest.mark.parametrize("kind", ["local", "feishu"])
+# 函数用途: 写者在两次索引提交之间退出，前台将失配代次交给另一个会话库对象在后台接续。
+def test_killed_writer_hands_off_to_background(tmp_path, monkeypatch, kind):
+    clock = slice_clock(monkeypatch, process_events)
+    cost = defaultdict(list)
+    code = """
+import json, os, signal, sys
+from agent_py_agent.agent.tooling import process_session_store as sessions
+
+# 函数用途: 第一笔索引已经换代，第二笔尚未写入，只有本测试的子进程自行退出。
+def interrupted(root, prior, changes):
+    os.kill(os.getpid(), signal.SIGKILL)
+
+sessions._publish_prune_changes = interrupted
+sessions.ProcessSessionStore(sys.argv[1]).write(json.load(sys.stdin))
+"""
+    for count in (200, 2000):
+        _, authority, live, agent, _, _ = _fixture(tmp_path, kind, count)
+        expired = dict(live, session_id="bg-expired", revision=0, status="exited", finished_at=time.time() - 90000,
+                       exit_code=0, completion_target={}, output_file="")
+        child = subprocess.run([sys.executable, "-B", "-c", code, str(authority.root)],
+                               input=json.dumps(expired), text=True, check=False)
+        assert child.returncode == -signal.SIGKILL
+        assert authority.list_projection_current() and not authority._prune_published()
+        assert authority.record_path("bg-expired").is_file()
+        clock.now += 300
+        agent.config = SimpleNamespace(background_process_notifications=False)
+        with _measure(cost, "killed foreground"):
+            assert process_events.reconcile_process_completions(agent) == 0
+        assert cost["killed foreground"][-1] == 0
+        restart = _scheduler(agent.home_paths).runtime.agent
+        restart.config = agent.config
+        calls = defaultdict(list)
+        for _ in range(64):
+            with _measure(calls, "slice"):
+                assert process_events.reconcile_process_completions(restart, deadline=float("inf")) == 0
+            if restart._process_completion_sweep is None:
+                break
+        assert restart._process_completion_sweep is None
+        cost["killed largest slice"].append(max(calls["slice"]))
+        assert not authority.record_path("bg-expired").exists()
+        assert authority._prune_published() and authority.load("bg-live").record == live
+        clock.now += 300
+        with _measure(cost, "killed restart"):
+            assert process_events.reconcile_process_completions(restart, deadline=float("inf")) == 0
+        assert cost["killed restart"][-1] == 0
     _bounded(cost)
 
 
