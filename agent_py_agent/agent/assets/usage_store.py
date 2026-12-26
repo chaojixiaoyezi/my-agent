@@ -319,6 +319,18 @@ def _with_mark(entry, info, mark, *, keep, horizon_seconds=8 * 86400.0, spacing_
     return {"id": [info.st_dev, info.st_ino], "marks": marks}
 
 
+# 函数用途: 同一行可能有多个轮次编号，只交付含目标编号的完整行一次。
+def _matching_lines(data, cut, wanted):
+    previous = -1
+    for match in _RUN_ID.finditer(data, 0, cut):
+        if match.group() not in wanted:
+            continue
+        line_start = data.rfind(b"\n", 0, match.start()) + 1
+        if line_start != previous:
+            previous = line_start
+            yield data[line_start:data.find(b"\n", match.end(), cut)]
+
+
 # LLM: 按块读 [start, EOF)，用 C 层正则只在出现 srun 编号的位置定位所在行，只返回含本批编号的完整行；起点不在行首时先跳过残行，
 #   末尾还没写完的半行不读。返回 (行列表, 最后一个完整行的行末)；给了 deadline 且读到一半超时返回 (None, 已读到的行末)。
 # 函数用途: 从一个索引文件的指定偏移起找出含本批 srun 编号的行。
@@ -341,15 +353,7 @@ def _scan_index_rows(descriptor, start, size, wanted, *, deadline=None, chunk_by
         offset += len(block)
         data = carry + block if carry else block
         cut = data.rfind(b"\n") + 1
-        previous = -1
-        # 一行里可能先出现命令文本中的其它 srun 编号，所以检查全部命中而不是第一个。
-        for match in _RUN_ID.finditer(data, 0, cut):
-            if match.group() not in wanted:
-                continue
-            line_start = data.rfind(b"\n", 0, match.start()) + 1
-            if line_start != previous:
-                previous = line_start
-                found.append(data[line_start:data.find(b"\n", match.end(), cut)])
+        found.extend(_matching_lines(data, cut, wanted))
         carry, end = data[cut:], end + cut
     return found, end
 
@@ -384,16 +388,19 @@ def _observation_key(call):
 
 # LLM: 修改时间早于本批下限的索引文件与整段更早的封存段直接跳过；不小于 track_bytes 的文件按扫描标记只读新追加的字节，
 #   小文件整读。读不到的文件记入 unreadable，不让一个坏文件挡住整批；同一调用在多份索引里出现时按调用身份去重。
-#   需要整份扫描的大文件只在调用方显式 allow_full_scan=True 时才读，否则本批全部轮次记入 deferred；
+#   需要整份扫描的大文件只在调用方显式 allow_full_scan=True 时才读，否则只延期用到该来源的轮次；
 #   deadline 到期时同样不再读并记 deferred。返回 (各轮调用, unreadable, 新扫描标记, deferred)。
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
 def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
                         margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None,
                         date_errors=None, unlocated=None):
     from ..common.nofollow_fs import open_readonly_file_beneath
-    from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
+    from ..common.tool_output_paths import (
+        ToolOutputIndexLookupTimeout,
+        check_tool_output_index_deadline,
+    )
     from ..memory_archive.control_plane import bound_tool_indexes
-    from ..user_space import read_packed_run_file
+    from ..user_space import read_packed_tool_index
     from ..user_space.home_indexes import maintain_task_refs
 
     errors = {} if date_errors is None else date_errors
@@ -410,10 +417,17 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
     anchor = Path(owner_home).expanduser().resolve(strict=False)
     marks = marks if isinstance(marks, dict) else {}
 
+    # 函数用途: 外层查找预算沿用共享超时语义，扫描预算耗尽只延期未读完的来源。
+    def expired():
+        check_tool_output_index_deadline()
+        return deadline is not None and time.monotonic() >= deadline
+
     # 函数用途: 散件和已归档的同名索引都按原调用身份过滤、去重和隔离超时。
     def collect(lines):
         occurrences = {}
         for raw in lines:
+            if expired():
+                return False
             try:
                 row = json.loads(raw)
             # absent: 破损的索引行没有可归属的结构化调用，保留原文件并继续读取。
@@ -440,7 +454,10 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
                     occurrences[digest] = occurrences.get(digest, 0) + 1
                     call["anonymous"] = f"{digest}.{occurrences[digest]}"
                 found[run_id].setdefault(_observation_key(call), call)
+        return not expired()
 
+    if expired():
+        return {task: [] for task in wanted}, unreadable, observed, set(wanted)
     bound = bound_tool_indexes(anchor, wanted, read_refs=maintain_task_refs)
     if unlocated is not None:
         unlocated.update(wanted - bound.keys())
@@ -449,14 +466,20 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
         if _sealed_before(path.name, floor):
             continue
         run_id = by_path.get(path)
+        affected = wanted if run_id is None else (run_id,)
+        if expired():
+            deferred.update(affected)
+            continue
         try:
             if run_id is not None and os.name != "nt":
                 try:
                     descriptor = open_readonly_file_beneath(anchor, path.relative_to(anchor).parts)
                 except FileNotFoundError:
-                    packed = read_packed_run_file(path)
-                    if packed is not None:
-                        collect(packed.splitlines())
+                    packed, delayed = read_packed_tool_index(
+                        path, floor=floor, max_bytes=None if allow_full_scan else track_bytes, expired=expired)
+                    if delayed or (packed is not None and not collect(
+                            _matching_lines(packed, packed.rfind(b"\n") + 1, wanted_bytes))):
+                        deferred.add(run_id)
                     continue
             else:
                 # absent: 部分平台没有禁止跟随链接的打开标志，沿用平台提供的只读标志
@@ -469,7 +492,7 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
             continue
         except OSError as exc:
             unreadable.append(f"{path.name}:{type(exc).__name__}")
-            deferred.update(wanted if run_id is None else (run_id,))
+            deferred.update(affected)
             continue
         try:
             info = os.fstat(descriptor)
@@ -481,18 +504,17 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
             start, keep = _scan_start(marks.get(key), info, descriptor, floor, rewind_bytes=rewind_bytes) if tracked \
                 else (0, False)
             if tracked and start == 0 and not allow_full_scan:
-                deferred.update(wanted)
+                deferred.update(affected)
                 continue
             lines, end = _scan_index_rows(descriptor, start, info.st_size, wanted_bytes, deadline=deadline)
-            if lines is None:
-                deferred.update(wanted)
+            if lines is None or not collect(lines):
+                deferred.update(affected)
                 continue
             if tracked:
                 observed[key] = _with_mark(marks.get(key) or {}, info, [seen_at, end, _anchor(descriptor, end)], keep=keep)
-            collect(lines)
         except OSError as exc:
             unreadable.append(f"{path.name}:{type(exc).__name__}")
-            deferred.update(wanted if run_id is None else (run_id,))
+            deferred.update(affected)
         finally:
             os.close(descriptor)
     # 缺少可核实的目录且没有任何正证据时，保留原待办，不能固化成 no_calls 或 target。

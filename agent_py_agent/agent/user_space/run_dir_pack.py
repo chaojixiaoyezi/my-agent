@@ -308,6 +308,37 @@ def read_packed_run_file(path: str | Path) -> bytes | None:
     return read_packed_run_files((path,)).get(Path(path))
 
 
+# 函数用途: 同一只读快照内先核清单和预算，再按原修订验正文；第二项表示本轮需要延期。
+def read_packed_tool_index(path: Path, *, floor, max_bytes, expired) -> tuple[bytes | None, bool]:
+    located = _locate(path)
+    if located is None or located[2] != _TOOL_INDEX_MEMBER:
+        return None, False
+    owner, relative, member = located
+    with _packed_run_snapshot(owner) as snapshot:
+        if snapshot is None:
+            return None, False
+        try:
+            if expired():
+                return None, True
+            unit = snapshot.unit(relative)
+            revision = unit["files"].get(member) if unit is not None else None
+            if revision is None:
+                return None, False
+            if not isinstance(revision, str):
+                raise ValueError("segment_payload_mismatch: expected a file revision")
+            if _parse_revision(revision)[0] / 1_000_000_000 < floor:
+                return None, False
+            if expired() or (max_bytes is not None and not snapshot.store.jsonl_payload_below(
+                    f"{relative}/{member}", revision, max_bytes)):
+                return None, True
+            if expired():
+                return None, True
+            payload = snapshot.member(relative, member)[0]
+            return (None, True) if expired() else (payload, False)
+        except _read_errors() as exc:
+            raise _unreadable(exc, path) from exc
+
+
 def project_packed_tool_indexes(owner, paths, *, project, outside_scope):
     """只投影本户规范索引；引用核对与不可读索引的证据都来自读取该索引的同一个包代次。"""
     entries = [(path, located[1]) for path in paths if (located := _locate(path)) is not None

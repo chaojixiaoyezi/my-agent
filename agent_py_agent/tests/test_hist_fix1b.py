@@ -8,14 +8,18 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from agent_py_agent.agent.assets import usage_store as usage
+from agent_py_agent.agent.local_storage import segment_store
+from agent_py_agent.agent.local_storage.segment_store import SegmentStore
 from agent_py_agent.agent.memory_archive import control_plane
 from agent_py_agent.agent.memory_store.curator_inputs import _audit_input
 from agent_py_agent.agent.user_space import home_indexes
+from agent_py_agent.tests import test_fr_monitor_run_pack as packing
 from agent_py_agent.tests import test_hist_fix1 as first
 from agent_py_agent.tests import test_hist_usage as history
 from agent_py_agent.tests.test_hist_memory import _file_calls, _publish
@@ -203,3 +207,67 @@ def test_changed_copy(tmp_path, provider):
     assert states == [([("item00001", True), ("item00001", True), ("", True)], True,
                        "script_attribution_unverified", 1, "item00001")] * 2
     assert costs[0] == costs[1] and costs[0][1:] == [2, 0]
+
+
+# 函数用途: 走真实工作区写端和整目录月包退役，按原始字节门槛分别验证散件与包内成员。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_packed_budget(tmp_path, provider):
+    costs, states = [], []
+    for count in (5000, 50000):
+        env = packing.env.__wrapped__(tmp_path / str(count), SimpleNamespace(param=provider))
+        now = time.time()
+        big, small = (packing._run(env, n) for n in (50001, 50002))
+        first._locations(env.root, count, dict((big, small)))
+        rounds = []
+        size = 1024 * 1024
+        for task, folder in (big, small):
+            path = folder / "work/blobs/tool_outputs/index.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            row = json.dumps({"kind": "tool_call", "task_id": task, "call_id": task, "tool": "run_command",
+                              "parameters": {"command": "pwd"}, "created_at": now}).encode() + b"\n"
+            raw = b"{broken\n" + row
+            if task == big[0]:
+                other = json.dumps({"kind": "tool_call", "task_id": "inactive", "tool": "scripts"}).encode() + b"\n"
+                raw = other * ((size - len(raw)) // len(other)) + raw
+                raw = b" " * (size - len(raw)) + raw
+            _publish(path, raw.decode())
+            rounds.append({"run_id": task, "started_at": now - 3, "ended_at": now})
+        original = SegmentStore.read
+        opened = []
+
+        # 函数用途: 只计实际取大索引正文，不把读取任务状态和清单混算在内。
+        def read(store, key, revision):
+            if key == (big[1] / "work/blobs/tool_outputs/index.jsonl").relative_to(env.root).as_posix():
+                opened.append(key)
+            return original(store, key, revision)
+
+        # 函数用途: 记录两个任务的调用数、延期范围和大索引正文读取次数。
+        def inspect(allow_full_scan, deadline, threshold):
+            opened.clear()
+            found, errors, _, deferred = usage.collect_round_calls(
+                env.root, rounds, allow_full_scan=allow_full_scan, deadline=deadline, track_bytes=threshold)
+            assert not errors
+            return (len(found[big[0]]), len(found[small[0]]), big[0] in deferred, small[0] in deferred, len(opened))
+
+        loose = inspect(False, None, size)
+        assert packing._page(env)["packed_runs"] == 2
+        assert not any(folder.exists() for _, folder in (big, small))
+        with patch.object(SegmentStore, "read", read):
+            with (patch.object(segment_store, "read_frame", wraps=segment_store.read_frame) as frames,
+                  _file_calls() as calls):
+                denied = inspect(False, None, size)
+            costs.append(len(calls))
+            largest = max(call.args[3] for call in frames.call_args_list)
+            expired = inspect(True, 0, size)
+            # 预算在读大帧期间耗尽，正文不能按读完入账。
+            clock = SimpleNamespace(time=time.time, monotonic=lambda: float(len(opened)))
+            with patch.object(usage, "time", clock):
+                interrupted = inspect(True, 1, size)
+            allowed = inspect(True, None, size)
+            below = inspect(False, None, size + 1)
+        states.append((loose, denied, expired, allowed, below, largest < size, interrupted[0::2]))
+    print(provider, "归档预算", costs, states)
+    deferred = (0, 1, True, False, 0)
+    complete = (1, 1, False, False, 1)
+    assert states == [(deferred, deferred, (0, 0, True, True, 0), complete, complete, True, (0, True, 1))] * 2
+    assert costs[1] <= costs[0] + 4

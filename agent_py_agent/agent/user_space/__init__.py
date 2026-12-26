@@ -84,6 +84,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "project_packed_tool_indexes": ("run_dir_pack", "project_packed_tool_indexes"),
     "read_packed_run_file": ("run_dir_pack", "read_packed_run_file"),
     "read_packed_run_files": ("run_dir_pack", "read_packed_run_files"),
+    "read_packed_tool_index": ("run_dir_pack", "read_packed_tool_index"),
     "restore_packed_run": ("run_dir_pack", "restore_packed_run"),
     "run_pack_origin_due": ("run_dir_pack", "run_pack_origin_due"),
     "sweep_run_pack_staging": ("run_dir_pack", "sweep_run_pack_staging"),
