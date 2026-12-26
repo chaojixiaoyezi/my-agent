@@ -9,6 +9,7 @@ import sys
 import time
 from collections import Counter
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from agent_py_agent.agent.gateway_parts import control_operation_service as ops
@@ -224,7 +225,9 @@ def _agent(finished, visits, archived=()):
             attrs["runner_session"] = dict(session, attempt_id="next", session_id="next", status="running", ended_at=0)
         return SimpleNamespace(id=run, attributes=attrs, status="CANCELLED")
 
-    manager = SimpleNamespace(load=load, persistence=SimpleNamespace(checkpoint_runner_exits=lambda refs: False))
+    persistence = SimpleNamespace(workspace=Path("subagents"), checkpoint_runner_exits=lambda refs: False,
+                                  _cached_run_ref=lambda run, path: load(run))
+    manager = SimpleNamespace(load=load, persistence=persistence)
 
     # 函数用途: 复用原代会话检查，保留终态、未知两种结果的真实分支。
     def checkpoint(run, attempt, session, *, now):

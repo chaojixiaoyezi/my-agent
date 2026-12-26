@@ -1056,8 +1056,8 @@ class _GatewayViewMaintenance:
         self._discovered_cycle: int | None = None
         self._discovered_seen = 0
         self._view_marks: OrderedDict[Path, tuple] = OrderedDict()
-        # 名单在库里而且已经齐全的人。
-        self._kept_lists: OrderedDict[OwnerIdentity, None] = OrderedDict()
+        # 写穿的名单不必接收入站提示。另有放稳的主库和日志指纹时，连冷访也不必开库。
+        self._kept_lists: OrderedDict[OwnerIdentity, tuple | None] = OrderedDict()
         self._owner_retry: OrderedDict[OwnerIdentity, float] = OrderedDict()
         self._retry_first = True
         self._failed_roots = deque(maxlen=_GATEWAY_VIEW_MARKS_MAX_COUNT)
@@ -1151,6 +1151,7 @@ class _GatewayViewMaintenance:
             if identity is not None:
                 self._failure_turn = False
                 self._owner_pause(False)
+                self._kept_lists.pop(identity, None)
                 self._visit(identity, stop_event)
                 self._owner_next = now + _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
                 return
@@ -1238,6 +1239,14 @@ class _GatewayViewMaintenance:
         try:
             require_managed_owner_generation("request_admission")
             base_store = getattr(self.agent, "conversation_store", None)
+            proof = self._kept_lists.pop(identity, None)
+            if proof is not None and not stop_event.is_set():
+                root, database, version = proof
+                same_store = identity != self._base_identity or base_store is None or base_store.storage.root == root
+                if same_store and root in self._view_marks and _runtime_file_version(database) == version:
+                    self._kept_lists[identity] = proof
+                    self._view_marks.move_to_end(root)
+                    return True
             if identity == self._base_identity and base_store is not None:
                 return self._refresh_store(base_store, self.home.owner_id, stop_event, identity=identity)
             owner = resolve_owner_home_location(self.home.root, identity)
@@ -1250,6 +1259,32 @@ class _GatewayViewMaintenance:
         except Exception as exc:
             _print_gateway_loop_error("gateway_read_views.owner", identity.owner_id, exc)
             return False
+
+    # 函数用途: 从原名单的持久完成标记核实冷库。旧名单、未收完的删除标记和缺页仍交给原维护片。
+    @staticmethod
+    def _finished_view(store, owner_root):
+        from ..agent.user_space import kept_files
+
+        with kept_files.readonly_snapshot(owner_root) as conn:
+            if conn is None or kept_files.active_dir(store.storage.session_tasks_dir) is None:
+                return NotImplemented
+            index = store.session_tasks._list_index()
+            # 维护先于第一条任务时可以已有完整空页，但还没有写者安装的名单标记。
+            if index._has_older_list():
+                return NotImplemented
+            try:
+                finished = index._rt_finished_page()
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_ERROR:
+                    raise
+                # 正文已入库不代表名单的表、列也齐全。记录诊断后让正常维护片核实和安装，忙锁仍然让步。
+                _print_gateway_loop_error("gateway_read_views.owner_probe", str(owner_root), exc)
+                return NotImplemented
+            if finished is None:
+                return NotImplemented
+            # 退出只读快照后仍由 active_dir 接管回退期间写入的旧件。让它复用本次已见的启用标记。
+            kept_files._note_marked_families(conn, owner_root, "user")
+            return finished
 
     # LLM: S4-5c：空载证明 = 本步实际跑过的每一片都返回 coverage=complete 的结果，且 (coverage, generation,
     #   publication_position) 与上次访问同一 owner 时相同、没被要求停止。片失败、提交被拒、忙锁（原本就被吞掉）记 None，
@@ -1278,8 +1313,22 @@ class _GatewayViewMaintenance:
                 _print_gateway_loop_error("gateway_read_views.owner_index", owner, exc)
             results.append(None)
 
-        refresh_owner_conversation_views(store, config=self.config, run_slice=run_slice,
-                                         stop_requested=stop_event.is_set)
+        proof = None
+        if identity is not None and not stop_event.is_set():
+            target = kept_files.resolve_kept_dir_ref(store.storage.session_tasks_dir)
+            if target is not None:
+                database = kept_files.db_path_for_root(target.root, "user")
+                version = _runtime_file_version(database)
+                if version[0] is not None:
+                    stable = _runtime_version_settled(version)
+                    run_slice(lambda: self._finished_view(store, target.root))
+                    if results == [NotImplemented]:
+                        results.clear()
+                    elif stable:
+                        proof = store.storage.root, database, version
+        if not results:
+            refresh_owner_conversation_views(store, config=self.config, run_slice=run_slice,
+                                             stop_requested=stop_event.is_set)
         marks = tuple((result.get("coverage"), result.get("generation"), result.get("publication_position"))
                       if isinstance(result, dict) else None for result in results)
         # 标记属于实际库根。同名 owner 仍各自取证，超容量时只淘汰最久未访问的库。
@@ -1294,7 +1343,7 @@ class _GatewayViewMaintenance:
             # 任务和名单在同一个事务里写进库，他再说话名单也不会落后，不用每句话都来看一趟；轮转照旧会来，发布失败也照旧马上叫醒。
             self._kept_lists.pop(identity, None)
             if settled and kept_files.active_dir(store.storage.session_tasks_dir) is not None:
-                self._kept_lists[identity] = None
+                self._kept_lists[identity] = proof
                 if len(self._kept_lists) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
                     self._kept_lists.popitem(last=False)
         return settled
@@ -2924,12 +2973,48 @@ class _RequestDispatcher:
             summary["deadline_yield"] = True
         return summary
 
+    # 函数用途: 回执目录外只剩一处登记或损坏原件时，核对这两处即可。仍按原节拍再看，不延后停止恢复。
+    @staticmethod
+    def _control_receipt_pause(paths, days, now):
+        from ..agent.common.cache_freshness import cache_entry_trustworthy
+        from ..agent.gateway_parts import control_operation_service as operations
+
+        if days <= 0 or not isinstance(getattr(paths, "root", None), Path):
+            return None
+        with operations._CONTROL_RETENTION_SCAN_LOCK:
+            proof = operations._CONTROL_RETENTION_PROOFS.get(paths.root)
+            if proof is None:
+                return None
+            # 轮转表会被扫描者取走，只在原锁内截取一个不可变的文件戳，不在锁内查盘。
+            registered = proof.registration_stamp is not None
+            if len(proof.recheck) + int(registered) > 1:
+                return None
+            damaged = next(iter(proof.recheck.items()), None)
+        if not registered and damaged is None:
+            remaining = operations.control_retention_idle_seconds(paths, now=now, retention_days=days)
+            return None if remaining is None else {"receipt_idle_seconds": remaining, "budget_exhausted": False}
+        if operations._control_retention_proven(paths, cutoff=now - days * operations.DAY_SECONDS, now=now) is not proof:
+            return None
+        if damaged is not None:
+            name, stamp = damaged
+            # 无戳的是未结义务、读失败或锁忙，必须照常推进。
+            if stamp is None or not cache_entry_trustworthy(stamp[3]):
+                return None
+            try:
+                info = (paths.root / "control_operations" / name).lstat()
+            except OSError:
+                # keep: 原件已换代或不可核验，仍走原扫描与恢复入口。
+                return None
+            if (not stat_mode.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or operations._control_retention_stamp(info) != stamp):
+                return None
+        return {"budget_exhausted": False}
+
     # LLM: 控制操作回执退役段：每个维护轮跑一片 prune（天数、条数、毫秒预算都取自已加载配置），并回收一次空闲 SQLite 连接。
     #   prune 抛错时 retire 仍在 finally 里照跑；异常交给段守卫记账、限流打印并按本段退避推迟（两步都失败时以 retire 的为准，prune 的挂在 __context__）。
     # 函数用途: 按配置预算退役一片超龄终态控制回执，并回收空闲 SQLite 连接；返回本片退役结果（车道据此判断空载）。
     def _retain_control_operations_once(self) -> dict:
         from ..agent.gateway_parts.control_operation_service import (
-            control_retention_idle_seconds,
             prune_terminal_control_operations,
         )
         from ..agent.io.sqlite_pool import schedule_idle_retirement
@@ -2941,13 +3026,11 @@ class _RequestDispatcher:
         try:
             now = time.time()
             days = getattr(config, "gateway_control_operation_retention_days", AgentConfig.gateway_control_operation_retention_days)
-            remaining = control_retention_idle_seconds(self.paths, now=now, retention_days=days)
-            if remaining is None:
+            result = self._control_receipt_pause(self.paths, days, now)
+            if result is None:
                 result = prune_terminal_control_operations(
                     self.paths, now=now, retention_days=days, max_entries=max_entries, max_ms=max_ms,
                 )
-            else:
-                result = {"receipt_idle_seconds": remaining, "budget_exhausted": False}
         finally:
             # 独立的一片保证回执持续耗尽预算时，仍会轮转连接退休。
             continuing = schedule_idle_retirement(max_entries=max_entries, max_ms=max_ms)
@@ -3166,6 +3249,32 @@ def _attach_shared_owner_registry(agent: SimpleAgent, context: GatewayRunContext
         _print_gateway_loop_error("gateway_request_worker.owner_registry", "owner-registry", exc)
 
 
+# 函数用途: 只核对主库与写前日志。空日志没有提交，正常开关连接也会让它出现、消失。
+def _runtime_file_version(path):
+    from ..agent.common.cache_freshness import cache_stat_signature, wal_stat_signature
+
+    # 函数用途: 不跟随末级链接，不能把异常的日志文件视为没有日志。
+    def identity(target):
+        try:
+            info = target.lstat()
+        except FileNotFoundError:  # absent: 还没有这个库或日志，下次出现时重新取证
+            return None
+        if not stat_mode.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"运行库或写前日志不是独立普通文件: {target}")
+        if target == path:
+            return cache_stat_signature(info)
+        return wal_stat_signature(info) if info.st_size else None
+
+    return identity(path), identity(path.with_name(path.name + "-wal"))
+
+
+# 函数用途: 只在读取前已经过了文件系统同一时间刻度的保护期时保留空闲结论。
+def _runtime_version_settled(version):
+    from ..agent.common.cache_freshness import cache_entry_trustworthy
+
+    return all(item is None or cache_entry_trustworthy(max(item[3:])) for item in version)
+
+
 @dataclass(frozen=True, slots=True)
 class _RuntimeWakeNotice:
     path: Path
@@ -3197,6 +3306,7 @@ class _OwnerWakeHints:
     def __init__(self, context):
         from ..agent.runtime_db.input_lifecycle import add_wake_listener
         from ..agent.scheduler.watchdog import GatewayPickupWindow
+        from ..agent.user_space.storage_lane_proof import EmptyWakeProofs
 
         self.base = _gateway_agent_from_context(context)
         self.home = self.base.home_paths
@@ -3260,6 +3370,8 @@ class _OwnerWakeHints:
         self._runtime_notice_inflight = None
         self._runtime_armed = {}
         self._runtime_verified = OrderedDict()
+        self._runtime_empty = EmptyWakeProofs(gw_root, _GATEWAY_VIEW_MARKS_MAX_COUNT)
+        self._runtime_control = getattr(context, "background_shutdown", None)
         self._due_work_limit = _positive_int_config(
             self.base, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT,
         )
@@ -3322,6 +3434,8 @@ class _OwnerWakeHints:
         for worker in workers:
             if worker is not None:
                 worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if workers[0] is None or not workers[0].is_alive():
+            self._flush_empty_wakes()
         self.discovery.close()
         self.timer.stop(2)
         for event in self.events.values():
@@ -3492,6 +3606,7 @@ class _OwnerWakeHints:
         return self.due_index.next_due_at(owner, deadline=deadline)
 
     def _refresh_due_notice(self, owner, generation, budget):
+        publishing = False
         try:
             due = self._read_owner_due(owner, budget)
             with self._notice_lock:
@@ -3501,7 +3616,11 @@ class _OwnerWakeHints:
                     if self._due_notice_inflight != (owner, generation):
                         return  # 读期间有新提交或 owner 已退役，旧观察不布防。
                     key = (owner, "scheduler_due")
-                    if self._armed.get(key) != due:
+                    previous = self._armed.get(key)
+                    # 仍读权威到期行。只省去已经布防且尚未到点的同一时刻，过期、撤销照常传递。
+                    if due is not None and previous == due and due > time.time():
+                        return
+                    if previous != due:
                         self._note_scheduler_warmup(owner, due)
                     self.timer.schedule(key, due)
                     revision = next_hint_revision()
@@ -3509,8 +3628,14 @@ class _OwnerWakeHints:
                         self._armed.pop(key, None)
                     else:
                         self._armed[key] = due
+                        publishing = True
             self.index.note_deadline(owner, "scheduler_due", due, revision=revision)
         except Exception as exc:
+            if publishing:
+                # 定时器照常叫醒，只撤回没有成功登记的去重依据。
+                with self._notice_lock:
+                    if self._armed.get(key) == due:
+                        self._armed.pop(key, None)
             self._hint_failures += 1
             logging.getLogger(__name__).warning(
                 "SCHEDULER_DUE_NOTICE_REFRESH_FAILED error_type=%s effect_outcome=projection_committed "
@@ -3624,17 +3749,30 @@ class _OwnerWakeHints:
         pending[owner] = continuation
         self._runtime_work_event.set()
 
-    @staticmethod
-    def _runtime_source_version(path):
-        from ..agent.common.cache_freshness import cache_stat_signature, wal_stat_signature
+    _runtime_source_version = staticmethod(_runtime_file_version)
 
-        def identity(target, signature):
-            try:
-                return signature(target.stat())
-            except FileNotFoundError:  # absent: 库或它的 -wal 不在，本身就是可比的样子
-                return None
+    # 函数用途: 只在原后台提交门内合写空户摘要；交接或存储故障时放弃本页，不延后任何唤醒。
+    def _flush_empty_wakes(self):
+        book = self._runtime_empty
+        if not book.pending:
+            return
+        try:
+            _commit_gateway_background(self._runtime_control, book.flush, owner="local/main",
+                                       watermark="runtime_wake_empty")
+        except BackgroundCommitRefused:
+            # keep: 交接期间没有落盘权，下次启动重新查这一页即可。
+            book.pending.clear()
+        except (OSError, ValueError) as exc:
+            self._hint_failures += 1
+            _print_gateway_loop_error("runtime_wake.empty_write", str(book.root.joinpath(*book.parts)), exc)
 
-        return identity(path, cache_stat_signature), identity(path.with_name(path.name + "-wal"), wal_stat_signature)
+    # 函数用途: 在原通知锁内记录本轮完整观察，用读视图的容量，避免活跃池轮转挤掉整轮冷户。
+    def _remember_runtime_proof(self, owner, proof):
+        self._runtime_verified.pop(owner, None)
+        if proof is not None:
+            self._runtime_verified[owner] = proof
+            if len(self._runtime_verified) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+                self._runtime_verified.popitem(last=False)
 
     def _refresh_runtime(self, owner, notice, changed, budget):
         from ..agent.io.projection_read_error import ProjectionReadUnavailableError
@@ -3647,22 +3785,37 @@ class _OwnerWakeHints:
         path, revision = notice.path, notice.revision
         version = self._runtime_source_version(path)
         proof = None
-        if not changed and notice.cursor is None and not notice.restarted:
-            # 本人的库没变，“没有要叫醒的”就还成立；新提交、被忘记或分页中断都必须重新读取。
+        if notice.cursor is None and not notice.restarted and _runtime_version_settled(version):
+            # 已布防的将来到期项由原时钟叫醒。新提交、被忘记或分页中断都必须重新读取。
             proof = (path, version)
             with self._due_work_lock:
-                if self._runtime_verified.get(owner) == proof:
+                armed = self._runtime_armed.get(owner)
+                if (not changed and self._runtime_verified.get(owner) == proof
+                        and (armed is None or armed > time.time())):
+                    self._runtime_verified.move_to_end(owner)
                     return
         source_version = notice.source_version or version
         source_identity = source_version[0][:2] if source_version[0] is not None else None
         current_identity = version[0][:2] if version[0] is not None else None
+        # 只复用冷访查空的结果。写通知和续页始终问原库，跨启动仍由下方原入口清掉过期的期限。
+        empty_token = None
+        book = self._runtime_empty
+        if (not changed and proof is not None and current_identity is not None
+                and book.root is not None and os.name != "nt"):
+            if not book.loaded:
+                try:
+                    book.load()
+                except (OSError, ValueError) as exc:
+                    self._hint_failures += 1
+                    _print_gateway_loop_error("runtime_wake.empty_read", str(book.root.joinpath(*book.parts)), exc)
+            empty_token = book.token(owner, path, version)
 
         def is_current():
             with self._due_work_lock:
                 return not self._closed_event.is_set() and self._runtime_notice_inflight == (owner, revision)
 
         row, next_cursor = None, None
-        if current_identity is not None and source_identity == current_identity:
+        if current_identity is not None and source_identity == current_identity and empty_token not in book.known:
             repo = RuntimeRepository(path, read_only=True, existing_only=True)
             deadline = time.monotonic() + budget
             try:
@@ -3703,6 +3856,8 @@ class _OwnerWakeHints:
             if not changed and previous is not None and due is not None and (
                 previous == due or max(previous, due) <= time.time()
             ):
+                # 刚写过的库在布防时还不能取证。以后期限相同，第一次看稳了就能记下。
+                self._remember_runtime_proof(owner, proof if previous == due else None)
                 # 已过期又没有新写入，交给原扫描兜底，避免通知自激。
                 return
         try:
@@ -3716,15 +3871,13 @@ class _OwnerWakeHints:
             if self._closed_event.is_set() or self._runtime_notice_inflight != (owner, revision):
                 return
             self.timer.schedule((owner, "runtime_wake"), due)
+            self._remember_runtime_proof(owner, proof if version == source_version else None)
             if due is None:
                 self._runtime_armed.pop(owner, None)
-                if proof is not None and version == source_version:
-                    self._runtime_verified[owner] = proof
-                    self._runtime_verified.move_to_end(owner)
-                    if len(self._runtime_verified) > self._due_work_limit:
-                        self._runtime_verified.popitem(last=False)
             else:
                 self._runtime_armed[owner] = due
+        if due is None and empty_token is not None and book.note(empty_token):
+            self._flush_empty_wakes()
 
     def refresh_scheduler(self, *, made_progress=False):
         # 全局最小值只重建一个提示，不全表取快照；原claim分页仍是唯一领取路径。
@@ -4657,7 +4810,14 @@ class _GatewayStorageMigrationController:
         return time.monotonic() >= self._host_next_at or (self._host_pending and not self._host_started_in_pass)
 
     def _host_pack_turn(self) -> bool:
+        from ..agent.gateway_parts.kept_archive import kept_round_due
+        from ..agent.user_space import kept_files
+
         paths = self._pack_paths
+        # 已入库的网关由归档器在完整轮末定下次时刻。没到点就不用先查目录、解析授权根和读策略。
+        if not kept_round_due(paths, time.time()) and kept_files.is_enabled(paths.root, scope="gateway"):
+            self._finish_host_turn(pending=False)
+            return False
         if not any(self._pack_source_present(directory) for directory in
                    (paths.terminal, paths.root / "input_receipts", paths.receipt_archive)):
             self._finish_host_turn(pending=False)
@@ -4676,7 +4836,9 @@ class _GatewayStorageMigrationController:
 
     @staticmethod
     def _pack_source_present(directory: Path) -> bool:
-        return directory.is_dir() and not directory.is_symlink()
+        if os.name == "nt":  # Windows 的目录联接不同于符号链接，沿用原判定。
+            return directory.is_dir() and not directory.is_symlink()
+        return directory.is_dir(follow_symlinks=False)
 
     def _host_pack_owner_root(self, paths: GatewayPaths) -> Path | None:
         from ..agent.common.host_path_safety import is_real_directory_within

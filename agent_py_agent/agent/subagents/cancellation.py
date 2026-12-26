@@ -17,6 +17,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
+from ..common.opaque_id import validate_opaque_id
 from ..common.subprocess_admission import runner_attempt_occupies_slot
 from ..concurrency.interrupt import is_interruptible_registered
 from ..conversation.goal_delegation import transition_delegated_goal
@@ -797,10 +798,49 @@ def _confirm_orphan_cleanup(manager, request, authority) -> None:
         manager.mutate(request.task.id, confirm, defer_projection=True)
 
 
+# 函数用途: 原会话可能在第一次核证之后才转入历史。只认冻结的同一轮、同一会话，绝不借后继的退出。
+def _recorded_runner_exit(task, attempt, sid, receipt):
+    if sid:
+        wanted = [sid]
+    else:
+        if (receipt.get("schema") != "runner-stop.v1" or receipt.get("run_id") != task.id
+                or receipt.get("attempt_id") != attempt):
+            return "unknown"
+        wanted = receipt.get("runner_session_ids")
+        if not isinstance(wanted, list) or any(not isinstance(key, str) or not key for key in wanted):
+            return "unknown"
+    attrs = task.attributes or {}
+    history = attrs.get("runner_session_history", [])
+    if not isinstance(history, list):
+        return "unknown"
+    sessions = {}
+    for item in [*history, runner_session_of(task)]:
+        if isinstance(item, dict) and item.get("run_id") == task.id and item.get("attempt_id") == attempt:
+            sessions[item.get("session_id")] = item
+    for key in wanted:
+        item = sessions.get(key)
+        if (not item or item.get("schema_version") != "runner_session_pool.v1"
+                or item.get("status") not in {"completed", "failed"}):
+            return "unknown"
+        ended = item.get("ended_at")
+        if not (type(ended) in (int, float) and math.isfinite(ended)
+                and ended > 0 and ended >= item.get("started_at", 0)):
+            return "unknown"
+    if (runner_attempt_occupies_slot(task.id, attempt)
+            or is_interruptible_registered(f"subagent-runner-attempt:{task.id}:{attempt}")):
+        return "unknown"
+    return "original"
+
+
+# 函数用途: 按定位文件和规范正文的两份代次读取原任务，未退出者每次照常核对物理身份。
 def checkpoint_stopped_runner(manager, run_id, attempt, sid, *, now):
     """核销已撤权的精确 runner 会话；不依据心跳年龄推测物理退出。"""
 
-    task = manager.load(run_id)
+    run_id = validate_opaque_id(run_id, kind="run_id")
+    storage = manager.persistence
+    task = storage._cached_run_ref(run_id, storage.workspace / run_id / "task.json")
+    if task.id != run_id:
+        return "unknown"
     attrs = task.attributes or {}
     session = attrs.get("runner_session") or {}
     receipt = (attrs.get("cancel_subagents") or {}).get("stop_receipt") or {}
@@ -808,11 +848,9 @@ def checkpoint_stopped_runner(manager, run_id, attempt, sid, *, now):
     if (session.get("schema_version") != "runner_session_pool.v1" or session.get("run_id") != run_id
             or session.get("attempt_id") != attempt or sid and session.get("session_id") != sid
             or not sid and session.get("session_id") not in (receipt.get("runner_session_ids") or ())):
-        return "unknown"
+        return _recorded_runner_exit(task, attempt, sid, receipt)
     if session.get("status") in {"completed", "failed"}:
-        ended = session.get("ended_at")
-        if not (type(ended) in (int, float) and math.isfinite(ended)
-                and ended > 0 and ended >= session.get("started_at", 0)):
+        if _recorded_runner_exit(task, attempt, sid, receipt) != "original":
             return "unknown"
         return "observed" if session.get("exit_evidence") == "worker_identity_gone" else "original"
     if (task.status != "CANCELLED" or session.get("session_id") not in (receipt.get("runner_session_ids") or ())
