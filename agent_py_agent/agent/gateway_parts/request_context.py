@@ -56,11 +56,18 @@ from ..conversation.learning_source import (
 from ..conversation.models import PREVIOUS_USER_TURN_PREVIEW_MAX_CHARS, PreviousUserTurn
 from ..conversation.verbose import effective_verbose_level, initial_verbose_settings
 from ..io.history_maintenance import (
+    HISTORY_REPAIR_LOCK as _HISTORY_REPAIR_LOCK,
+)
+from ..io.history_maintenance import (
     HISTORY_REPAIR_PARALLELISM as _HISTORY_REPAIR_PARALLELISM,
+)
+from ..io.history_maintenance import (
+    HISTORY_REPAIR_RUNNING as _HISTORY_REPAIR_RUNNING,
 )
 from ..io.history_maintenance import (
     HISTORY_REPAIR_WORKERS as _HISTORY_REPAIR_WORKERS,
 )
+from ..io.sqlite_pool import dispatch_waiting_checkpoint, wal_checkpoint_active
 from ..io.sqlite_scope import sqlite_connection_factory
 from ..memory_store.learning_exclusions import (
     curator_learning_exclusions,
@@ -100,7 +107,6 @@ _HISTORY_REPAIR_ENTRIES = 128
 _HISTORY_REPAIR_SLICE_SECONDS = 0.1
 # 读取会话记账文件与账本连接时采用的短等待预算。
 _LEDGER_READ_TIMEOUT_SECONDS = 0.02
-_HISTORY_REPAIR_LOCK = threading.Lock()
 
 
 class _HistoryRepairHeap(MutableMapping):
@@ -266,7 +272,6 @@ class _HistoryRepairQueue(_HistoryRepairHeap):
 
 
 _HISTORY_REPAIR_QUEUE = _HistoryRepairQueue()
-_HISTORY_REPAIR_RUNNING: set[tuple[str, str]] = set()
 _HISTORY_REPAIR_FAILURES: OrderedDict[tuple[str, str], tuple[str, tuple]] = OrderedDict()
 _HISTORY_REPAIR_WAKE: set = set()
 # 当前线程是否正在池工位上跑修复作业：池内作业不能再等同一个池（池满时会互等死锁）。
@@ -1219,16 +1224,18 @@ def _indexed_history_queue():
     return _HISTORY_REPAIR_QUEUE
 
 
+def _free_history_slots() -> int:
+    return _HISTORY_REPAIR_PARALLELISM - len(_HISTORY_REPAIR_RUNNING) - int(wal_checkpoint_active())
+
+
 def gateway_history_repairs_due() -> bool:
-    with _HISTORY_REPAIR_LOCK:
-        earliest = _indexed_history_queue().next_due()
-        return (len(_HISTORY_REPAIR_RUNNING) < _HISTORY_REPAIR_PARALLELISM
-                and earliest is not None and earliest <= time.monotonic())
+    due = gateway_history_repair_due_seconds()
+    return due is not None and due <= 0.0
 
 
 def gateway_history_repair_due_seconds() -> float | None:
     with _HISTORY_REPAIR_LOCK:
-        earliest = _indexed_history_queue().next_due()
+        earliest = _indexed_history_queue().next_due() if _free_history_slots() else None
     return None if earliest is None else max(0.0, earliest - time.monotonic())
 
 
@@ -1238,7 +1245,7 @@ def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
         # 修复作业里不能再发起一轮（池满时会在自己的池上互等）；在取作业之前拒绝，不留下占着运行位的作业。
         raise RuntimeError("history repair must not wait on its own worker pool")
     with _HISTORY_REPAIR_LOCK:
-        maximum = min(max(0, limit), _HISTORY_REPAIR_PARALLELISM - len(_HISTORY_REPAIR_RUNNING))
+        maximum = min(max(0, limit), _free_history_slots())
         queue = _indexed_history_queue()
         jobs = queue.take(maximum, time.monotonic(), _HISTORY_REPAIR_RUNNING)
         for key, _, _ in jobs:
@@ -1258,6 +1265,7 @@ def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
                 for key, store, failures in jobs[len(futures):]:
                     _HISTORY_REPAIR_RUNNING.discard(key)
                     _HISTORY_REPAIR_QUEUE.setdefault(key, (store, failures, 0.0, ""))
+            dispatch_waiting_checkpoint()
             wait_futures(futures)
             raise
         wait_futures(futures)
@@ -1314,6 +1322,7 @@ def _maintain_history_repair(job):
             if not retry:
                 _indexed_history_queue().completed(key)
             _HISTORY_REPAIR_IDLE.notify_all()
+        dispatch_waiting_checkpoint()
         _notify_history_repairs()
 
 

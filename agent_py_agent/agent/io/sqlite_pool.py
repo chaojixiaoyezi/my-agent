@@ -34,6 +34,12 @@ from ..common.capacity_profile import SQLITE_FDS_PER_CONNECTION_COUNT
 from ..concurrency.lock_order import held_locks
 from ..observability import health_metrics
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
+from .history_maintenance import (
+    HISTORY_REPAIR_LOCK,
+    HISTORY_REPAIR_PARALLELISM,
+    HISTORY_REPAIR_RUNNING,
+    HISTORY_REPAIR_WORKERS,
+)
 from .sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
 from .sqlite_gauges import GaugeFeed, PoolGauges
 
@@ -448,6 +454,9 @@ def _after_fork() -> None:
     global _BUDGETED_OPENED, _POOLED_LEASED, _POOLED_WRITE_DEPTH, _CHECKOUT_POLICY
     # 子进程不借用继承的 SQLite 连接或锁，也不从 fork 回调调用 SQLite C 接口。
     _INHERITED_REGISTRIES.append(_REGISTRY)
+    # 网关队列和条件变量也持有这把锁，原地重置才能继续共用。
+    HISTORY_REPAIR_LOCK._at_fork_reinit()
+    HISTORY_REPAIR_RUNNING.clear()
     _REGISTRY = _Registry()
     _CAPACITY = _CapacityLedger()
     _EXTERNAL_POOL_LOCK = threading.Lock()
@@ -1768,7 +1777,7 @@ def _run_checkpoint(registry: _Registry, maintain: Callable[[Path], bool | None]
     except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:  # keep: 本库留在队尾，等待后续写入或维护。
         logging.getLogger(__name__).warning("SQLITE_WAL_CHECKPOINT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
     finally:
-        with _EXTERNAL_POOL_LOCK:
+        with HISTORY_REPAIR_LOCK:
             registry.checkpoint_active = None
             if not complete:
                 # 受阻的库放回队尾，不增加本轮次数，也不覆盖复制期间新来的提交。
@@ -1776,25 +1785,32 @@ def _run_checkpoint(registry: _Registry, maintain: Callable[[Path], bool | None]
         _dispatch_checkpoint(registry)
 
 
-def _dispatch_checkpoint(registry: _Registry, *, maintenance: bool = False) -> None:
-    from .history_maintenance import HISTORY_REPAIR_WORKERS
+def wal_checkpoint_active() -> bool:
+    return _REGISTRY.checkpoint_active is not None
 
+
+def dispatch_waiting_checkpoint() -> None:
+    _dispatch_checkpoint(_REGISTRY)
+
+
+def _dispatch_checkpoint(registry: _Registry, *, maintenance: bool = False) -> None:
     if not registry.checkpoints:
         return
-    with _EXTERNAL_POOL_LOCK:
+    with HISTORY_REPAIR_LOCK:
         if registry.checkpoint_active is not None or not registry.checkpoints:
             return
-        if registry.checkpoint_turns:
-            registry.checkpoint_turns -= 1
-        elif not maintenance:
+        if maintenance and not registry.checkpoint_turns:
+            registry.checkpoint_turns = 1
+        if not registry.checkpoint_turns or len(HISTORY_REPAIR_RUNNING) >= HISTORY_REPAIR_PARALLELISM:
             return
+        registry.checkpoint_turns -= 1
         path, maintain = registry.checkpoints.popitem(last=False)
         registry.checkpoint_active = path
     try:
         # 不把本次问答的连接租约、身份或权限带给维护工位。
         HISTORY_REPAIR_WORKERS.submit(Context().run, _run_checkpoint, registry, maintain, path)
     except (OSError, RuntimeError) as exc:  # keep: 调度失败保留待办，不能让调用方重做已提交的业务。
-        with _EXTERNAL_POOL_LOCK:
+        with HISTORY_REPAIR_LOCK:
             registry.checkpoint_active = None
             registry.checkpoints.setdefault(path, maintain)
         logging.getLogger(__name__).warning("SQLITE_WAL_SUBMIT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
@@ -1813,7 +1829,7 @@ def request_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None]) 
 def schedule_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None]) -> None:
     """调用方已核对本库的回填条件。"""
     registry = _REGISTRY
-    with _EXTERNAL_POOL_LOCK:
+    with HISTORY_REPAIR_LOCK:
         registry.checkpoints[path] = maintain
         # 空闲时直接接手提交的库。工位忙时按队列现有长度接续，受阻归队的库不能自行触发下一轮。
         if registry.checkpoint_active is None and not registry.checkpoint_turns:
