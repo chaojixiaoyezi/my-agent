@@ -26,7 +26,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import partial
@@ -38,6 +38,7 @@ from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, open_directory_beneath
 from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
+from ..concurrency.lock_order import held_locks
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite, sqlite_writer_turn
@@ -305,9 +306,11 @@ def locked_path_scope(path: Path) -> Iterator[None]:
     path_key = os.path.abspath(os.fspath(path))
     depth = _LOCAL.lock_scopes.get(path_key, 0)
     _LOCAL.lock_scopes[path_key] = depth + 1
+    step_looks.forget(locked_path_scope)
     try:
         yield
     finally:
+        step_looks.forget(locked_path_scope)
         if depth <= 0:
             _LOCAL.lock_scopes.pop(path_key, None)
             _LOCAL.observed_revisions.pop(path_key, None)
@@ -720,6 +723,7 @@ def _borrow_read_connection(
     scope: KeptScope,
     *,
     writable_hint: bool | None = None,
+    read_scope=nullcontext,
 ) -> Iterator[sqlite3.Connection]:
     db_path = db_path_for_root(root, scope)
     db_key = str(db_path)
@@ -750,8 +754,15 @@ def _borrow_read_connection(
             yield conn
         return
     repo = _user_repo(root, writable=True)
-    with repo._kept_read_connection() as conn:
+    with repo._kept_read_connection(read_scope=read_scope) as conn:
         yield conn
+
+
+# 函数用途: 只有在借用内取完结果的短读才把个人库版本核验和查询放进同一快照。
+def read_leaf(root: Path, scope: KeptScope):
+    from ..runtime_db.schema import one_read_snapshot
+
+    return _borrow_read_connection(root, scope, read_scope=one_read_snapshot)
 
 
 @contextmanager
@@ -814,6 +825,7 @@ def _drain_pool(pool: collections.deque[sqlite3.Connection]) -> None:
 
 def close_connections(root: Path | None = None, *, scope: KeptScope | None = None) -> None:
     """关闭空闲池与当前线程持有的数据库连接；指定 root 时同时清理该根的内存启用缓存。"""
+    step_looks.forget_records()
     if root is None:
         for db_key in [key for key in _LOCAL.conns if key.endswith(db_filename_for_scope("gateway"))]:
             _LOCAL.conns.pop(db_key).close()
@@ -1311,6 +1323,7 @@ def after_commit(
 
 
 def _bump_family_changes_in_tx(conn: sqlite3.Connection, family_name: str, delta: int = 1) -> int:
+    step_looks.forget_records(family_name)
     row = conn.execute(
         """INSERT INTO kept_families(family, enabled, changes)
            VALUES (?, 1, ?)
@@ -1330,6 +1343,7 @@ def _bump_family_changes_in_tx(conn: sqlite3.Connection, family_name: str, delta
 def _note_row_change_in_tx(conn: sqlite3.Connection, family: KeptFileFamily, indexed: bool = False, rows: int = 1) -> int:
     if family.counted and not indexed:
         return _bump_family_changes_in_tx(conn, family.name, rows) - rows + 1
+    step_looks.forget_records(family.name)
     conn.execute("INSERT OR IGNORE INTO kept_families(family, enabled, changes) VALUES (?, 1, 0)", (family.name,))
     return time.time_ns()
 
@@ -1443,7 +1457,7 @@ def read(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             "SELECT body, revision FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1453,6 +1467,55 @@ def read(
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
     _note_observed_revision(path, int(row[1]))
     return ref.family.plain(row[0])
+
+
+# 函数用途: 只合并这一步内查阅同一请求的几处去向。持锁、写回和独立探针都重新取行。
+def _gateway_look(ref: KeptFileRef) -> bool:
+    if ref.family.scope != "gateway" or not ref.family.move_group or not step_looks.in_step():
+        return False
+    if _LOCAL.conns or _LOCAL.readonly_probes or _LOCAL.lock_scopes or held_locks():
+        step_looks.forget_records(ref.family.name)
+        return False
+    return True
+
+
+class _GatewayRow(NamedTuple):
+    stored: bytes | None
+    mtime_ns: int
+    revision: int
+
+
+# 函数用途: 沿同组各类的主键一次点查，小记录顺带取回原始字节。大记录和压缩正文都不在查存在性时展开。
+def _gateway_exists(ref: KeptFileRef, families: Mapping[str, KeptFileFamily], group_id: object | None) -> bool:
+    if group_id is None and step_looks.known_record(ref.family.name, ref) is not None:
+        return True
+    # 旁边位置的预取行只能回答“在不在”，不能直接拿去回答取消等实时正文查询。
+    answer = step_looks.known_record(ref.family.name, (group_id, ref))
+    if answer is None:
+        group = [f for f in families_for_scope("gateway", families) if f.move_group == ref.family.move_group]
+        names = [family.name for family in group]
+        where = f" FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?"
+        with read_leaf(ref.root, "gateway") as conn:
+            if group_id is not None:
+                # 同一把入口锁内一次查齐去向。只看覆盖索引，不预读要改回去的正文或版本。
+                rows = conn.execute("SELECT family" + where, (*names, ref.key)).fetchall()
+                found = {row[0]: True for row in rows}
+            else:
+                rows = conn.execute(
+                    "SELECT family, CASE WHEN typeof(body)='blob' AND length(body)<=? THEN body END, mtime_ns, revision"
+                    + where, (_GATEWAY_PAGE_BYTES, *names, ref.key),
+                ).fetchall()
+                found = {name: _GatewayRow(body, mtime, rev) for name, body, mtime, rev in rows}
+        for family in group:
+            key = KeptFileRef(ref.root, family, ref.key)
+            step_looks.remember_record(family.name, (group_id, key), found.get(family.name, False))
+        answer = found.get(ref.family.name, False)
+    if group_id is not None or not answer:
+        # 每个位置只回答一次；归档查询后的复核或另一次加锁必须重新查。
+        step_looks.forget_records(ref.family.name)
+        return bool(answer)
+    step_looks.remember_record(ref.family.name, ref, answer)
+    return True
 
 
 def read_with_stat(
@@ -1465,12 +1528,20 @@ def read_with_stat(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
+    if _gateway_look(ref):
+        saved = step_looks.known_record(ref.family.name, ref)
+        if saved is not None:
+            # 只供紧接着的第一次正文读取。轮询取消或重新确认时必须取新行。
+            step_looks.forget_records(ref.family.name)
+            if isinstance(saved, _GatewayRow) and saved.stored is not None and tail_bytes is None:
+                body = ref.family.plain(saved.stored)
+                return body, KeptStat(len(body), int(saved.mtime_ns), int(saved.revision))
     whole = tail_bytes is None or ref.family.packed
     if whole:
         columns, params = "body, mtime_ns, revision", ()
     else:
         columns, params = "substr(body, -?, ?), mtime_ns, revision, length(body)", (tail_bytes, tail_bytes)
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             f"SELECT {columns} FROM kept_files WHERE family=? AND key=?",
             (*params, ref.family.name, ref.key),
@@ -1498,7 +1569,7 @@ def read_within(
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
     size = ref.family.size_sql()
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             f"SELECT {size}, mtime_ns, revision, CASE WHEN {size}<=? THEN body END FROM kept_files WHERE family=? AND key=?",
             (int(max_bytes), ref.family.name, ref.key),
@@ -1529,7 +1600,7 @@ def read_slice(
         body = read(path, families=families)
         start = start if start <= len(body) else 0
         return body[start:start + limit], start
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         size_row = conn.execute(
             "SELECT length(body) FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1715,7 +1786,13 @@ def exists(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    if (ref.family.scope == "gateway" and ref.family.move_group and step_looks.in_step()
+            and _LOCAL.lock_scopes and not _LOCAL.conns and not _LOCAL.readonly_probes
+            and os.path.abspath(path) not in _LOCAL.lock_scopes and len(held_locks()) == 1):
+        return _gateway_exists(ref, families, step_looks.once(locked_path_scope, object))
+    if _gateway_look(ref):
+        return _gateway_exists(ref, families, None)
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             "SELECT revision FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1745,7 +1822,10 @@ def stat_file(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    if ref.family.scope == "gateway" and ref.family.move_group:
+        # 单独问版本是复核或订阅水位，不能沿用查存在性时取到的行。
+        step_looks.forget_records(ref.family.name)
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             f"SELECT {ref.family.size_sql()}, mtime_ns, revision FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1761,6 +1841,21 @@ def stat_file(
 stat = stat_file
 
 
+# 函数用途: 只复用普通查阅。锁下的改写、独立探针和已有事务都按自己的视图重新读。
+def record_look(ref: KeptFileRef, look: Callable[[], _Answer]) -> _Answer:
+    if _LOCAL.conns or _LOCAL.readonly_probes:
+        step_looks.forget_records(ref.family.name)
+        return look()
+    if _LOCAL.lock_scopes or held_locks():
+        # 锁内每次都读实库，解锁后的普通查阅能用刚核过的版本。写入仍立即清掉它。
+        step_looks.forget_records(ref.family.name)
+    answer = step_looks.known_record(ref.family.name, ref)
+    if answer is None:
+        answer = look()
+        step_looks.remember_record(ref.family.name, ref, answer)
+    return answer
+
+
 # 函数用途: 供每次改写都会推进类变更号的查询缓存判新。锁内仍登记准确的单行版本，供后续条件写。
 def lookup_version(path: Path) -> int:
     ref = _require_ref(path)
@@ -1769,7 +1864,7 @@ def lookup_version(path: Path) -> int:
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
     # revision 在大正文后面，旧库为读它会逐页追到末尾。只从主键确认存在，变更号从小表取。
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             "SELECT changes FROM kept_families JOIN kept_files USING(family) WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1797,7 +1892,7 @@ def change_token(
         return _family_token(probe.conn, resolved.family, changes_map[resolved.family.name])
     if not _ensure_family_active(resolved.root, resolved.family):
         return None
-    with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
+    with read_leaf(resolved.root, resolved.family.scope) as conn:
         row = conn.execute(
             "SELECT changes FROM kept_families WHERE family=?",
             (resolved.family.name,),
@@ -1812,7 +1907,7 @@ def change_tokens(directories: Sequence[Path]) -> tuple[int, ...] | None:
         return None
     root, first = refs[0]
     names = [family.name for _root, family in refs]
-    with _borrow_read_connection(root, first.scope) as conn:
+    with read_leaf(root, first.scope) as conn:
         found = dict(conn.execute(
             f"SELECT family, changes FROM kept_families WHERE family IN ({','.join('?' * len(names))})", names).fetchall())
         return tuple(_family_token(conn, family, int(found.get(family.name, 0))) for _root, family in refs)
@@ -1869,7 +1964,7 @@ def listing_page(
         raise ValueError(f"directory is not a registered kept family directory: {directory}")
     if _WRITABLE_PROCESS and _in_readonly_probe(resolved.root, resolved.family.scope) is None:
         _ensure_family_active(resolved.root, resolved.family)
-    with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
+    with read_leaf(resolved.root, resolved.family.scope) as conn:
         matched, next_after, eof = _page_of_ref(conn, resolved, pattern, after, limit)
     return tuple(matched), next_after, eof
 
@@ -1911,7 +2006,7 @@ def listing(
         for item in selected:
             _ensure_family_active(item.root, item.family)
     matched: list[str] = []
-    with _borrow_read_connection(root, scope) as conn:
+    with read_leaf(root, scope) as conn:
         for item in selected:
             after, eof = "", False
             while not eof and (limit is None or len(matched) < limit):
@@ -2347,7 +2442,7 @@ def dir_stats(
     scope = selected[0].family.scope
     total = 0
     oldest: int | None = None
-    with _borrow_read_connection(root, scope) as conn:
+    with read_leaf(root, scope) as conn:
         for item in selected:
             prefix = item.key_prefix
             upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
