@@ -385,7 +385,6 @@ def test_unpublished_task_history_restarts_exactly_after_source_changes(home, mo
 
 @pytest.mark.parametrize('history', [130, 1000])
 def test_history_copy_limits_real_writes_and_never_publishes_partial_thread(home, monkeypatch, history):
-    import shutil
     from dataclasses import replace
 
     from agent_py_agent.agent.conversation import task_history
@@ -395,7 +394,7 @@ def test_history_copy_limits_real_writes_and_never_publishes_partial_thread(home
     thread = legacy.threads.require(dispatch.thread_id)
     source = legacy.storage.thread_path(thread.thread_id)
     identifiers = (dispatch.task_id, *(f"history-{number}" for number in range(history - 1)))
-    shutil.rmtree(task_history.history_root(source))
+    assert not task_history.history_root(source).exists()
     complete = replace(thread, task_ids=identifiers, task_history_version=0)
     task_history.initialize(source, complete)
     legacy.threads.write(replace(thread, task_ids=identifiers[-128:], task_history_version=1))
@@ -627,6 +626,8 @@ def test_unknown_source_history_schema_is_not_copied_or_rewritten(home, invalid)
     dispatch = _legacy_dispatch(home, "Unknown source schema")
     legacy = open_legacy_conversation_store(home)
     source = legacy.storage.thread_path(dispatch.thread_id)
+    # 短列表留在会话记录里，维护转成分页后才有单独的清单。
+    legacy.tasks.heal_broken_links(legacy.threads.require(dispatch.thread_id))
     index = task_history.history_root(source) / 'index.json'
     before = json.loads(index.read_text())
     index.write_text(json.dumps({**before, **invalid}))

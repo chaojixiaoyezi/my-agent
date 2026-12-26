@@ -353,15 +353,8 @@ def test_display_archive_files_order_manifest_and_portable_consistency(
     )
     assert {entry.name for entry in archive_dir.iterdir()} == set(expected_files)
 
-    expected_order = [
-        *(
-            step
-            for page_idx in range(20)
-            for step in (("open", f"{page_idx}.json"), ("fsync", f"{page_idx}.json"))
-        ),
-        ("open", "manifest.json"),
-        ("fsync", "manifest.json"),
-    ]
+    # 展示副本不承担回执和终答恢复，不单独等落盘；断电后的坏页由有界读口报错并保留预览。
+    expected_order = [("open", f"{name}.json") for name in (*range(20), "manifest")]
     assert recorder.leaf_events == expected_order
 
     for filename, expected_raw in expected_files.items():

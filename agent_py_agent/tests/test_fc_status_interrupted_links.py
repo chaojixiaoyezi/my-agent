@@ -339,7 +339,9 @@ def test_legacy_thread_becomes_idle_after_heal_and_stale_mark_is_removed(tmp_pat
         healed = store.threads.require(thread_id)
         assert healed.active_task_ids == ids
         assert healed.interrupted_task_ids == ids
-        assert (healed.updated_at, healed.task_history_version) == (before.updated_at, before.task_history_version)
+        # 首次维护把整张列表转成分页，更新时间不动。
+        assert before.task_history_version == 0
+        assert (healed.updated_at, healed.task_history_version) == (before.updated_at, 1)
         assert store.threads.require(stale_thread).interrupted_task_ids == ()
         assert "interrupted_task_ids" not in kept_json(stale_path)
 

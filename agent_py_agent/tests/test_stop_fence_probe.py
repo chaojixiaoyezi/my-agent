@@ -125,11 +125,11 @@ def test_fence_refusal_never_enters_slot(turn, monkeypatch, auxiliary):
     rejected = RuntimeDatabaseDeferred("connection_generation_conflict")
     probes = []
 
-    def refuse():
+    def refuse(**_kwargs):
         probes.append(turn.limiter.in_flight())
         raise rejected
 
-    monkeypatch.setattr(turn.repo, "_runtime_connection", refuse)
+    monkeypatch.setattr(turn.repo, "_kept_read_connection", refuse)
     call = _physical_call(turn, monkeypatch, auxiliary, lambda: pytest.fail("unverified attempt admitted"))
     with pytest.raises(RuntimeDatabaseDeferred) as exc:
         call()
@@ -143,11 +143,11 @@ def test_registered_during_slot_wait(turn, monkeypatch, auxiliary, decision):
     original_wait = turn.limiter._condition.wait
     registered, outcome = [], []
     reads = []
-    borrow = turn.repo._runtime_connection
+    borrow = turn.repo._kept_read_connection
 
-    def observe():
+    def observe(**kwargs):
         reads.append(turn.limiter.in_flight())
-        return borrow()
+        return borrow(**kwargs)
 
     def complete():
         assert decision == "refresh"
@@ -164,7 +164,7 @@ def test_registered_during_slot_wait(turn, monkeypatch, auxiliary, decision):
             outcome.append(error)
 
     monkeypatch.setattr(turn.limiter._condition, "wait", wait)
-    monkeypatch.setattr(turn.repo, "_runtime_connection", observe)
+    monkeypatch.setattr(turn.repo, "_kept_read_connection", observe)
     call = _physical_call(turn, monkeypatch, auxiliary, complete)
     worker = threading.Thread(target=invoke)
     try:
@@ -188,16 +188,16 @@ def test_registered_during_slot_wait(turn, monkeypatch, auxiliary, decision):
 
 
 def test_retry_only_after_returning_connection(turn, monkeypatch):
-    borrow = turn.repo._runtime_connection
+    borrow = turn.repo._kept_read_connection
     checks = []
 
-    def probe():
+    def probe(**kwargs):
         checks.append(turn.limiter.in_flight())
         if len(checks) == 1:
             raise RuntimeDatabaseDeferred("connection_capacity", effect_outcome="not_started")
-        return borrow()
+        return borrow(**kwargs)
 
-    monkeypatch.setattr(turn.repo, "_runtime_connection", probe)
+    monkeypatch.setattr(turn.repo, "_kept_read_connection", probe)
     with model_transport_scope(turn.agent, turn.attempt):
         assert checks == [0, 0]
 

@@ -747,8 +747,8 @@ def real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
 
 # 函数用途: 现场解析权限目标。macOS 只打开目录，核实目录的磁盘拼写，再从同一句柄看末级是不是链接。
 def resolve_access_path(target: Path) -> Path:
-    if (_F_GETPATH is None or target.anchor != "/" or not target.name or ".." in target.parts
-            or os.stat not in os.supports_dir_fd or os.stat not in os.supports_follow_symlinks):
+    if (_F_GETPATH is None or not _PROTECTION_FD_SUPPORTED or target.anchor != "/"
+            or not target.name or ".." in target.parts):
         return real_path(target)
     parent = target.parent
     try:
