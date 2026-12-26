@@ -14,7 +14,12 @@ import pytest
 
 from agent_py_agent.agent.agent_core import runtime_mixin
 from agent_py_agent.agent.agent_core.orchestration.pending_inbox import _child_ids
-from agent_py_agent.agent.gateway_parts import queue_service, read_json_file, recovery, request_worker
+from agent_py_agent.agent.gateway_parts import (
+    queue_service,
+    read_json_file,
+    recovery,
+    request_worker,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
@@ -696,7 +701,10 @@ def test_missing_public_copy_is_not_a_replay_request(tmp_path, monkeypatch):
 
 # 函数用途: 个人库已经存在也可能仍有未接管的散件，收尾是否单独同步以这一条事实的实际去向为准。
 def test_final_fact_waits_outside_managed_rows(tmp_path, monkeypatch):
-    from agent_py_agent.agent.memory_archive.runtime_fact_source import RuntimeFactSourceRequest, write_runtime_fact_source
+    from agent_py_agent.agent.memory_archive.runtime_fact_source import (
+        RuntimeFactSourceRequest,
+        write_runtime_fact_source,
+    )
 
     calls = _sync_count(monkeypatch)
     for phase in ("tool_loop", "final"):

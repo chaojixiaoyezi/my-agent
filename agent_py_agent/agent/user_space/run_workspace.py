@@ -580,8 +580,8 @@ def _read_json_object(path: Path) -> dict[str, object]:
         return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
+    # absent: 不完整的投影不提供任何状态或身份，保留原件供排查
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
-        # absent: 不完整的投影不提供任何状态或身份，保留原件供排查
         return {}
     return payload if isinstance(payload, dict) else {}
 
