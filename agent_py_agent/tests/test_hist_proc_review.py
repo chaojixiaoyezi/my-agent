@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent_py_agent.agent.conversation import background_process_view as view
 from agent_py_agent.agent.conversation import process_events
 from agent_py_agent.agent.tooling import process_session_store as sessions
 from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
@@ -96,4 +97,31 @@ def test_deferred_prune_resumes(tmp_path, kind, monkeypatch):
             process_events.reconcile_process_completions(restart, deadline=float("inf"))
         assert not authority.record_path("bg-later").exists()
         assert authority.record_path("bg-live").exists()
+    _bounded(cost)
+
+
+@pytest.mark.parametrize("kind", ["local", "feishu"])
+# 函数用途: 原地换正文不改父目录，历史页与单条详情必须同步看见本次修改和损坏。
+def test_in_place_history_change(tmp_path, kind):
+    cost = defaultdict(list)
+    for count in (200, 2000):
+        _, authority, home, thread, done = _home(tmp_path, kind, count)
+        archive = authority.root / "finished"
+        _history(archive, count, dict(done, command="before"))
+        first = view.list_background_processes(home, thread_id=thread, watch_limit=128)
+        assert first["active_count"] == 1 and len(first["items"]) == 128
+        sid = first["items"][1]["session_id"]
+        path = archive / (sid + ".json")
+        before = view._directory_stat_key(archive)
+        path.write_text(json.dumps(dict(done, command="after", session_id=sid)), encoding="utf-8")
+        assert view._directory_stat_key(archive) == before
+        with _measure(cost, "6 原地改写"):
+            report = view.list_background_processes(home, thread_id=thread, watch_limit=128)
+        assert next(r["command"] for r in report["items"] if r["session_id"] == sid) == "after"
+        assert view.inspect_background_process(home, sid, thread_id=thread)["command"] == "after"
+        path.write_text("{", encoding="utf-8")
+        with _measure(cost, "6 坏叶"):
+            broken = view.list_background_processes(home, thread_id=thread, watch_limit=128)
+        assert all(r["session_id"] != sid for r in broken["items"])
+        assert broken["active_count"] == 1
     _bounded(cost)

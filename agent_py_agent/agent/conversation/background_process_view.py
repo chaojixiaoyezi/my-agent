@@ -107,6 +107,14 @@ class _WatchPage:
     scopes: tuple[ProcessAccessScope, ...]
 
 
+@dataclass(frozen=True)
+class _HistoryPage:
+    stamp: tuple[int, ...]
+    ids: tuple[str, ...]
+    limit: int
+    observed: frozenset[str]
+
+
 _Selection = tuple[ProcessAccessScope, ...] | _WatchPage | None
 
 
@@ -379,23 +387,25 @@ def _directory_snapshot_attempt(
             os.close(descriptor)
 
 
-# 函数用途: 已归档记录由目录原子搬入，只给同一可信目录、同一会话复用已验的一页，选中项仍单独读。
+# 函数用途: 目录代次只证明名单未变，正文每次仍核单文件指纹与原复核期限。
 def _history_page(root, home, before, dir_fd, page, trusted, key):
     cache_key = f"page\0{home}\0{root}\0{page.thread_id}"
     cached = _FILE_CACHE.get(cache_key)
-    if trusted and cached is not None and cached[0] == before and cached[2] >= page.limit:
-        return cached[1][:page.limit]
-    ids = process_observation_ids(root, page.scopes, page.limit, section="finished") if page.scopes else None
-    observed = frozenset()
+    hit = trusted and cached is not None and cached.stamp == before and cached.limit >= page.limit
+    if hit:
+        ids = cached.ids[:page.limit]
+    else:
+        ids = process_observation_ids(root, page.scopes, page.limit, section="finished") if page.scopes else None
+    observed = cached.observed if hit else frozenset()
     if ids is None:
         names = _directory_record_names(root)
         if names is None:
             return _directory_projection_error(root, key, "DIRECTORY_RECORD_LIMIT_EXCEEDED")
         # 无会话索引的归档只能先选一页文件再核归属。目录变化时先看新增名，再看原来显示的记录。
         observed = frozenset(names)
-        if cached is not None and cached[3]:
-            shown = {f"{row.session_id}.json" for row in cached[1]}
-            names.sort(key=lambda name: (name in cached[3], name not in shown))
+        if cached is not None and cached.observed:
+            shown = {f"{sid}.json" for sid in cached.ids}
+            names.sort(key=lambda name: (name in cached.observed, name not in shown))
         ids = (name[:-5] for name in names[:page.limit])
     rows = []
     for sid in ids:
@@ -405,10 +415,10 @@ def _history_page(root, home, before, dir_fd, page, trusted, key):
         if len(rows) == page.limit:
             break
     result = tuple(rows)
-    if trusted and all(row.stat_key and not row.error for row in rows) and _directory_stat_key(root) == before:
-        value = (before, result, page.limit, observed)
-        size = (sys.getsizeof(cache_key) + sys.getsizeof(value) + sys.getsizeof(result)
-                + sum(_snapshot_size("", row) for row in result)
+    if not hit and trusted and all(row.stat_key and not row.error for row in rows) and _directory_stat_key(root) == before:
+        value = _HistoryPage(before, tuple(row.session_id for row in rows), page.limit, observed)
+        size = (sys.getsizeof(cache_key) + sys.getsizeof(value) + sys.getsizeof(vars(value))
+                + sys.getsizeof(value.ids) + sum(map(sys.getsizeof, value.ids))
                 + sys.getsizeof(observed) + sum(map(sys.getsizeof, observed)))
         _FILE_CACHE.put(cache_key, value, size)
     return result
