@@ -133,3 +133,37 @@ def test_free_worker_picks_next_database_and_late_commit(tmp_path, count, monkey
         assert late.wait(5), order
         assert order == [a, b, a]
         assert not sqlite_pool.wal_checkpoint_due(a) and not sqlite_pool.wal_checkpoint_due(b)
+
+
+@pytest.mark.parametrize("count", (4500, 45000))
+def test_maintenance_does_not_duplicate_an_inflight_checkpoint(tmp_path, count, copies):
+    entered, release = threading.Event(), threading.Event()
+    attempts = []
+
+    def copy(path):
+        attempts.append(path)
+        entered.set()
+        release.wait()
+        return kept_files._checkpoint_gateway(path)
+
+    with _gateway(tmp_path, count) as (path, writer), closing(sqlite3.connect(path)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT count(*) FROM history").fetchone() == (count,)
+        writer.execute("UPDATE history SET body=x'' WHERE id=1")
+        sqlite_pool.request_wal_checkpoint(path, copy)
+        try:
+            entered.wait()
+            sqlite_pool.schedule_idle_retirement(max_entries=1, max_ms=75)
+        finally:
+            release.set()
+        for job in copies:
+            job.result()
+        assert attempts == [path]
+        assert sqlite_pool.wal_checkpoint_due(path)
+        reader.rollback()
+        # 没有读者归还通知。下一笔达到阈值的同库提交重新交给后台。
+        writer.execute("UPDATE history SET body=x'' WHERE id=2")
+        sqlite_pool.request_wal_checkpoint(path, copy)
+        copies[1].result()
+        assert attempts == [path, path]
+        assert not sqlite_pool.wal_checkpoint_due(path)
