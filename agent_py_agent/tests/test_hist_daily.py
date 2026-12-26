@@ -300,3 +300,27 @@ def test_moved_readers(tmp_path, monkeypatch, product_clock, provider):
     print("迁入后 连接/打开/含路径检查/片", provider, costs)
     assert all(connections <= 23 and slices == 1 for connections, _, _, slices in costs)
     assert all(larger <= smaller + 25 for smaller, larger in zip(*costs))
+
+
+# 函数用途: 两档已结束主执行，一天静止，另一天外部写入，同一入口累计整轮文件调用。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_daily_maintenance(tmp_path, monkeypatch, product_clock, provider):
+    from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs = []
+    now = time.time()
+    for count in wakes._COUNTS:
+        home = usage._home(tmp_path / str(count), provider)
+        root = Path(home.owner_home_dir)
+        _recent(home, count, now)
+        assert _daily(home, now)
+        with _count_owner_fs_calls(root) as quiet, wakes._measure(monkeypatch, root) as (idle, _):
+            unchanged = _daily(home, now + DAY_SECONDS)
+        tidy._old_main_run(root, home.owner_id)
+        with _count_owner_fs_calls(root) as work, wakes._measure(monkeypatch, root) as (change, _):
+            changed = _daily(home, now + 2 * DAY_SECONDS)
+        costs.append((len(quiet), len(work), idle["total"], change["total"], len(unchanged), len(changed)))
+        print("维护调用", provider, count, idle, change, costs[-1])
+    assert all(a <= 15 and b <= 600 and i <= 15 and not c and d for a, b, i, _, c, d in costs)
+    assert all(larger <= smaller + 20 for smaller, larger in zip(*costs))

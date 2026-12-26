@@ -573,11 +573,50 @@ def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -
         return _maintenance_due(home, float(now if now is not None else time.time()))
 
 
+# 函数用途: 排期只记完整轮的日期和版本。写者在取得写门后另取原件，不用此处的只读结论。
+def maintenance_schedule_marker(home: Path) -> dict:
+    from ..common.settled_files import settled_answer
+    from .retention_daily import confirmed
+
+    path = _maintenance_state_path(home)
+    files = (home, path, home / 'owner_state.sqlite3', home / 'owner_state.sqlite3-wal',
+             home / 'runtime.db', home / 'runtime.db-wal', home / 'runtime.db.recovery-intent.json',
+             home / 'owner_state.sqlite3.recovery-intent.json')
+    fresh = None
+
+    # 函数用途: 大游标和待办不进缓存，留在原维护状态里，续片仍读原件。
+    def look():
+        nonlocal fresh
+        fresh = _read_fts_maintenance_state(path)
+        review = fresh.get('daily_review')
+        if (not isinstance(review, dict) or not isinstance(review.get('generation'), str)
+                or fresh.get('maintenance_partial') is not False or not isinstance(fresh.get('storage_maintenance'), dict)
+                or _independent_maintenance_pending(fresh)
+                or fresh.get('local_store_fts_upgrade') or _storage_fence_lagging(fresh)
+                or review.get('epoch') != fresh.get('maintenance_epoch')):
+            return None
+        storage = fresh['storage_maintenance']
+        observation = _active_quota_observation(storage)
+        if (maintenance_fence(fresh) != maintenance_fence(storage) or storage.get('quota_reconciliation')
+                or (isinstance(observation, dict) and observation.get('quota_retry_at'))
+                or not confirmed(home, review)):
+            return None
+        return {key: fresh[key] for key in (
+            'last_daily_cleanup_at', 'last_attempt_at', 'last_success_at', 'clock_gap_preserved_at',
+            'maintenance_epoch', 'maintenance_partial', 'schema_generation', 'daily_review',
+            'maintenance_independent_attempt_at') if key in fresh}
+
+    cached = settled_answer(f'maintenance schedule\0{home}', files, look)
+    if cached is not None:
+        return cached
+    return fresh if fresh is not None else _read_fts_maintenance_state(path)
+
+
 def _maintenance_due(home: Path, current: float) -> bool:
     from ..local_storage.fts_upgrade import next_upgrade_at
 
     try:
-        previous = _read_fts_maintenance_state(_maintenance_state_path(home))
+        previous = maintenance_schedule_marker(home)
     except CoreStateIO.AccessDenied as exc:
         if CoreStateIO.maintenance.route(_maintenance_state_path(home)).scoped:
             raise
@@ -635,6 +674,7 @@ def owner_retention_maintenance_at(
 def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None, str]:
     from ..common.cleanup_calendar import cleanup_date
     from .owner_quota import owner_quota_reconcile_pending
+    from .retention_daily import daily_anchor
 
     policy = read_json_object_report(
         home / "retention.json",
@@ -657,7 +697,10 @@ def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None,
     maintenance_fence(marker.get('storage_maintenance', {}))
     last_attempt = _timestamp(marker.get("last_attempt_at"))
     current = float(now if now is not None else time.time())
-    last = max(last_attempt, _last_daily_cleanup_at(marker), _timestamp(marker.get('last_success_at')))
+    cleanup = original_cleanup = _last_daily_cleanup_at(marker)
+    if interval == _DEFAULT_INTERVAL_SECONDS and not _storage_fence_lagging(marker):
+        cleanup = daily_anchor(home, marker, current, cleanup)
+    last = max(last_attempt, cleanup, _timestamp(marker.get('last_success_at')))
     due, reason = cleanup_date(last, marker.get('clock_gap_preserved_at'), current)
     if reason != 'ordinary':
         return due, reason
@@ -665,8 +708,10 @@ def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None,
         # 落后的storage快照是待偿欠账：立即到期，由完整维护丢弃旧续点并发表同轮快照，不等配额续片撞围栏。
         return current, ''
     pin_held = _pin_scan_held(marker, current, interval)
-    daily_anchor = last_attempt if pin_held else min(last_attempt, _last_daily_cleanup_at(marker))
-    daily_at = max(current, daily_anchor + interval) if daily_anchor > 0 else current
+    anchor = last_attempt if pin_held else min(last_attempt, cleanup)
+    if cleanup > original_cleanup:
+        anchor = cleanup
+    daily_at = max(current, anchor + interval) if anchor > 0 else current
     if pin_held and not _retention_policy_matches(home, marker):
         return current, ''
     retry_at = _partial_retry_at(marker, last_attempt)
@@ -2044,6 +2089,9 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
     payload.pop('candidate_node_continuation', None)
     _record_pin_pacing(retention, payload, previous, config)
     _record_partial_progress(retention, payload, previous, current)
+    from .retention_daily import record
+
+    record(state_path.parent.parent, payload)
     _publish_marker(state_path, payload, expected)
     _maybe_release_owner_pins(state_path.parent.parent, payload)
     # 维护状态在配额准入外写入；写完按当前内容核过data与root目录行并采纳新目录戳（锁忙或核验不过即留给准入核验）。
@@ -3083,6 +3131,9 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
                 and not tools.get('errors'))
         )
         _record_partial_progress(None, payload, previous, current, opaque_progress=opaque_progress)
+        from .retention_daily import record
+
+        record(state_path.parent.parent, payload)
         _publish_marker(state_path, payload, expected)
         _maybe_release_owner_pins(state_path.parent.parent, payload)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
