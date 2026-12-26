@@ -310,3 +310,85 @@ def test_bad_workspace_does_not_poison_later_link_receipts(tmp_path, monkeypatch
             assert visit(size) is True
     print("workspace-resume", damage, costs)
     assert max(costs) <= min(costs) + 4
+
+
+_MOVE_DUE = """
+from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+store = SchedulerDueIndex(Path(sys.argv[1]))
+owner = dict(zip(("provider", "kind", "id"), sys.argv[2:5]))
+store.publish_due(owner, float(sys.argv[5]), now=float(sys.argv[6]))
+print(json.dumps(store.next_due_at(owner)))
+"""
+
+
+# 函数用途: 已读完同一页、尚未布防时，让独立的 1208 进程把最后一户的日期提前，分别覆盖主库落盘和只写 WAL。
+@pytest.mark.parametrize("quiet,wal", ((False, False), (True, True)))
+def test_page_rechecks_due_moved_by_another_process(tmp_path, monkeypatch, quiet, wal):
+    from contextlib import ExitStack
+
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.tests._old_release_trees import child, release_1208
+
+    old = release_1208()
+    costs = []
+    for count in (5_000, 50_000):
+        root = tmp_path / str(count)
+        with _gateway(root, count) as (hints, owners, scheduled), ExitStack() as stack:
+            path = hints.due_index.path
+            key = owners[-1]
+            home = root / "owners/providers/feishu/users" / key[-1]
+            if wal:
+                reader = stack.enter_context(closing(sqlite3.connect(path)))
+                reader.execute("BEGIN")
+                reader.execute("SELECT 1 FROM scheduler_due_owners LIMIT 1").fetchone()
+            with step_looks.one_step():
+                hints._prepare_discovery_schedule(owners)
+                before = path.stat().st_mtime_ns
+                revision = hints._scheduler_changes
+                due = scheduled - 3600
+                assert child(old, _MOVE_DUE, path, *key, due, scheduled + 1) == due
+                assert hints._scheduler_changes == revision
+                if wal:
+                    assert path.stat().st_mtime_ns == before
+                    assert path.with_name(path.name + "-wal").stat().st_size
+                result, calls = _file_operations(monkeypatch, lambda: hints.note_quiet_owners([key])
+                                                 if quiet else hints.note_owner(key, home))
+                costs.append(sum(calls.values()))
+                assert hints._armed[key, "scheduler_due"] == due
+                assert hints.index.row(key)["next_job_due_at"] == due
+                assert (result[key] if quiet else result[1]) == due
+    print("moved-due", quiet, wal, costs)
+    assert costs[1] <= costs[0] + 12
+
+
+# 函数用途: 同批安静户中，首户布防涉及活动库写入，不能把此后其他连接的新提交当成页首的值。
+def test_quiet_due_changes_between_publications(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common import step_looks
+
+    costs = []
+    for count in (5_000, 50_000):
+        with _gateway(tmp_path / str(count), count) as (hints, owners, scheduled):
+            first, last = owners[0], owners[-1]
+            revised = scheduled - 1800
+            with closing(sqlite3.connect(hints.due_index.path)) as writer, step_looks.one_step():
+                with writer:
+                    writer.execute("INSERT INTO scheduler_due_owners(provider,owner_kind,owner_id,next_due_at,updated_at) "
+                                   "VALUES(?,?,?,?,?)", (*first, scheduled, scheduled))
+                hints._prepare_discovery_schedule(owners)
+                publish = hints._publish
+
+                # 函数用途: 另一连接只改最后一户，首户已经使用的值不受影响。
+                def update_between(owner, kind, due):
+                    publish(owner, kind, due)
+                    if owner == first:
+                        with writer:
+                            writer.execute("UPDATE scheduler_due_owners SET next_due_at=? "
+                                           "WHERE provider=? AND owner_kind=? AND owner_id=?", (revised, *last))
+
+                monkeypatch.setattr(hints, "_publish", update_between)
+                result, calls = _file_operations(monkeypatch, lambda: hints.note_quiet_owners(owners))
+                costs.append(sum(calls.values()))
+                assert result[first] == hints._armed[first, "scheduler_due"] == scheduled
+                assert result[last] == hints._armed[last, "scheduler_due"] == revised
+    print("changed-during-publish", costs)
+    assert costs[1] <= costs[0] + 8
