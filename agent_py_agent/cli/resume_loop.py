@@ -701,8 +701,12 @@ def _load_task_facts(agent: object, task_ref: str) -> dict | None:
         if not hit:
             continue
         meta, ws, work_dir = hit
+        # 任务卡在断电后可能是空的，同目录冻结身份里有同样的编号。两处都没有编号的不能续跑，否则会另开一个没有来历的运行。
+        meta = {**{key: ws.get(key) for key in ("task_id", "run_id", "request_id", "task_title")}, **meta}
         task_id = str(meta.get("task_id") or meta.get("request_id") or "")
-        if task_id and task_id != ref and ref not in str(cand):
+        if not task_id:
+            continue
+        if task_id != ref and ref not in str(cand):
             # 扫描候选按 task_id 精确匹配;目录路径含 ref 的候选放行(模糊输入)
             continue
         task_root = str(work_dir.parent)

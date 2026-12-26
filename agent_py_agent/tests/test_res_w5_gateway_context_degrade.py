@@ -52,6 +52,11 @@ def _link(case, task_id, status):
                                   "status": status, "task_path": str(workspace), "goal": task_id})
 
 
+# 函数用途: 短会话的任务列表留在会话记录里，第一次维护把它转成分页。要逐字比对会话记录的用例先让这件事发生。
+def _paged(case):
+    case.store.tasks.heal_broken_links(case.store.threads.require(case.thread.thread_id))
+
+
 def _events(caplog, code):
     return [record.getMessage() for record in caplog.records if record.getMessage().startswith(code + " ")]
 
@@ -265,8 +270,7 @@ def test_missing_history_index_error_keeps_identity_free_diagnostic_blocking(cas
     from agent_py_agent.agent.conversation.task_history import history_root
 
     _link(case, "live", "active")
-    # 列表短的会话把历史留在自己这条记录里，维护转成分页后才有单独的清单可丢。
-    case.store.tasks.heal_broken_links(case.store.threads.require(case.thread.thread_id))
+    _paged(case)
     root = history_root(case.store.storage.thread_path(case.thread.thread_id))
     shutil.rmtree(root)
     _links, errors, warnings = case.store.tasks.list_report(case.thread.thread_id, classify_missing=True)

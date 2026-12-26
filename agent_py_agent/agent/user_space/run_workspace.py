@@ -730,8 +730,8 @@ def _activate_task_state(
     with locked_json_path(path):
         if not path.exists():
             with workspace_pin_publication(path):
-                # 只有全新空白状态可从运行重建，保留已有证据和产物的更新仍然同步。
-                write_private_json_file_atomic_unlocked(path, incoming, durable=False)
+                # 断电后只剩空文件的话，激活不敢覆盖它，这个人以后每轮整理也都停在它上面，所以首写照样等落盘。
+                write_private_json_file_atomic_unlocked(path, incoming)
             return
         current = _read_json_object(path)
         if not current:

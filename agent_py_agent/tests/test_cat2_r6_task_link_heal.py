@@ -19,7 +19,7 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_tasks import TaskStore
 from agent_py_agent.agent.gateway_parts.request_errors import ConversationPersistenceError
 from agent_py_agent.agent.gateway_parts.request_execution import _require_gateway_conversation_ready
-from agent_py_agent.tests.test_res_w5_gateway_context_degrade import _context, _link
+from agent_py_agent.tests.test_res_w5_gateway_context_degrade import _context, _link, _paged
 from agent_py_agent.tests.test_res_w5_gateway_context_degrade import case as _case
 
 case = _case
@@ -30,6 +30,7 @@ def test_gc_heals_corrupt_active_link_and_prunes_only_missing_history(case, raw)
     _link(case, "live", "active")
     _link(case, "old", "completed")
     _link(case, "other", "active")
+    _paged(case)
     _context(case)
     path = case.store.storage.task_path("live")
     path.write_bytes(raw)
@@ -95,6 +96,7 @@ def test_gc_never_quarantines_permission_errors_or_symlinks(case, monkeypatch, f
 
 def test_gc_rechecks_ghost_file_after_directory_snapshot(case, monkeypatch):
     _link(case, "old", "completed")
+    _paged(case)
     path = case.store.storage.task_path("old")
     raw = path.read_bytes()
     path.unlink()
@@ -199,6 +201,7 @@ def test_ghost_prune_preserves_newly_active_id_and_concurrent_thread_fields(case
     from agent_py_agent.agent.conversation import store_tasks as module
 
     _link(case, "old", "completed")
+    _paged(case)
     case.store.storage.task_path("old").unlink()
     thread_path = case.store.storage.thread_path(case.thread.thread_id)
     original = module.update_json_file_atomic

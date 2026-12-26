@@ -1811,7 +1811,8 @@ def _revalidate_gateway_execution_workspace(context, conversation):
 
     if workspace_scope.GATEWAY_WORKSPACE_RECEIPT_KEY not in context.request:
         return None
-    thread, error = context.agent.conversation_store.threads.load_report(conversation.thread_id)
+    # 换目录可能是别的进程刚提交的：执行前的复核现读，不沿用这一步早先看过的版本。
+    thread, error = context.agent.conversation_store.threads.load_report_uncached(conversation.thread_id)
     if error or thread is None:
         raise workspace_scope.GatewayWorkspaceScopeError("无法核验受理工作区对应的线程。")
     return request_context.revalidated_request_workspace(context.agent, context.request, thread=thread)

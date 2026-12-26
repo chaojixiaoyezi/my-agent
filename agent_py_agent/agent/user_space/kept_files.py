@@ -727,6 +727,8 @@ def _borrow_read_connection(
 ) -> Iterator[sqlite3.Connection]:
     db_path = db_path_for_root(root, scope)
     db_key = str(db_path)
+    if scope == "gateway":
+        step_looks.forget_records(_gateway_exists)
     active = _LOCAL.conns.get(db_key)
     if active is not None:
         yield active
@@ -1324,6 +1326,7 @@ def after_commit(
 
 def _bump_family_changes_in_tx(conn: sqlite3.Connection, family_name: str, delta: int = 1) -> int:
     step_looks.forget_records(family_name)
+    step_looks.forget_records(_gateway_exists)
     row = conn.execute(
         """INSERT INTO kept_families(family, enabled, changes)
            VALUES (?, 1, ?)
@@ -1344,6 +1347,7 @@ def _note_row_change_in_tx(conn: sqlite3.Connection, family: KeptFileFamily, ind
     if family.counted and not indexed:
         return _bump_family_changes_in_tx(conn, family.name, rows) - rows + 1
     step_looks.forget_records(family.name)
+    step_looks.forget_records(_gateway_exists)
     conn.execute("INSERT OR IGNORE INTO kept_families(family, enabled, changes) VALUES (?, 1, 0)", (family.name,))
     return time.time_ns()
 
@@ -1473,49 +1477,24 @@ def read(
 def _gateway_look(ref: KeptFileRef) -> bool:
     if ref.family.scope != "gateway" or not ref.family.move_group or not step_looks.in_step():
         return False
-    if _LOCAL.conns or _LOCAL.readonly_probes or _LOCAL.lock_scopes or held_locks():
-        step_looks.forget_records(ref.family.name)
-        return False
-    return True
+    return not (_LOCAL.conns or _LOCAL.readonly_probes or _LOCAL.lock_scopes or held_locks())
 
 
-class _GatewayRow(NamedTuple):
-    stored: bytes | None
-    mtime_ns: int
-    revision: int
-
-
-# 函数用途: 沿同组各类的主键一次点查，小记录顺带取回原始字节。大记录和压缩正文都不在查存在性时展开。
+# LLM: 一条请求按主键一次查齐在哪几处，只看覆盖索引。答案只供挨着的几眼用，每处只回答一次；中间读写过别的网关记录
+#   （见 _borrow_read_connection 和两个登记改动的函数）就作废。正文、停止标记、执行编号永远现读，不从这里带出去。
+# 函数用途: 判断一条请求在不在某一处，挨着问的其余几处不再各查一遍。
 def _gateway_exists(ref: KeptFileRef, families: Mapping[str, KeptFileFamily], group_id: object | None) -> bool:
-    if group_id is None and step_looks.known_record(ref.family.name, ref) is not None:
-        return True
-    # 旁边位置的预取行只能回答“在不在”，不能直接拿去回答取消等实时正文查询。
-    answer = step_looks.known_record(ref.family.name, (group_id, ref))
-    if answer is None:
-        group = [f for f in families_for_scope("gateway", families) if f.move_group == ref.family.move_group]
-        names = [family.name for family in group]
-        where = f" FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?"
+    key = group_id, ref.root, ref.family.move_group, ref.key
+    places = step_looks.known_record(_gateway_exists, key)
+    if places is None or ref.family.name not in places:
+        names = [f.name for f in families_for_scope("gateway", families) if f.move_group == ref.family.move_group]
         with read_leaf(ref.root, "gateway") as conn:
-            if group_id is not None:
-                # 同一把入口锁内一次查齐去向。只看覆盖索引，不预读要改回去的正文或版本。
-                rows = conn.execute("SELECT family" + where, (*names, ref.key)).fetchall()
-                found = {row[0]: True for row in rows}
-            else:
-                rows = conn.execute(
-                    "SELECT family, CASE WHEN typeof(body)='blob' AND length(body)<=? THEN body END, mtime_ns, revision"
-                    + where, (_GATEWAY_PAGE_BYTES, *names, ref.key),
-                ).fetchall()
-                found = {name: _GatewayRow(body, mtime, rev) for name, body, mtime, rev in rows}
-        for family in group:
-            key = KeptFileRef(ref.root, family, ref.key)
-            step_looks.remember_record(family.name, (group_id, key), found.get(family.name, False))
-        answer = found.get(ref.family.name, False)
-    if group_id is not None or not answer:
-        # 每个位置只回答一次；归档查询后的复核或另一次加锁必须重新查。
-        step_looks.forget_records(ref.family.name)
-        return bool(answer)
-    step_looks.remember_record(ref.family.name, ref, answer)
-    return True
+            found = {row[0] for row in conn.execute(
+                f"SELECT family FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?",
+                (*names, ref.key)).fetchall()}
+        places = {name: name in found for name in names}
+        step_looks.remember_record(_gateway_exists, key, places)
+    return places.pop(ref.family.name)
 
 
 def read_with_stat(
@@ -1528,14 +1507,6 @@ def read_with_stat(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    if _gateway_look(ref):
-        saved = step_looks.known_record(ref.family.name, ref)
-        if saved is not None:
-            # 只供紧接着的第一次正文读取。轮询取消或重新确认时必须取新行。
-            step_looks.forget_records(ref.family.name)
-            if isinstance(saved, _GatewayRow) and saved.stored is not None and tail_bytes is None:
-                body = ref.family.plain(saved.stored)
-                return body, KeptStat(len(body), int(saved.mtime_ns), int(saved.revision))
     whole = tail_bytes is None or ref.family.packed
     if whole:
         columns, params = "body, mtime_ns, revision", ()
@@ -1822,9 +1793,6 @@ def stat_file(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    if ref.family.scope == "gateway" and ref.family.move_group:
-        # 单独问版本是复核或订阅水位，不能沿用查存在性时取到的行。
-        step_looks.forget_records(ref.family.name)
     with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             f"SELECT {ref.family.size_sql()}, mtime_ns, revision FROM kept_files WHERE family=? AND key=?",

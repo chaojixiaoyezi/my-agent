@@ -45,6 +45,7 @@ def _update_thread_file_atomic(
     updater: Callable[[dict[str, Any]], dict[str, Any]],
     *,
     require_existing: bool = True,
+    durable: bool = False,
 ) -> dict[str, Any]:
     from ..user_space import kept_files
     from .store_layout import ConversationStorage
@@ -60,7 +61,7 @@ def _update_thread_file_atomic(
         from .session_list_index import _stamp
 
         # 先拿这条会话的锁再开写事务，和会话自己的写入同一个次序；反过来，两边会各占一样、互相等。
-        with locked_file_transition(path), _owner_kept_tx(path, durable=False):
+        with locked_file_transition(path), _owner_kept_tx(path, durable=durable):
             flush_staged_thread_path(path, thread_locked=True)
             dir_before = _stamp(path.parent)
             changed = False
@@ -976,6 +977,8 @@ class TaskStore:
         task_id: str,
         status: str,
         current: float,
+        *,
+        durable: bool = False,
     ) -> ConversationThread:
         # LLM: 身份验证先于去重；只有历史及活动成员都相同时返回原字典，实际变化仍沿原时间戳规则。
         # 函数用途: 持锁合并索引并跳过无变化写入，保留并发字段。
@@ -1013,6 +1016,7 @@ class TaskStore:
             self.storage.thread_path(thread_id),
             updater,
             require_existing=True,
+            durable=durable,
         )
         return ConversationThread.from_dict(payload)
 
@@ -1258,6 +1262,9 @@ class TaskStore:
                 task_id,
                 link.status,
                 current,
+                # 没分页的会话里，独立派发的任务只登记在会话这一行：任务文件已经落盘，这一行也要等，断电后会话才找得到它。
+                # 跟着当前消息走的任务，重做这句话时会再登记；分了页的，成员文件自己等过落盘。
+                durable=not link.pack_origin and thread.task_history_version == 0,
             )
             sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
             return link

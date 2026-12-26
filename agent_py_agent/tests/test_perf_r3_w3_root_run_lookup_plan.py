@@ -57,13 +57,13 @@ def test_recovery_eligibility_lookup_goes_through_task_runs(repo):
 
 def test_main_agent_run_for_task_goes_through_task_runs(repo, monkeypatch):
     statements = []
-    original = repo._runtime_connection
+    original = repo._read_leaf
 
     @contextmanager
     def recording():
         with original() as conn:
             yield _RecordingConn(conn, statements)
 
-    monkeypatch.setattr(repo, "_runtime_connection", recording)
+    monkeypatch.setattr(repo, "_read_leaf", recording)
     assert repo.main_agent_run_for_task("task-perf-r3") is None
     _assert_task_first_plan(repo, statements)

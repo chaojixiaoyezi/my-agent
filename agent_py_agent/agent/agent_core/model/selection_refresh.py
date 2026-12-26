@@ -34,7 +34,8 @@ def refresh_selected_model(agent: object, params: object):
         return params
     for _ in range(4):
         source_thread_id = current.selection_thread_id or current.thread_id
-        thread = agent.conversation_store.threads.load(source_thread_id)
+        # 换模型、换档位可能是别的进程刚提交的：每个新请求都现读，不沿用这一步早先看过的版本。
+        thread = agent.conversation_store.threads.load_uncached(source_thread_id)
         if thread is None:
             raise ModelProfileError("当前模型选择所属会话已不存在。")
         _require_owner(agent, thread)
@@ -59,7 +60,7 @@ def refresh_selected_model(agent: object, params: object):
             _require_owner(agent, execution_thread)
             candidate = prepare_model_selection_history(agent, params, execution_thread)
             candidate = replace(candidate, tool_protocol_snapshot=protocol)
-        latest = agent.conversation_store.threads.load(source_thread_id)
+        latest = agent.conversation_store.threads.load_uncached(source_thread_id)
         if latest is None:
             raise ModelProfileError("当前模型选择所属会话已不存在。")
         _require_owner(agent, latest)

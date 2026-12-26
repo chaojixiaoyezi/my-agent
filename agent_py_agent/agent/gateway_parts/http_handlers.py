@@ -888,6 +888,9 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         return
     if _send_pending_state(handler, server.paths.inbox, "queued", access):
         return
+    # 看处理中的时候还没领走，看排队的时候已经领走了：再看一眼处理中，不能回“没有这个请求”。
+    if _send_pending_state(handler, server.paths.processing, "processing", access):
+        return
     # 终态可能在两次热队列检查之间提交，再读一次 canonical；独立 response
     # 或 done/failed 投影永远不能把请求提升为完成。热队列都没有时才查封存索引（原件已封存删除的老请求）。
     if _send_archived_terminal_result(

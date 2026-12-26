@@ -427,7 +427,8 @@ def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypat
     )
     calls = _sync_count(monkeypatch)
     paths = workspace.activate_run_workspace(root, request)
-    assert 0 < len(calls) <= 2
+    # 身份和首次状态各等两次（文件和目录）。空的状态文件会让这个人以后每轮整理都停住，所以它不能省。
+    assert 0 < len(calls) <= 4
     updated = replace(request, delivery_contract={"task_workspace": {"output_dir": str(home / "changed")}})
     old = paths.workspace_json.read_bytes()
     seeds = [paths.state_json, paths.artifact_manifest_json, paths.task_yaml, paths.collab_blackboard_md,
@@ -673,7 +674,7 @@ def test_history_step_cost(tmp_path, monkeypatch, owner):
         small, large = (_step_with_history(tmp_path / str(size), owner, size, calls) for size in (200, 2000))
     print(owner, "文件事件和文件同步", small, large)
     assert large[0] <= small[0] + 2
-    assert large[1] == small[1] <= 8
+    assert large[1] == small[1] <= 10
 
 
 # 函数用途: 独立展示只看有界原页，缺页与截断的清单都返回明确的预览提示，并保留其它归档。

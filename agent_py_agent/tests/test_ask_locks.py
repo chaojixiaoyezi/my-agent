@@ -280,6 +280,7 @@ def test_gateway_request(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
     from agent_py_agent.agent.gateway_parts import io
+    from agent_py_agent.agent.gateway_parts.request_binding import gateway_cancel_requested
     from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
 
     root = tmp_path / "gateway"
@@ -297,8 +298,8 @@ def test_gateway_request(tmp_path):
             physical.set_trace_callback(sql.append)
         try:
             with sqlite_wakeup():
-                for _ in range(4):
-                    assert io.gateway_record_exists(path)
+                # 挨着问的几处一次查齐，正文总是现读，所以是两次。
+                assert io.gateway_record_exists(path)
                 assert not io.gateway_record_exists(target)
                 assert not io.gateway_record_exists(done)
                 report = io.read_json_file_report(path)
@@ -313,6 +314,16 @@ def test_gateway_request(tmp_path):
     print("gateway", counts, plan)
     assert any("SEARCH kept_files" in row[3] and "family=? AND key=?" in row[3] for row in plan)
     with sqlite_wakeup(), ThreadPoolExecutor(1) as other:
+        # 刚确认它在，别人就按了停止：第一次读正文就要看到，不能拿确认时的旧内容回答。
+        assert io.gateway_record_exists(path)
+        other.submit(kept_files.write, path, b'{"id":"one","cancel_requested":true}').result()
+        assert gateway_cancel_requested(path, "one")
+        # 查去向之后读过别的记录，再问其余几处就要重新查，这段时间它可能已经被领走。
+        assert not io.gateway_record_exists(done)
+        other.submit(kept_files.move, path, target).result()
+        assert not kept_files.read_with_stat(done)
+        assert io.gateway_record_exists(target)
+        kept_files.move(target, path)
         assert io.gateway_record_exists(path)
         other.submit(kept_files.write, path, b'{"id":"new"}').result()
         with io.locked_file_transition(path):
@@ -340,7 +351,7 @@ def test_gateway_request(tmp_path):
         kept_files.write(path, large)
         assert io.gateway_record_exists(path)
         assert kept_files.read_with_stat(path)[0] == large
-    assert counts == [1, 1]
+    assert counts == [2, 2]
 
 
 # 函数用途: 未迁移的观察标记和引导状态只查一笔，异连接迁入后即刻识别。
