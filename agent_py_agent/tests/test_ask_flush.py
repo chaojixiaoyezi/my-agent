@@ -1,16 +1,31 @@
 """一次真实网关问答中，只有对外承诺和不可重做的动作需要等磁盘。"""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
-from contextlib import closing
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.agent_core.orchestration.pending_inbox import _child_ids
+from agent_py_agent.agent.gateway_parts import read_json_file, recovery, request_worker
+from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
+from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
+from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
 from agent_py_agent.agent.llm_scale.cost_ledger import CostLedger
+from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity, run_index
-from agent_py_agent.tests.test_decisive_gateway_stop_restart import _owner_agent
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.test_decisive_gateway_stop_restart import _ask, _owner_agent, _Wire, http
+from agent_py_agent.tests.test_gateway_restart_resume import _drive
+from agent_py_agent.tests.test_gateway_restart_writes import _Append
 
 
 # 函数用途: 模拟断电只留下最后一次同步时的 WAL 前缀。调用前所有连接均已关闭。
@@ -75,3 +90,203 @@ def test_child_read_does_not_install_stores(tmp_path):
     assert not (index.capacity_directory / owner_capacity._CapacityIndex.filename).exists()
     index.mark_pending("child")
     assert run_index.SubagentRunIndex(index.workspace, read_only=True).pending_record("child")
+
+
+# 函数用途: 只看本线程写入者，记录实测的 synchronous 等级和 SQLite 实际提交，不把回滚和保存点释放算成提交。
+def _observe_commits(monkeypatch, commits):
+    apply = RuntimeWriteFence._apply_commit_durability
+    begin = kept_files._begin_write
+
+    # 函数用途: 写事务开始时认出调用方；只记名字，不保留栈帧、语句或正文。
+    def observe(conn, store):
+        frame = sys._getframe(2)
+        stack = []
+        while frame:
+            stack.append(frame.f_code.co_name)
+            frame = frame.f_back
+        level = conn.execute("PRAGMA synchronous").fetchone()[0]
+        count = conn.total_changes
+
+        # 函数用途: 只记录实际改行的提交。
+        def trace(sql):
+            if sql in {"COMMIT", "ROLLBACK"}:
+                conn.set_trace_callback(None)
+                if sql == "COMMIT" and conn.total_changes != count:
+                    commits.append((store, level, stack))
+
+        conn.set_trace_callback(trace)
+
+    # 函数用途: 在个人库按声明调整等级后读回。
+    def runtime(fence):
+        apply(fence)
+        observe(fence._connection, "runtime")
+
+    # 函数用途: 只跟踪最外层网关写入，个人库归上面的写栅栏。
+    def gateway(conn, db_path, wait_ms, *, observe_wait=False, deadline=None):
+        begin(conn, db_path, wait_ms, observe_wait=observe_wait, deadline=deadline)
+        if observe_wait:
+            observe(conn, "gateway")
+
+    monkeypatch.setattr(RuntimeWriteFence, "_apply_commit_durability", runtime)
+    monkeypatch.setattr(kept_files, "_begin_write", gateway)
+
+
+# 函数用途: 供应商只派一次工具，第二轮用真实工具回执收尾。
+class _Model(_Wire):
+    # 函数用途: 探针不占用真实问答次数。
+    def __call__(self, request):
+        response = super().__call__(request)
+        if self.main_calls:
+            self.hold = None
+        return response
+
+
+# 函数用途: 从收件、领取、执行直到终态投递经过真实请求调度。
+def _question(agent, paths, owner, pool, prompt):
+    rid, pending, _ = _ask(paths, agent, owner, prompt)
+    claim = claim_request(paths, pending)
+    _drive(agent, paths, claim, GatewayRequestContinuations(pool))
+    terminal = read_json_file(paths.terminal / pending.name)
+    assert terminal["id"] == rid
+    assert terminal["terminal_response"]["ok"], terminal["terminal_response"]
+    return rid
+
+
+@pytest.mark.parametrize("owner", ["tui", "feishu"])
+# 函数用途: 两个渠道同样走真实网关和个人库，读工具不需要不可逆的操作凭证。
+def test_waits_in_order(tmp_path, monkeypatch, owner):
+    agent = _owner_agent(tmp_path, owner)
+    agent.config.llm_call_records_enabled = True
+    paths = gateway_paths(agent)
+    with kept_files.writable_process_scope(True), ThreadPoolExecutor(max_workers=4) as pool:
+        kept_files.enable_gateway_on_startup(paths.root)
+        ensure_gateway_folders(paths)
+        model = _Model(None)
+        monkeypatch.setattr(http, "post_json", model)
+        _question(agent, paths, owner, pool, "准备就绪")
+        commits = []
+        _observe_commits(monkeypatch, commits)
+        results = []
+        for model, prompt in [(_Model(None), "普通问题"), (_Model("tool"), "查看目录"),
+                              (_Append(["一行"]), "在工作区 fixture.txt 追加一行")]:
+            monkeypatch.setattr(http, "post_json", model)
+            commits.clear()
+            _question(agent, paths, owner, pool, prompt)
+            assert model.main_calls == (2 if results else 1)
+            assert all(level in {1, 2} for _, level, _ in commits)
+            results.append([(store, stack) for store, level, stack in commits if level == 2])
+        # 领取和首次执行登记是跨库依赖。少任何一笔，都能从这里的重启试验复现重答或绑定丢失。
+        expected = [("gateway", "reserve_gateway_inbox"), ("gateway", "claim_request"),
+                    ("runtime", "record_run_creation"), ("runtime", "settle_run_and_task_together"),
+                    ("gateway", "_commit_gateway_terminal_request")]
+        for number, waiting in enumerate(results):
+            if number == 2:
+                expected.insert(3, ("runtime", "claim_tool_operation"))
+                # 原子发布后另存文件身份。缺少这份证明时，原子追加不能自动确认成功。
+                expected.insert(4, ("runtime", "record_publication"))
+            assert len(waiting) == len(expected), [(store, stack[:12]) for store, stack in waiting]
+            for (db, stack), (store, caller) in zip(waiting, expected, strict=True):
+                assert db == store and caller in stack
+
+
+# 函数用途: 独立进程执行完整问答，在各提交后只记 WAL 长度，退出不走最后连接的检查点。
+def _capture_run(root, owner, tool, stop):
+    agent = _owner_agent(root, owner)
+    paths = gateway_paths(agent)
+    model = _Model(None)
+    with (kept_files.writable_process_scope(True), ThreadPoolExecutor(max_workers=4) as pool,
+          pytest.MonkeyPatch.context() as patch, ExitStack() as held):
+        kept_files.enable_gateway_on_startup(paths.root)
+        ensure_gateway_folders(paths)
+        patch.setattr(http, "post_json", model)
+        _question(agent, paths, owner, pool, "准备就绪")
+        rid, pending, _ = _ask(paths, agent, owner, "测试断电")
+        person = request_worker._resolve_request_agent(agent, read_json_file(pending))
+        gateway = kept_files.db_path_for_root(paths.root, "gateway")
+        runtime = person.subagents.runtime_db.db_path
+        snapshots = {}
+        for path in (gateway, runtime):
+            db = held.enter_context(closing(sqlite3.connect(path)))
+            assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+
+        # 函数用途: 两库分别留长度，后面可单独重现一个库回退的情况。
+        def mark(label):
+            snapshots[label] = [Path(f"{path}-wal").stat().st_size for path in (gateway, runtime)]
+            if label == stop:
+                (root / "cuts.json").write_text(json.dumps([rid, str(gateway), str(runtime), snapshots]))
+                os._exit(71)
+
+        mark("accepted")
+        claim = claim_request(paths, pending)
+        mark("claimed")
+        model.hold = tool
+        model.main_calls = 0
+
+        bind = GatewayTaskBindingWriter.bind_runtime_authority
+
+        # 函数用途: 实际执行身份已提交，下一步才会回填网关。
+        def before_binding(writer, binding):
+            mark("created")
+            return bind(writer, binding)
+
+        patch.setattr(GatewayTaskBindingWriter, "bind_runtime_authority", before_binding)
+
+        # 函数用途: 第一个模型请求发出前已经有真实的运行绑定。
+        def on_model(request):
+            if not model.main_calls:
+                mark("bound")
+            return model(request)
+
+        patch.setattr(http, "post_json", on_model)
+        publish = request_worker._publish_claimed_terminal_projections
+
+        # 函数用途: 终态已发布而投影尚未写入的时刻。
+        def projections(paths, request_id, response, *, settlement_pending=None, conversation_store=None):
+            mark("delivered")
+            publish(paths, request_id, response, settlement_pending=settlement_pending,
+                    conversation_store=conversation_store)
+
+        patch.setattr(request_worker, "_publish_claimed_terminal_projections", projections)
+        _drive(agent, paths, claim, GatewayRequestContinuations(pool))
+        assert read_json_file(paths.terminal / pending.name)["terminal_response"]["ok"]
+        mark("end")
+
+
+@pytest.mark.parametrize(("owner", "gw_cut", "user_cut"), [
+    ("tui", "claimed", "accepted"), ("tui", "bound", "created"), ("feishu", "claimed", "created"),
+    ("tui", "claimed", "delivered"), ("feishu", "delivered", "delivered"),
+])
+# 函数用途: 切掉断电丢失的尾巴，新进程按原请求号恢复，只能有一份成功终答。
+def test_restart_after_cut(tmp_path, monkeypatch, owner, gw_cut, user_cut):
+    cmd = ("from pathlib import Path; from agent_py_agent.tests.test_ask_flush import _capture_run; "
+           "import sys; _capture_run(Path(sys.argv[1]), sys.argv[2], 'tool', sys.argv[3])")
+    stop = "bound" if user_cut != "delivered" else "end"
+    child = subprocess.run([sys.executable, "-c", cmd, str(tmp_path), owner, stop], timeout=45)
+    assert child.returncode == 71
+    rid, gateway, runtime, cuts = json.loads((tmp_path / "cuts.json").read_text())
+    _cut_wal(Path(gateway), cuts[gw_cut][0])
+    _cut_wal(Path(runtime), cuts[user_cut][1])
+    model = _Model(None)
+    monkeypatch.setattr(http, "post_json", model)
+    successor = _owner_agent(tmp_path, owner)
+    paths = gateway_paths(successor)
+    with kept_files.writable_process_scope(True), ThreadPoolExecutor(max_workers=4) as pool:
+        kept_files.enable_gateway_on_startup(paths.root)
+        ensure_gateway_folders(paths)
+        if gw_cut == "bound":
+            row = read_json_file(paths.processing / f"{rid}.json")
+            assert row["runtime_authority"]["request_id"] == rid
+        report = recovery.recover_gateway_processing_requests(paths, startup=True, agent=successor)
+        pending = paths.inbox / f"{rid}.json"
+        if report["requeued"]:
+            update_json_file_atomic(pending, lambda row: {**row, "not_before_at": 0})
+        if kept_files.exists(pending):
+            _drive(successor, paths, claim_request(paths, pending), GatewayRequestContinuations(pool))
+        terminal = read_json_file(paths.terminal / pending.name)
+        assert terminal["terminal_response"]["ok"], terminal["terminal_response"]
+        assert "RESUMED" in terminal["terminal_response"]["response"], terminal["terminal_response"]
+        assert model.main_calls == int(user_cut != "delivered")
+        assert not kept_files.exists(pending)
+        assert not kept_files.exists(paths.processing / pending.name)
+        assert recovery.repair_gateway_terminal_projections(paths, agent=successor, full_scan=True)[1] == []
+        assert read_json_file(paths.terminal / pending.name) == terminal

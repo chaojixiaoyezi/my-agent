@@ -3697,7 +3697,7 @@ def _publish_claimed_terminal_projections(paths, request_id, response, *, settle
     else:
         try:
             with (_own_input_settlement(paths, request_id, conversation_store) as settle_input,
-                  kept_files.one_commit(paths.root)):
+                  kept_files.one_commit(paths.root, durable=False)):
                 publish_answer()
                 if history is not None:
                     group_full = history.hold(request_id)

@@ -931,7 +931,8 @@ def append_event_in_db(
         if replayed is not None:
             return replay_fn(replayed, snapshot, is_snap)
     scope_key = encode_scope_key(scope_fn(snapshot.to_dict()))
-    with kept_files.transaction(owner_root, scope="user", durable=True) as conn:
+    # 旧账接管仍由 OlderFiles 在收走原件前核对落盘；本轮增量和累计同进同退。
+    with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
         require_thread(snapshot.thread_id)  # 会话可能刚被清掉，在同一笔里再看，不给它留下用量
         if not checked:
             switch_usage_space(owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn)

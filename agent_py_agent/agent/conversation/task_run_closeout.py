@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Callable
 from typing import Any
 
+from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
 from .task_state import conversation_task_link_is_terminal
 
@@ -67,7 +68,9 @@ def settle_run_and_task_together(
     if repo is None or store is None or not task_id:
         return False
     try:
-        with store.tasks.transition_guard(task_id) as transition, repo.transaction():
+        # 网关接下来可发布终答，先把本人的运行事实和本轮结算一起同步。
+        with (store.tasks.transition_guard(task_id) as transition,
+              sqlite_commit_durability(SQLiteCommitDurability.PRE_EFFECT), repo.transaction()):
             settle_run()
             settle_terminal_task_run(repo, store, run_id=run_id, task_id=task_id,
                                      _held_guard=(task_id, transition), _report=report)
