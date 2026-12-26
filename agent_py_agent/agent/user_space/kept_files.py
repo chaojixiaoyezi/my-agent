@@ -1480,6 +1480,30 @@ def _gateway_look(ref: KeptFileRef) -> bool:
     return not (_LOCAL.conns or _LOCAL.readonly_probes or _LOCAL.lock_scopes or held_locks())
 
 
+def _gateway_places(root: Path, key: str, names: list[str]) -> set[str]:
+    with read_leaf(root, "gateway") as conn:
+        return {row[0] for row in conn.execute(
+            f"SELECT family FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?",
+            (*names, key)).fetchall()}
+
+
+def gateway_record_in_any(paths: tuple[Path, ...]) -> bool:
+    """在同一份最新快照中核对同一请求，未接管的旧目录仍读原件。"""
+    refs = []
+    for path in paths:
+        ref = active_ref(path)
+        if ref is not None:
+            refs.append(ref)
+        elif path.is_file():
+            return True
+    if not refs:
+        return False
+    first = refs[0]
+    if any(ref.family.scope != "gateway" or ref.root != first.root or ref.key != first.key for ref in refs):
+        raise ValueError("核对请求位置需要同一网关和同一请求编号")
+    return bool(_gateway_places(first.root, first.key, [ref.family.name for ref in refs]))
+
+
 # LLM: 一条请求按主键一次查齐在哪几处，只看覆盖索引。答案只供挨着的几眼用，每处只回答一次；中间读写过别的网关记录
 #   （见 _borrow_read_connection 和两个登记改动的函数）就作废。正文、停止标记、执行编号永远现读，不从这里带出去。
 # 函数用途: 判断一条请求在不在某一处，挨着问的其余几处不再各查一遍。
@@ -1488,10 +1512,7 @@ def _gateway_exists(ref: KeptFileRef, families: Mapping[str, KeptFileFamily], gr
     places = step_looks.known_record(_gateway_exists, key)
     if places is None or ref.family.name not in places:
         names = [f.name for f in families_for_scope("gateway", families) if f.move_group == ref.family.move_group]
-        with read_leaf(ref.root, "gateway") as conn:
-            found = {row[0] for row in conn.execute(
-                f"SELECT family FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?",
-                (*names, ref.key)).fetchall()}
+        found = _gateway_places(ref.root, ref.key, names)
         places = {name: name in found for name in names}
         step_looks.remember_record(_gateway_exists, key, places)
     return places.pop(ref.family.name)

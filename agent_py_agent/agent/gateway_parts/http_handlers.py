@@ -900,6 +900,12 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         include_sealed=True,
     ):
         return
+    # 领取后可能又退回，前面分开看的三个位置都可能恰好错过它。
+    paths = server.paths
+    name = f"{request_id}.json"
+    if kept_files.gateway_record_in_any((paths.inbox / name, paths.processing / name, paths.terminal / name)):
+        _send_record_busy(handler, request_id)
+        return
     _send_request_denial(handler, 404, "not found", request_id)
 
 
@@ -1490,8 +1496,11 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
         return False
     observed = read_json_snapshot(request_path, context="gateway.http_pending.read")
     payload, request_load_error = observed.payload, observed.load_error
-    if not payload and request_load_error is None and not gateway_record_exists(request_path):
-        return False  # 处理期间队列原子移出，应继续检查规范终态。
+    if not payload and request_load_error is None:
+        if not gateway_record_exists(request_path):
+            return False  # 已经移出，继续查其他位置。
+        _send_record_busy(handler, access.request_id)
+        return True
     # 请求记录损坏时无法证明 owner；普通用户必须 fail-closed，不能顺带拿到
     # load report 中的服务器路径。管理员仍保留完整诊断视图。
     can_read = (
