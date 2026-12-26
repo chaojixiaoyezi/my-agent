@@ -46,7 +46,8 @@ EVENT_SEGMENT_QUARANTINE_DIRNAME = "quarantine"
 EVENT_SEGMENT_MANIFEST_MAX_BYTES = 64 * 1024
 # 段尾窗口字节数，与轮转判定封存日期时读取的尾窗一致。
 EVENT_SEGMENT_TAIL_WINDOW_BYTES = 64 * 1024
-# 按量证明的第一窗字节数（约六十行）；窗内全证完，下一窗才翻倍。
+# 按量证明的第一窗字节数；窗内全证完，下一窗才翻倍。
+# measured: 真实事件行约 1 KB，64 KB 约六十行；原来一律读满 8 MB，本机一个人为此空转三千多圈。
 EVENT_SEGMENT_FIRST_WINDOW_BYTES = 64 * 1024
 # 一条 IN 查询的参数个数，兼容 SQLite 默认变量上限（与现有前缀删除批次一致）。
 EVENT_SEGMENT_SQL_BATCH_COUNT = 900
