@@ -165,10 +165,12 @@ def test_restart_after_failed_channel_reply_retries_delivery_without_reposting(t
         resumed.register_adapter(adapter)
         store = resumed._delivery_worker.store
         head, tail = store.records()
-        assert (head.state, tail.state) == ("submitted", "prepared")
-        assert head.next_attempt_at > head.updated_at
-        assert store.compare_and_swap(head, replace(head, next_attempt_at=0.0))
-        _advance(resumed, "om_head", "submitted")
+        # 没送出去的拒绝原因换到自己的车道，重启后照样补发；后面的消息不用等它。
+        assert (head.state, tail.state) == ("stop_reply_pending", "prepared")
+        now = time.time()
+        lanes = {row.provider_message_id: row for row in store.due_lane_heads(now, urgent=False, limit=4)}
+        assert set(lanes) == {"om_head", "om_tail"}
+        resumed._delivery_worker._process_record(lanes["om_head"], now, steps=1)
         for state in ("prepared", "payload_ready", "submitted"):
             _advance(resumed, "om_tail", state)
         assert [payload["prompt"] for _, payload in posts] == ["处理这条消息", "/new"]
