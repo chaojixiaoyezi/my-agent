@@ -127,8 +127,9 @@ def _cancellation_guidance(row):
         outcome = row["settlement"]["cleanup_outcome"]
         state = "清理结果仍未知。" if outcome == "unknown" else f"清理结果为 {outcome}。"
         return {"hint": "之前已确认，本次无新操作。" + state}
+    if row["reason_code"] == "OLDER_THAN_FILTER":
+        return {"hint": "不在本次筛选范围，本次未核对确认状态。"}
     reason = {
-        "OLDER_THAN_FILTER": "轮次未达到指定天数，请等满原定期限。",
         "SOURCE_CHANGED": "原记录已变化，须重新核对。",
         "SCHEDULED_TASK_UNREADABLE": "任务记录无法读取，请先修复原记录。",
         "SCHEDULER_CLAIM_LIVE_OR_UNKNOWN": "执行租约仍有效或无法核实，请等宿主确认退出。",
@@ -652,8 +653,8 @@ class RuntimeGovernanceTool(BaseTool):
             quota_enforcer=owner_quota_enforcer_from_policy(home.owner_home_dir, quota_path=home.owner_quota_json))
         result = settle_scoped_scheduler_cancellation(target, repository, run_id, older_than_seconds=days * 86400)
         report = {'owner_id': owner_id, 'scheduler_cancellations': [result]}
-        # 重复确认没有新的失败，仍保留逐轮 settled=False，避免外层再附失败恢复建议。
-        if result['reason_code'] == 'SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED':
+        # 筛选排除和重复确认都没有新操作，保留逐轮 settled=False，不触发失败恢复建议。
+        if result['reason_code'] in {'OLDER_THAN_FILTER', 'SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED'}:
             return _reply(report)
         if not result['settled']:
             report['next_action'] = _cancellation_guidance(result)['hint']

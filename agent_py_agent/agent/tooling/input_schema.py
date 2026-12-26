@@ -6,9 +6,11 @@ This module accepts only the finite JSON Schema subset enforced by the runtime.
 It contains no legacy tool-contract compilation or parameter-completion logic.
 """
 
+import json
 import math
 import re
 from copy import deepcopy
+from itertools import islice
 from typing import Any
 
 from ..contracts.tool_input_schema import (
@@ -68,6 +70,48 @@ _SCHEMA_KEYS = frozenset(
 _JSON_SCHEMA_TYPES = frozenset(
     {"array", "boolean", "integer", "null", "number", "object", "string"}
 )
+
+
+def enum_preview(values: object) -> tuple[list[str], bool]:
+    """展示截短的选项时仍允许查完整定义。先限制原串，避免为预览编码整个长串。"""
+    if not (isinstance(values, list) and 0 < len(values) <= 12
+            and all(value is None or isinstance(value, (str, int, float, bool)) for value in values)):
+        return [], False
+    words = [json.dumps(value[:64] if isinstance(value, str) else value, ensure_ascii=False) for value in values]
+    shown = [word[:64] for word in words]
+    return shown, shown == words
+
+
+def can_inline_number(value: object) -> bool:
+    return (type(value) is int and value.bit_length() <= 256) or (type(value) is float and math.isfinite(value))
+
+
+def validation_issue_preview(issues):
+    """只展示前四项，判断纠错信息是否完整时也用同一范围。"""
+    return tuple(islice(issues, 4))
+
+
+def has_field_corrections(issues: tuple[ToolInputIssue, ...]) -> bool:
+    shown = validation_issue_preview(issues)
+    return len(shown) == len(issues) and all(_has_field_correction(issue) for issue in shown)
+
+
+def _has_field_correction(issue: ToolInputIssue) -> bool:
+    """只认校验器给出的字段事实，未指明目标的额外字段仍需核对定义。"""
+    facts = issue.details or {}
+    if facts.get("validation_hint") or facts.get("moved_hint"):
+        return True
+    if issue.path == "$":
+        return False
+    if issue.keyword == "required":
+        return facts.get("expected_type") in _JSON_SCHEMA_TYPES
+    if issue.keyword == "additionalProperties":
+        return bool(facts.get("suggested_path") and facts.get("expected_type"))
+    if issue.keyword == "enum":
+        return enum_preview(issue.expected)[1]
+    if "actual_length" in facts or issue.keyword in {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"}:
+        return can_inline_number(issue.expected)
+    return issue.keyword == "type"
 
 
 class _NeedsDeepcopy(Exception):

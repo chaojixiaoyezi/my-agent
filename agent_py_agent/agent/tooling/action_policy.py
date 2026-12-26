@@ -56,7 +56,7 @@ from ..plugin_host.schemas import closed, integer, text, validate_object
 from ..settings.runtime_guard_config import runtime_guard_bool, runtime_guard_int
 from ..user_space.owner_policy import OwnerServiceStore
 from ..user_space.owner_quota import OwnerQuotaChange, owner_quota_enforcer_from_policy
-from .input_schema import normalize_tool_input, validate_tool_input
+from .input_schema import has_field_corrections, normalize_tool_input, validate_tool_input
 from .models import (
     ToolRuntime,
     ToolRuntimeSnapshot,
@@ -352,7 +352,9 @@ def _schema_decision(call: ToolCall, runtime: ToolRuntime, snapshot: ToolRuntime
     # 不把原参数里的凭据、命令或写入正文拼回提示，只引导读取同一快照上的公开声明。
     from .schema_detail import can_suggest_schema_detail, schema_detail_hint
 
-    if runtime.exposure.model_visible and can_suggest_schema_detail(snapshot, runtime.model_spec.name):
+    if (runtime.exposure.model_visible and not correction_code
+            and not has_field_corrections(validation.issues)
+            and can_suggest_schema_detail(snapshot, runtime.model_spec.name)):
         advice = evidence.get("next_action") or "本次未执行。按报错字段修正参数，勿原样重试。"
         evidence["next_action"] = advice + schema_detail_hint(runtime.model_spec.name)
     conflict = next(

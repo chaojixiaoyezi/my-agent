@@ -728,17 +728,11 @@ class ScheduleTool(BaseTool):
         payload = json.loads(outcome.output)
         payload["deduplicated"] = deduped
         if not deduped and requested_delivery is None and job["delivery"]["mode"] == "local":
-            notice = "普通结果只留档，不会发回当前聊天。"
-            if extras is not None or "notice_policy" in params:
-                # 用户另行指定了通知，按保存后的设置说明收件人与加急，不建议改回原会话。
-                hint = notice + payload["settings_summary"] + "必须告诉用户以上通知设置。"
-                payload = {"hint": hint, **payload}
-            else:
-                call = {"action": "update", "job_id": job["job_id"], "delivery": {"mode": "origin"}}
-                payload = {"hint": notice + "必须告诉用户这一点。仅当用户要求发回时再调 schedule 的 next_call。",
-                           "next_call": call, **payload}
-            payload["settings_summary"] = notice + payload["settings_summary"]
-            outcome.result_envelope["settings_summary"] = payload["settings_summary"]
+            hint = "普通结果只留档，不会发回当前聊天。必须告诉用户这一点，并按 settings_summary 说明通知设置。"
+            payload = {"hint": hint, **payload}
+            if extras is None and "notice_policy" not in params:
+                payload["hint"] += "仅当用户要求发回时再调 schedule 的 next_call。"
+                payload["next_call"] = {"action": "update", "job_id": job["job_id"], "delivery": {"mode": "origin"}}
         return replace(outcome, output=json.dumps(payload, ensure_ascii=False))
 
     # LLM: 只更新显式字段，事件来源使用同次锁外网络预检；已预留run保持原冻结策略，写入仍持原群权限锁。

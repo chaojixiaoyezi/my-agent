@@ -10,7 +10,6 @@ import errno
 import hashlib
 import json
 import logging
-import math
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -47,6 +46,7 @@ from .delegated_scope import (
     is_delegated_read_only,
 )
 from .event_observation import ToolEventObservation
+from .input_schema import can_inline_number, enum_preview, validation_issue_preview
 from .liveness import ActivityHeartbeat
 from .models import (
     ResourceScopeResolutionError,
@@ -1888,14 +1888,8 @@ def _render_validation_issues(raw: object) -> str:
     """
     if not isinstance(raw, list):
         return ""
-    parts: list[str] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        parts.append(_render_validation_issue(item))
-        if len(parts) >= 4:
-            break
-    return "; ".join(parts)
+    shown = validation_issue_preview(item for item in raw if isinstance(item, dict))
+    return "; ".join(_render_validation_issue(item) for item in shown)
 
 
 # LLM: 单条 issue 独立渲染，主循环只做有界收集；分支只读取结构化诊断字段，绝不检查参数正文。
@@ -1929,9 +1923,9 @@ def _render_validation_issue(item: dict[str, object]) -> str:
                 + _type_shape_hint(item, facts, empty, fields_hint))
     if keyword == 'enum':
         values = item.get('expected')
-        if (isinstance(values, list) and 0 < len(values) <= 12
-                and all(value is None or isinstance(value, (str, int, float, bool)) for value in values)):
-            return f"{path}: 只能是 {'、'.join(json.dumps(value, ensure_ascii=False)[:64] for value in values)} 之一"
+        choices, _ = enum_preview(values)
+        if choices:
+            return f"{path}: 只能是 {'、'.join(choices)} 之一"
         if facts.get("composition_keyword") and isinstance(values, list) and len(values) > 12:
             return f"{path}: 请从该字段声明的 {len(values)} 个可选值中选择一个"
     if keyword in ('minLength', 'maxLength', 'minItems', 'maxItems', 'minProperties', 'maxProperties'):
@@ -1971,24 +1965,15 @@ def _type_shape_hint(item: dict[str, object], facts: dict, empty: str, fields_hi
 
 
 
-def _safe_boundary_number(value: object) -> str | None:
-    """只展示有界、有限的原结构化数；拒绝bool、字符串和伪造的超大整数。"""
-    if type(value) is int and value.bit_length() <= 256:
-        return str(value)
-    if type(value) is float and math.isfinite(value):
-        return str(value)
-    return None
-
-
 def _render_length_boundary_issue(path: str, keyword: str, expected: object, facts: dict) -> str:
     """字符、数组项、对象字段分开计量；只读validator计数，不读取或裁剪原输入。"""
-    if type(expected) is not int or expected < 0 or expected.bit_length() > 256:
+    if type(expected) is not int or expected < 0 or not can_inline_number(expected):
         return ''
     kind, unit = {'Length': ('字符串', '个字符'), 'Items': ('数组', '项'),
                   'Properties': ('对象', '个字段')}[keyword[3:]]
     relation = '至少' if keyword.startswith('min') else '最多'
     count = facts.get('actual_length')
-    actual = f'；实际 {count} {unit}' if type(count) is int and count >= 0 and count.bit_length() <= 256 else ''
+    actual = f'；实际 {count} {unit}' if type(count) is int and count >= 0 and can_inline_number(count) else ''
     direction = '补齐' if keyword.startswith('min') else '缩减'
     unit_hint = '字符数不是UTF-8字节数。' if keyword.endswith('Length') else ''
     return (f'{path}: {keyword} 要求{kind}{relation} {expected} {unit}{actual}。'
@@ -1998,13 +1983,12 @@ def _render_length_boundary_issue(path: str, keyword: str, expected: object, fac
 
 def _render_numeric_boundary_issue(path: str, keyword: str, expected: object, facts: dict) -> str:
     """没有结构化实际值就只展示边界，不从异常文字或原输入猜测数值。"""
-    limit = _safe_boundary_number(expected)
-    if limit is None:
+    if not can_inline_number(expected):
         return ''
     relations = {'minimum': '>=', 'maximum': '<=', 'exclusiveMinimum': '>', 'exclusiveMaximum': '<'}
-    requirement = f'数值必须是 {limit} 的整数倍' if keyword == 'multipleOf' else f'数值必须 {relations[keyword]} {limit}'
-    actual = _safe_boundary_number(facts.get('actual_number'))
-    suffix = f'；实际数值 {actual}' if actual is not None else ''
+    requirement = f'数值必须是 {expected} 的整数倍' if keyword == 'multipleOf' else f'数值必须 {relations[keyword]} {expected}'
+    actual = facts.get('actual_number')
+    suffix = f'；实际数值 {actual}' if can_inline_number(actual) else ''
     return (f'{path}: {keyword} 要求{requirement}{suffix}。'
             '下一步：在原输入上按该数值关系修正此字段，仍传JSON数字。本次未执行，勿原样重试。')
 
