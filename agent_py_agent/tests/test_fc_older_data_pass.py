@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 from contextlib import ExitStack, closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from agent_py_agent.agent.conversation import ConversationStore, message_scan, u
 from agent_py_agent.agent.conversation import store_usage as usage
 from agent_py_agent.agent.gateway_parts import older_data_pass
 from agent_py_agent.agent.gateway_parts.older_data_pass import OlderDataPass
+from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
 from agent_py_agent.agent.user_space.storage_migration import foreground_activity, is_speaking
@@ -184,6 +186,7 @@ def test_the_door_opens_in_time_and_the_rest_is_converted_afterwards(homes, monk
         clock[0] += 200.0  # 每个人算 200 秒：转完两个就到点
 
     monkeypatch.setattr(older_data_pass.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(older_data_pass, "_BEFORE_OPENING_SECONDS", 300)
     monkeypatch.setattr(older_data_pass, "_needed_to_answer", needed)
     said = []
     older = OlderDataPass(gateway, owners, main, said.append)
@@ -192,6 +195,28 @@ def test_the_door_opens_in_time_and_the_rest_is_converted_afterwards(homes, monk
     monkeypatch.undo()
     older.run(threading.Event())
     assert said[2].endswith("left=6") and said[-1].endswith("left_for_first_use=0")
+    assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
+
+
+def test_one_with_very_much_data_does_not_keep_the_others_waiting(homes, monkeypatch):
+    """数据特别多的那个转一会儿就先放下，等数据不多的人都好了再接着转；转到一半的那一类整笔撤掉，最后一份不少。"""
+    gateway, owners, main, others = homes
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 1)
+    made = {path: body for home in (main, *others) for path, body in _old_home(home).items()}
+    clock, take, ready, begun = [0.0], older_data_pass._needed_to_answer, [], []
+    monkeypatch.setattr(OlderDataPass, "_people", lambda _self, _stop: [main, *others])
+
+    def needed(home):
+        begun.append(home)
+        for _ in take(home):
+            clock[0] += 5.0 if home == main else 0.01
+            yield
+        ready.append(home)
+
+    monkeypatch.setattr(older_data_pass.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(older_data_pass, "_needed_to_answer", needed)
+    assert _open(gateway, owners, main)[-1].endswith("left_for_later=0")
+    assert begun == [main, *others, main] and ready == [*others, main]
     assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
 
 
@@ -242,6 +267,49 @@ def test_one_whose_data_cannot_be_read_does_not_keep_the_door_shut(homes, monkey
     monkeypatch.setattr(older_data_pass, "_needed_to_answer", take)
     assert _run(gateway, owners, main)[-1].endswith("left_for_first_use=0")
     assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
+
+
+def test_a_list_that_cannot_be_read_does_not_keep_the_door_shut(homes, monkeypatch, caplog):
+    gateway, owners, main, _others = homes
+    _old_home(main)
+
+    def broken(*_args, **_kwargs):
+        raise PermissionError("owners")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(older_data_pass, "discover_owner_home_page", broken)
+        older = OlderDataPass(gateway, owners, main, lambda _line: None)
+        older.before_opening(lambda _progress: None)
+    assert "OLDER_DATA_PASS_NOT_LISTED" in caplog.text
+    older.run(threading.Event())  # 开门以后后台再列一次
+    assert not any((main / _WAKES).iterdir()) and older._is_done()
+
+
+def test_a_list_with_gaps_is_never_the_whole_list(homes, monkeypatch):
+    gateway, owners, main, _others = homes
+    whole = older_data_pass.discover_owner_home_page
+    with monkeypatch.context() as patch:
+        patch.setattr(older_data_pass, "discover_owner_home_page", lambda *args, **kwargs: replace(whole(*args, **kwargs), incomplete=True))
+        assert _open(gateway, owners, main)[-1].endswith("left_for_later=0")
+    assert not OlderDataPass(gateway, owners, main, print)._is_done()  # 没列全的，下次启动再看一遍
+    _open(gateway, owners, main)
+    assert OlderDataPass(gateway, owners, main, print)._is_done()
+
+
+def test_a_disk_that_does_not_answer_does_not_keep_the_door_shut(homes, monkeypatch, caplog):
+    gateway, owners, main, _others = homes
+    answers = threading.Event()
+    monkeypatch.setattr(older_data_pass, "_BEFORE_OPENING_SECONDS", 0.2)
+    monkeypatch.setattr(older_data_pass, "_LAST_PIECE_SECONDS", 0.2)
+    monkeypatch.setattr(older_data_pass, "_LOOK_AGAIN_SECONDS", 0.01)
+    monkeypatch.setattr(older_data_pass, "_needed_to_answer", lambda _home: iter([answers.wait(20)]))
+    began = time.monotonic()
+    try:
+        assert _open(gateway, owners, main)[-1].startswith("status=opening")
+        assert time.monotonic() - began < 10 and "OLDER_DATA_PASS_STUCK" in caplog.text
+        assert not OlderDataPass(gateway, owners, main, print)._is_done()
+    finally:
+        answers.set()
 
 
 def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_be_written(tmp_path, monkeypatch, capsys):
@@ -436,6 +504,44 @@ def test_who_speaks_first_takes_only_his_own_conversation(homes, monkeypatch):
     assert waiting == set(left())  # 还在外面的，谁都看得出来
     assert _run(gateway, owners, main)[-1].endswith("left_for_first_use=0")
     assert _all_usage(others[1]) == _all_usage(others[0]) and left() == ["thread-8"]
+
+
+def test_two_who_want_the_same_ledger_leave_no_false_note(homes, monkeypatch):
+    """后台读到一半，本人先接好、把原件收走了：后台手上那份不算数，不留下一笔“读不懂”。"""
+    home, seen = homes[3][0], []
+    _old_ledgers(home, [f"thread-{n}" for n in range(5)])
+    monkeypatch.setattr(usage_index, "_USAGE_BATCH_LEDGERS_COUNT", 2)
+    store, read = ConversationStore(home / _TALKS).model_usage, usage_index._read_older_ledger
+
+    def late(space, directory, names, stem, **kwargs):
+        if stem != "thread-0" or seen:
+            return read(space, directory, names, stem, **kwargs)
+        seen.append(stem)
+        assert store.summary(stem)["event_count"] == 4
+        return usage_index._OlderLedger(stem, kept_files.OlderFiles(), [], [], [], DataCorruptionError("changed during switch"))
+
+    monkeypatch.setattr(usage_index, "_read_older_ledger", late)
+    assert len(list(store.take_over_older())) == 3 and seen
+    assert _rows(home, "SELECT * FROM model_usage_source_issues") == []
+    assert store.summary("thread-0")["event_count"] == 4
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_a_note_about_a_ledger_that_went_away_does_not_stay(homes, monkeypatch, last):
+    """还没轮到就进了回收站的会话：原件不在了，“还没接”那一笔也跟着销掉；别的都接完了也一样。"""
+    home = homes[3][0]
+    folder = _old_ledgers(home, [f"thread-{n}" for n in range(5)])
+    monkeypatch.setattr(usage_index, "_USAGE_BATCH_LEDGERS_COUNT", 2)
+    store = ConversationStore(home / _TALKS).model_usage
+    waiting = "SELECT stem FROM model_usage_source_issues ORDER BY stem"
+    assert store.summary("thread-1")["event_count"] == 4 and len(_rows(home, waiting)) == 4
+    for path in folder.glob("*.jsonl") if last else (folder / "thread-3.jsonl",):
+        path.unlink()
+    if last:
+        store.window_source_plan()
+    else:
+        assert len(list(store.take_over_older())) == 2
+    assert _rows(home, waiting) == []
 
 
 def test_who_speaks_first_takes_only_the_index_of_his_own_chat(homes, monkeypatch):

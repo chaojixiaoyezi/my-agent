@@ -751,7 +751,7 @@ def test_background_process_settled_ttl_seconds_registered_in_parameter_registry
                     background_process_settled_ttl_seconds=ttl,
                     owner_maintenance_scan_interval_seconds=0.0,
                 ),
-                home_paths=SimpleNamespace(root=tmp_path, owner_home_dir=owner_home),
+                home_paths=SimpleNamespace(root=tmp_path, owner_home_dir=owner_home, owners_dir=tmp_path / "owners"),
                 subagents=SimpleNamespace(workspace=tmp_path / "subagents"),
             )
             args = SimpleNamespace(after_pid=after_pid)

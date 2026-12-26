@@ -68,6 +68,7 @@ def test_offline_update_reports_blocked_plugin_before_releasing_predecessor(cont
     monkeypatch.setattr(process, "make_agent", lambda _args: context.agent)
     monkeypatch.setattr(process, "gateway_paths", lambda _agent: paths)
     monkeypatch.setattr(process, "_gateway_run_context_from_args", lambda _args: context)
+    monkeypatch.setitem(context.__dict__, "older_data", SimpleNamespace(before_opening=lambda _checkpoint: None))
     monkeypatch.setattr(process, "_preflight_required_local_credential", lambda _agent: None)
     monkeypatch.setattr(process, "_cmd_gateway_run_setup", setup)
     monkeypatch.setattr(process, "_cmd_gateway_run_threads", lambda *_a, **_k: (

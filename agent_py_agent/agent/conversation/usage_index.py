@@ -513,6 +513,7 @@ def switch_usage_space(
         raise ValueError("batch_size must be positive")
     result = {"imported": 0, "removed": 0, "sources_examined": 0}
     ready: list[_OlderLedger | None] = []
+    waited: set[str] = set()
     retry = held = False
     unsettled: list[str] = []
 
@@ -567,7 +568,8 @@ def switch_usage_space(
     # 只接几份的，还没占着他的库就先读好，真要写的时候才去拿。
     def found():
         if only is None:
-            return _has_legacy_usage_artifacts(directory)
+            return _has_legacy_usage_artifacts(directory) or _has_noted_sources(owner_root, space)
+        waited.update(_still_waiting_now(owner_root, space, only))
         read = partial(_read_older_ledger, space, directory, {stem: _is_ledger_source(directory, stem) for stem in only},
                        scope_fn=scope_fn, identity_fn=identity_fn)
         ready.extend(chain.from_iterable(kept_files.older_piles(only, lambda pile: [read(stem) for stem in pile])))
@@ -582,13 +584,21 @@ def switch_usage_space(
                     "INSERT OR IGNORE INTO model_usage_source_issues VALUES(?,?,'pending_adoption',1)",
                     ((space, stem) for stem, _regular in _legacy_source_names(directory)),
                 )
+            taken = waited.difference(_still_waiting(conn, space, only))
             for stem, ledger in zip(only, ready, strict=True):
-                adopt_one(conn, stem, ledger, older)
+                if stem not in taken:  # 读完到动手写之间，另一个线程已经接好、把原件收走了的，手上读到的不算数
+                    adopt_one(conn, stem, ledger, older)
             return
         names = {}
         for stem, regular in _legacy_source_names(directory):
             names[stem] = names.get(stem, True) and regular
         stems = sorted(names)
+        # 记着一笔、原件却已经不在的（会话进了回收站，或者别的线程正好收走了），没有东西可接了，那一笔也销掉。
+        conn.executemany("DELETE FROM model_usage_source_issues WHERE space=? AND stem=?", [
+            (space, stem) for (stem,) in conn.execute(
+                "SELECT DISTINCT stem FROM model_usage_source_issues WHERE space=? AND stem<>''", (space,)
+            ).fetchall() if stem not in names
+        ])
         if limit is not None:
             failures = {r[0] for r in conn.execute(
                 "SELECT stem FROM model_usage_source_issues WHERE space=? AND reason!='pending_adoption'", (space,)
@@ -703,6 +713,29 @@ def _merge_legacy_rows(conn, rows, totals, batch_size, hook):
     return inserted
 
 
+# 函数用途: 这几份旧账本里，库里还记着“没接”的是哪几份。
+def _still_waiting(conn, space: str, stems: Iterable[str]) -> list[str]:
+    return [stem for stem in stems if conn.execute(
+        "SELECT 1 FROM model_usage_source_issues WHERE space=? AND stem=? AND reason='pending_adoption'", (space, stem),
+    ).fetchone() is not None]
+
+
+# 函数用途: 不在写事务里看同一件事：这个空间还没人动过的，要接的那几份都算没接。
+def _still_waiting_now(owner_root: Path, space: str, stems: Iterable[str]) -> Iterable[str]:
+    if not is_space_marked(owner_root, space):
+        return stems
+    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+        return _still_waiting(conn, space, stems)
+
+
+# 函数用途: 库里还有没有记着“没接”或者“读不懂”的账本；全接完的时候要拿文件夹对一遍，原件已经不在的就销掉。
+def _has_noted_sources(owner_root: Path, space: str) -> bool:
+    if not is_space_marked(owner_root, space):
+        return False
+    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+        return conn.execute("SELECT 1 FROM model_usage_source_issues WHERE space=? LIMIT 1", (space,)).fetchone() is not None
+
+
 # 函数用途: 这个会话的旧账本是不是普通文件、它的封存段是不是真文件夹；都没有也算是，读出来就是空的。
 def _is_ledger_source(directory: Path, stem: str) -> bool:
     hot = directory / f"{stem}.jsonl"
@@ -721,12 +754,8 @@ def _take_over_ledgers(owner_root, space, directory, thread_id, *, scope_fn, ide
         switch()
         return
     stem = safe_file_stem(thread_id)
-    if is_space_marked(owner_root, space):
-        with kept_files._borrow_read_connection(owner_root, "user") as conn:
-            if conn.execute("SELECT 1 FROM model_usage_source_issues WHERE space=? AND stem=? AND reason='pending_adoption'",
-                            (space, stem)).fetchone() is None:
-                return
-    switch(only=(stem,))
+    if _still_waiting_now(owner_root, space, (stem,)):
+        switch(only=(stem,))
 
 
 # LLM: 每一批先读好、再短短写一次，写的时候才占着他的库；两批之间停在 yield，由调用方让出一会儿。

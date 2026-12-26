@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2237,
+  "count": 2239,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7718,10 +7718,18 @@
     {
       "name": "_BEFORE_OPENING_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/older_data_pass.py",
-      "value": 300,
+      "value": 900,
       "unit": "秒",
       "category": "其它",
-      "description": "开门以前最多转这么久。安装程序等新网关就绪最多等 600 秒，网关自己启动还要几十秒。"
+      "description": "开门以前最多转这么久。转不完就开门，等于让还没转的人开口时自己等；安装程序等得比这更久，见 installer 的 _UPDATE_START_READY_SECONDS。"
+    },
+    {
+      "name": "_FIRST_TURN_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/older_data_pass.py",
+      "value": 10,
+      "unit": "秒",
+      "category": "其它",
+      "description": "第一轮每个人每样最多转这么久，转不完先放下、排到后面：数据不多的人先都好，不让几个数据特别多的占满了手、别人一个都轮不到。"
     },
     {
       "name": "_GIVE_WAY_SECONDS",
@@ -7730,6 +7738,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "转完一类最多歇这么久再转下一类：正等着写这个人的库的线程，SQLite 让它最多隔 0.1 秒看一次，不歇它就一直抢不到。"
+    },
+    {
+      "name": "_LAST_PIECE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/older_data_pass.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "其它",
+      "description": "到点以后，手上那一小块最多再等这么久。盘卡死、线程回不来的，不等它，照常开门。"
     },
     {
       "name": "_LOOK_AGAIN_SECONDS",

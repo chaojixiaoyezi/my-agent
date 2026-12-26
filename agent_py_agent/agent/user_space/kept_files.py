@@ -1123,11 +1123,13 @@ _BEING_TAKEN_OVER: set[str] = set()
 @contextmanager
 def _taking_over(root: Path, scope: KeptScope) -> Iterator[None]:
     db_key = str(db_path_for_root(root, scope))
+    outermost = db_key not in _BEING_TAKEN_OVER  # 转一类的半路上可能先转另一类：里面那一层不能替外面擦掉
     _BEING_TAKEN_OVER.add(db_key)
     try:
         yield
     finally:
-        _BEING_TAKEN_OVER.discard(db_key)
+        if outermost:
+            _BEING_TAKEN_OVER.discard(db_key)
 
 
 # LLM: 数据特别多、盘又慢的时候，转一类可能超过数据库统一的等待上限；那不是出错，是活还没干完。报“数据库忙”会让这句话白问。
@@ -3809,19 +3811,27 @@ def _sync_parent_dir(directory: Path) -> None:
         os.close(fd)
 
 
-# LLM: 导回的位置上本来就有一份，说明当年没接成、原件一直留着。旧版要用的是库里这一份；原件改名留在旁边，不盖掉。
+# LLM: 导回的位置上本来就有一份：当年没接成、一直留着的，或者刚接好、还没来得及收走的。旧版要用的是库里这一份；
+#   原件改名留在旁边，不盖掉，也不因为它拒绝退回——一份对不上的原件不能把所有人都挡在新版里。
+# 函数用途: 把写回位置上的原件连同它旁边的附属文件改名放到旁边；folder 是另外放到哪个文件夹。
+def set_aside(dest: Path, *, beside: Sequence[str] = (), folder: Path | None = None) -> None:
+    aside = f"{(folder or dest.parent) / dest.name}.older-{uuid.uuid4().hex[:8]}"
+    for suffix in ("", *beside):
+        if os.path.lexists(f"{dest}{suffix}"):
+            os.rename(f"{dest}{suffix}", f"{aside}{suffix}")
+    _LOGGER.error("OLDER_SOURCE_DIFFERS source=%s kept_as=%s", dest, aside)
+
+
 # 函数用途: 导回以前，把同名而内容不同的原件改名放到旁边；内容相同的不动。
 def _set_aside_different(dest: Path, body: bytes) -> None:
     try:
-        if dest.read_bytes() == body:
+        if body.startswith(dest.read_bytes()):  # 一样，或者原处那份整个都在库里这一份的开头：盖过去不丢东西
             return
     except FileNotFoundError:  # absent: 原来的位置上没有旧件，直接把库里这一份写回去
         return
     except OSError as exc:  # keep: 读不了的旧件也不能盖掉，和内容不同的一样改名放在旁边
         _LOGGER.warning("OLDER_SOURCE_UNREADABLE source=%s reason=%s", dest, type(exc).__name__)
-    aside = dest.with_name(f"{dest.name}.older-{uuid.uuid4().hex[:8]}")
-    dest.rename(aside)
-    _LOGGER.error("OLDER_SOURCE_DIFFERS source=%s kept_as=%s", dest, aside.name)
+    set_aside(dest)
 
 
 # 退回旧版写回小文件时，一叠的份数：一叠一起落盘一次。
@@ -3832,11 +3842,16 @@ _BACK_WRITERS_COUNT = 8  # measured: 12-26 见 write_back
 
 # 函数用途: 写好一份临时文件，内容和修改时间都放好，还没有等它落盘。
 def _back_beside(dest: Path, body: bytes, mtime_ns: int) -> Path:
-    tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
-    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
-        handle.write(body)
-    os.utime(tmp, ns=(mtime_ns, mtime_ns))
-    return tmp
+    tmp, whole = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp", False
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+            handle.write(body)
+        os.utime(tmp, ns=(mtime_ns, mtime_ns))
+        whole = True
+        return tmp
+    finally:
+        if not whole:  # 多半是盘满了，半份也占着地方
+            tmp.unlink(missing_ok=True)
 
 
 # 函数用途: 等一份写好的文件落盘；写坏了在这里报错。

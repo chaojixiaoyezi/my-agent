@@ -260,6 +260,7 @@ def standalone_entry(context, tmp_path, monkeypatch, worker):
     monkeypatch.setattr(process, "make_agent", lambda _args: context.agent)
     monkeypatch.setattr(process, "gateway_paths", lambda _agent: context.paths)
     monkeypatch.setattr(process, "_gateway_run_context_from_args", lambda _args: context)
+    monkeypatch.setitem(context.__dict__, "older_data", SimpleNamespace(before_opening=lambda _checkpoint: None))
     monkeypatch.setattr(process, "_preflight_required_local_credential", lambda _agent: None)
     monkeypatch.setattr(process, "take_restart_marker", lambda _paths: None)
     monkeypatch.setattr(process, "_install_gateway_signal_handlers", lambda *a: {})

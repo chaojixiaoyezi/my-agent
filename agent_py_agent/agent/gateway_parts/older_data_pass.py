@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sqlite3
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import wait
+from contextlib import suppress
 from functools import partial
 from itertools import chain
 from pathlib import Path
 from types import SimpleNamespace
 
+from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..conversation.message_scan import take_over_older_dedupes
 from ..conversation.observation_index import ensure_storage_obs_db_active
 from ..conversation.store import ConversationStore
@@ -35,8 +38,12 @@ _LOGGER = logging.getLogger(__name__)
 _EVERYBODY_DONE = "gw_older_data_done"
 # 转完一类最多歇这么久再转下一类：正等着写这个人的库的线程，SQLite 让它最多隔 0.1 秒看一次，不歇它就一直抢不到。
 _GIVE_WAY_SECONDS = 0.15  # measured: 12-26 SQLite 忙等的间隔从 1 毫秒加到 100 毫秒封顶；歇 0.15 秒，等着的人一定轮得到
-# 开门以前最多转这么久。安装程序等新网关就绪最多等 600 秒，网关自己启动还要几十秒。
-_BEFORE_OPENING_SECONDS = 300  # measured: 12-26 真实主账号（190 万个旧文件）一个人约一分钟，四个人一起转
+# 开门以前最多转这么久。转不完就开门，等于让还没转的人开口时自己等；安装程序等得比这更久，见 installer 的 _UPDATE_START_READY_SECONDS。
+_BEFORE_OPENING_SECONDS = 900  # measured: 12-26 真实主账号（190 万个旧文件）一个人约一分钟，四个人一起转；五十个这么大的约十几分钟
+# 第一轮每个人每样最多转这么久，转不完先放下、排到后面：数据不多的人先都好，不让几个数据特别多的占满了手、别人一个都轮不到。
+_FIRST_TURN_SECONDS = 10  # measured: 12-26 普通的人一两秒；八个数据特别多的一起来，到 300 秒时十个普通的人还一个都没轮到
+# 到点以后，手上那一小块最多再等这么久。盘卡死、线程回不来的，不等它，照常开门。
+_LAST_PIECE_SECONDS = 60  # measured: 12-26 一类数据最后落盘那一下，每秒只写 28 MB 的盘上也不到 10 秒
 # 开门以前同时替几个人转：每个人八个读者、一个写手。
 _PEOPLE_AT_ONCE_COUNT = 4  # measured: 12-26 见 before_opening
 # 等上一个人的原件删完、等正在说话的人说完，都隔这么久看一次。
@@ -51,6 +58,8 @@ def _last_used(home: Path) -> float:
             seen = max(seen, Path(f"{runtime_db_path(home)}{name}").stat().st_mtime)
         except FileNotFoundError:  # absent: 他还没有库，或者库旁边没有 -wal，按没用过排在后面
             continue
+        except OSError as exc:  # keep: 这里只为排先后；他的文件夹看不了只影响他自己，轮到转他的时候再记
+            _LOGGER.warning("OLDER_DATA_PASS_ORDER_UNKNOWN home=%s reason=%s", home.name, type(exc).__name__)
     return seen
 
 
@@ -83,7 +92,10 @@ def _the_rest(home: Path) -> Iterator[None]:
     yield from take_over_older_dedupes(home)
 
 
-_Work = tuple[Path, Callable[[Path], Iterator[None]]]
+_Part = Callable[[Path], Iterator[None]]
+_Work = tuple[Path, _Part]
+# 转一个人的时候会碰到的错：只影响他自己，记下来接着转别人。
+_ONLY_THIS_ONE = (OSError, ValueError, TypeError, KeyError, RuntimeError, DataCorruptionError, sqlite3.Error)
 
 
 # 函数用途: 要做的活排成一队：先是每个人开口要等的，再是每个人量大的那两样。
@@ -105,6 +117,7 @@ class OlderDataPass:
         self._main_home = main_home
         self._tell = tell
         self._left: deque[_Work] | None = None  # 开门以前没转完的；没有那一段的，从头排
+        self._all_listed = True  # 有文件夹列不出来，就不能说所有人都转完了
 
     def _people(self, stop: threading.Event) -> list[Path]:
         homes = {} if self._main_home is None else {Path(self._main_home): None}
@@ -112,6 +125,7 @@ class OlderDataPass:
         while not stop.is_set():
             page = discover_owner_home_page(self._owners_dir, after_cursor=after)
             homes.update(dict.fromkeys(Path(target.home_dir) for target in page.targets))
+            self._all_listed = self._all_listed and not page.incomplete
             after = page.next_cursor
             if after is None:
                 break
@@ -121,6 +135,8 @@ class OlderDataPass:
         return kept_files.is_name_marked(self._gateway_root, _EVERYBODY_DONE, scope="gateway")
 
     def _note_done(self) -> None:
+        if not self._all_listed:
+            return
         kept_files.adopt_tables(self._gateway_root, _EVERYBODY_DONE, scope="gateway",
                                 found=lambda: False, install=lambda _conn, _first, _older: None)
 
@@ -139,7 +155,7 @@ class OlderDataPass:
                     started = time.monotonic()
         except kept_files.TakeOverStopped:  # keep: 要停机、到点了或者他开口了，写到一半的已经整笔撤掉；没做完就照实交回
             return False
-        except (OSError, ValueError, TypeError, KeyError, RuntimeError, DataCorruptionError, sqlite3.Error) as exc:  # keep: 一个人没转成只影响他自己；以后还会再试，再不成就留给他第一次用的时候
+        except _ONLY_THIS_ONE as exc:  # keep: 一个人没转成只影响他自己；以后还会再试，再不成就留给他第一次用的时候
             _LOGGER.warning("OLDER_DATA_PASS_LEFT_ONE reason=%s: %.300s", type(exc).__name__, exc)
             return None
         return True
@@ -147,43 +163,62 @@ class OlderDataPass:
     # LLM: 开门以前没有人在说话，也没有别的后台跟着抢，几个人的一起转最快；安装程序正等着网关就绪，所以到点就开门，剩下的交给 run。
     #   数据全接好就开门，不等原件收完：收原件时谁都不用等，有的系统删几十万份文件要几分钟。
     #   checkpoint 在有人要取消这次启动时抛出：几个人手上没写完的都整笔撤掉，再往外抛。
+    #   转旧数据出什么错都不能挡着开门：名单列不出来、线程回不来，都记下来照常开门，没转的由后台或者他第一次用的时候接着转。
     # 函数用途: 第一次从旧版升上来，开门以前替大家转旧数据，最多转 _BEFORE_OPENING_SECONDS 秒；都转过的机器只看一眼标记。
     def before_opening(self, checkpoint: Callable[[str], None]) -> None:
         if self._is_done():
             return
         started, stop = time.monotonic(), threading.Event()
-        people = self._people(stop)
-        waiting, left, kinds, ready = _all_work(people), [], [], []
+        try:
+            people = self._people(stop)
+        except _ONLY_THIS_ONE as exc:  # keep: 名单列不出来不能挡着开门；开门以后后台再列一次
+            _LOGGER.error("OLDER_DATA_PASS_NOT_LISTED reason=%s: %.300s", type(exc).__name__, exc)
+            return
+        parts: tuple[_Part, ...] = (_needed_to_answer, _the_rest)
+        waiting = {part: deque(people) for part in parts}  # 每个人开口要等的那一排在前
+        long_ones, left, kinds, ready = set(), [], [], []
         self._tell(f"status=before_opening people={len(people)} at_most_seconds={_BEFORE_OPENING_SECONDS}")
 
         def leaving() -> bool:
             return stop.is_set() or time.monotonic() - started >= _BEFORE_OPENING_SECONDS
 
+        def next_one() -> _Work | None:
+            for part in parts:
+                with suppress(IndexError):  # absent: 这一排的最后一个刚被另一个线程拿走，看下一排
+                    return waiting[part].popleft(), part
+            return None
+
         def work_off() -> None:
-            while not leaving():
-                try:
-                    one = waiting.popleft()
-                except IndexError:  # absent: 剩下的最后一样刚被另一个线程拿走，这里没有活了
-                    return
-                if not self._take_over(one, leaving, kinds.append):
+            while not leaving() and (one := next_one()) is not None:
+                until = math.inf if one in long_ones else time.monotonic() + _FIRST_TURN_SECONDS
+                finished = self._take_over(one, lambda until=until: leaving() or time.monotonic() >= until, kinds.append)
+                if finished is False and not leaving():
+                    long_ones.add(one)
+                    waiting[one[1]].append(one[0])
+                elif not finished:
                     left.append(one)
                 elif one[1] is _the_rest:
                     ready.append(one)
 
         at_once = min(_PEOPLE_AT_ONCE_COUNT, max(1, (os.process_cpu_count() or 1) // 4))
-        with ThreadPoolExecutor(at_once, thread_name_prefix="older-data") as hands:
-            working = [hands.submit(work_off) for _ in range(at_once)]
-            try:
-                while wait(working, timeout=_LOOK_AGAIN_SECONDS).not_done:
-                    checkpoint(f"正在把旧版留下的数据接进数据库：{len(people)} 个人里转完了 {len(ready)} 个，一共接好了 {len(kinds)} 类")
-            finally:
-                stop.set()
-        broken = [error for error in (one.exception() for one in working) if error is not None]
-        for error in broken:  # 开不了门比转得慢严重得多：记下来，照常开门
+        hands = DurableDaemonThreadPoolExecutor(at_once, thread_name_prefix="older-data")
+        working = [hands.submit(work_off) for _ in range(at_once)]
+        try:
+            while wait(working, timeout=_LOOK_AGAIN_SECONDS).not_done and not leaving():
+                checkpoint(f"正在把旧版留下的数据接进数据库：{len(people)} 个人里转完了 {len(ready)} 个，一共接好了 {len(kinds)} 类")
+        finally:
+            stop.set()
+            finished, stuck = wait(working, timeout=_LAST_PIECE_SECONDS)
+            hands.shutdown(wait=not stuck)
+        broken = [error for error in (one.exception() for one in finished) if error is not None]
+        for error in broken:
             _LOGGER.error("OLDER_DATA_PASS_BROKE", exc_info=error)
-        left.extend(waiting)
-        self._left = deque(left)
-        if not left and not broken and not kept_files.originals_waiting():
+        if stuck:
+            _LOGGER.error("OLDER_DATA_PASS_STUCK threads=%d", len(stuck))
+        left.extend((home, part) for part in parts for home in waiting[part])
+        self._left = deque(sorted(left, key=lambda one: parts.index(one[1])))
+        self._all_listed = self._all_listed and not broken and not stuck  # 有人转到哪里说不清，下次启动再看一遍
+        if not left and not kept_files.originals_waiting():
             self._note_done()
         self._tell(f"status=opening seconds={time.monotonic() - started:.0f} left_for_later={len(left)}")
 
@@ -200,19 +235,18 @@ class OlderDataPass:
             home, work = one = waiting.popleft()
             finished = self._take_over(one, lambda home=home: stop.is_set() or is_speaking(home), stop.wait)
             put_off = put_off + 1 if finished is False else 0
-            if finished is None:  # 没做成的排到最后再试一次，还不成就留给他第一次用的时候
-                finished = one in failed
-                held += finished
-                failed.add(one)
-            if not finished:
+            if finished:
+                not_ready -= work is _needed_to_answer
+                if work is _needed_to_answer and not not_ready:
+                    self._tell(f"status=everybody_answers_at_once seconds={time.monotonic() - started:.0f}")
+            elif finished is None and one in failed:  # 试了两次都没成，留给他第一次用的时候
+                held += 1
+            else:
+                failed.update([one] if finished is None else [])
                 waiting.append(one)
                 if put_off >= len(waiting):  # 剩下的人都在说话
                     stop.wait(_LOOK_AGAIN_SECONDS)
                     put_off = 0
-            elif work is _needed_to_answer:
-                not_ready -= 1
-                if not not_ready:
-                    self._tell(f"status=everybody_answers_at_once seconds={time.monotonic() - started:.0f}")
         while kept_files.originals_waiting() and not stop.wait(_LOOK_AGAIN_SECONDS):  # 原件也收完了才算转完
             continue
         if stop.is_set():
