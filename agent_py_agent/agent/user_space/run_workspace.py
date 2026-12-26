@@ -223,9 +223,19 @@ def finish_run_workspace(request: FinishRunWorkspaceRequest) -> RunWorkspacePath
     changed = False
     with locked_json_path(paths.state_json):
         current = _read_json_object(paths.state_json)
-        if not current and empty_workspace_state(paths.state_json):
+        if not current and empty_workspace_state(paths.state_json, missing_ok=True):
             # 目录可以被下一次运行接管，不能沿用取锁前的身份。
-            identity = _workspace_identity(paths.root)
+            if paths.state_json.exists():
+                from . import read_packed_run_file
+
+                if read_packed_run_file(paths.state_json) is not None:
+                    return None
+                identity = _workspace_identity(paths.root)
+            else:
+                owner = workspace_pin_owner(paths.state_json) or run_workspace_owner_home(paths.root)
+                if owner is None or not request.run_id:
+                    return None
+                identity = _empty_workspace_identity(paths.state_json, owner, missing_ok=True)
             if not _finish_identity_matches(identity, request):
                 return None
             current = _initial_state(identity)
@@ -463,16 +473,19 @@ def empty_workspace_state(path: Path, *, missing_ok: bool = False) -> bool:
         return False
     try:
         info = path.lstat()
-    except FileNotFoundError:  # absent: 只有已经恢复过打包件的激活入口允许新建状态
+    except FileNotFoundError:  # absent: 激活先放回打包件，恢复入口另核原件和同次结束证明
         return missing_ok
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0
 
 
-def _empty_workspace_identity(path: Path, owner: Path) -> dict:
+def _empty_workspace_identity(path: Path, owner: Path, *, missing_ok: bool = False) -> dict:
+    from . import read_packed_run_file
+    from .kept_file_families import extract_user_owner_root
     from .run_workspace_locks import _STATE_MAX_BYTES
 
     root = path.parent.parent
-    if owner not in root.parents or not empty_workspace_state(path):
+    if (owner not in root.parents or not empty_workspace_state(path, missing_ok=missing_ok)
+            or read_packed_run_file(path) is not None):
         return {}
     source = read_bytes_snapshot_beneath(owner, path.with_name("run_workspace.json").relative_to(owner).parts,
                                          max_bytes=_STATE_MAX_BYTES)
@@ -484,6 +497,14 @@ def _empty_workspace_identity(path: Path, owner: Path) -> dict:
             or not all(isinstance(identity.get(key, ""), str) for key in ("task_id", "run_id", "request_id"))
             or not any(identity.get(key, "").strip() for key in ("task_id", "run_id", "request_id"))):
         return {}
+    if not path.exists():
+        scope = extract_user_owner_root(root.parts)
+        if not identity.get("run_id", "").strip() or not identity.get("task_id", "").strip():
+            return {}
+        if scope:
+            boundary = next(parent for parent in scope[0].parents if parent.name == "owners")
+            if scope[0] != owner or identity.get("owner_id") != owner.relative_to(boundary).as_posix():
+                return {}
     return identity
 
 
@@ -540,15 +561,21 @@ def _run_finish(owner, identity):
             "created_at": datetime.fromtimestamp(row["ended_at"], timezone.utc).isoformat()}
 
 
-def repair_empty_workspace_state(path: Path, owner: Path) -> bool:
+def repair_empty_workspace_state(path: Path, owner: Path, *, task_id: str = "", status: str = "") -> bool:
     """沿原状态写门恢复投影，只有同次运行的结束证明能补终态。"""
+    if not path.with_name("run_workspace.json").is_file():
+        return False
     with locked_json_path(path, blocking=False):
-        identity = _empty_workspace_identity(path, owner)
-        if not identity:
+        identity = _empty_workspace_identity(path, owner, missing_ok=True)
+        if not identity or (task_id and identity.get("task_id") != task_id):
             return False
         state = _initial_state(identity)
         event = _last_finish(path, owner, identity) or _run_finish(owner, identity)
+        if event is None and (status or not path.exists()):
+            return False
         if event is not None:
+            if status and event["status"] != status:
+                return False
             request = FinishRunWorkspaceRequest(
                 root=path.parent.parent, task_id=identity.get("task_id"), request_id=identity.get("request_id"),
                 run_id=identity.get("run_id"), runtime_status=event.get("runtime_status", ""),
@@ -557,6 +584,8 @@ def repair_empty_workspace_state(path: Path, owner: Path) -> bool:
             terminal = _RunWorkspaceTerminal(event["status"], event["verification_status"],
                                              state["primary_run_id"], event["created_at"], time.time())
             state = _finished_state_payload(state, request, terminal)
+            if status:
+                state["current_step"] = status
         with workspace_pin_publication(path):
             write_private_json_file_atomic_unlocked(path, state, durable=False)
         logging.getLogger(__name__).warning("RUN_WORKSPACE_STATE_REBUILT path=%s run=%s status=%s",

@@ -253,7 +253,7 @@ def _settle(root, parts, cutoff, deadline, ports, busy, packer=None):
             run = _Run(root, parts, cutoff, stack, ports, busy)
             work = run.directory(("work",))
             state = _info(work, "state.json") if work is not None else None
-            if state is not None and _regular(state) and state.st_size == 0:
+            if work is not None and (state is None or (_regular(state) and state.st_size == 0)):
                 path = root.joinpath(*parts, "work", "state.json")
                 if ports.repair_empty_state(path, root.joinpath(*parts[:-3])):
                     return 0, "state_rebuilt", None

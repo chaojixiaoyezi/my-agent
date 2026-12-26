@@ -498,8 +498,6 @@ def sync_task_workspace_status(
             "task workspace state path unavailable(task=%s): %s", link.task_id, exc
         )
         return
-    if not state_path.is_file():
-        return
     projected_status = _TASK_WORKSPACE_STATUS_BY_LINK.get(
         str(link.status or "").strip().lower(),
         str(link.status or "UNKNOWN").strip().upper(),
@@ -535,6 +533,13 @@ def sync_task_workspace_status(
         return updated
 
     try:
+        if not state_path.is_file():
+            from ..user_space.run_workspace import repair_empty_workspace_state
+
+            if (link.status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
+                    or not repair_empty_workspace_state(state_path, Path(owner_path),
+                                                        task_id=link.task_id, status=projected_status)):
+                return
         try:
             existing_raw = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, ValueError):
@@ -561,7 +566,8 @@ def sync_task_workspace_status(
             updated_state,
         )
         _publish_task_workspace_index(task_root, Path(owner_path), updated_state)
-    except (DataCorruptionError, OSError, TypeError, ValueError) as exc:
+    # keep: 运行证明不可读时保留原目录，链接本身已写入。
+    except (DataCorruptionError, OSError, TypeError, ValueError, sqlite3.Error, OverflowError, RecursionError) as exc:
         _STORE_LOGGER.warning(
             "task workspace state sync failed(task=%s,status=%s): %s",
             link.task_id,
