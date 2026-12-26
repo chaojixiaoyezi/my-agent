@@ -143,7 +143,7 @@ def _row_order(conn, table):
 
 
 def _copy_readable_rows(conn, table):
-    """坏一页只丢那一页：从头读到坏处，再从尾倒着读到坏处，两段都留下。先读完一批再写，坏页的读错不落在写事务里。"""
+    """坏一行只丢那一行，坏一页只丢那一页：从头读到坏页，再从尾倒着读到坏页，两段都留下。先读完一批再写，坏页的读错不落在写事务里。"""
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 
     names = ",".join(map(_quote, _columns(conn, table)))
@@ -151,19 +151,30 @@ def _copy_readable_rows(conn, table):
     keys = _row_order(conn, table)
     marks = ",".join("?" * len(keys))
     before, edges = conn.total_changes, {}
+
+    def read(columns, order, limit):
+        unread = " AND ".join(f"({','.join(keys)}) {sign} ({marks})" for sign in edges) or "1"
+        return _read_batch(
+            conn, f"SELECT {columns} FROM src.{_quote(table)} NOT INDEXED WHERE {unread} "
+            f"ORDER BY {','.join(f'{key} {order}' for key in keys)} LIMIT ?",
+            (*(value for edge in edges.values() for value in edge), limit))
+
+    whole = f"{','.join(keys)},{names}"
     for order, beyond in (("ASC", ">"), ("DESC", "<")):
-        damaged = ""
-        while not damaged:
-            unread = " AND ".join(f"({','.join(keys)}) {sign} ({marks})" for sign in edges) or "1"
-            batch, damaged = _read_batch(
-                conn, f"SELECT {','.join(keys)},{names} FROM src.{_quote(table)} NOT INDEXED WHERE {unread} "
-                f"ORDER BY {','.join(f'{key} {order}' for key in keys)} LIMIT ?",
-                (*(value for edge in edges.values() for value in edge), RETENTION_SCAN_SLICE_ENTRIES))
+        while True:
+            batch, damaged = read(whole, order, RETENTION_SCAN_SLICE_ENTRIES)
+            if damaged and not batch:
+                # sqlite3 模块取到一行时已经在走下一行，下一行坏了，手里这一行也交不出来：单独再读它一次。
+                batch, damaged = read(whole, order, 1)
+            if batch:
+                with closing(conn.executemany(insert, (row[len(keys):] for row in batch))):
+                    pass
+                conn.commit()
+            elif damaged:
+                # 行号还读得到，坏的只是这一行的正文（后半截在被截掉的那一段里），跨过它接着读；行号也读不到才是整页坏了。
+                batch, _ = read(",".join(keys), order, 1)
             if not batch:
                 break
-            with closing(conn.executemany(insert, (row[len(keys):] for row in batch))):
-                pass
-            conn.commit()
             edges[beyond] = tuple(batch[-1][:len(keys)])
     return conn.total_changes - before
 

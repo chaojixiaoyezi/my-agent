@@ -19,6 +19,9 @@ def sqlite_error_details(error: BaseException, *, include_cleanup: bool = True) 
     if isinstance(error, sqlite3.Error):
         code = getattr(error, "sqlite_errorcode", None)
         primary = code & 0xFF if type(code) is int else None
+        if code == sqlite3.SQLITE_IOERR_SHORT_READ:
+            # 要读的那一页在文件末尾之外：文件被截短了（大正文的后续页才会这样报）。这和坏页是一回事，再等也读不到。
+            primary = sqlite3.SQLITE_CORRUPT
         category = {5: "busy", 6: "locked", 11: "structural", 26: "structural"}.get(primary, "other")
         name = getattr(error, "sqlite_errorname", None)
         details = {"exception_type": type(error).__name__, "sqlite_errorcode": code if type(code) is int else None,
