@@ -39,6 +39,7 @@ from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, open_directory_beneath
 from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
 from ..concurrency.lock_order import held_locks
+from ..io import sqlite_pool
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite, sqlite_writer_turn
@@ -358,7 +359,32 @@ def _configure_gateway_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA synchronous=FULL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-    conn.execute("PRAGMA wal_autocheckpoint=1000")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
+
+
+def _checkpoint_gateway(path: Path) -> None:
+    # 只借已打开的空闲连接。关库或换库后，迟到的通知不能重新建库。
+    key = str(path)
+    pool = _IDLE_POOLS.get(key)
+    if pool is None:
+        return
+    try:
+        conn = pool.pop()
+    except IndexError:  # absent: 连接都已借出，下一笔提交会重新检查。
+        return
+    reusable = False
+    try:
+        identity = _GATEWAY_DB_IDENTITIES.get(key)
+        if identity is None or _stat_db_identity(path) != identity:
+            return
+        with sqlite_attempt_busy_timeout(conn, 0):
+            sqlite_pool.checkpoint_wal(conn)
+        reusable = True
+    finally:
+        if reusable and pool is _IDLE_POOLS.get(key) and len(pool) < _GATEWAY_IDLE_POOL_MAX_COUNT:
+            pool.append(conn)
+        else:
+            conn.close()
 
 
 def _adopt_legacy_gateway_meta_in_tx(conn: sqlite3.Connection) -> None:
@@ -1242,6 +1268,7 @@ def _gateway_transaction(
                     conn.close()
                 else:
                     _release_gateway_connection(db_key, conn)
+            sqlite_pool.request_wal_checkpoint(db_path, _checkpoint_gateway)
 
 
 @contextmanager

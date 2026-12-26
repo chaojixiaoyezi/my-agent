@@ -36,6 +36,7 @@ from types import EllipsisType
 
 from ..common.strict_json import load_strict_json
 from ..contracts.optimization_contracts import require_schema_generation
+from ..io import sqlite_pool
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
@@ -1488,10 +1489,18 @@ def _verify_runtime_borrow(conn, identity, *, metadata_present=None) -> int | No
 _ROLLBACK_TO = re.compile(r'ROLLBACK\s+(?:TRANSACTION\s+)?TO\b', re.I)
 
 
+def _checkpoint_runtime(path: Path) -> None:
+    from .repository import RuntimeRepository
+
+    # 只开现存库，沿用代次门和零等待。不能持有问答的租约到后台。
+    with RuntimeRepository(path, existing_only=True)._runtime_connection() as conn:
+        sqlite_pool.checkpoint_wal(conn)
+
+
 # LLM: 只包一次领域借用，不改变物理连接类型/缓存所有权；写锁与header核验同事务，拒绝隐式提交脚本绕过栅栏。
 # 类用途: 让所有原Runtime写者在首写前原子核验代际，纯查询不占写锁。
 class RuntimeWriteFence:
-    # LLM: 生命周期由原connection上下文负责，不在构造阶段抢写锁。db_path 只作 S5-10 每库写等待的键，不参与任何判定。
+    # 生命周期由原连接上下文负责，不在构造阶段抢写锁。
     # 函数用途: 为当前借用绑定原始连接与库路径。
     def __init__(self, connection, db_path=None):
         self._connection = connection
@@ -1534,6 +1543,12 @@ class RuntimeWriteFence:
     def rollback(self):
         self.after_commits.clear()
         self._connection.rollback()
+
+    def commit(self):
+        active = self._connection.in_transaction
+        self._connection.commit()
+        if active and self._write_key is not None:
+            sqlite_pool.request_wal_checkpoint(Path(self._write_key), _checkpoint_runtime)
 
     # 函数用途: 还没有写事务时先拿写锁并在锁内重核代际；语句本身就是 BEGIN 时返回它的游标。
     def _begin_write(self, command):
@@ -2043,6 +2058,7 @@ class RuntimeSchemaMixin:
                 # S2-8：归还不再 checkpoint，WAL 回绕时截到上限，防止一次突发后长期占着高水位。上限是连接级设置，
                 #   existing_only 的维护连接（runtime_history 通道的批量删除与检查点）同样要设；它只改句柄字段、不取锁。
                 conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+                conn.execute("PRAGMA wal_autocheckpoint=0")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         except BaseException as error:

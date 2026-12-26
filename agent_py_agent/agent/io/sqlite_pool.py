@@ -34,7 +34,7 @@ from ..common.capacity_profile import SQLITE_FDS_PER_CONNECTION_COUNT
 from ..concurrency.lock_order import held_locks
 from ..observability import health_metrics
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
-from .sqlite_connection import TrackedSQLiteConnection
+from .sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
 from .sqlite_gauges import GaugeFeed, PoolGauges
 
 # 空闲达到此时长后即可由任意线程关闭连接，持续借用的连接不计入空闲。
@@ -186,6 +186,7 @@ class _Registry:
         self.retirement_future = None
         self.retirement_failure: BaseException | None = None
         self.retirement_source = 0
+        self.checkpoints: set[Path] = set()
 
     def state(self, path: Path) -> _PathState:
         with self.lock:
@@ -1723,6 +1724,57 @@ def _storage_retirement_clock_locked():
     if _EXTERNAL_IDLE_CLOCK is None:
         _EXTERNAL_IDLE_CLOCK = SharedDeferredCalls("storage-idle-retirement", resident=True)
     return _EXTERNAL_IDLE_CLOCK
+
+
+def checkpoint_wal(conn: sqlite3.Connection) -> None:
+    """不等读者或写者。全部回填后才尝试截短，否则由下次提交或常规维护接手。"""
+    busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    if not busy and frames == copied and frames >= 0:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+
+
+def _run_checkpoint(registry: _Registry, path: Path, maintain: Callable[[Path], None]) -> None:
+    try:
+        maintain(path)
+    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).warning("SQLITE_WAL_CHECKPOINT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
+    finally:
+        with _EXTERNAL_POOL_LOCK:
+            registry.checkpoints.discard(path)
+
+
+def wal_checkpoint_due(path: Path) -> bool:
+    try:
+        return os.stat(f"{path}-wal").st_size >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+    except FileNotFoundError:  # absent: 尚未切换到 WAL 或最后一个连接已经收完日志。
+        return False
+
+
+def request_wal_checkpoint(path: Path, maintain: Callable[[Path], None]) -> None:
+    """写完只看大小。与空闲清退共用工位，同库只排一份，不等历史清理车道腾空。"""
+    from ..concurrency.daemon_executor import DeferredCall
+
+    try:
+        if not wal_checkpoint_due(path):
+            return
+        registry = _REGISTRY
+        with _EXTERNAL_POOL_LOCK:
+            if path in registry.checkpoints:
+                return
+            if len(registry.checkpoints) >= sqlite_capacity_limits()["per_process"]:
+                health_metrics.SQLITE_ADMISSION.add("wal_checkpoint_deferred")
+                return
+            clock = _storage_retirement_clock_locked()
+            registry.checkpoints.add(path)
+        try:
+            call = Context().run(DeferredCall, partial(_run_checkpoint, registry, path, maintain))
+            clock.start(call, 0)
+        except BaseException:
+            with _EXTERNAL_POOL_LOCK:
+                registry.checkpoints.discard(path)
+            raise
+    except (OSError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("SQLITE_WAL_SUBMIT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
 
 
 def schedule_external_pool_retirement(deadline: float) -> None:

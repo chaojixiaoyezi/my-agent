@@ -761,6 +761,7 @@ def _legacy_rebuild_deferral(db_path: Path, request) -> str | None:
 def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> int:
     """原写门内推进一片页回收，并将未完成的物理责任留在通道回执中。"""
     from ..io.sqlite_connection import sqlite_error_details
+    from ..io.sqlite_pool import checkpoint_wal, wal_checkpoint_due
     from ..local_storage.maintenance import (
         LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT,
         LOCAL_STORE_VACUUM_FREE_PERCENT,
@@ -790,7 +791,8 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
         if mode == 0 and not convert and receipt is not None and request.commit is None:
             if _legacy_rebuild_receipt(db_path, request, state, receipt).get("reason") == "converted":
                 return max(0, before - os.stat(db_path).st_size)
-        if not incremental and not convert and not _local_store_checkpoint_pending(db_path, state):
+        if (not incremental and not convert and not _local_store_checkpoint_pending(db_path, state)
+                and not wal_checkpoint_due(db_path)):
             return 0
         if budget.remaining_ms() <= 0:
             defer("budget_exhausted")
@@ -813,15 +815,12 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
                         conn.execute(f"PRAGMA incremental_vacuum({LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT})").fetchall()
                         # 页回收沿原代际写事务提交，checkpoint 必须在该事务结束后执行。
                         conn.commit()
-                    busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                    if not busy and frames == copied:
-                        # S2-8：等读者的 TRUNCATE 会挡住同库所有写者；零忙等，读者在就留给下一片。
-                        timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
-                        conn.execute("PRAGMA busy_timeout=0").fetchall()
-                        try:
-                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-                        finally:
-                            conn.execute(f"PRAGMA busy_timeout={timeout}").fetchall()
+                    timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                    conn.execute("PRAGMA busy_timeout=0").fetchall()
+                    try:
+                        checkpoint_wal(conn)
+                    finally:
+                        conn.execute(f"PRAGMA busy_timeout={timeout}").fetchall()
                 after = _local_store_vacuum_state(conn)
                 if ((after[0] == 2 and after[1] >= LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT)
                         or _local_store_checkpoint_pending(db_path, after)):
