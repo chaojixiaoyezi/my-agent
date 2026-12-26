@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -104,6 +105,11 @@ class CostLedger:
                         connection.execute("PRAGMA user_version=1")
                 elif version != 1:
                     raise ValueError("unsupported local cost ledger schema version")
+                # 库的首版仍同步提交。日账只需成批原子追加，短连接关闭时保留 WAL，
+                # 到 SQLite 原有的自动检查点再写回主库，不让每次模型调用都单独做检查点。
+                if connection.execute("PRAGMA journal_mode").fetchone() == ("wal",):
+                    connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+                    connection.execute("PRAGMA synchronous=NORMAL")
                 yield connection
             finally:
                 connection.close()
