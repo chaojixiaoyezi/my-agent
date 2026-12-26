@@ -513,3 +513,20 @@ def test_telemetry_append_tail_and_volume(tmp_path, monkeypatch, owner):
     with sealed.open("rb") as file:
         file.seek(-len(row) * 2, os.SEEK_END)
         assert json.loads(file.read().splitlines()[-1])["call_id"] == "closing"
+
+
+# 函数用途: 未启用库内记录时没有后续同库提交，独立校准文件仍同步且能修复损坏的旧值。
+def test_standalone_calibration_still_waits(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.model import context_calibration_carry as calibration
+
+    path = tmp_path / "data/context/calibration.json"
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_context_calibration_json=path))
+    calls = _sync_count(monkeypatch)
+    assert calibration.record_owner_ratio(agent, "tokenizer", 8192, 4100)
+    assert calls
+    path.write_bytes(b'{"entries":')
+    assert calibration.read_owner_ratio(agent, "tokenizer") == {}
+    assert calibration.record_owner_ratio(agent, "tokenizer", 8192, 5200)
+    assert calibration.read_owner_ratio(agent, "tokenizer")["provider_input_tokens"] == 5200
