@@ -58,10 +58,13 @@ from ...coordination import (
 from ...direct_parent_lifecycle import parent_wait_blocks_dispatch
 from ...model_capabilities import capability_request_requires_parent_resolution
 from ...models import (
+    PROVIDER_SUPPLY_FAILURE_TYPES,
     SUBAGENT_ENDED_STATUSES,
     SUBAGENT_RECOVERY_CLOSED_STATUSES,
+    SUBAGENT_RETRYABLE_FAILURE_STATUSES,
     SUBAGENT_REUSABLE_STATUSES,
     TaskStatus,
+    known_failure_type,
     task_status_in,
 )
 from ...recovery_eligibility import is_retired_audit_run
@@ -1354,6 +1357,10 @@ class SubagentRunIndex:
                    str(attrs.get("conversation_task_id") or "").strip()}
         rows = [(key, "lineage", run_id) for key in lineage if key]
         rows.append((text_value(task.status), "status", run_id))
+        # 旧版发表时会撤销不认识的成员，触发重新核对，不能沿用旧的排除结论。
+        if (task.status in SUBAGENT_RETRYABLE_FAILURE_STATUSES
+                and known_failure_type(task.failure_type) not in PROVIDER_SUPPLY_FAILURE_TYPES):
+            rows.append(("", "supply_excluded", run_id))
         rows.append((_current_thread_id(task), "thread", run_id))
         if any(capability_request_requires_parent_resolution(request.status) for request in task.capability_requests):
             rows.append(("", "capability", run_id))
@@ -1924,6 +1931,59 @@ class SubagentRunIndex:
             unique_run_ids=tuple(sorted(unique_ids)),
             complete=True,
         )
+
+    # 函数用途: 首次监督时把旧版待核失败放入本库，之后只在状态或排除记录改变时维护该编号。
+    def _prepare_supply_review(self):
+        check = ("SELECT count(*) FROM sqlite_master WHERE name IN "
+                 "('supply_review','supply_member_added','supply_member_removed')")
+        with self.committed() as db:
+            if db.execute(check).fetchone() == (3,):
+                return
+        with self.connect(write=True) as db:
+            if db.execute(check).fetchone() == (3,):
+                return
+            db.execute("CREATE TABLE IF NOT EXISTS supply_review(run_id TEXT PRIMARY KEY, stamp BLOB NOT NULL)")
+            # 同一事务内删旧成员、插新成员的顺序不固定，两种变更都按当前状态重算。
+            select = (
+                "INSERT INTO supply_review SELECT m.run_id,randomblob(16) FROM membership m "
+                "WHERE m.kind='status' AND m.scope_id IN ('BLOCKED','FAILED','TIMEOUT') "
+                "AND NOT EXISTS(SELECT 1 FROM membership n WHERE n.run_id=m.run_id "
+                "AND n.scope_id='' AND n.kind='supply_excluded')"
+            )
+            for header, source in (
+                ("CREATE TRIGGER IF NOT EXISTS supply_member_added AFTER INSERT ON membership ", "NEW"),
+                ("CREATE TRIGGER IF NOT EXISTS supply_member_removed AFTER DELETE ON membership ", "OLD"),
+            ):
+                db.execute(header + "WHEN " + source + ".kind IN ('status','supply_excluded') BEGIN "
+                           "DELETE FROM supply_review WHERE run_id=" + source + ".run_id; "
+                           + select + " AND m.run_id=" + source + ".run_id; END")
+            db.execute("DELETE FROM supply_review")
+            db.execute(select)
+
+    # 函数用途: 按主键翻待核失败，未提交的运行只交给原延后路径。
+    def supply_review_page(self, after, limit):
+        if not after:
+            self._prepare_supply_review()
+        with self.committed() as db:
+            db.execute("BEGIN")
+            self._require_coverage(db)
+            rows = db.execute(
+                "SELECT s.run_id,s.stamp,r.pending FROM supply_review s CROSS JOIN runs r "
+                "WHERE s.run_id>? AND r.run_id=s.run_id ORDER BY s.run_id LIMIT ?", (after, limit),
+            ).fetchall()
+            pending = [row[0] for row in db.execute("SELECT run_id FROM runs WHERE pending=1")] if not after else []
+            return ({key: stamp for key, stamp, busy in rows if not busy}, pending,
+                    rows[-1][0] if len(rows) == limit else "", self._membership_revision(db))
+
+    # 函数用途: 仅签收本页确认为非供应失败、且读后没有再次发表的原代次。
+    def exclude_supply_failures(self, checked):
+        if checked:
+            with self.connect(write=True) as db:
+                db.executemany(
+                    "INSERT OR IGNORE INTO membership SELECT '','supply_excluded',s.run_id "
+                    "FROM supply_review s JOIN runs r ON r.run_id=s.run_id "
+                    "WHERE s.run_id=? AND s.stamp=? AND r.pending=0", checked,
+                )
 
     def recovery_ids(self, *, after: str = "", limit: int) -> tuple[list[str], str]:
         """只分页读取活跃集与结构化未结交付，终态历史不进入恢复热路。"""

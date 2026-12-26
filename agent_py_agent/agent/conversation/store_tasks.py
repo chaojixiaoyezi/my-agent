@@ -990,13 +990,12 @@ class TaskStore:
             actual_status = canonical.status if owned else status
             if error is not None and error.get('error_type') != 'FileNotFoundError':
                 raise DataCorruptionError(f"conversation task link is unreadable: {task_id}")
-            task_history.add(self.storage.thread_path(thread_id), latest, task_id)
+            recent = task_history.add_and_recent(self.storage.thread_path(thread_id), latest, task_id)
             updated = (
                 _thread_without_task(latest, task_id, current)
                 if str(actual_status or "").strip().lower() in THREAD_TASK_LINK_INACTIVE_STATUSES
                 else _thread_with_task(latest, task_id, current)
             )
-            recent = task_history.recent(self.storage.thread_path(thread_id), latest)
             updated = replace(updated, task_ids=tuple(dict.fromkeys((*recent, *updated.active_task_ids))), task_history_version=1)
             # 标记只认锁内重读到的本线程 interrupted 链接；链接缺失时不按调用方状态标记，状态查询照常核读。
             marks = _interrupted_marks(updated, task_id, owned and canonical.status == "interrupted")
@@ -1487,6 +1486,12 @@ class TaskStore:
             return links, [error for error in errors if error.get('task_id') not in missing], warnings, coverage
         except (OSError, ValueError, TypeError) as error:
             return [], [runtime_error_report(error, context='conversation.task_history.read')], [], coverage
+
+    # 函数用途: 按父子编号核对线程成员，再沿原路径读取关联和损坏回执。
+    def selected_links_report(self, thread_id, task_ids):
+        thread = self._require_thread(thread_id)
+        selected = task_history.selected_members(self.storage.thread_path(thread_id), thread, task_ids)
+        return self._links_for_ids(selected)
 
     # LLM: store_tasks 的持久化合同：从线程历史任务身份读取关联及错误，不扫描其它线程；修改须同步本领域调用方与存储回归。
     # 函数用途: 从线程历史任务身份读取关联及错误，不扫描其它线程。
