@@ -29,6 +29,7 @@ def _scheduler(owner_home, *, entries=128):
     return runtime.BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
 
 
+# 函数用途: 核对读盘时允许退避，结果就绪后逐片应用，关闭时撤销后续工作。
 @pytest.mark.parametrize("owner_id", ["local/main", "feishu/tenant-user"])
 def test_idle_owner_backs_off_during_discovery_and_applies_finished_pages(tmp_path, monkeypatch, owner_id):
     scheduler = _scheduler(tmp_path / owner_id, entries=1)

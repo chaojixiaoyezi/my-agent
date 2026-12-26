@@ -3375,6 +3375,7 @@ class _WakeReconcileWork:
 class _WakeReconcileJob:
     __slots__ = ("work", "future", "snapshot", "cursor")
 
+    # 函数用途: 保存本轮维护结果和待应用的位置。
     def __init__(self, work, future) -> None:
         self.work = work
         self.future = future
@@ -3382,6 +3383,7 @@ class _WakeReconcileJob:
         self.cursor = 0
 
 
+# 函数用途: 把同轮核实的候选和原字条交给应用段，排除未能核实的任务。
 def _wake_reconcile_snapshot(work, receipt) -> _WakeReconcileSnapshot:
     pending_wakes: dict[str, list[dict]] = {}
     deadline_tasks = set()
@@ -3403,6 +3405,7 @@ def _wake_reconcile_snapshot(work, receipt) -> _WakeReconcileSnapshot:
     )
 
 
+# 函数用途: 首片冻结一页待处理字条，后续页和关联读取共用发现游标。
 def _scan_wake_reconcile(work, cursor):
     from ..owner_wake_discovery import unfinished_task_ids_slice
 
@@ -5864,13 +5867,13 @@ class _BackgroundSchedulerTickMixin:
         from ..owner_wake_discovery import WakeReconcileQueue
 
         self._wake_reconcile_last_at = now
-        return _WakeReconcileWork(context, WakeReconcileQueue(now))
+        return _WakeReconcileWork(context, WakeReconcileQueue(Path(context[2]).absolute(), now))
 
     # 函数用途: 两个调度入口共用完成条件，记录仍需按名复核的未结任务。
     def _wake_reconcile_result(self, work, receipt, now):
         # absent: 完整回执可以不带提前停止原因，此时不用安排下一拍重试。
         reason = getattr(receipt, "stop_reason", None)
-        swept = work.queue.finish(work.context[2])
+        swept = work.queue.finish()
         self._wake_reconcile_retry = reason in _WAKE_RECONCILE_RETRY_REASONS and not (swept and reason == "source_changed")
         if not receipt.complete:
             self._wake_reconcile_last_at = now

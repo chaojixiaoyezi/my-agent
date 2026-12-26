@@ -4172,6 +4172,7 @@ _WAKE_SWEEPS: OrderedDict[tuple[int, Path], _WakeSweep] = OrderedDict()
 class WakeReconcileQueue:
     """同一轮只保存未结编号和字条原行。续片不持有连接，提交时还要核对原行。"""
 
+    owner_home: Path
     started_at: float
     pending: dict[str, dict] = field(default_factory=dict)
     after: tuple[float, int] | None = None
@@ -4179,6 +4180,11 @@ class WakeReconcileQueue:
 
     # 函数用途: 冻结一页字条，同一字条在读取期间改期只保留最新读到的版本。
     def read_page(self, reader, limit):
+        if reader.db_path.absolute().parent != self.owner_home:
+            raise ValueError(
+                f"WAKE_RECONCILE_OWNER_MISMATCH 库 {reader.db_path} 不在 {self.owner_home}，"
+                "未读取字条，请核对调度器绑定的用户目录"
+            )
         rows, self.after = reader.pending_wakes_reconcile_page(self.after, limit)
         for row in rows:
             if _wake_task_name_valid(row["root_task_id"]):
@@ -4188,10 +4194,10 @@ class WakeReconcileQueue:
         return len(rows)
 
     # 函数用途: 调度器接到末页后才记账，被撤销的读取不能跳过下次自愈。
-    def finish(self, home):
+    def finish(self):
         if self.finished is None:
             return False
-        key = os.getpid(), Path(home).absolute()
+        key = os.getpid(), self.owner_home
         with _OWNER_FACT_LOCK:
             _WAKE_SWEEPS[key] = self.finished
             _WAKE_SWEEPS.move_to_end(key)
@@ -4261,9 +4267,11 @@ def _wake_task_name_valid(task_id):
 # 函数用途: 先取仍未终止的主执行和本轮补关页，只有自愈日再枚举关联文件。
 def _unfinished_task_scan_steps(cursor, queue):
     home = cursor.owner_home
-    key = os.getpid(), home.absolute()
-    with _OWNER_FACT_LOCK:
-        previous_sweep = _WAKE_SWEEPS.get(key) if queue is not None else None
+    previous_sweep = None
+    if queue is not None:
+        key = os.getpid(), home.absolute()
+        with _OWNER_FACT_LOCK:
+            previous_sweep = _WAKE_SWEEPS.get(key)
     sweep = previous_sweep is None or queue.started_at - previous_sweep.started_at >= DAY_SECONDS
     links_root = home.joinpath(*_TASK_DISCOVERY_WORKSPACE)
     link_dirs: list[Path] = []
@@ -4285,11 +4293,12 @@ def _unfinished_task_scan_steps(cursor, queue):
         while queue.after is not None:
             yield
             limit = max(1, min(cursor.remaining + 1, STORAGE_LANE_SLICE_ENTRIES))
-            cursor.remaining -= queue.read_page(cursor.reader, limit) - 1
+            cursor.remaining -= max(0, queue.read_page(cursor.reader, limit) - 1)
         if previous_sweep is not None:
             candidates.update(dict.fromkeys(previous_sweep.revisit))
         for row in queue.pending.values():
             candidates[row["root_task_id"]] = row["created_at"]
+            yield
     if db_path.exists():
         kept_files.release_readonly_probe(home, scope="user")
         repo = RuntimeRepository(db_path, existing_only=True, existing_write_busy_timeout_ms=0)
@@ -4300,6 +4309,9 @@ def _unfinished_task_scan_steps(cursor, queue):
                 limit = max(1, min(cursor.remaining + 1, STORAGE_LANE_SLICE_ENTRIES))
                 rows, after = reader.open_main_wake_page(after, limit)
                 for row in rows:
+                    if not _wake_task_name_valid(row["task_id"]):
+                        _LOGGER.warning("WAKE_TASK_ID_INVALID run=%s，跳过无效任务编号", row["task_run_id"])
+                        continue
                     candidates[row["task_id"]] = row["created_at"]
                     main_tasks.add(row["task_id"])
                 cursor.remaining -= len(rows)
@@ -4314,10 +4326,6 @@ def _unfinished_task_scan_steps(cursor, queue):
             else:
                 coverage.unreadable()
                 _LOGGER.warning("WAKE_RECONCILE_DB_UNREADABLE path=%s error=%s", db_path, exc)
-    for task_id in tuple(candidates):
-        if not _wake_task_name_valid(task_id):
-            _LOGGER.warning("WAKE_TASK_ID_INVALID path=%s，跳过无效任务编号", db_path)
-            del candidates[task_id]
     closeout_ids = {row["task_id"] for row in open_runs}
     if sweep or candidates or open_runs:
         try:
@@ -4743,6 +4751,7 @@ def _task_run_link_snapshot(stores, task_id: str):
     return next((proof for proof in _task_run_link_snapshot_steps(stores, task_id) if proof is not None), None)
 
 
+# 函数用途: 逐工作区收集同一任务的关联状态和提交前需要复核的文件代次。
 def _task_run_link_snapshot_steps(stores, task_id: str, *, home=None):
     """锁外完成规范关联解析。读期间换代或关联存在但无法读出时放弃本次补关。"""
     statuses: set[str] = set()

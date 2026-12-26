@@ -360,6 +360,20 @@ def test_restart_repairs_cancelled_without_trusting_other_owners(tmp_path, monke
         assert repo.get_task_run(runs["cancelled"])["closed_at"] > 0
         assert all(repo.get_task_run(runs[key])["closed_at"] == 0 for key in ("alias", "foreign"))
         assert [row["root_task_id"] for row in repo.list_pending_wakes()] == ["legacy"]
+        # 把已有大库交给另一户的调度器，连第一页字条都不能读。
+        foreign_reads = []
+        read = repo.pending_wakes_reconcile_page
+
+        # 函数用途: 记录误接的仓库是否收到任何字条查询。
+        def count_reads(after, limit):
+            foreign_reads.append(after)
+            return read(after, limit)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(scheduler.runtime.agent.home_paths, "owner_home_dir", home.parent / "another")
+            patch.setattr(repo, "pending_wakes_reconcile_page", count_reads)
+            _round(scheduler, 1600, False)
+        assert not foreign_reads
     print("补关", owner, costs)
     assert costs[1]["total"] <= costs[0]["total"] + 12
     assert all(not cost["task_pages"] and not cost["run_pages"] for cost in costs)
