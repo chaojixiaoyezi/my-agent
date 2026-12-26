@@ -1072,7 +1072,7 @@ class TaskStore:
     # 函数用途: 自愈长寿会话里的坏活动任务链接与幽灵历史链接，返回 (隔离数, 剔除数)。
     def heal_broken_links(
         self, thread: ConversationThread, *, cursor: dict | None = None, limit: int = 128, run_write=None,
-        max_bytes: int | None = None,
+        max_bytes: int | None = None, partial_slice: bool = False,
     ) -> dict:
         """维护只消费一页活动/历史定位；续点不授予删除权。"""
         if type(limit) is not int or not 0 < limit <= 128:
@@ -1109,20 +1109,29 @@ class TaskStore:
             result["items"] += 1
             position["active"] = active - result["retired_active_task_ids"]
             if link is None and error is None:
+                from ..common.nofollow_fs import ManagedFileReadLimitExceeded
                 from .runtime_reconciliation import link_from_run
 
+                before = result["bytes"]
                 try:
                     def repair():
                         version = _file_fingerprint(self.storage.task_path(task_id))
                         proof = link_from_run(self, thread, task_id, max_bytes, result)
                         if proof is None:
                             return "unresolved_task_links"
-                        return self._repair_missing_link(thread, proof, version, max_bytes, result)
+                        return self._repair_missing_link(thread, proof, version)
 
                     outcome = write(repair)
                 # keep: 原始记录损坏或暂不可读时保留这一项，记录未能核实的编号并继续同页其他任务。
                 except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError,
                         RecursionError, OverflowError) as exc:
+                    if isinstance(exc, ManagedFileReadLimitExceeded) and max_bytes is not None:
+                        result["bytes"] = max_bytes
+                        if before or partial_slice:
+                            # 本页余量不足，下片从该成员开始。整片也放不下则按单项未核实处理。
+                            active -= 1
+                            position["active"] -= 1
+                            break
                     outcome = "unresolved_task_links"
                     _STORE_LOGGER.warning("TASK_LINK_REPAIR_UNAVAILABLE thread=%s task=%s error=%s",
                                           thread.thread_id, task_id, exc)
@@ -1159,9 +1168,7 @@ class TaskStore:
         result["complete"] = next_cursor is None
         return result
 
-    def _repair_missing_link(self, thread: ConversationThread, evidence, version, max_bytes, costs) -> str:
-        from .runtime_reconciliation import link_from_run
-
+    def _repair_missing_link(self, thread: ConversationThread, evidence, version) -> str:
         proof = ThreadTaskLink.from_dict(evidence.record)
         path = self.storage.task_path(proof.task_id)
 
@@ -1175,7 +1182,7 @@ class TaskStore:
                 raise ValueError(f"补链前原件已变化 task={proof.task_id}")
             latest, error = self._load_thread_report(thread.thread_id)
             if (error or latest is None or not same_member(latest)
-                    or link_from_run(self, latest, proof.task_id, max_bytes, costs) != evidence):
+                    or not evidence.current(Path(latest.owner_home))):
                 raise ValueError(f"补链前会话成员或运行代次已变化 task={proof.task_id}")
             return evidence.record
 
@@ -1741,8 +1748,10 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
     cached_link = store.load(task_id)
     requested_status = str(request.get("status") or "active")
     expected_status = str(request.get("expected_status") or "").strip().lower()
-    if cached_link is None and (expected_status or requested_status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES):
-        return None
+    if cached_link is None:
+        if expected_status or (requested_status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
+                               and requested_status.lower() != "blocked"):
+            return None
     current = now(request.get("now"))
     if (cached_link is not None and str(cached_link.status or "") == requested_status
             and (not expected_status or str(cached_link.status or "").strip().lower() == expected_status)):
@@ -1792,16 +1801,22 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         from .runtime_reconciliation import link_from_run
 
         def finish(data):
-            nonlocal updated
-            # 先读缺失、后取得写权时，维护可能已经发表活动链接。仍按本次原账收口。
-            proof = link_from_run(store, None, task_id, default_config_int("retention_scan_slice_bytes"), {"bytes": 0})
-            if proof is None or (request.get("thread_id") and request["thread_id"] != proof.record["thread_id"]):
-                raise _UnconfirmedTaskEnd
+            nonlocal updated, already_satisfied
             status = requested_status.lower()
-            if proof.status != status and (proof.status, status) != ("done", "completed"):
+            equivalent = {"done", "completed"} if status in {"done", "completed"} else {status}
+            already_satisfied = str(data.get("status") or "").lower() in equivalent
+            proof = link_from_run(store, None, task_id, default_config_int("retention_scan_slice_bytes"), {"bytes": 0},
+                                  existing_end=already_satisfied and status != "blocked",
+                                  attempt_id=request.get("attempt_id"))
+            if (proof is None or proof.status not in equivalent
+                    or (request.get("thread_id") and request["thread_id"] != proof.record["thread_id"])):
                 raise _UnconfirmedTaskEnd
             if data:
-                if data.get("thread_id") != proof.record["thread_id"] or data.get("status") != "active":
+                if data.get("thread_id") != proof.record["thread_id"] or data.get("task_id") != task_id:
+                    raise _UnconfirmedTaskEnd
+                if already_satisfied:
+                    return data
+                if data.get("status") != "active":
                     raise _UnconfirmedTaskEnd
                 return updater(data)
             if _record_written(path) or _current_link_payload(path, data):

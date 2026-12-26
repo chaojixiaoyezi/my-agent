@@ -436,8 +436,26 @@ def scheduler_parent_absent_reason(agent, root_id: str) -> str | None:
     return 'parent_turn_ended'
 
 
-def _run_payload(owner, workspace, run_id, remaining, costs):
-    from ..common.nofollow_fs import read_bytes_beneath
+def _run_source(owner, parts, *, inspect_only=False, limit=None):
+    from ..common.nofollow_fs import inspect_file_snapshot_beneath, read_bytes_snapshot_beneath
+
+    try:
+        if inspect_only:
+            return inspect_file_snapshot_beneath(owner, parts)
+        return read_bytes_snapshot_beneath(owner, parts, max_bytes=limit)
+    except FileNotFoundError:  # absent: 没有该层运行目录时仍须查下一个同户来源
+        return None
+
+
+def _run_file_version(source):
+    from ..common.cache_freshness import cache_stat_signature
+
+    if source is None:
+        return None
+    return source.parents, cache_stat_signature(source.stat)[:4], source.changed_ns
+
+
+def _run_payload(owner, workspace, run_id, remaining, costs, versions):
     from ..subagents.services.agent_run_state import (
         canonical_state_path_from_payload,
         is_agent_state_locator,
@@ -445,11 +463,14 @@ def _run_payload(owner, workspace, run_id, remaining, costs):
 
     def read(path):
         limit = None if remaining is None else remaining - costs["bytes"]
-        raw = read_bytes_beneath(owner, path.relative_to(owner).parts, max_bytes=limit)
-        if raw is None:
+        parts = path.relative_to(owner).parts
+        source = _run_source(owner, parts, limit=limit)
+        # 也记住高优先级来源原先不存在，防止提交前出现新原件。
+        versions.append((parts, _run_file_version(source)))
+        if source is None:
             return None
-        costs["bytes"] += len(raw)
-        payload = json.loads(raw)
+        costs["bytes"] += len(source.content)
+        payload = json.loads(source.content)
         if not isinstance(payload, dict):
             raise ValueError(f"运行记录应为对象 {path}")
         return payload
@@ -472,14 +493,31 @@ def _run_payload(owner, workspace, run_id, remaining, costs):
 @dataclass(frozen=True)
 class RunLinkProof:
     record: dict
-    generation: tuple
+    files: tuple
+    run: sqlite3.Row | None
 
     @property
     def status(self):
         return self.record["status"]
 
+    def current(self, owner: Path) -> bool:
+        from ..runtime_db.repository import RuntimeRepository
 
-def link_from_run(store, thread, run_id: str, remaining, costs):
+        for parts, version in self.files:
+            if version is not None and version[-1] is None:
+                return False
+            if _run_file_version(_run_source(owner, parts, inspect_only=True)) != version:
+                return False
+        db = owner / "runtime.db"
+        if db.is_symlink():
+            return False
+        if not db.is_file():
+            return self.run is None
+        return RuntimeRepository(db, read_only=True, existing_only=True).task_link_run_matches(
+            self.record["task_id"], self.run)
+
+
+def link_from_run(store, thread, run_id: str, remaining, costs, *, existing_end=False, attempt_id=""):
     """日常整理只核实已登记的活动编号，不领取执行，也不按目标或相邻任务补身份。"""
     from ..common.opaque_id import is_opaque_id
     from ..contracts.protocol_status import (
@@ -514,11 +552,12 @@ def link_from_run(store, thread, run_id: str, remaining, costs):
     ):
         return None
     workspace = Path(store._subagent_workspace or root.parent / "subagents")
-    payload = _run_payload(owner, workspace, run_id, remaining, costs)
+    versions = []
+    payload = _run_payload(owner, workspace, run_id, remaining, costs, versions)
     db = owner / "runtime.db"
     if db.is_symlink():
         return None
-    row = (RuntimeRepository(db, read_only=True, existing_only=True).task_link_run(run_id)
+    row = (RuntimeRepository(db, read_only=True, existing_only=True).task_link_run(run_id, include_goal=payload is None)
            if db.is_file() else None)
     if row is None and payload is None:
         return None
@@ -531,9 +570,14 @@ def link_from_run(store, thread, run_id: str, remaining, costs):
         if not isinstance(thread_id, str) or not thread_id:
             return None
         thread, error = store._load_thread_report(thread_id)
-        if (error or thread is None or not same_owner(thread)
-                or thread.thread_id != thread_id or run_id not in thread.active_task_ids):
+        if error or thread is None or not same_owner(thread) or thread.thread_id != thread_id:
             return None
+        if run_id not in thread.active_task_ids:
+            from . import task_history
+
+            # 维护可能刚摘掉活动号。只有写门内已见同一终态时才能用历史成员作证。
+            if not existing_end or not task_history.contains(store.storage.thread_path(thread_id), thread, run_id):
+                return None
 
     def proof(status, goal, created_at, task_path=""):
         # 只保留原账能证明的字段，代次只供本次单链接写入核对。
@@ -544,10 +588,12 @@ def link_from_run(store, thread, run_id: str, remaining, costs):
             record["created_at"] = created_at
         if task_path:
             record["task_path"] = task_path
-        return RunLinkProof(record, (tuple(row) if row is not None else None, payload))
+        return RunLinkProof(record, tuple(versions), row)
 
     ended = False
     if row is not None:
+        if attempt_id and row["current_attempt_id"] != attempt_id:
+            return None
         if (row["owner_id"], row["thread_id"]) != (thread.owner_id, thread.thread_id):
             return None
         ended = row["status"] in AGENT_RUN_TERMINAL_STATUSES

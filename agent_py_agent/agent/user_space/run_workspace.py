@@ -509,10 +509,10 @@ def _empty_workspace_identity(path: Path, owner: Path, *, missing_ok: bool = Fal
     return identity
 
 
-def unwritten_workspace_state(path: Path, *, owner: Path | None = None) -> dict:
+def unwritten_workspace_state(path: Path, *, owner: Path | None = None, missing_ok: bool = False) -> dict:
     """只从当前目录的冻结身份重建初态。没有终态证据时继续保护本次运行。"""
     owner = owner or workspace_pin_owner(path)
-    identity = _empty_workspace_identity(path, owner) if owner is not None else {}
+    identity = _empty_workspace_identity(path, owner, missing_ok=missing_ok) if owner is not None else {}
     return _initial_state(identity) if identity else {}
 
 
@@ -567,8 +567,13 @@ def repair_empty_workspace_state(path: Path, owner: Path, *, task_id: str = "", 
     """沿原状态写门恢复投影，只有同次运行的结束证明能补终态。"""
     if not path.with_name("run_workspace.json").is_file():
         return False
+    if not path.exists():
+        # 缺名且无结束证明时连锁文件也不创建。进入原写门后仍重新核实。
+        identity = _empty_workspace_identity(path, owner, missing_ok=True)
+        if not identity or not (_last_finish(path, owner, identity) or _run_finish(owner, identity)):
+            return False
     with locked_json_path(path, blocking=False):
-        identity = _empty_workspace_identity(path, owner, missing_ok=not empty_run_id)
+        identity = _empty_workspace_identity(path, owner, missing_ok=True)
         if not identity or (task_id and identity.get("task_id") != task_id):
             return False
         state = _initial_state(identity)

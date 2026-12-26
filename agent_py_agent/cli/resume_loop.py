@@ -11,6 +11,8 @@ policy，也没有 CLI/Gateway 为普通任务抢同一 policy 的旁路。
 
 from __future__ import annotations
 
+import json
+import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -637,6 +639,7 @@ def _next_manual_resume_seq(agent: object, facts: dict) -> int | None:
 class _ResumeSearch:
     incomplete: bool = False
     unreadable: bool = False
+    legacy_source: str = ""
 
     @property
     def reason(self) -> str:
@@ -649,8 +652,6 @@ class _ResumeSearch:
 
 def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: str = "") -> dict | None:
     """目录或索引只给出位置，两份原件中已有的身份必须一致。"""
-    import json
-
     from ..agent.user_space import RunFileSource
 
     owner = scope.owner_root
@@ -658,6 +659,7 @@ def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: 
         return None
     card = RunFileSource(work / "task.yaml")
     workspace = RunFileSource(work / "run_workspace.json")
+    damaged = False
     try:
         raw = card.read_bytes(owner_root=owner)
         meta = {}
@@ -669,16 +671,36 @@ def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: 
                 meta[key.strip()] = json.loads(value)
             except json.JSONDecodeError:  # keep: 旧任务卡允许不带引号的纯文本字段
                 meta[key.strip()] = value.strip()
-        if expected and meta.get("task_id") and meta["task_id"] != expected:
+        key = meta.get("task_id")
+        if expected and isinstance(key, str) and key.strip() and key != expected:
             return None
+    except FileNotFoundError:  # absent: 只剩工作区时仍可用其身份判定归属
+        meta = {}
+    except (OSError, ValueError, RecursionError):  # keep: 卡片损坏不应阻止核实另一份原件
+        meta = {}
+        damaged = True
+    try:
         ws = json.loads(workspace.read_bytes(owner_root=owner))
         if not isinstance(ws, dict):
-            search.unreadable = True
+            ws = {}
+            damaged = True
+    except FileNotFoundError:  # absent: 两份均不存在的位置不构成损坏证据
+        if not card.read_found and not damaged:
             return None
-    except FileNotFoundError:  # absent: 散件和整目录包都缺失时，区分缺一份与整个位置已不存在
-        search.unreadable |= card.read_found or workspace.exists()
-        return None
-    except (OSError, ValueError, RecursionError):  # keep: 拒绝损坏或越界的候选，保留原目录
+        ws = {}
+    except (OSError, ValueError, RecursionError):  # keep: 仅把工作区损坏归给已知的目标
+        ws = {}
+        damaged = True
+
+    if expected:
+        keys = (meta.get("task_id"), ws.get("task_id"), meta.get("request_id"), ws.get("request_id"))
+        identity = next((key for key in keys if isinstance(key, str) and key.strip()), "")
+        if not identity:
+            search.incomplete = True
+            return None
+        if identity != expected:
+            return None
+    if damaged or not (card.read_found and workspace.read_found):
         search.unreadable = True
         return None
 
@@ -701,10 +723,8 @@ def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: 
             search.unreadable = True
             return None
     task_id = meta["task_id"] or meta["request_id"]
-    if not task_id:
+    if not task_id or (expected and task_id != expected):
         search.unreadable = True
-        return None
-    if expected and task_id != expected:
         return None
     return {
         "task_id": task_id,
@@ -725,7 +745,9 @@ def _resume_dirs(scope, ref: str, search: _ResumeSearch):
     """运行和任务引用只定位到本人的 runs 或 tasks，任何引用都不授予目录访问权。"""
     import sqlite3
 
-    from ..agent.user_space.home_indexes import lookup_task_ref, recent_run_ref
+    from ..agent.io.readonly_sqlite import readonly_sqlite_connection
+    from ..agent.user_space import home_indexes
+    from ..agent.user_space.home_indexes import lookup_task_ref, recent_run_ref, task_ref_meta
 
     owner = scope.owner_root
     try:
@@ -749,6 +771,21 @@ def _resume_dirs(scope, ref: str, search: _ResumeSearch):
         root = owner / path
         if root.is_relative_to(owner / "runs") or root.is_relative_to(owner / "tasks"):
             yield root / "work"
+    # 只复用本户定位投影上一次核实的位置。新运行引用优先，旧卡仍须两份原件复核。
+    try:
+        stamp = home_indexes._index_file_stamp(str(scope.source.with_name("active_runs.jsonl")))
+        source = json.dumps([home_indexes._task_ref_binding(scope), ref, stamp])
+        with readonly_sqlite_connection(scope.projection, blocking=False, stable_wal_snapshot=True,
+                                        require_private_directory=False) as conn:
+            conn.execute("BEGIN")
+            hint = task_ref_meta(conn, "resume.position") if task_ref_meta(conn, "resume.source") == source else ""
+        if hint:
+            work = owner / hint
+            if work.name == "work" and (work.is_relative_to(owner / "runs") or work.is_relative_to(owner / "tasks")):
+                yield work
+        search.legacy_source = source
+    except (OSError, sqlite3.Error, ValueError) as exc:  # keep: 续点不可读仍从原索引和目录核实
+        logging.getLogger(__name__).warning("RESUME_POSITION_UNAVAILABLE path=%s error=%s", scope.projection, exc)
     try:
         run = recent_run_ref(scope, ref)
     except (OSError, ValueError):  # keep: 共享运行索引不可读不影响本户旧任务卡
@@ -794,7 +831,9 @@ def _legacy_resume_dirs(owner: Path, search: _ResumeSearch):
 
 def _load_task_facts(agent: object, task_ref: str, *, search: _ResumeSearch | None = None) -> dict | None:
     """先限定到当前用户，按显式目录或精确任务编号读取同一份续跑事实。"""
-    from ..agent.user_space.home_indexes import task_ref_lookup_scope
+    import sqlite3
+
+    from ..agent.user_space import home_indexes
 
     search = search or _ResumeSearch()
     ref = str(task_ref or "").strip()
@@ -802,7 +841,7 @@ def _load_task_facts(agent: object, task_ref: str, *, search: _ResumeSearch | No
         search.incomplete = True
         return None
     try:
-        scope = task_ref_lookup_scope(agent.home_paths.owner_home_dir)
+        scope = home_indexes.task_ref_lookup_scope(agent.home_paths.owner_home_dir)
         explicit = Path(ref).expanduser().absolute()
     except (OSError, ValueError, RuntimeError):  # keep: 无法核实个人目录时不尝试读取指定位置
         search.incomplete = True
@@ -818,5 +857,12 @@ def _load_task_facts(agent: object, task_ref: str, *, search: _ResumeSearch | No
     for work in _resume_dirs(scope, ref, search):
         facts = _resume_workspace_facts(scope, work, search, ref)
         if facts is not None:
+            if search.legacy_source and not search.incomplete:
+                try:
+                    with home_indexes.task_ref_projection(owner, timeout_seconds=0) as (_, conn):
+                        home_indexes.set_task_ref_meta(conn, "resume.source", search.legacy_source)
+                        home_indexes.set_task_ref_meta(conn, "resume.position", work.relative_to(owner))
+                except (OSError, sqlite3.Error, ValueError) as exc:  # keep: 续点写入失败不影响已核实的原件
+                    logging.getLogger(__name__).warning("RESUME_POSITION_UNSAVED path=%s error=%s", work, exc)
             return facts
     return None

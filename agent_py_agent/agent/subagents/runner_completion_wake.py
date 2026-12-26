@@ -168,16 +168,17 @@ class RunnerCompletionNotifier:
             return "skipped"
         try:
             thread = parent_thread or self.tasks.thread_for(task_id)
-            if thread is None:
+            missing = thread is None
+            if missing:
                 # 掉电可能只丢失关联。由原收尾入口核实本户原账，补成后再按原关联找父级。
-                if self.tasks.update_status({"task_id": task_id, "status": status}) is None:
+                if self.tasks.update_status({"task_id": task_id, "status": status, "attempt_id": attempt_id}) is None:
                     return "skipped"
                 thread = self.tasks.thread_for(task_id)
                 if thread is None:
                     return "skipped"
-            elif status == TaskStatus.BLOCKED.value and self.load_task is not None:
+            if status == TaskStatus.BLOCKED.value and self.load_task is not None:
                 self._project_blocked_attempt(task_id)
-            else:
+            elif not missing:
                 self.tasks.update_status({"task_id": task_id, "status": status})
             if is_retired_audit_run(task) or has_persisted_subagent_parent(self.load_task, task):
                 return "skipped"

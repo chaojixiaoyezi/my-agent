@@ -550,6 +550,7 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                     result['bytes'] += read_budget
                     page = store.tasks.heal_broken_links(
                         thread, cursor=state.get('task', {}), limit=min(16, remaining), run_write=write,
+                        partial_slice=result['bytes'] > source_cost + read_budget,
                         max_bytes=None if max_bytes is None else max_bytes - result['bytes'])
                     result['items'] += page['items']
                     result['bytes'] += page['bytes']
