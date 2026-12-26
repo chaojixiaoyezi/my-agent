@@ -262,6 +262,14 @@ class _FactReview:
     previous: _SettledOwner | None
     current: _OwnerProof | None
     until: float | None = None
+    selective: bool = False
+
+    def validation_paths(self, observing):
+        # 新签全目录订阅必须在订阅之后读原件。其余只有已完整判定且未过期的来源可免复读。
+        if not self.selective or observing or self.previous.stamp.scheduler != self.current.scheduler:
+            yield "data/scheduler/store.json"
+        if not self.selective or observing or self.previous.stamp.curator != self.current.curator:
+            yield "memory/curator/state.json"
 
 
 @dataclass
@@ -832,7 +840,7 @@ class _ActivityDiscovery:
             kind = _owner_fact_kind(target.home_dir)
             # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
             scheduled = None
-            for relative in ("data/scheduler/store.json", "memory/curator/state.json"):
+            for relative in review.validation_paths(observed):
                 try:
                     value = json.loads((target.home_dir / relative).read_text(encoding="utf-8"))
                 except FileNotFoundError:
@@ -1477,6 +1485,7 @@ def _owner_fact_kind(owner_home: Path) -> str:
                         and time.time() < previous.until):
                     deadlines.append(previous.until)
                     kind = _changed_owner_facts(owner_home, deadlines, previous, current)
+                    review.selective = True
                 else:
                     kind = _evaluate_owner_fact_kind(owner_home, deadlines)
                 if review is not None and kind in ("none", "soft") and not _FACTS_UNSETTLED.get():

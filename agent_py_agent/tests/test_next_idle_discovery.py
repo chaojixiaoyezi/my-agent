@@ -39,6 +39,14 @@ def test_quiet_sources_and_independent_writers(tmp_path, monkeypatch, kind, hist
                 return _fn(*args, **kwargs)
 
             monkeypatch.setattr(discovery, name, record)
+        raw, reads = type(schedule).read_text, []
+
+        def observe(path, *args, **kwargs):
+            if path == rig.home / "memory/curator/state.json":
+                reads.append(path)
+            return raw(path, *args, **kwargs)
+
+        monkeypatch.setattr(type(schedule), "read_text", observe)
         # 另一个进程在原文件就地写入。不能只看上级目录或本进程序号。
         subprocess.run([sys.executable, "-I", "-c", """
 import sys
@@ -47,10 +55,11 @@ Path(sys.argv[1]).write_text('{"runs":{"new":{"status":"queued"}},"jobs":{}}')
 """, str(schedule)], check=True)
         assert rig.look() == ("hard", False)
         with capsys.disabled():
-            print("quiet", kind, history, "owner", len(paths), "all", dict(calls), "changed", inspected, flush=True)
+            print("quiet", kind, history, "owner", len(paths), "all", dict(calls), "changed", inspected, "curator", len(reads), flush=True)
         if sys.platform == "darwin":
             assert len(paths) <= 5
         assert inspected == ["_has_due_scheduler_fact"]
+        assert not reads
         schedule.write_text('{"jobs":{},"runs":{}}')
         rig.settle("none")
         db = rig.home / "runtime.db"
