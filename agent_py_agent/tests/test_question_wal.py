@@ -7,7 +7,7 @@ from contextlib import closing, contextmanager
 
 import pytest
 
-from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.io import history_maintenance, sqlite_pool
 from agent_py_agent.agent.io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
@@ -37,19 +37,29 @@ def test_foreground_commit_never_backfills_another_writers_pages(tmp_path, scope
         repo = RuntimeRepository(path)
     with writer() as db:
         db.execute("CREATE TABLE history(id INTEGER PRIMARY KEY, body BLOB)")
-    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    foreground = threading.get_ident()
+    started_or_done, release = threading.Event(), threading.Event()
     original = sqlite_pool.checkpoint_wal
+    submit = history_maintenance.HISTORY_REPAIR_WORKERS.submit
+    jobs = []
     workers = []
+
+    def track_submit(fn, *args, **kwargs):
+        job = submit(fn, *args, **kwargs)
+        if args and args[-1] == path:
+            jobs.append(job)
+            # 工位在复制前就退出也要唤醒测试，由实际进入复制的线程数判定失败。
+            job.add_done_callback(lambda _: started_or_done.set())
+        return job
 
     def checkpoint(db):
         workers.append(threading.get_ident())
-        entered.set()
-        try:
-            assert release.wait(10)
-            return original(db)
-        finally:
-            finished.set()
+        assert threading.get_ident() != foreground
+        started_or_done.set()
+        release.wait()
+        return original(db)
 
+    monkeypatch.setattr(history_maintenance.HISTORY_REPAIR_WORKERS, "submit", track_submit)
     monkeypatch.setattr(sqlite_pool, "checkpoint_wal", checkpoint)
     try:
         with closing(sqlite3.connect(path)) as seed:
@@ -75,28 +85,31 @@ def test_foreground_commit_never_backfills_another_writers_pages(tmp_path, scope
                             joined.commit()
                         assert db.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] == 1500
                         assert seed.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] == 1800
-                        assert not entered.is_set()
+                        assert not jobs and not workers
                     else:
                         db.execute(update)
                 assert path.stat().st_size == before
                 assert 0 < wal.stat().st_size - size <= 2 * (page + 24)
                 assert seed.execute("SELECT length(body) FROM history WHERE id=1").fetchone() == (1500,)
                 if size >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES:
-                    assert entered.wait(10)
-                    assert workers[0] != threading.get_ident()
+                    assert jobs
+                    started_or_done.wait()
+                    assert len(workers) == 1 and workers[0] != foreground
                     with writer() as db:
                         db.execute("UPDATE history SET body=zeroblob(1600) WHERE id=2")
                     assert path.stat().st_size == before
             finally:
                 release.set()
+                # 第一笔工位退出前还可能派发第二笔提交的通知，等实际派发的每个任务归还。
+                for job in jobs:
+                    job.result()
             if size >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES:
-                assert finished.wait(10)
                 assert len(workers) == 1
                 assert wal.stat().st_size <= SQLITE_JOURNAL_SIZE_LIMIT_BYTES
                 assert path.stat().st_size > before
                 assert seed.execute("SELECT length(body) FROM history WHERE id=2").fetchone() == (1600,)
             else:
-                assert not entered.is_set()
+                assert not jobs and not workers
             assert seed.execute("SELECT count(*) FROM history").fetchone() == (count,)
     finally:
         if scope != "search":
