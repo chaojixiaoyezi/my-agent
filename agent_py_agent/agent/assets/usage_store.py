@@ -393,6 +393,7 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
     from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
     from ..memory_archive.control_plane import bound_tool_indexes
     from ..user_space import read_packed_run_file
+    from ..user_space.home_indexes import maintain_task_refs
 
     errors = {} if date_errors is None else date_errors
     days = _round_days(rounds, errors)
@@ -439,7 +440,7 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
                     call["anonymous"] = f"{digest}.{occurrences[digest]}"
                 found[run_id].setdefault(_observation_key(call), call)
 
-    bound = bound_tool_indexes(anchor, wanted)
+    bound = bound_tool_indexes(anchor, wanted, read_refs=maintain_task_refs)
     if unlocated is not None:
         unlocated.update(wanted - bound.keys())
     by_path = {path: run_id for run_id, path in bound.items()}

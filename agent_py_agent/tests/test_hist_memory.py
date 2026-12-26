@@ -114,7 +114,10 @@ def test_curator_reads_only_event_tasks(tmp_path, kind, monkeypatch):
             malformed = _audit_input(dict(run_id="live", task_id="old", tool_call_id="owner", created_at="bad"))
             escaped = _audit_input(dict(run_id="live", task_id="escape", tool_call_id="foreign", created_at=stamp.isoformat()))
             refs, errors = source.read((*events, malformed, escaped), limit_per_run=10)
-            assert not errors and ("live", "new") in refs and ("live", "owner") in refs
+            # 换代后旧调用和越界链接都未核实，已找到的引用仍须返回。
+            assert [(item["task_id"], item["error_code"]) for item in errors] == [
+                (task, "TOOL_INDEX_LOCATION_INCOMPLETE") for task in ("escape", "target")]
+            assert ("live", "new") in refs and ("live", "owner") in refs
             group = owner / "runs" / day.isoformat()
             seen = []
             original = os.lstat

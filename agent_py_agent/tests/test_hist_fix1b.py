@@ -5,10 +5,15 @@ import json
 import subprocess
 import sys
 import time
+from datetime import datetime
+from unittest.mock import patch
 
 import pytest
 
 from agent_py_agent.agent.assets import usage_store as usage
+from agent_py_agent.agent.memory_archive import control_plane
+from agent_py_agent.agent.memory_store.curator_inputs import _audit_input
+from agent_py_agent.agent.user_space import home_indexes
 from agent_py_agent.tests import test_hist_fix1 as first
 from agent_py_agent.tests import test_hist_usage as history
 from agent_py_agent.tests.test_hist_memory import _file_calls, _publish
@@ -96,4 +101,57 @@ def test_partial_sources(tmp_path, provider):
         states.append((start["partial"], snapshot, settled["partial"], _account(root, task), again["calls"]))
     print(provider, "轮次来源", costs, states)
     assert states == [(True, ("pending", 4, 4, 4), False, ("complete", 5, 5, 5), 0)] * 2
+    assert costs[1] <= costs[0] + 4
+
+
+# 函数用途: 大发布账尚未追平时只读，既有维护补齐后再查，另一进程换代后同样不能冒用旧投影。
+@pytest.mark.parametrize("channel", ["tui", "feishu"])
+def test_curator_read_only(tmp_path, channel):
+    now = time.time()
+    costs, states = [], []
+    for count in (5000, 50000):
+        case = first._session(tmp_path / str(count), channel)
+        home = case.agent.home_paths
+        root = home.owner_home_dir
+        task = f"srun_{50001:032x}"
+        folder = root / "tasks/2024-01-01/已完成"
+        owner = home.owner_id or "local/main"
+        first._tool_record(root, folder, task, owner, now)
+        source = case.agent.memory_curator.tool_reference_source
+        stamp = datetime.fromtimestamp(now).isoformat()
+        run_id = "run-" + task
+        event = _audit_input(dict(event_type="tool_call", tool_call_id=task, task_id=task,
+                                  run_id=run_id, created_at=stamp))
+        publisher = home.global_index_active_tasks_jsonl
+        record = json.dumps({"task_id": task, "owner_id": owner, "task_path": str(folder)}) + "\n"
+        prefix = "".join(json.dumps({"task_id": f"dead-{i}", "owner_id": owner, "task_path": "tasks/old/x"})
+                         + "\n" for i in range(count))
+        _publish(publisher, prefix + record)
+        scope = home_indexes.task_ref_lookup_scope(root)
+        with (patch.object(home_indexes, "task_ref_projection", wraps=home_indexes.task_ref_projection) as writes,
+              _file_calls() as calls):
+            answer = control_plane.query_tool_output_refs_for_runs(root, run_ids=(run_id,), limit_per_run=4,
+                                                                  tasks=((task, stamp),))
+            refs, errors = source.read((event,), limit_per_run=4)
+        costs.append(len(calls))
+        assert not refs
+        states.append((writes.call_count, scope.projection.exists(), answer["ok"], answer.get("error_code"),
+                       [error["error_code"] for error in errors]))
+        _publish(publisher, record)
+        facts = usage.round_facts({"run_id": task, "job_id": "watch", "started_at": now - 2,
+                                   "ended_at": now, "status": "done"})
+        with usage.usage_connection(root) as db:
+            usage._insert_pending(db, facts, now=now)
+        assert usage.run_owner_usage_maintenance(home, now=now)["calls"] == 1
+        refs, errors = source.read((event,), limit_per_run=4)
+        assert (run_id, task) in refs and not errors
+        _publish(publisher, prefix + record)
+        with patch.object(home_indexes, "task_ref_projection", wraps=home_indexes.task_ref_projection) as stale:
+            refs, errors = source.read((event,), limit_per_run=4)
+        assert not refs
+        states[-1] += (stale.call_count, [error["error_code"] for error in errors])
+        case.agent.tools.close_mcp_clients()
+    print(channel, "策展只读", costs, states)
+    code = "TOOL_INDEX_LOCATION_INCOMPLETE"
+    assert states == [(0, False, False, code, [code], 0, [code])] * 2
     assert costs[1] <= costs[0] + 4
