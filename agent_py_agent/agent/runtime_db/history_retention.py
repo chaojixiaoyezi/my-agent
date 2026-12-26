@@ -758,9 +758,19 @@ def _legacy_rebuild_deferral(db_path: Path, request) -> str | None:
     return None
 
 
+def _idle_history_receipt(db_path: Path, receipt: dict) -> dict:
+    # 没有逻辑清理任务也要说明尚待回填的日志，不为此启动删除、页回收或旧库转换。
+    from ..io.sqlite_pool import wal_checkpoint_due
+
+    if wal_checkpoint_due(db_path):
+        receipt.update(complete=False, deferred_reason="wal_checkpoint_pending")
+    return receipt
+
+
 def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> int:
     """原写门内推进一片页回收，并将未完成的物理责任留在通道回执中。"""
     from ..io.sqlite_connection import sqlite_error_details
+    from ..io.sqlite_pool import checkpoint_wal, wal_checkpoint_due
     from ..local_storage.maintenance import (
         LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT,
         LOCAL_STORE_VACUUM_FREE_PERCENT,
@@ -790,7 +800,8 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
         if mode == 0 and not convert and receipt is not None and request.commit is None:
             if _legacy_rebuild_receipt(db_path, request, state, receipt).get("reason") == "converted":
                 return max(0, before - os.stat(db_path).st_size)
-        if not incremental and not convert and not _local_store_checkpoint_pending(db_path, state):
+        if (not incremental and not convert and not _local_store_checkpoint_pending(db_path, state)
+                and not wal_checkpoint_due(db_path)):
             return 0
         if budget.remaining_ms() <= 0:
             defer("budget_exhausted")
@@ -808,24 +819,28 @@ def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> 
                     conn.execute("PRAGMA auto_vacuum=INCREMENTAL").fetchall()
                     conn.commit()
                     conn.execute("VACUUM").fetchall()
-                else:
-                    if incremental:
-                        conn.execute(f"PRAGMA incremental_vacuum({LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT})").fetchall()
-                        # 页回收沿原代际写事务提交，checkpoint 必须在该事务结束后执行。
-                        conn.commit()
-                    busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                    if not busy and frames == copied:
-                        # S2-8：等读者的 TRUNCATE 会挡住同库所有写者；零忙等，读者在就留给下一片。
-                        timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
-                        conn.execute("PRAGMA busy_timeout=0").fetchall()
-                        try:
-                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-                        finally:
-                            conn.execute(f"PRAGMA busy_timeout={timeout}").fetchall()
+                elif incremental:
+                    conn.execute(f"PRAGMA incremental_vacuum({LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT})").fetchall()
+                    # 页回收沿原代际写事务提交，checkpoint 必须在该事务结束后执行。
+                    conn.commit()
+                timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                conn.execute("PRAGMA busy_timeout=0").fetchall()
+                try:
+                    result = checkpoint_wal(conn)
+                finally:
+                    conn.execute(f"PRAGMA busy_timeout={timeout}").fetchall()
                 after = _local_store_vacuum_state(conn)
                 if ((after[0] == 2 and after[1] >= LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT)
                         or _local_store_checkpoint_pending(db_path, after)):
                     defer("vacuum_pending")
+                elif not result.truncated:
+                    if result.busy and result.frames == result.copied and result.frames >= 0:
+                        defer("wal_truncate_busy")
+                    else:
+                        defer("wal_checkpoint_busy" if result.busy else "wal_checkpoint_pending")
+                elif wal_checkpoint_due(db_path):
+                    # 交还写权后另一连接可能已写出下一本大日志。
+                    defer("wal_checkpoint_pending")
 
         request.run_write(vacuum)
         return max(0, before - os.stat(db_path).st_size)
@@ -1039,7 +1054,7 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
             steps.append(("tool_result_blobs", sweep_days, sweep_tool_result_blobs_step))
     steps = [(table, days, step) for table, days, step in steps if days > 0]
     if not steps:
-        return receipt
+        return _idle_history_receipt(db_path, receipt)
     # 只打开既有库，避免维护入口隐式补表、补索引或在删除后的 owner 目录重新建库。
     repo = RuntimeRepository(db_path, existing_only=True)
     with repo._runtime_connection() as conn:
@@ -1055,7 +1070,7 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
             idle.add("tool_operation_tombstones")
         steps = [(table, days, step) for table, days, step in steps if table not in idle]
         if not steps:
-            return receipt
+            return _idle_history_receipt(db_path, receipt)
         allowance = request.budget.max_items if request.budget.max_items is not None else RETENTION_SCAN_SLICE_ENTRIES
         if allowance > RETENTION_SCAN_SLICE_ENTRIES:
             allowance = max(RETENTION_SCAN_SLICE_ENTRIES, allowance - STORAGE_LANE_SLICE_ENTRIES)

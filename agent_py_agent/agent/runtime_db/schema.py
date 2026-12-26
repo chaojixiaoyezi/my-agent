@@ -36,7 +36,12 @@ from types import EllipsisType
 
 from ..common.strict_json import load_strict_json
 from ..contracts.optimization_contracts import require_schema_generation
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
+from ..io import sqlite_pool
+from ..io.sqlite_connection import (
+    SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
+    TrackedSQLiteConnection,
+    main_table_exists,
+)
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
     current_commit_durability,
@@ -1435,10 +1440,7 @@ def _publish_blob_generation(conn, header):
 
 def has_live_tool_result_blobs(conn: sqlite3.Connection) -> bool:
     """按主键索引存在性检查是否存在 tool_operation_result_blobs 外置引用行。"""
-    present = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_operation_result_blobs'"
-    ).fetchone()
-    if present is None:
+    if not main_table_exists(conn, "tool_operation_result_blobs"):
         return False
     return conn.execute("SELECT 1 FROM tool_operation_result_blobs LIMIT 1").fetchone() is not None
 
@@ -1491,11 +1493,12 @@ _ROLLBACK_TO = re.compile(r'ROLLBACK\s+(?:TRANSACTION\s+)?TO\b', re.I)
 # LLM: 只包一次领域借用，不改变物理连接类型/缓存所有权；写锁与header核验同事务，拒绝隐式提交脚本绕过栅栏。
 # 类用途: 让所有原Runtime写者在首写前原子核验代际，纯查询不占写锁。
 class RuntimeWriteFence:
-    # LLM: 生命周期由原connection上下文负责，不在构造阶段抢写锁。db_path 只作 S5-10 每库写等待的键，不参与任何判定。
+    # 生命周期由原连接上下文负责，不在构造阶段抢写锁。
     # 函数用途: 为当前借用绑定原始连接与库路径。
-    def __init__(self, connection, db_path=None):
+    def __init__(self, connection, db_path: Path, checkpoint: Callable[[Path], bool | None]):
         self._connection = connection
-        self._write_key = None if db_path is None else str(db_path)
+        self._db_path = db_path
+        self._checkpoint = checkpoint
         # 只在这次借用自己开启的读快照里有效。写事务和下次借用都不沿用。
         self.read_data_version: int | None = None
         # 等这笔事务提交后才做的事；回滚就不做了。
@@ -1535,6 +1538,12 @@ class RuntimeWriteFence:
         self.after_commits.clear()
         self._connection.rollback()
 
+    def commit(self):
+        active = self._connection.in_transaction
+        self._connection.commit()
+        if active:
+            sqlite_pool.request_wal_checkpoint(self._db_path, self._checkpoint)
+
     # 函数用途: 还没有写事务时先拿写锁并在锁内重核代际；语句本身就是 BEGIN 时返回它的游标。
     def _begin_write(self, command):
         if not self._connection.in_transaction:
@@ -1543,8 +1552,7 @@ class RuntimeWriteFence:
             try:
                 cursor = begin_immediate(self._connection)
             finally:
-                if self._write_key is not None:
-                    health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, self._write_key)
+                health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, str(self._db_path))
             try:
                 # 首写总在写锁内重读。DDL 不一定增加 total_changes，回滚也不沿用写前凭据。
                 physical = getattr(self._connection, "_target", self._connection)
@@ -1653,7 +1661,7 @@ def one_read_snapshot(conn: sqlite3.Connection | RuntimeWriteFence) -> Iterator[
 
 class JoinedRuntimeTransaction(RuntimeWriteFence):
     def __init__(self, outer):
-        super().__init__(outer._connection)
+        super().__init__(outer._connection, outer._db_path, outer._checkpoint)
         self._outer = outer
         self.after_commits = outer.after_commits
         self._savepoint = ''
@@ -1835,6 +1843,12 @@ def nobody_connection() -> Iterator[sqlite3.Connection]:
 
 class RuntimeSchemaMixin:
     """连接与建表。模式对齐 local_storage.schema（WAL+外键+busy_timeout）。"""
+
+    @classmethod
+    def _checkpoint_runtime(cls, path: Path) -> bool:
+        # 只把打开方式和路径交给后台，不能带走问答的仓储实例、连接或租约。
+        with cls(path, existing_only=True)._runtime_connection() as conn:
+            return sqlite_pool.checkpoint_wal(conn).truncated
 
     def _heal_runtime_db_before_open(self) -> None:
         if self.read_only or self.existing_only or runtime_db_exclusive_owned(self.db_path):
@@ -2043,8 +2057,11 @@ class RuntimeSchemaMixin:
                 # S2-8：归还不再 checkpoint，WAL 回绕时截到上限，防止一次突发后长期占着高水位。上限是连接级设置，
                 #   existing_only 的维护连接（runtime_history 通道的批量删除与检查点）同样要设；它只改句柄字段、不取锁。
                 conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+                conn.execute("PRAGMA wal_autocheckpoint=0")
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            # 普通读写在 connect 时已设足等待时间。短读要恢复原预算，现存库仍按精确毫秒值设置。
+            if read_only or existing_only or remaining is not None:
+                conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         except BaseException as error:
             _close_runtime_after_error(conn, error)
             raise
@@ -2165,7 +2182,7 @@ class RuntimeSchemaMixin:
             try:
                 remaining = model_read_timeout_ms()
                 with sqlite_attempt_busy_timeout(conn, remaining) if remaining is not None else nullcontext():
-                    yield RuntimeWriteFence(conn, self.db_path)
+                    yield RuntimeWriteFence(conn, self.db_path, self._checkpoint_runtime)
             except BaseException as error:
                 original = error
                 raise
@@ -2190,7 +2207,7 @@ class RuntimeSchemaMixin:
                 # 外层已有事务时仍逐次核对代际，不把它的快照记成最新版本。
                 checked_identity = None if conn.in_transaction else identity
                 with read_scope(conn):
-                    borrow = RuntimeWriteFence(conn, self.db_path)
+                    borrow = RuntimeWriteFence(conn, self.db_path, self._checkpoint_runtime)
                     if not fresh:
                         version = _verify_runtime_borrow(conn, checked_identity)
                         if read_scope is one_read_snapshot:

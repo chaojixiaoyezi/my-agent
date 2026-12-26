@@ -33,13 +33,23 @@ def gateway_request_workspace_scope(
 
 
 def _declared_workspace_paths(raw):
-    cwd = _existing_absolute_workspace_dir(raw.get("cwd"), field_name="cwd")
+    # 只合并同一份声明中的相同拼写；下一次验收连同原始链接一并重查。
+    checked = {}
+
+    def directory(value, field):
+        if not isinstance(value, str):
+            raise GatewayWorkspaceScopeError(f"workspace.{field} 必须是绝对目录")
+        if value not in checked:
+            checked[value] = _existing_absolute_workspace_dir(value, field_name=field)
+        return checked[value]
+
+    cwd = directory(raw.get("cwd"), "cwd")
     raw_roots = raw.get("roots")
     if raw_roots is None:
         raw_roots = []
     if not isinstance(raw_roots, list):
         raise GatewayWorkspaceScopeError("workspace.roots 必须是数组")
-    roots = list(dict.fromkeys(_existing_absolute_workspace_dir(value, field_name="roots") for value in raw_roots))
+    roots = list(dict.fromkeys(directory(value, "roots") for value in raw_roots))
     if not roots:
         roots.append(cwd)
     if not any(path_is_within(cwd, root) for root in roots):
@@ -51,6 +61,7 @@ def _declared_workspace_paths(raw):
 # 函数用途: 核对用户及目录边界；保持与CLI客户端一致的WorkspaceWrite外部项目规则，不借客户端路径为其它数据根祖先授权。
 def _validate_owner_workspace(agent: object, roots: list[Path], *, managed_personal: bool = False) -> None:
     from ..conversation.workspace_context import validate_workspace_directory
+    from ..path_access_policy import real_path
     from ..user_space.owner_access import is_local_admin_owner
 
     home = getattr(agent, "home_paths", None)
@@ -71,20 +82,23 @@ def _validate_owner_workspace(agent: object, roots: list[Path], *, managed_perso
     if not owner_text:
         raise GatewayWorkspaceScopeError("缺少规范的owner home，不能绑定目录")
     access = str(getattr(config, "access_mode", "") or "").strip().lower().replace("_", "-")
-    owner_root = Path(owner_text).expanduser().resolve(strict=False)
     startup_root = getattr(agent, "root", None)
+    startup = (real_path(Path(startup_root).expanduser())
+               if is_admin and access == "full-access" and startup_root else None)
     try:
-        for root in roots:
-            validate_workspace_directory(root, owner_home=Path(owner_text), is_admin=is_admin,
-                home_root=getattr(home, "root", None), personal_workspace_only=managed_personal, allow_home_ancestor=bool(
-                    is_admin and access == "full-access" and startup_root
-                    and root == Path(startup_root).expanduser().resolve(strict=False)))
+        for root in dict.fromkeys(roots):
+            checked = validate_workspace_directory(root, owner_home=Path(owner_text), is_admin=is_admin,
+                # absent: 只有 owner 目录的入口仍从该目录向上确定宿主数据根。
+                home_root=getattr(home, "root", None), personal_workspace_only=managed_personal,
+                allow_home_ancestor=root == startup)
+            if checked != root:
+                raise ValueError("工作区路径已偏离声明的目录")
     except ValueError as error:
         raise GatewayWorkspaceScopeError(str(error)) from error
-    if access in {"restricted", "workspace-only"} and any(
-        not path_is_within(root, owner_root) for root in roots
-    ):
-        raise GatewayWorkspaceScopeError("WorkspaceOnly 不能覆盖 owner home 之外的工作目录；请先开启 Full Access")
+    if access in {"restricted", "workspace-only"}:
+        owner_root = real_path(Path(owner_text).expanduser())
+        if any(not path_is_within(root, owner_root) for root in roots):
+            raise GatewayWorkspaceScopeError("WorkspaceOnly 不能覆盖 owner home 之外的工作目录；请先开启 Full Access")
 
 
 
@@ -227,6 +241,8 @@ def revalidate_gateway_workspace_receipt(
 # LLM: 将符号链接解析为现存绝对目录；缺失或相对路径不能改用 daemon cwd，以免在别处执行。
 # 函数用途: 将一个客户端目录字段校验为现存绝对目录。
 def _existing_absolute_workspace_dir(value: object, *, field_name: str) -> Path:
+    from ..path_access_policy import real_path
+
     text = value.strip() if isinstance(value, str) else ""
     try:
         candidate = Path(text).expanduser()
@@ -235,7 +251,7 @@ def _existing_absolute_workspace_dir(value: object, *, field_name: str) -> Path:
     if not text or not candidate.is_absolute():
         raise GatewayWorkspaceScopeError(f"workspace.{field_name} 必须是绝对目录")
     try:
-        resolved = candidate.resolve(strict=True)
+        resolved = real_path(candidate, strict=True)
         is_directory = resolved.is_dir()
     except (OSError, RuntimeError, ValueError) as exc:
         raise GatewayWorkspaceScopeError(f"workspace.{field_name} 目录不存在或不可访问") from exc

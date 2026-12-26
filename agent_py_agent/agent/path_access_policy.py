@@ -356,7 +356,8 @@ class PathAccessPolicy:
         return self._check_target(path)[1]
 
     def _resolve_target(self, path: str | Path) -> Path:
-        return _canonical_host_path(resolve_access_path(Path(path).expanduser()), self.agent_home_root)
+        resolved, verified_parent = _resolve_access_leaf(Path(path).expanduser(), self.agent_home_root)
+        return resolved if verified_parent else _canonical_host_path(resolved, self.agent_home_root)
 
     def _check_target(self, path: str | Path) -> tuple[Path | None, PathAccessDecision]:
         """保留读门核验的同一目标，写门和墙外授权不再用原拼写重新解析。"""
@@ -747,9 +748,14 @@ def real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
 
 # 函数用途: 现场解析权限目标。macOS 只打开目录，核实目录的磁盘拼写，再从同一句柄看末级是不是链接。
 def resolve_access_path(target: Path) -> Path:
+    return _resolve_access_leaf(target, None)[0]
+
+
+def _resolve_access_leaf(target: Path, home_root: Path | None) -> tuple[Path, bool]:
+    """第二项只证明本次文件核对已排除宿主目录别名，不能沿用到下一次权限检查。"""
     if (_F_GETPATH is None or not _PROTECTION_FD_SUPPORTED or target.anchor != "/"
             or not target.name or ".." in target.parts):
-        return real_path(target)
+        return real_path(target), False
     parent = target.parent
     try:
         descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -758,14 +764,20 @@ def resolve_access_path(target: Path) -> Path:
                 try:
                     leaf = os.stat(target.name, dir_fd=descriptor, follow_symlinks=False)
                 except FileNotFoundError:  # absent: 已核实父目录，缺少末级时非严格解析保留原拼写。
-                    return target
+                    return target, False
                 if not stat.S_ISLNK(leaf.st_mode):
-                    return target
+                    # 文件最近的现存目录就是这个父目录。沿用同一句柄，仍现场核盘上拼写和路径身份。
+                    # 目录本身也可能是别名，仍由 _canonical_host_path 从目录自身查起。
+                    if home_root is None or not stat.S_ISREG(leaf.st_mode) or not parent.is_relative_to(home_root / "owners"):
+                        return target, False
+                    current = os.stat(parent, follow_symlinks=False)
+                    if os.path.samestat(current, os.fstat(descriptor)) and directory_real_path(descriptor) == os.fsencode(parent):
+                        return target, True
         finally:
             os.close(descriptor)
     except OSError:  # keep: 无法直接证明目录和末级时，仍由原解析逐级给出结果或错误。
-        return target.resolve(strict=False)
-    return target.resolve(strict=False)
+        return target.resolve(strict=False), False
+    return target.resolve(strict=False), False
 
 
 # 函数用途: 同批声明只解析一次相同拼写。大小写和别名必须解析后再按原 Path 语义合并，保留首次顺序。
@@ -1615,6 +1627,14 @@ def inheritable_declared_work_roots(
     if not isinstance(raw_roots, (list, tuple)) or not raw_roots:
         return []
     return _inheritable_root_names(raw_roots, owner_home, {})
+
+
+def inheritable_resolved_work_root(path: Path, *, owner_home: Path | None = None) -> bool:
+    """仅给本次校验刚解析过的目录用。变量展开后若换了拼写，仍须现场解析。"""
+    memo = {str(path): path}
+    if owner_home is not None:
+        memo[str(owner_home)] = owner_home
+    return bool(_inheritable_root_names((path,), owner_home, memo))
 
 
 # 函数用途: 同一批声明和 owner 使用同一份路径解析记录。原始拼写不同的链接必须先分别解析。

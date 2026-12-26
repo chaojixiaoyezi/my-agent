@@ -71,14 +71,14 @@ def _start(tmp_path, kind):
 
 
 # 函数用途: 让截断切到真实格式的会话页，旧会话不能被拿来顶替监控来源。
-def _old_threads(case):
+def _old_threads(case, count=2048):
     thread = ConversationThread(thread_id='old', canonical_user_id=case.home.owner_id, owner_id=case.home.owner_id,
         owner_home=str(case.home.owner_home_dir), created_at=100, updated_at=101)
     path = case.store.storage.thread_path
     kept_files.active_ref(path(thread.thread_id))
     payload = thread.to_dict()
     with kept_files.transaction(case.home.owner_home_dir, scope='user'):
-        for i in range(2048):
+        for i in range(count):
             tid = f'thread-old-{i}'
             kept_files.write(path(tid), json.dumps({**payload, 'thread_id': tid}).encode())
 
@@ -187,7 +187,9 @@ def _looks():
             counts['recovery'] += 1
         if event != 'c_call':
             return
-        if func in (os.stat, os.lstat, os.fstat, os.open, open, os.listdir, os.scandir, os.readlink):
+        if func is sqlite3.connect:
+            counts['opens'] += 1
+        elif func in (os.stat, os.lstat, os.fstat, os.open, open, os.listdir, os.scandir, os.readlink):
             counts['files'] += 1
         elif func.__name__ in ('execute', 'executemany', 'executescript') and isinstance(
                 func.__self__, (sqlite3.Connection, sqlite3.Cursor)):
@@ -454,6 +456,39 @@ def test_healthy_question_and_preparation(tmp_path, kind):
             prepared = prepare_execution(case.agent.scheduler_service, queued, now=due)
         assert prepared['origin_thread_id'] == current.thread_id
     assert (preparation['sql'], preparation['recovery']) == (18, 0)
+    assert preparation['opens'] == 2
+
+
+@pytest.mark.parametrize('count', (2048, 20480))
+def test_runtime_open_preserves_timeout_and_wal_policy(tmp_path, count):
+    from agent_py_agent.agent.runtime_db.recovery_guard import (
+        close_runtime_connection,
+        model_read_budget,
+    )
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    case = _start(tmp_path, 'main')
+    _old_threads(case, count)
+    repo = RuntimeRepository(case.db)
+    with _looks() as opened:
+        conn = repo._runtime_connect()
+    try:
+        assert conn.execute('PRAGMA busy_timeout').fetchone()[0] == 30000
+        assert conn.execute('PRAGMA wal_autocheckpoint').fetchone()[0] == 0
+        assert conn.execute('PRAGMA foreign_keys').fetchone()[0] == 1
+        assert (opened['sql'], opened['opens']) == (7, 1)
+    finally:
+        close_runtime_connection(conn)
+
+    # 短读在租期内受截止时间约束，归还后同一物理连接仍有原来的普通写预算。
+    with sqlite_connection_scope(True), _looks() as rentals:
+        with model_read_budget(0), repo._runtime_connection() as short:
+            assert short.execute('PRAGMA busy_timeout').fetchone()[0] == 0
+        with repo._runtime_connection() as normal:
+            assert normal.execute('PRAGMA busy_timeout').fetchone()[0] == 30000
+    assert rentals['opens'] == 1
+    with RuntimeRepository(case.db, existing_only=True)._runtime_connection() as maintenance:
+        assert maintenance.execute('PRAGMA busy_timeout').fetchone()[0] == 0
 
 
 # 函数用途: 在最后一行读完之后插入另一个窗口的绑定提交，旧扫描不能盖掉新表。

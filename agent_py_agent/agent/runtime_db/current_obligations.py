@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import closing
 from dataclasses import dataclass
 
 from .operations import (
@@ -48,6 +49,31 @@ def pending_foreground_event():
         "AND NOT EXISTS (SELECT 1 FROM runtime_events d WHERE d.attempt_id=e.attempt_id "
         "AND d.event_type='foreground_recovery_notice_delivered')"
     )
+
+
+def foreground_event_candidates(conn, agent_run_id: str, thread_id: str) -> list[int] | None:
+    """同一快照下从较短的一侧找。待办先耗尽时返回 None，由调用方直接按待办反查。"""
+    with closing(conn.execute("SELECT 1 FROM pending_foreground_recoveries")) as pending:
+        if pending.fetchone() is None:
+            return []
+        # 左连让没有恢复事件的任务也占一次探查。长线程至多走到待办数，不会为凑够命中翻遍历史。
+        # 主轮可能也在同一线程，按事件序号去重，保留同一尝试的不同事件。
+        candidates = set()
+        with closing(conn.execute(
+            "SELECT e.seq,p.attempt_id FROM (SELECT ? AS id WHERE ?<>'' UNION ALL "
+            "SELECT ar.agent_run_id FROM tasks t LEFT JOIN task_runs tr ON tr.task_id=t.task_id "
+            "LEFT JOIN agent_runs ar ON ar.task_run_id=tr.task_run_id WHERE t.thread_id=? AND ?<>'') r "
+            "LEFT JOIN runtime_events e INDEXED BY idx_runtime_events_rare_type "
+            f"ON e.agent_run_id=r.id AND e.event_type='attempt_recovered' AND {rare_event('e.')} "
+            "LEFT JOIN pending_foreground_recoveries p ON p.attempt_id=e.attempt_id",
+            (agent_run_id, agent_run_id, thread_id, thread_id),
+        )) as runs:
+            for seq, attempt_id in runs:
+                if attempt_id is not None:
+                    candidates.add(seq)
+                if pending.fetchone() is None:
+                    return None
+        return list(candidates)
 
 
 # 函数用途: 只在恢复或送达事件改变时按尝试号复核，旧版写入和保留清理也在原事务里同步。

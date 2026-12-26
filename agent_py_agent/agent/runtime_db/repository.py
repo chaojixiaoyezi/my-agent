@@ -323,8 +323,13 @@ def _quiescent_nonterminal_agent_runs(conn: sqlite3.Connection, agents: list[sql
     return quiescent
 
 
-def _preview_task_run_agent_tree(conn, task_run_id, agents):
+def _preview_task_run_agent_tree(conn, task_run_id, agents=None):
     """复用调用方已取到的同代树；查询和判定不修改库。"""
+    if agents is None:
+        agents = conn.execute(
+            "SELECT ar.agent_run_id, ar.parent_agent_run_id, ar.status, aa.status AS attempt_status "
+            "FROM agent_runs ar LEFT JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id "
+            "WHERE ar.task_run_id=?", (task_run_id,)).fetchall()
     if not agents:
         return {"eligible": False, "reason": "no_agent_runs_reference_proof_required"}
     if _task_tree_has_unsettled_effects(conn, task_run_id):
@@ -996,7 +1001,7 @@ class RuntimeRepository(
         conn = self._runtime_connect()
         original = None
         try:
-            yield RuntimeWriteFence(conn, self.db_path) if not self.read_only else conn
+            yield RuntimeWriteFence(conn, self.db_path, self._checkpoint_runtime) if not self.read_only else conn
         except BaseException as error:
             original = error
             raise
@@ -1602,11 +1607,7 @@ class RuntimeRepository(
     def preview_task_run_agent_tree(self, *, task_run_id: str) -> dict[str, object]:
         """只读复用原树判据；真正写入仍在独立事务重新核验。"""
         with self._runtime_connection() as conn:
-            agents = conn.execute(
-                "SELECT ar.agent_run_id, ar.parent_agent_run_id, ar.status, aa.status AS attempt_status "
-                "FROM agent_runs ar LEFT JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id "
-                "WHERE ar.task_run_id=?", (task_run_id,)).fetchall()
-            return _preview_task_run_agent_tree(conn, task_run_id, agents)
+            return _preview_task_run_agent_tree(conn, task_run_id)
 
     # ------------------------------------------------------------ AgentRun
     # LLM: RuntimeDB 新 AgentRun 以空 current 和初始 epoch 入库并提交；父为空表示根，只有后续 create_attempt 才获取执行权。

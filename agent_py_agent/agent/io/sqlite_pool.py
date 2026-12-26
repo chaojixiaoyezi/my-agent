@@ -34,7 +34,13 @@ from ..common.capacity_profile import SQLITE_FDS_PER_CONNECTION_COUNT
 from ..concurrency.lock_order import held_locks
 from ..observability import health_metrics
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
-from .sqlite_connection import TrackedSQLiteConnection
+from .history_maintenance import (
+    HISTORY_REPAIR_LOCK,
+    HISTORY_REPAIR_PARALLELISM,
+    HISTORY_REPAIR_RUNNING,
+    HISTORY_REPAIR_WORKERS,
+)
+from .sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
 from .sqlite_gauges import GaugeFeed, PoolGauges
 
 # 空闲达到此时长后即可由任意线程关闭连接，持续借用的连接不计入空闲。
@@ -186,6 +192,10 @@ class _Registry:
         self.retirement_future = None
         self.retirement_failure: BaseException | None = None
         self.retirement_source = 0
+        # 只登记尚未收完的库。同一库在复制中收到新通知，仍只排下一份。
+        self.checkpoints: OrderedDict[Path, Callable[[Path], bool | None]] = OrderedDict()
+        self.checkpoint_turns = 0
+        self.checkpoint_active: Path | None = None
 
     def state(self, path: Path) -> _PathState:
         with self.lock:
@@ -444,6 +454,9 @@ def _after_fork() -> None:
     global _BUDGETED_OPENED, _POOLED_LEASED, _POOLED_WRITE_DEPTH, _CHECKOUT_POLICY
     # 子进程不借用继承的 SQLite 连接或锁，也不从 fork 回调调用 SQLite C 接口。
     _INHERITED_REGISTRIES.append(_REGISTRY)
+    # 网关队列和条件变量也持有这把锁，原地重置才能继续共用。
+    HISTORY_REPAIR_LOCK._at_fork_reinit()
+    HISTORY_REPAIR_RUNNING.clear()
     _REGISTRY = _Registry()
     _CAPACITY = _CapacityLedger()
     _EXTERNAL_POOL_LOCK = threading.Lock()
@@ -503,6 +516,7 @@ def retire_idle_connections(
 
 def schedule_idle_retirement(*, max_entries: int, max_ms: int) -> bool:
     """在原存储清退工位提交至多一片；物理关闭可能进入不可抢占的 fsync。"""
+    _dispatch_checkpoint(_REGISTRY, maintenance=True)
     return _schedule_idle_retirement(_REGISTRY, max_entries=max_entries, max_ms=max_ms)
 
 
@@ -1723,6 +1737,107 @@ def _storage_retirement_clock_locked():
     if _EXTERNAL_IDLE_CLOCK is None:
         _EXTERNAL_IDLE_CLOCK = SharedDeferredCalls("storage-idle-retirement", resident=True)
     return _EXTERNAL_IDLE_CLOCK
+
+
+@dataclass(frozen=True)
+class WalCheckpoint:
+    busy: int
+    frames: int
+    copied: int
+    truncated: bool
+
+
+def checkpoint_wal(conn: sqlite3.Connection) -> WalCheckpoint:
+    """保留 PASSIVE 的帧数。成功截短时 SQLite 返回的两个零不能代替实际工作量。"""
+    busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+    if busy or frames != copied or frames < 0:
+        return WalCheckpoint(busy, frames, copied, False)
+    busy, remaining, written = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    if busy:
+        return WalCheckpoint(busy, remaining, written, False)
+    return WalCheckpoint(busy, frames, copied, remaining == written == 0)
+
+
+def _wal_bytes(path: Path) -> int:
+    try:
+        return os.stat(f"{path}-wal").st_size
+    except FileNotFoundError:  # absent: 尚未切换到 WAL 或最后一个连接已经收完日志。
+        return 0
+
+
+def wal_checkpoint_due(path: Path) -> bool:
+    return _wal_bytes(path) >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+
+
+def _run_checkpoint(registry: _Registry, maintain: Callable[[Path], bool | None], path: Path) -> None:
+    complete = False
+    try:
+        # 排队期间另一连接可能已经回填、关库或退役。
+        complete = not _wal_bytes(path) or maintain(path)
+    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:  # keep: 本库留在队尾，等待后续写入或维护。
+        logging.getLogger(__name__).warning("SQLITE_WAL_CHECKPOINT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
+    finally:
+        with HISTORY_REPAIR_LOCK:
+            registry.checkpoint_active = None
+            if not complete:
+                # 受阻的库放回队尾，不增加本轮次数，也不覆盖复制期间新来的提交。
+                registry.checkpoints.setdefault(path, maintain)
+        _dispatch_checkpoint(registry)
+
+
+def wal_checkpoint_active() -> bool:
+    return _REGISTRY.checkpoint_active is not None
+
+
+def dispatch_waiting_checkpoint() -> None:
+    _dispatch_checkpoint(_REGISTRY)
+
+
+def _dispatch_checkpoint(registry: _Registry, *, maintenance: bool = False) -> None:
+    if not registry.checkpoints:
+        return
+    with HISTORY_REPAIR_LOCK:
+        if registry.checkpoint_active is not None or not registry.checkpoints:
+            return
+        if maintenance and not registry.checkpoint_turns:
+            registry.checkpoint_turns = 1
+        if not registry.checkpoint_turns or len(HISTORY_REPAIR_RUNNING) >= HISTORY_REPAIR_PARALLELISM:
+            return
+        registry.checkpoint_turns -= 1
+        path, maintain = registry.checkpoints.popitem(last=False)
+        registry.checkpoint_active = path
+    try:
+        # 不把本次问答的连接租约、身份或权限带给维护工位。
+        HISTORY_REPAIR_WORKERS.submit(Context().run, _run_checkpoint, registry, maintain, path)
+    except (OSError, RuntimeError) as exc:  # keep: 调度失败保留待办，不能让调用方重做已提交的业务。
+        with HISTORY_REPAIR_LOCK:
+            registry.checkpoint_active = None
+            registry.checkpoints.setdefault(path, maintain)
+        logging.getLogger(__name__).warning("SQLITE_WAL_SUBMIT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
+
+
+def request_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None]) -> None:
+    """只登记库路径和入口。工位满时保留先后次序，不占连接名额。"""
+    try:
+        if not wal_checkpoint_due(path):
+            return
+    except OSError as exc:  # keep: 本次提交已成功，大小不明也必须交给后台核对。
+        logging.getLogger(__name__).warning("SQLITE_WAL_STAT_FAILED path=%s 已提交，交后台核对日志：%s", path, exc)
+    schedule_wal_checkpoint(path, maintain)
+
+
+def schedule_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None]) -> None:
+    """调用方已核对本库的回填条件。"""
+    registry = _REGISTRY
+    with HISTORY_REPAIR_LOCK:
+        registry.checkpoints[path] = maintain
+        # 空闲时直接接手提交的库。工位忙时按队列现有长度接续，受阻归队的库不能自行触发下一轮。
+        if registry.checkpoint_active is None and not registry.checkpoint_turns:
+            registry.checkpoints.move_to_end(path, last=False)
+            registry.checkpoint_turns = 1
+        else:
+            registry.checkpoint_turns = len(registry.checkpoints)
+    _dispatch_checkpoint(registry)
 
 
 def schedule_external_pool_retirement(deadline: float) -> None:

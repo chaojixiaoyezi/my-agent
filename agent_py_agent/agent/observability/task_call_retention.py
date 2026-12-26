@@ -34,6 +34,7 @@ from ..common.nofollow_fs import (
     open_directory_beneath,
     open_private_lock_beneath,
     open_readonly_file_beneath,
+    stat_regular_file_beneath,
     unlink_file_beneath,
     write_chunks_atomic_beneath,
 )
@@ -100,42 +101,37 @@ def _policy(home, max_bytes=None):
 
 def _canonical_terminal(home, row):
     """准确运行身份缺失时保留；绝不以诊断终态代替规范执行证明。"""
-    descriptor = -1
     try:
-        from ..runtime_db.repository import RuntimeRepository
+        from ..runtime_db.repository import RuntimeRepository, _preview_task_run_agent_tree
         from ..runtime_db.schema import runtime_db_path
 
         owner = Path(home.owner_home_dir)
         path = runtime_db_path(owner)
-        descriptor = open_readonly_file_beneath(owner, path.relative_to(owner).parts)
-        identity = os.fstat(descriptor)
-        repo = RuntimeRepository(path, read_only=True, existing_only=True)
         root = str(row.get('root_run_id') or '')
         if not root:
             return False
-        agent_run = repo.agent_run_for_run_id(root)
-        if agent_run is None:
-            return False
-        task_run_id = agent_run['task_run_id']
-        with repo._runtime_connection() as connection:
+        # 普通文件描述符的关闭会释放本进程的 SQLite 锁。只查身份，借用期间由 SQLite 持有库。
+        parts = path.relative_to(owner).parts
+        identity = stat_regular_file_beneath(owner, parts)
+        repo = RuntimeRepository(path, read_only=True, existing_only=True)
+        with repo._runtime_read_snapshot() as connection:
+            run = connection.execute(
+                'SELECT tr.task_run_id, tr.task_id, tr.closed_at, t.owner_id FROM task_runs tr '
+                'JOIN tasks t ON t.task_id=tr.task_id WHERE tr.task_run_id='
+                '(SELECT task_run_id FROM agent_runs WHERE run_id=? LIMIT 1)', (root,),
+            ).fetchone()
+            if (run is None or run['task_id'] != row['task_id'] or not run['closed_at']
+                    or run['owner_id'] != row.get('owner_id')):
+                return False
             if connection.execute('SELECT 1 FROM task_runs WHERE task_id=? AND closed_at=0 LIMIT 1',
                                   (row['task_id'],)).fetchone() is not None:
                 return False
-        task_run = repo.get_task_run(task_run_id)
-        if task_run is None or task_run['task_id'] != row['task_id'] or not task_run['closed_at']:
-            return False
-        task = repo.get_task(row['task_id'])
-        if task is None or task['owner_id'] != row.get('owner_id'):
-            return False
-        preview = repo.preview_task_run_agent_tree(task_run_id=task_run_id)
-        current = os.stat(path, follow_symlinks=False)
-        return (preview.get('eligible') is True and current.st_nlink == 1
-                and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino))
-    except (ImportError, AttributeError, KeyError, OSError, ValueError, RuntimeError, sqlite3.Error):
+            preview = _preview_task_run_agent_tree(connection, run['task_run_id'])
+            current = stat_regular_file_beneath(owner, parts)
+            return (preview.get('eligible') is True and current.st_nlink == 1
+                    and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino))
+    except (ImportError, AttributeError, KeyError, OSError, ValueError, RuntimeError, sqlite3.Error):  # keep: 终态证据不完整时保留原任务和轮次。
         return False
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
 
 
 def _advance(request, owner, domain, parts, *, validator=None, remaining_bytes):
@@ -1339,7 +1335,7 @@ def _store_sparse_checkpoint(owner, db, entry, progress, row, now, period, max_b
     _apply_head_progress(row, entry, progress)
     validate_task_metadata(row, entry['task_id'])
     _check_legacy_owner(owner, row)
-    _store_metadata(owner, db, row, _encode(row).encode(), progress['version'], now, period, max_bytes)
+    _store_metadata(owner, db, row, _encode(row).encode(), progress['version'], now, period, max_bytes, prior=entry)
 
 
 def _checkpoint_sparse_head_before_repack(owner, db, task_id, generation, size, updated, now, period, max_bytes):
@@ -1359,21 +1355,23 @@ def _checkpoint_sparse_head_before_repack(owner, db, task_id, generation, size, 
         _store_sparse_checkpoint(owner, db, entry, progress, row, now, period, max_bytes)
 
 
-def _store_metadata(owner, db, row, raw, updated, now, period, max_bytes):
+def _store_metadata(owner, db, row, raw, updated, now, period, max_bytes, *, prior=...):
     task_id = row['task_id']
     head_only = (row.get('_rounds') or {}).get('count', 0) > 1
     pointer = _append_frame(owner, db, task_id + '.json', raw, updated, now, period, max_bytes, head_only=head_only)
-    _index_metadata(db, row, pointer)
+    _index_metadata(db, row, pointer, prior=prior)
     return pointer
 
 
-def _index_metadata(db, row, pointer, progress=None):
+def _index_metadata(db, row, pointer, progress=None, *, prior=...):
     task_id = row['task_id']
     if progress is not None:
         db.execute('INSERT OR REPLACE INTO progress VALUES (?,?)', (_HEAD_PROGRESS + task_id, _encode(progress)))
         db.execute('UPDATE task_calls SET partial=? WHERE task_id=?', (_incomplete_rounds(db, row), task_id))
         return
-    prior = _indexed_head(db, task_id)
+    # 同一写事务刚查过的头（包括不存在）仍有效；旧段回放没有前像，需要现查。
+    if prior is ...:
+        prior = _indexed_head(db, task_id)
     if prior is not None and pointer[5] < _head_version(prior, _head_progress(prior)):
         return
     db.execute('DELETE FROM progress WHERE key=?', (_HEAD_PROGRESS + task_id,))
@@ -2259,14 +2257,15 @@ def _index_append_head(db, row, entry, version):
 def append_task_rounds(owner, row, rounds, db, *, period, max_bytes):
     _check_segment_options(period, max_bytes)
     now = time.time()
-    version = _new_version(owner, row['task_id'], _indexed_head(db, row['task_id']))
+    entry = _indexed_head(db, row['task_id'])
+    version = _new_version(owner, row['task_id'], entry)
     for data in rounds:
         try:
             _add_round(owner, db, row, data, version, now, period, max_bytes)
         except _RoundCapacityReached:  # keep: 已有的证据都保留，任务头写明“已满”
             row['_rounds']['capacity_limited'] = True
             break
-    _store_metadata(owner, db, row, _encode(row).encode(), version, now, period, max_bytes)
+    _store_metadata(owner, db, row, _encode(row).encode(), version, now, period, max_bytes, prior=entry)
 
 
 def save_packed_task(owner, row, *, period, max_bytes, replace_rounds=False, append=None):
@@ -2295,7 +2294,7 @@ def save_packed_task(owner, row, *, period, max_bytes, replace_rounds=False, app
         if anchor is not None and capacity is None:
             _index_append_head(db, row, anchor, version)
         else:
-            _store_metadata(owner, db, row, _encode(row).encode(), version, now, period, max_bytes)
+            _store_metadata(owner, db, row, _encode(row).encode(), version, now, period, max_bytes, prior=entry)
     if capacity is not None:
         raise capacity
     return row
@@ -3272,7 +3271,7 @@ def _maintain_packed(request, owner, policy, result):
                     return
                 if retire_rounds:
                     row['_rounds']['retired'] = True
-                version = _new_version(owner, task_id, _indexed_head(db, task_id))
+                version = _new_version(owner, task_id, current)
                 _store_metadata(
                     owner,
                     db,
@@ -3282,6 +3281,7 @@ def _maintain_packed(request, owner, policy, result):
                     request.now,
                     getattr(request.config, 'cold_segment_period', 'day'),
                     getattr(request.config, 'cold_segment_max_bytes', SEGMENT_BYTES),
+                    prior=current,
                 )
                 if retire_rounds:
                     db.execute('DELETE FROM rounds WHERE task_id=?', (task_id,))

@@ -8268,14 +8268,6 @@
       "description": "会话历史修复队列和有限诊断记录分别可保留的条目上限。"
     },
     {
-      "name": "_HISTORY_REPAIR_PARALLELISM",
-      "file": "agent_py_agent/agent/gateway_parts/request_context.py",
-      "value": 4,
-      "unit": "个线程",
-      "category": "其它",
-      "description": "进程内并行执行的会话历史修复线程数上限。"
-    },
-    {
       "name": "_HISTORY_REPAIR_SLICE_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/request_context.py",
       "value": 0.1,
@@ -8946,6 +8938,14 @@
       "unit": "毫秒",
       "category": "上限预算",
       "description": "入队重试的退避毫秒数上限；防止队列堆积时退避无限拉长。"
+    },
+    {
+      "name": "HISTORY_REPAIR_PARALLELISM",
+      "file": "agent_py_agent/agent/io/history_maintenance.py",
+      "value": 4,
+      "unit": "个线程",
+      "category": "其它",
+      "description": "沿用会话历史修复的进程并行上限和空闲退役规则。"
     },
     {
       "name": "_LOCKS_CAPACITY_WATERMARK",

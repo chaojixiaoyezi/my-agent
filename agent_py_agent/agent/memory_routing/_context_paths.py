@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..common.step_looks import entry, step_real_path
+from ..path_access_policy import resolve_access_path
 from .models import MemoryRouteMatch
 
 
@@ -44,7 +45,7 @@ def _resolve_relative_path(root: Path, raw_path: str, *, label: str) -> tuple[Pa
     if candidate.is_absolute():
         return None, "", f"{label} must be relative, got {cleaned}"
     try:
-        resolved = step_real_path(root / candidate)
+        resolved = resolve_access_path(root / candidate)
     except OSError as exc:
         return None, "", f"{label} cannot be resolved: {cleaned} ({exc})"
     try:

@@ -13,11 +13,11 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Hashable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TypeVar
 
-from ..path_access_policy import is_real_path, real_path
+from ..path_access_policy import is_real_path, real_path, resolve_access_path
 from .settled_files import (
     kind_now,
     settled_bytes,
@@ -47,7 +47,10 @@ def one_step(enabled: bool = True):
     try:
         yield
     finally:
-        _STEP.looks, _STEP.since_ns, _STEP.suspended = previous
+        try:
+            _clear_looks()
+        finally:
+            _STEP.looks, _STEP.since_ns, _STEP.suspended = previous
 
 
 # LLM: 拿某一眼的戳判断“看的时候是不是已经放稳”（见 cache_freshness）要把这段时间算进去：步子再长，刚写完就看到的戳
@@ -64,6 +67,17 @@ def once(key: Hashable, look: Callable[[], _Answer]) -> _Answer:
     if key not in looks:
         looks[key] = look()
     return looks[key]
+
+
+@contextmanager
+def managed_once(acquire):
+    """把只读资源的释放也绑到这一步上。步外只借到本次用完为止。"""
+    if _STEP.looks is None:
+        with acquire() as resource:
+            yield resource
+        return
+    stack = once(managed_once, ExitStack)
+    yield once((managed_once, acquire), lambda: stack.enter_context(acquire()))
 
 
 # 函数用途: 只在一步之内才把挨着要问的几处一次查齐，步子外面的单次查阅照常各查各的。
@@ -117,10 +131,17 @@ def database_key(path: str | os.PathLike[str]) -> Hashable:
 
 # 函数用途: 忘掉这一步里看过的全部；等模型、等工具之前调用，等回来重新看。
 def forget_all() -> None:
-    if _STEP.looks:
-        _STEP.looks.clear()
+    _clear_looks()
     if _STEP.since_ns is not None:
         _STEP.since_ns = time.time_ns()
+
+
+def _clear_looks() -> None:
+    if _STEP.looks:
+        stack = _STEP.looks.pop(managed_once, None)
+        _STEP.looks.clear()
+        if stack is not None:
+            stack.close()
 
 
 # LLM: 给"变过没有"用的戳：记下的是第一眼，之后才变的，下一步对不上戳就会重新读，不会漏。
@@ -324,7 +345,8 @@ def step_real_directory(path: str | os.PathLike[str]) -> Path:
 def _look_up_real_path(target: Path, strict: bool) -> Path:
     if _no_link_below_a_real_folder(target, strict):
         return target
-    found = real_path(target, strict=strict)
+    # 步内遇到新分支先现场核父目录和末级。严格解析仍须由系统报告缺失的那一级。
+    found = resolve_access_path(target) if in_step() and not strict else real_path(target, strict=strict)
     if os.fspath(found) == os.fspath(target):
         _note_real(target)
     return found
