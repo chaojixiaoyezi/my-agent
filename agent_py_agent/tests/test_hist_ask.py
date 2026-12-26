@@ -486,3 +486,36 @@ with closing(sqlite3.connect(sys.argv[1])) as conn, conn:
         repo = RuntimeRepository(tmp_path / f"{n}.db")
         assert _pending_foreground_recovery_attempts(repo, current, params) == ("at-2",)
     assert counts[1] <= counts[0] + 15
+
+
+# 函数用途: 在可写宿主上实际刷新旧目录，既计展示页叶子访问也计目录打开，再跨进程原地写和替换。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+@pytest.mark.parametrize("kind", ["script", "monitor"])
+def test_background_assets(tmp_path, monkeypatch, provider, kind):
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.test_hist_usage import _assets, _external_edit, _home, _refresh
+
+    counts = []
+    for n in (200, 2_000):
+        root = _home(tmp_path / str(n), provider).owner_home_dir
+        directory = _assets(root, kind, n)
+        with kept_files.writable_process_scope(), monkeypatch.context() as later:
+            kept_files._user_repo(root, writable=True)
+            wall = time.time() + 600
+            later.setattr(time, "time", lambda: wall)
+            warm = _refresh(root, kind)
+            assert len(warm) == min(n, 256)
+            with (patch.object(os, "lstat", wraps=os.lstat) as links, patch.object(os, "stat", wraps=os.stat) as stats,
+                  patch.object(os, "fstat", wraps=os.fstat) as fstats, patch.object(os, "open", wraps=os.open) as opens):
+                assert _refresh(root, kind) == warm
+            counts.append((links.call_count, stats.call_count, fstats.call_count, opens.call_count))
+            for index, atomic in ((-1, False), (1, True)):
+                name = warm[index]["id"]
+                path = directory / (name + ".json") if kind == "monitor" else directory / name / "script.json"
+                _external_edit(path, "new000000", atomic)
+                assert _refresh(root, kind)[index]["name"] == "new000000"
+    print("catalog", provider, kind, counts)
+    if hasattr(os, "O_NOFOLLOW_ANY"):
+        assert max(map(sum, counts)) <= 25
