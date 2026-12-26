@@ -2,18 +2,28 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 import pytest
 
+from agent_py_agent.agent.assets import monitor_adapter
 from agent_py_agent.agent.assets import usage_store as usage
+from agent_py_agent.agent.assets import workspace_assets as catalog
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.common.home_paths import home_paths
+from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionReport
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home, home_paths_with_owner
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    ensure_owner_home,
+    home_paths_with_owner,
+)
 
 
 # 函数用途: 在隔离根分别走本地和飞书的正规用户目录。
@@ -148,3 +158,177 @@ def test_usage_once_per_daily_pass(tmp_path, provider, monkeypatch):
         counts.append(len(calls))
     print(provider, "usage passes", counts)
     assert counts == [2, 2] and calls == [now, now + 86401]
+
+
+# 函数用途: 按已有资产的目录格式生成独立文件，每个脚本内容各不相同。
+def _assets(root, kind, size):
+    directory = root / ("data/monitors" if kind == "monitor" else kind + "s")
+    directory.mkdir(parents=True, exist_ok=True)
+    template = AssetDescriptor("task", kind, "task").to_dict()
+    if kind == "script":
+        template.update(entrypoint="main.py", interpreter="python3", timeout_seconds=120)
+    elif kind == "workflow":
+        template.update(steps=[], edges=[])
+    for index in range(size):
+        name = f"item{index:05}"
+        if kind == "monitor":
+            path = directory / (name + ".json")
+            data = {"id": name, "name": name}
+        else:
+            folder = directory / name
+            folder.mkdir()
+            path = folder / (kind + ".json")
+            data = dict(template, id=name, name=name)
+            if kind == "script":
+                (folder / "main.py").write_text(f"print({index})\n", encoding="utf-8")
+        path.write_text(json.dumps(data), encoding="utf-8")
+    return directory
+
+
+# 函数用途: 等本次后台读取器退场，检查确实发布了新核验结果。
+def _refresh(root, kind):
+    previous = catalog._catalog_entry(root, kind)
+    catalog._request_catalog_refresh(root, kind)
+    with catalog._CATALOG_LOCK:
+        worker = catalog._CATALOG_REFRESH_WORKER
+    if worker is not None:
+        worker.join(20)
+        assert not worker.is_alive()
+    current = catalog._catalog_entry(root, kind)
+    assert current is not None and current is not previous
+    return current[1]
+
+
+# 函数用途: 数实际读过的资产叶和目录枚举，包含按目录句柄相对打开的叶。
+def _measure_catalog(root, kind):
+    with (patch.object(catalog, "read_bytes_beneath", wraps=catalog.read_bytes_beneath) as reads,
+          patch.object(monitor_adapter, "_read_object", wraps=monitor_adapter._read_object) as objects,
+          patch.object(os, "scandir", wraps=os.scandir) as listings,
+          patch.object(monitor_adapter, "list_names_beneath", wraps=monitor_adapter.list_names_beneath) as inventory):
+        rows = _refresh(root, kind)
+    files = [call.args[1] for call in reads.call_args_list + objects.call_args_list]
+    return rows, files, inventory.call_count + listings.call_count
+
+
+# 函数用途: 不经本进程写口，分别执行同长度原地改写和原子替换，集合本身的戳可以不变。
+def _external_edit(path, name, atomic):
+    subprocess.run([sys.executable, "-I", "-c", """
+import json, os, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+value = json.loads(p.read_text(encoding='utf-8'))
+value['name'] = sys.argv[2]
+dest = p.with_suffix('.new') if sys.argv[3]=='replace' else p
+dest.write_text(json.dumps(value), encoding='utf-8')
+if dest != p:
+    os.replace(dest, p)
+""", str(path), name, "replace" if atomic else "write"], check=True)
+
+
+# 函数用途: 冷建后重复复核、跨进程修改、删项补位、冷启动都必须得到相同的有序目录。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+@pytest.mark.parametrize("kind", ["script", "workflow", "monitor"])
+def test_catalog_rereads_only_changed_entries(tmp_path, provider, kind, monkeypatch):
+    monkeypatch.setattr(catalog, "cache_entry_trustworthy", lambda ns: True)
+    counts, file_calls, homes = [], [], []
+    # 固定展示同样多的条目，只增加页外历史；记录不产生 open 审计事件的戳检查。
+    for size in (256, 2560):
+        root = _home(tmp_path / str(size), provider).owner_home_dir
+        directory = _assets(root, kind, size)
+        homes.append((root, directory, size))
+        first = _refresh(root, kind)
+        assert len(first) == min(size, catalog._CATALOG_PAGE_ROWS)
+        display = first.display_row(0)
+        display["tags"].append("changed")
+        assert first.display_row(0)["tags"] == first.display_row(1)["tags"] == []
+        if kind != "monitor" and size == catalog._CATALOG_PAGE_ROWS:
+            overlay = catalog.WorkspaceAssetOverlay(owner_home=root)
+            full = overlay.list_assets(kind)
+            full[0]["metadata"]["changed"] = True
+            assert "changed" not in full[1]["metadata"] and "changed" not in overlay.list_assets(kind)[0]["metadata"]
+        reader = "_monitor_catalog_stamp" if kind == "monitor" else "_catalog_stamp"
+        with (patch.object(catalog, reader, wraps=getattr(catalog, reader)) as stamps,
+              patch.object(os, "lstat", wraps=os.lstat) as links,
+              patch.object(os, "stat", wraps=os.stat) as stats,
+              patch.object(os, "fstat", wraps=os.fstat) as fstats,
+              patch.object(os, "open", wraps=os.open) as opens):
+            same, files, scans = _measure_catalog(root, kind)
+        file_calls.append((links.call_count, stats.call_count, fstats.call_count, opens.call_count))
+        assert first == same
+        changed = []
+        for index in (0, 1):
+            key = first[index]["id"]
+            path = (directory / (key + ".json") if kind == "monitor" else directory / key / (kind + ".json"))
+            _external_edit(path, "new000000", atomic=bool(index))
+            rows, touched, _scans = _measure_catalog(root, kind)
+            assert rows[index]["name"] == "new000000"
+            assert rows[-1] == first[-1]
+            changed.append(len(touched))
+        counts.append((stamps.call_count, len(files), scans, *changed))
+        path.unlink()
+        if kind != "monitor":
+            if kind == "script":
+                (path.parent / "main.py").unlink()
+            path.parent.rmdir()
+        after = _refresh(root, kind)
+        assert after[1]["id"] == "item00002"
+        assert len(after) == min(size - 1, catalog._CATALOG_PAGE_ROWS)
+        with catalog._CATALOG_LOCK:
+            del catalog._CATALOG_SNAPSHOTS[root, kind]
+        assert _refresh(root, kind) == after
+    print(provider, kind, "lstat, stat, fstat, open", file_calls)
+    print(provider, kind, "store stamps, unchanged reads, listings, edit, replace", counts)
+    assert counts == [(1, 0, 0, 1, 1) if kind == "monitor" else (1, 0, 0, 2, 2)] * 2
+    assert sum(file_calls[1]) <= sum(file_calls[0]) + 4
+    for root, directory, size in homes:
+        if kind == "monitor":
+            _check_monitor_job(root, size)
+        elif kind == "script":
+            _check_damaged_asset(root, directory)
+
+
+# 函数用途: 调度文件换代只重算变动的任务，删除态优先于旧绑定。
+def _check_monitor_job(root, size):
+    path = root / "data" / "scheduler" / "store.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    jobs = {f"item{i:05}": {"job_id": f"item{i:05}", "status": "active"} for i in range(size)}
+    path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+    assert _refresh(root, "monitor")[0]["enabled"]
+    assert not _measure_catalog(root, "monitor")[1]
+    jobs["item00000"]["status"] = "deleted"
+    jobs["item00002"]["run_count"] = 43
+    path.write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+    rows, files, _scans = _measure_catalog(root, "monitor")
+    assert rows[0]["id"] == "item00001"
+    assert rows[1]["runtime_summary"]["run_count"] == 43
+    assert len(files) <= 4  # 两份共享定义、一条变动、一条补页。
+
+
+# 函数用途: 损坏一项时仍能更新邻项；待提交事务或链接不能成为新的目录快照。
+def _check_damaged_asset(root, directory):
+    broken = directory / "item00000" / "script.json"
+    good = directory / "item00002" / "script.json"
+    original = broken.read_bytes()
+    broken.write_text("{", encoding="utf-8")
+    _external_edit(good, "updated", atomic=True)
+    with patch.object(catalog, "_CATALOG_REVALIDATE_SECONDS", 0):
+        rows = _refresh(root, "script")
+    assert rows[0]["name"] == "updated" and rows[0]["id"] == "item00002"
+    assert not catalog._catalog_entry(root, "script")[3]
+    broken.write_bytes(original)
+    marker = broken.with_name(catalog.TRANSACTION_FILE)
+    marker.write_text("{}", encoding="utf-8")
+    with pytest.raises(catalog.AssetCatalogPending):
+        list(catalog._read_background_catalog(root, "script"))
+    marker.unlink()
+    broken.unlink()
+    broken.symlink_to(good)
+    with pytest.raises(NoFollowPathError):
+        list(catalog._read_background_catalog(root, "script"))
+    broken.unlink()
+    broken.write_bytes(original)
+    with patch.object(catalog, "cache_entry_trustworthy", return_value=False):
+        assert _refresh(root, "script")[0]["id"] == "item00000"
+    # 刚读时戳还没放稳，即使这次已经放稳也不能把旧戳直接当证据。
+    assert _measure_catalog(root, "script")[1]
+    assert not _measure_catalog(root, "script")[1]
