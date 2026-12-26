@@ -51,10 +51,12 @@ scripts/
 |-- bench_stage12_real.py                  # 隔离真实数据与双渠道运行入口
 |-- build_prod_scale_fixture.py            # 真实库克隆和放大入口
 |-- prod_scale_fixture/                    # 放大记录身份与关系验证
+|-- history_gate/                          # 离线合成两档历史，按线程和函数比较网关文件调用
 `-- stage12_bench/                        # 监控、协议探针与隔离运行证据
 agent_py_agent/cli/
 `-- restore_runtime_archive.py            # 离线逐段复核与补回旧版运行操作
 agent_py_agent/tests/
+|-- test_hist_gate.py                      # 校准原生文件调用计数、归因及增长门禁
 `-- test_stage12_gateway_segment_maintenance_integration.py # 双渠道自动合包及冷静期热更新验收
 ```
 

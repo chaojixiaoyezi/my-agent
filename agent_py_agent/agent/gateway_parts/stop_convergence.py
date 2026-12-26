@@ -30,6 +30,7 @@ from typing import Literal
 
 from ..common import nofollow_fs
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from ..common.cleanup_calendar import DAY_SECONDS
 from ..common.json_io import (
     check_io_deadline,
     write_private_json_file_atomic_unlocked,
@@ -2753,8 +2754,9 @@ def _quiet_row(row, now, same_boot):
     if (not isinstance(operation, str) or not operation or not isinstance(binding, list) or len(binding) != 2
             or any(type(ino) is not int or ino <= 0 for ino in binding)
             or any(type(t) not in (int, float) or not math.isfinite(t) for t in (noted, last, due, delay, late))
-            or not 0 < delay <= _STOP_QUIET_MAX_SECONDS or not last <= due <= last + _STOP_QUIET_MAX_SECONDS
-            or type(checks) is not int or checks <= 0 or type(proof_only) is not bool or not _string_list(targets)):
+            or type(proof_only) is not bool or not 0 < delay <= _quiet_ceiling(proof_only)
+            or not last <= due <= last + _quiet_ceiling(proof_only)
+            or type(checks) is not int or checks <= 0 or not _string_list(targets)):
         raise ValueError("STOP_QUIET_RECORD_INVALID")
     if not same_boot or not last <= now < due:
         due = now
@@ -3224,6 +3226,13 @@ def abandon_stop_obligation(paths, operation_id: str) -> None:
 #   quiet_until：本次复查只等证明、回执没有任何变化时由调用方给出下一个期限时刻（没有则 inf）；间隔继续翻倍到兜底上限，
 #   但不晚于该期限，期限到点的状态转换不会迟到。其它推迟（有进展、锁忙、补投、补栅栏）仍按原封顶。
 # 函数用途: 推迟一条停止义务（间隔按连续次数翻倍并封顶），返回 (连续失败次数, 是否应放弃)。
+# LLM: 补证期限已过、只等原进程物证的，给用户的说法早已定稿；没有新写入就不会有新结论。旧停止会越积越多，每条每 30 秒
+#   看一次，205 条就是每秒四五百次读写。清理结果、终态写入仍立即叫醒（_rouse_quiet_records），重启沿用存下的预约。
+# 函数用途: 复查间隔翻倍到多久封顶：还在补证期限内的看回执上限，只等物证的看一天。
+def _quiet_ceiling(proof_only: bool) -> float:
+    return DAY_SECONDS if proof_only else _STOP_QUIET_MAX_SECONDS
+
+
 def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
                           failed: bool = False, quiet_until: float | None = None) -> tuple[int, bool]:
     current = time.time() if now is None else now
@@ -3235,7 +3244,7 @@ def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
         if record is None:
             return 0, False
         checks = int(record["checks"]) + 1
-        ceiling = _STOP_CHECK_MAX_SECONDS if quiet_until is None else _STOP_QUIET_MAX_SECONDS
+        ceiling = _STOP_CHECK_MAX_SECONDS if quiet_until is None else _quiet_ceiling(quiet_until == math.inf)
         delay = min(ceiling, 2 * record["delay"] if "delay" in record else _STOP_CHECK_BASE_SECONDS)
         next_check_at = current + delay if quiet_until is None else min(current + delay, max(current, quiet_until))
         failures = int(record.get("failures", 0)) + 1 if failed else 0

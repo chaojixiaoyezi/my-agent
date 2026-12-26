@@ -306,9 +306,26 @@ class _CuratorAuditReferences(CuratorToolReferenceSource):
     # 函数用途: 在通用读取器将事件归并成运行编号之前，给本批查询绑定任务与时间。
     def read(self, audit_events, *, limit_per_run):
         tasks = {(event.task_id, event.created_at) for event in audit_events
-                 if event.run_id and event.tool_call_id and event.task_id and event.created_at}
-        source = CuratorToolReferenceSource(self.owner_root, partial(self.query, tasks=tasks))
-        return source.read(audit_events, limit_per_run=limit_per_run)
+                 if event.run_id and event.tool_call_id and event.task_id}
+        missing = set()
+
+        # 函数用途: 分开传递定位缺口与可解码的记录，避免一条未定位让整批有效引用被丢弃。
+        def query(root, run_ids, limit):
+            result = self.query(root, run_ids, limit, tasks=tasks)
+            if result.get("error_code") != "TOOL_INDEX_LOCATION_INCOMPLETE":
+                return result
+            missing.update(result["unlocated_task_ids"])
+            return {"ok": True, "tool_outputs_by_run": result["tool_outputs_by_run"]}
+
+        source = CuratorToolReferenceSource(self.owner_root, query)
+        refs, errors = source.read(audit_events, limit_per_run=limit_per_run)
+        unresolved = {(event.task_id, event.run_id) for event in audit_events
+                      if event.task_id in missing and event.run_id and event.tool_call_id
+                      and (event.run_id, event.tool_call_id) not in refs}
+        errors.extend({"context": "memory_curator.tool_reference_read", "error_type": "TaskLocationIncomplete",
+                       "error_code": "TOOL_INDEX_LOCATION_INCOMPLETE", "task_id": task_id, "run_id": run_id}
+                      for task_id, run_id in sorted(unresolved))
+        return refs, errors
 
 
 # 函数用途: 只查询审计事件指向的任务和本户公共索引，缺少任务身份时也不枚举历史。
@@ -318,8 +335,10 @@ def _query_curator_tool_references(
     limit: int,
     *,
     tasks=(),
+    conversation_root=None,
 ) -> dict[str, object]:
-    return query_tool_output_refs_for_runs(owner_root, run_ids=run_ids, limit_per_run=limit, tasks=tasks)
+    return query_tool_output_refs_for_runs(owner_root, run_ids=run_ids, limit_per_run=limit, tasks=tasks,
+                                           conversation_root=conversation_root)
 
 
 # LLM: 候选、正式记忆和人格从规范owner路径只装配一次；AGENTS来源共用同一实例，不覆盖主线Skill与媒体能力。
@@ -431,7 +450,7 @@ def _wire_memory_curator(agent: object, config: AgentConfig) -> None:
             ),
             tool_reference_source=_CuratorAuditReferences(
                 agent.home_paths.owner_home_dir,
-                query=_query_curator_tool_references,
+                query=partial(_query_curator_tool_references, conversation_root=agent.conversation_store.storage.root),
             ),
             promotion_callback=lambda candidate_id: agent.memory_promotion.promote(
                 candidate_id,

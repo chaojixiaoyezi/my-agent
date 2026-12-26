@@ -60,7 +60,7 @@ def _orphan_controller(root, *, failed, scope_bytes=256):
             payload=bytearray(scope_bytes),
             tools=SimpleNamespace(close_mcp_clients=lambda: closed.append(label)),
             subagents=SimpleNamespace(
-                runtime_db=SimpleNamespace(has_orphan_obligations=lambda: False),
+                runtime_db=SimpleNamespace(has_orphan_obligations=lambda: False, has_running_attempt=lambda **_: False),
                 persistence=SimpleNamespace(
                     workspace_has_no_subagents=lambda **_: False,
                     run_index=SimpleNamespace(

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2222,
+  "count": 2223,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15506,6 +15506,14 @@
       "unit": "字节",
       "category": "其它",
       "description": "measured: 12-22 本机 1,142 个用户，两份共享索引共 142 MB。逐行解析每人每天 1.84 秒、分 61 拍；按 256 KB 一块找，0.05 秒、一两拍。"
+    },
+    {
+      "name": "_WORKSPACE_REVIEW_DAYS",
+      "file": "agent_py_agent/agent/user_space/home_index_rebuild.py",
+      "value": 7,
+      "unit": "天",
+      "category": "其它",
+      "description": "measured: 210 和 2100 条终态在日期戳未变时连续七天漏查，按约定把全量复核分摊到七天。"
     },
     {
       "name": "_INDEX_WRITE_CACHE_BUDGET_PERCENT",

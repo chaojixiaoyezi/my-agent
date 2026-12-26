@@ -18,6 +18,7 @@ from ..common.json_io import (
     locked_json_path,
     seal_private_jsonl_tail_unlocked,
 )
+from ..common.opaque_id import is_opaque_id
 from ..contracts.model_call_latency import MODEL_LATENCY_FIELDS
 from ..contracts.model_call_ledger import MODEL_CALL_LIVE_STATUSES
 from ..gateway_parts.io import locked_file_transition
@@ -37,10 +38,13 @@ from .thread_ledger_segments import (
 )
 from .usage_index import (
     EmptyUsageWindowPlan,
+    LegacyUsageConflict,
     UsageIndex,
     _has_legacy_usage_artifacts,
+    _legacy_source_names,
     _scan_legacy_stems,
     append_event_in_db,
+    audit_window_sources,
     build_window_plan_from_db,
     collect_events_report_from_db,
     ensure_space_for_read,
@@ -344,6 +348,49 @@ class ModelUsageStore:
     def wait_window_sources(self, timeout: float = 1.0) -> bool:
         _ = timeout
         return True
+
+    # 函数用途: 先让原账本处理回退写入，再按时间取候选。尚未入库的散件只核对账本版本。
+    def audit_thread_ids(self, *, since):
+        if self._resolved_space is not None:
+            owner, space = self._resolved_space
+            mode = ensure_space_for_read(owner, space, self._directory, scope_fn=_model_usage_scope,
+                                         identity_fn=_model_usage_identity_payload)
+            if mode == "db":
+                return audit_window_sources(owner, space, since)
+            if mode == "empty":
+                return set()
+        selected = set()
+        for stem, regular in _legacy_source_names(self._directory):
+            if regular and is_opaque_id(stem, kind="thread_id"):
+                revision = self._legacy_revision(stem)
+                if revision and revision[3] / 1e9 >= since:
+                    selected.add(stem)
+        return selected
+
+    # 函数用途: 旧账接管中按事件身份去重，坏来源保留原来可读的行和错误标记，健康账只读窗内事件。
+    def audit_events_report(self, thread_id, *, since):
+        try:
+            revision = self.revision(thread_id)
+        except LegacyUsageConflict as exc:
+            events, errors = self.events_report(thread_id)
+            if exc.reason == "pending_adoption":
+                pending, problems = self._collect_event_records(thread_id, after=0, limit=0)
+                known = {event.event_id for event in events}
+                for event in pending:
+                    if event.event_id not in known:
+                        events.append(event)
+                        known.add(event.event_id)
+                errors.extend(problems)
+            return events, errors
+        if not revision or revision[3] / 1e9 < since:
+            return (), ()
+        if self._resolved_space is None or not is_space_marked(*self._resolved_space):
+            return self.events_report(thread_id)
+        try:
+            return list(iter_window_events_from_db(*self._resolved_space, thread_id, since=since, until=float("inf"))), ()
+        except DataCorruptionError:
+            # 原逐行读口能分离坏行、保留同一会话的其它事件。
+            return self.events_report(thread_id)
 
     def window_source_plan(self, *, since: float = 0, until: float = float("inf")):
         if self._resolved_space is not None:

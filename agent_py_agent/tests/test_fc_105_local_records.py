@@ -11,6 +11,7 @@ import tarfile
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ from agent_py_agent.agent.local_storage import (
     PREVIEW_CHARS,
     LocalRecordInput,
     LocalStore,
+    maintenance,
     schema,
     shadow_rebuild,
     short_body_export,
@@ -29,6 +31,7 @@ from agent_py_agent.agent.local_storage import (
 from agent_py_agent.agent.local_storage import short_body_inventory as inventory
 from agent_py_agent.agent.local_storage.records import DERIVED_RECORD_TTL_SECONDS, SHORT_BODY_CURSOR
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
+from agent_py_agent.tests.support.slice_clock import module_clock
 
 OWNERS = ("local/main", "providers/feishu/users/ou_105_check")
 RELEASE_1208 = "155d6e71a514093a82a6c9c988487b53176a606f"
@@ -337,6 +340,24 @@ def test_long_body_digest_immutable_lockless_and_refcounted_cleanup(
     assert store.delete_record(r2_short.id) is True
     assert store.get_record(r2_short.id) is None
     assert _all_files_under(store.files_dir) == []
+
+
+# 函数用途: 一次准备就用完后台时间片时，人工重建仍能接完旧任务并再建一轮。
+@pytest.mark.parametrize("owner_rel", OWNERS)
+def test_manual_fts_rebuild_finishes_after_expired_background_slice(tmp_path, monkeypatch, owner_rel):
+    _, store = _store_for(tmp_path, owner_rel)
+    records = store.upsert_records([
+        LocalRecordInput("note", str(n), "归档", f"searchbody{n}") for n in range(2000)
+    ])
+    # 每次读钟都已跨过 250 毫秒，确定性覆盖复制、校验和退休清理。
+    module_clock(monkeypatch, maintenance, monotonic=count(0.0, 1.0).__next__)
+    step = store.rebuild_fts_step(start_new=True)
+    assert step["status"] == "partial" and not step["progressed"] and step["copied"] == 0
+    assert store.rebuild_fts() == len(records)
+    with store._connection() as conn:
+        assert conn.execute("SELECT job_id FROM maintenance_fts_job").fetchone()[0] == step["job_id"]
+    assert store.rebuild_fts() == len(records)
+    assert [row.id for row in store.search("searchbody1999")] == [records[-1].id]
 
 
 def test_search_doctor_rebuild_shadow_and_user_delete_parity(tmp_path: Path) -> None:

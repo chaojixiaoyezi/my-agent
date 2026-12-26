@@ -261,7 +261,8 @@ def test_independent_notes_across_equal_due_pages(tmp_path, monkeypatch, owner):
         assert notes == (set(tasks) - {"old-1", "old-2"}) | {"open-129"}
         assert not calls["task_pages"] and not calls["run_pages"] and calls["ledger"] == 1
         assert any("idx_wake_queue_due" in row and "rowid>?" in row for row in plans)
-        assert any("idx_agent_runs_current_run" in row and "rowid)" in row for row in plans)
+        # 3.55 的说明文字不再写出 rowid，续读仍从同一索引的上一页末尾开始。
+        assert any("idx_agent_runs_current_run" in row and ">(" in row for row in plans)
     print("同刻跨页", owner, costs, sorted(plans))
     assert costs[1]["total"] <= costs[0]["total"] + 12
 

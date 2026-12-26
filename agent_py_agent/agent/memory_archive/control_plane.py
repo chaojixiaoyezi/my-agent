@@ -12,12 +12,17 @@ returns scoped references that compact/resume/debug flows can follow.
 """
 
 import json
+import logging
 import re
+import sqlite3
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+from ..common.home_paths import canonical_task_root
+from ..common.nofollow_fs import read_bytes_beneath
 from ..common.tool_index_stream import (
     _PRESCREEN_ESCAPE_PATTERN as _PRESCREEN_ESCAPE_PATTERN,
 )
@@ -27,7 +32,11 @@ from ..common.tool_index_stream import (
 from ..common.tool_index_stream import (
     tool_index_prescreen_pattern as _tool_ref_prescreen_pattern,
 )
-from ..common.tool_output_paths import tool_output_index_paths_for_tasks
+from ..common.tool_output_paths import (
+    check_tool_output_index_deadline,
+    task_tool_output_index,
+    tool_output_index_paths_for_tasks,
+)
 from ..user_space.tool_output_index import (
     iter_prescreened_tool_index_lines,
     tool_output_index_paths_for_lookup,
@@ -253,6 +262,7 @@ def query_tool_output_refs_for_runs(
     run_ids: tuple[str, ...],
     limit_per_run: int,
     tasks: Collection[tuple[str, str]] | None = None,
+    conversation_root: Path | None = None,
 ) -> dict[str, Any]:
     workspace = Path(root)
     collected: dict[str, list[dict[str, Any]]] = {run_id: [] for run_id in run_ids}
@@ -261,11 +271,100 @@ def query_tool_output_refs_for_runs(
         for run_id in run_ids
     }
     prescreen = _tool_ref_prescreen_pattern(run_ids)
-    paths = (tool_output_index_paths_for_lookup(workspace) if tasks is None
-             else tool_output_index_paths_for_tasks(workspace, tasks))
+    missing = set()
+    if tasks is None:
+        paths = tool_output_index_paths_for_lookup(workspace)
+    else:
+        from ..user_space.home_indexes import read_current_task_refs
+
+        task_ids = {task for task, _ in tasks}
+        bound = bound_tool_indexes(workspace, task_ids, read_refs=read_current_task_refs,
+                                   conversation_root=conversation_root)
+        missing = task_ids - bound.keys()
+        paths = tool_output_index_paths_for_tasks(workspace, tasks, bound_indexes=bound)
     for path in paths:
         _collect_tool_output_rows(path, collected, options_by_run, prescreen)
+    if missing:
+        return {"ok": False, "status": "partial", "error_code": "TOOL_INDEX_LOCATION_INCOMPLETE",
+                "unlocated_task_ids": sorted(missing), "tool_outputs_by_run": collected}
     return {"ok": True, "tool_outputs_by_run": collected}
+
+
+# 函数用途: 会话链接和定位库都只是提示，按本户规范目录和真实任务状态确认归属。
+def _verified_index(scope, task_id, candidate):
+    from ..conversation.task_locator import _read_candidate
+
+    if not isinstance(candidate, str) or not candidate:
+        return None
+    try:
+        folder, _, _reason = _read_candidate(scope, candidate, task_id)
+    # keep: 过深的坏状态只影响本任务，不能让后面的定位项停止核验。
+    except RecursionError:
+        return None
+    if folder is None or canonical_task_root(scope.owner_root, folder) is None:
+        return None
+    return task_tool_output_index(scope.owner_root, folder)
+
+
+# 函数用途: 直接读取本户指定任务的关联，不列会话、任务或日期目录。
+def _linked_index(scope, root, task_id):
+    from ..common.opaque_id import validate_opaque_id
+
+    try:
+        name = validate_opaque_id(task_id, kind="task_id") + ".json"
+        path = root / "tasks" / name
+        if not path.is_relative_to(scope.owner_root) or not path.is_file():
+            return None
+        raw = read_bytes_beneath(scope.owner_root, path.relative_to(scope.owner_root).parts)
+        if raw is None:
+            return None
+        link = json.loads(raw)
+        if isinstance(link, dict) and link.get("task_id") == task_id:
+            return _verified_index(scope, task_id, link.get("task_path"))
+    # keep: 单条关联损坏时只查该任务的位置投影，不能拿损坏的路径读工具记录。
+    except (ValueError, OSError, RecursionError) as exc:
+        logging.getLogger(__name__).warning("TOOL_INDEX_LINK_UNREADABLE task=%s error=%s", task_id, type(exc).__name__)
+    return None
+
+
+# 函数用途: 一批共用定位快照，仅点查未命中会话关联的任务，不启动旧工作区目录扫描。
+def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=None):
+    from ..user_space.home_indexes import task_ref_lookup_scope
+    from ..user_space.managed_dispatch_recovery import (
+        canonical_conversation_root,
+        legacy_conversation_root,
+    )
+
+    indexes = {}
+    if not task_ids:
+        return indexes
+    try:
+        scope = task_ref_lookup_scope(owner_home)
+        home = SimpleNamespace(home_dir=scope.owner_root, workspace_dir=scope.owner_root / "workspace")
+        roots = dict.fromkeys((conversation_root, canonical_conversation_root(home), legacy_conversation_root(home)))
+        for task_id in task_ids:
+            check_tool_output_index_deadline()
+            for root in roots:
+                if root is not None and (path := _linked_index(scope, root, task_id)) is not None:
+                    indexes[task_id] = path
+                    break
+        missing = task_ids - indexes.keys()
+        if not missing:
+            return indexes
+        candidates = read_refs(scope, missing)
+        if candidates is None:
+            return indexes
+        # 到这里定位事务已经关闭，逐项核验状态、属主与索引文件不占用数据库快照。
+        for task_id, result in candidates.items():
+            check_tool_output_index_deadline()
+            if len(result["paths"]) == 1:
+                path = _verified_index(scope, task_id, result["paths"][0])
+                if path is not None:
+                    indexes[task_id] = path
+    # keep: 定位库不可读时保留已经核实的任务，未核实的轮次留在待办。
+    except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("TOOL_INDEX_LOCATOR_UNREADABLE error=%s", type(exc).__name__)
+    return indexes
 
 
 # LLM: Curator 的桶与截断规则不变，逐行读取、UTF-8 和保守预筛交给 Compact 也使用的唯一读取器。

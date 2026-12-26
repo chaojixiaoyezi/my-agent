@@ -6,7 +6,7 @@ import base64
 import hashlib
 import json
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any
 
 from ..contracts.tool_input_schema import validate_tool_input
@@ -30,6 +30,7 @@ from .self_map_display import (
     status_summary,
 )
 from .self_map_registry import (
+    SectionDescriptor,
     SectionProjection,
     SelfMapReadContext,
     SelfMapRegistry,
@@ -54,6 +55,20 @@ class SelfMapCursorStale(ValueError):
 # 类用途: 区分输出预算不足与错误查询参数。
 class SelfMapResponseTooLarge(ValueError):
     pass
+
+
+# 分块可用原领域计数和位置取一页；其它来源仍参与每次游标校验。
+@dataclass(frozen=True, kw_only=True)
+class IndexedSection(SectionDescriptor):
+    page_reader: Any
+
+
+@dataclass(frozen=True, kw_only=True)
+class IndexedProjection(SectionProjection):
+    inventory_size: int
+    snapshot: tuple
+    positions: dict[str, int]
+    after_key: str
 
 
 class _QueryError(ValueError):
@@ -173,7 +188,7 @@ class SelfMapTool(BaseTool):
                 raise SelfMapResponseTooLarge()
             return payload
         descriptor = self.sections.get(section)
-        projection = _read_projection(descriptor, context, item=params.get("item"))
+        projection = _read_projection(descriptor, context, item=params.get("item"), page=params)
         if params.get("item"):
             item = next((row for row in projection.items if row["id"] == params["item"]), None)
             if item is None:
@@ -207,9 +222,13 @@ def _validate_query(params: dict[str, Any], registry: SelfMapRegistry) -> None:
 
 # LLM: 读源失败只报安全码；显示标题和列表形态来自声明，不从领域ID或自由文本决定行为。
 # 函数用途: 取得一个领域的公共快照，区分不可用与完整空集。
-def _read_projection(descriptor: Any, context: SelfMapReadContext, *, summary=False, item=None) -> SectionProjection:
+def _read_projection(descriptor: Any, context: SelfMapReadContext, *, summary=False, item=None, page=None) -> SectionProjection:
     try:
-        if item and descriptor.item_reader is not None:
+        if page and isinstance(descriptor, IndexedSection):
+            cursor = _decode_cursor(page["cursor"]) if "cursor" in page else {}
+            projection = descriptor.page_reader(context, item=item, after=_indexed_position(cursor),
+                                                limit=page.get("limit", SELF_MAP_PAGE_DEFAULT_COUNT))
+        elif item and descriptor.item_reader is not None:
             projection = descriptor.item_reader(context, item)
             if projection is None:
                 return SectionProjection((), "partial", count_known=False)
@@ -276,7 +295,8 @@ def _readable_entry(candidate: Any, context: SelfMapReadContext, *, expanded: bo
 def _fingerprint(context: SelfMapReadContext, params: dict[str, Any], projection: SectionProjection) -> str:
     scope = (str(getattr(context.agent.home_paths, "owner_home_dir", "")), context.snapshot.snapshot_hash, context.thread_id,
              context.child, context.context_scope, sorted(context.visible_names), params["section"])
-    fields = [scope, projection.items, projection.completeness, projection.errors,
+    inventory = projection.snapshot if isinstance(projection, IndexedProjection) else projection.items
+    fields = [scope, inventory, projection.completeness, projection.errors,
               projection.source, projection.state, projection.count_known,
               projection.counts, projection.count_reasons, projection.locations, projection.count_reason,
               projection.summary, projection.count_labels, projection.title, projection.list_mode,
@@ -298,23 +318,48 @@ def _decode_cursor(cursor: str) -> dict[str, Any]:
     return value
 
 
+# 函数用途: 保持原指纹长度和压页预算，完整摘要用 Base64，余下二十位存原库行号。
+def _indexed_fingerprint(version, offset, position, key):
+    payload = json.dumps((version, offset, position, key), ensure_ascii=False).encode()
+    return base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode() + f"{position:020d}"
+
+
+# 函数用途: 位置仅供定位，原始编号与作用域、偏移和目录代次一起复核。
+def _indexed_position(cursor):
+    token = cursor.get("fingerprint", "")
+    if len(token) == 64 and token[44:].isascii() and token[44:].isdigit():
+        position = int(token[44:])
+        if position < 1 << 63:
+            return position
+    return 0
+
+
 # LLM: 默认列表先压成列式短行再按真实预算收页；完整性状态列不得丢失，状态卡/显式limit保留公开详情，ID和名称不截。
 # 函数用途: 常见目录一次列全并给逐条详情参数，预算不足仍有精确续页，不改变归档规则。
 def _page(params: dict[str, Any], context: SelfMapReadContext, projection: SectionProjection) -> dict[str, Any]:
     items = sorted(projection.items, key=lambda row: row["id"])
     fingerprint = _fingerprint(context, params, projection)
     cursor = _decode_cursor(params["cursor"]) if params.get("cursor") else {"offset": 0, "fingerprint": fingerprint}
-    if cursor["fingerprint"] != fingerprint:
-        raise SelfMapCursorStale()
     offset, limit = cursor["offset"], params.get("limit", SELF_MAP_PAGE_DEFAULT_COUNT)
-    if offset > len(items):
+    indexed = isinstance(projection, IndexedProjection)
+    expected = (_indexed_fingerprint(fingerprint, offset, _indexed_position(cursor), projection.after_key)
+                if indexed and params.get("cursor") else fingerprint)
+    if cursor["fingerprint"] != expected:
+        raise SelfMapCursorStale()
+    size = projection.inventory_size if indexed else len(items)
+    if offset > size:
         raise _QueryError("cursor 已超过当前列表末尾。", "省略 cursor 重查该分块，按新的 next_cursor 翻页。")
     compact = "limit" not in params and projection.list_mode
     columns = compact_columns(items)
     if any('integrity_state' in row for row in items):
         columns.append('integrity_state')
+    if indexed and projection.after_key:
+        rows = [row for row in items if row["id"] > projection.after_key][:limit]
+    else:
+        rows = items[offset:offset + limit]
     selection = {"items": [compact_item(row, columns) if compact else _item_entry(row, params["section"], context)
-                            for row in items[offset:offset + limit]],
+                            for row in rows],
+                 "keys": [row["id"] for row in rows], "size": size,
                  "offset": offset, "fingerprint": fingerprint, "compact": compact,
                  "display": compact_metadata(params["section"], columns, items) if compact else {}}
     payload = _page_result(params, projection, selection)
@@ -377,11 +422,19 @@ def _overview_status(projection):
 # 函数用途: 返回目录页及全投影类别计数，不把分页条数当能力总数，不保存分页状态。
 def _page_result(params, projection, selection):
     tail = selection["offset"] + len(selection["items"])
-    following = base64.urlsafe_b64encode(json.dumps({"offset": tail, "fingerprint": selection["fingerprint"]}, separators=(",", ":")).encode()).decode() if tail < len(projection.items) else None
+    remaining = selection["size"] - tail
+    cursor = {"offset": tail, "fingerprint": selection["fingerprint"]}
+    if remaining and isinstance(projection, IndexedProjection):
+        key = selection["keys"][len(selection["items"]) - 1]
+        position = projection.positions.get(key, 0)
+        cursor["fingerprint"] = _indexed_fingerprint(selection["fingerprint"], tail, position, key if position else "")
+    following = base64.urlsafe_b64encode(json.dumps(cursor, separators=(",", ":")).encode()).decode() if remaining else None
+    # 原展示器以本地数组长度减去位置，分页投影只给它等价的剩余数。
+    coverage = coverage_summary(projection, len(projection.items) - remaining)
     arguments = {"section": params["section"], "cursor": following, **({"limit": params["limit"]} if "limit" in params else {})}
     return {"section": params["section"], "items": selection["items"], **_summary(projection, "total"),
-            "summary": (projection.summary or status_summary(projection)) + coverage_summary(projection, tail),
-            "coverage": coverage_summary(projection, tail), "remaining": len(projection.items) - tail,
+            "summary": (projection.summary or status_summary(projection)) + coverage,
+            "coverage": coverage, "remaining": remaining,
             **selection["display"],
             "returned": len(selection["items"]), "completeness": projection.completeness, "state": _projection_state(projection),
             "next_cursor": following, "next_read": next_read("self_map", arguments) if following else None,

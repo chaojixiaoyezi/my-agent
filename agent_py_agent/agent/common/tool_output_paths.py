@@ -443,8 +443,23 @@ def tool_output_root(root: str | Path) -> Path:
     return Path(root) / "blobs" / "tool_outputs"
 
 
-# 函数用途: 沿任务本地日前后各一天定位索引，保留尚无散件的规范路径供归档读取器查包。
-def tool_output_index_paths_for_tasks(root, tasks) -> tuple[Path, ...]:
+# 函数用途: 拒绝重定向到链接的索引，尚无散件的规范路径仍可由归档读取器查包。
+def task_tool_output_index(owner: Path, folder: Path) -> Path | None:
+    path = tool_output_root(folder / "work") / "index.jsonl"
+    if not path.is_relative_to(owner) or path.resolve(strict=False) != path:
+        return None
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    # keep: 不可读的索引不能证明没有调用，保留原件供下次核验。
+    except OSError:
+        return None
+    return path if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else None
+
+
+# 函数用途: 先用核实过的任务目录，缺绑定的旧事件仍可按本地日前后各一天找运行记录。
+def tool_output_index_paths_for_tasks(root, tasks, *, bound_indexes) -> tuple[Path, ...]:
     owner = Path(root).expanduser().resolve(strict=False)
     primary = tool_output_root(owner)
     paths = []
@@ -452,6 +467,9 @@ def tool_output_index_paths_for_tasks(root, tasks) -> tuple[Path, ...]:
         paths.extend(tool_output_index_paths_for_lookup(owner, include_history=False))
     indexes = set()
     for task_id, created_at in tasks:
+        if task_id in bound_indexes:
+            indexes.add(bound_indexes[task_id])
+            continue
         try:
             day = datetime.fromisoformat(created_at).astimezone().date()
             key = owner_run_storage_key(task_id)
@@ -461,7 +479,8 @@ def tool_output_index_paths_for_tasks(root, tasks) -> tuple[Path, ...]:
             continue
         for date in dates:
             folder = owner / "runs" / date.isoformat() / key
-            indexes.add(tool_output_root(folder / "work") / "index.jsonl")
+            if (index := task_tool_output_index(owner, folder)) is not None:
+                indexes.add(index)
     paths.extend(sorted(indexes))
     return tuple(dict.fromkeys(resolved for path in paths
                                if (resolved := path.resolve(strict=False)).is_relative_to(owner)))

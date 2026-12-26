@@ -98,6 +98,7 @@ from .current_obligations import (
     ChildBinding,
     has_orphan_obligations,
     has_parent,
+    has_running_attempt,
     open_attempt,
     quiet_child_status,
     rare_event,
@@ -3515,6 +3516,10 @@ class RuntimeRepository(
     def has_orphan_obligations(self) -> bool:
         with self._runtime_connection() as conn:
             return has_orphan_obligations(conn)
+
+    def has_running_attempt(self, *, started_after: float) -> bool:
+        with self._runtime_connection() as conn:
+            return has_running_attempt(conn, started_after=started_after)
 
     def unfinished_child_page(self, *, after: str, limit: int):
         """按当前义务索引续读，不在每页重复跳过全部根或历史。"""

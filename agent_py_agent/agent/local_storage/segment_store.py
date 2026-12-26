@@ -12,6 +12,7 @@ import json
 import math
 import os
 import sqlite3
+import sys
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -255,6 +256,37 @@ class SegmentStore:
             except sqlite3.IntegrityError as exc:
                 raise SegmentError("segment_revision_conflict: reread original key before retry") from exc
 
+    # 函数用途: 正文和长度探测都只能读取已发表的帧。
+    def _bounds(self, row):
+        offset, length, end = row["offset"], row["length"], row["committed_end"]
+        if (not all(type(n) is int for n in (offset, length, end))
+                or not 0 <= offset < offset + length <= end <= self.policy.cap_bytes):
+            raise SegmentError("segment_bounds_invalid: verify the published prefix")
+        return offset, length
+
+    # 函数用途: 旧定位表只有帧长度，靠近门槛时只查规范帧头和末尾填充，按原始字节决定能否取正文。
+    def jsonl_payload_below(self, key: str, revision: str, limit: int) -> bool:
+        row = self._lookup(key, revision)
+        if row is None:
+            raise KeyError("segment_record_not_found")
+        if self.policy.format != "jsonl" or row["format"] != "jsonl":
+            raise SegmentError("segment_format_invalid: expected a JSONL stream")
+        offset, length = self._bounds(row)
+        encoded = 4 * ((limit + 2) // 3)
+        if length < encoded:
+            return True
+        # 空载荷帧里只有浮点时间的宽度可变，按最长的有限双精度表示取上界。
+        header = SegmentRecord(key, revision, -sys.float_info.max, b"").encode(self.scope, self.stream)
+        if length > len(header) + encoded:
+            return False
+        prefix = read_frame(self.root, row, offset, min(len(header), length))
+        before, marker, _ = prefix.partition(b',"payload":"')
+        tail = read_frame(self.root, row, offset + length - 5, 5) if length >= 5 else b""
+        body = length - len(before) - len(marker) - 3
+        if not marker or not tail.endswith(b'"}\n') or body < 0 or body % 4:
+            raise SegmentError("segment_payload_invalid: verify the JSONL frame boundaries")
+        return body // 4 * 3 - tail[:2].count(b"=") < limit
+
     def read(self, key: str, revision: str) -> SegmentRecord:
         if not all(isinstance(s, str) and s for s in (key, revision)):
             raise ValueError("segment_key_invalid: specify exact key and revision")
@@ -267,10 +299,7 @@ class SegmentStore:
             if expected is not None and expected != signature:
                 raise SegmentError("segment_revision_conflict: the rechecked source or digest differs")
             expected = signature
-            offset, length, end = row["offset"], row["length"], row["committed_end"]
-            if (not all(type(n) is int for n in (offset, length, end))
-                    or not 0 <= offset < offset + length <= end <= self.policy.cap_bytes):
-                raise SegmentError("segment_bounds_invalid: verify the published prefix")
+            offset, length = self._bounds(row)
             try:
                 frame = read_frame(self.root, row, offset, length)
                 record = decode_frame(frame, row, key, revision)

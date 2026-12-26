@@ -241,9 +241,10 @@ def _interim_reply_facts(
     if delegated:
         facts["delegated_work"] = delegated
     wake_count = _active_wake_backed_process_count(agent, params) if wake_backed_process_count is None else wake_backed_process_count
-    if wake_count > 0:
-        facts["active_background_process_count"] = wake_count
+    if wake_count is None or wake_count > 0:
+        facts["active_background_process_count"] = 0 if wake_count is None else wake_count
         facts["active_background_process_count_is_minimum"] = True
+    if wake_count is not None and wake_count > 0:
         facts["completion_wake"] = {"enabled": True, "reason": "managed_process_exited", "yield_supported": True}
     return facts
 
@@ -252,7 +253,7 @@ def _interim_reply_facts(
 # 当前任务、thread、store与owner同时相等；跨模型片沿原任务收件目标，不错拿当前run_id拒掉旧片的合法通知。
 # 只计健康记录下限；普通读取错不抹掉其它健康项，中断/两类取消先原样上抛，权威错误不降级成空计数。
 # 函数用途: 统计当前任务至少有多少运行中命令可由原完成事件接续，排除其它会话与无关前台。
-def _active_wake_backed_process_count(agent: object, params: ToolLoopExecuteParams) -> int:
+def _active_wake_backed_process_count(agent: object, params: ToolLoopExecuteParams) -> int | None:
     from ...conversation.process_events import _agent_process_root, process_completion_target
     from ...tooling.process_registry import process_registry
 
@@ -266,12 +267,14 @@ def _active_wake_backed_process_count(agent: object, params: ToolLoopExecutePara
     if not callable(getattr(registry, "list_report", None)) or not callable(getattr(registry, "get", None)):
         return 0
     try:
-        summaries, _errors = registry.list_report(store_root=root)
+        summaries, errors = registry.list_report(store_root=root, active_task_id=selected)
     except (InterruptedError, ToolCancelled, CancelledError):
         raise
+    # keep: 列表不可读时只报告零下限，不承诺会唤醒，也不能宣称没有任务。
     except (OSError, TypeError, ValueError):
-        return 0
+        return None
     count = 0
+    incomplete = bool(errors)
     for summary in summaries:
         if summary.get("status") != "running":
             continue
@@ -288,9 +291,10 @@ def _active_wake_backed_process_count(agent: object, params: ToolLoopExecutePara
                 count += 1
         except (InterruptedError, ToolCancelled, CancelledError):
             raise
+        # keep: 本条无法核实时保留已核实的下限，并继续检查其余候选。
         except (OSError, TypeError, ValueError):
-            continue
-    return count
+            incomplete = True
+    return None if incomplete and not count else count
 
 
 # LLM: 阶段回执里的子代理事实必须来自持久化 run 的 parent/root/depth/status；

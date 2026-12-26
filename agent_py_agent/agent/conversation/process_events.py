@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import threading
 import time
@@ -32,6 +33,7 @@ from ..tooling.process_session_records import (
     validate_session_id,
 )
 from ..tooling.process_session_store import (
+    ProcessPruneSweep,
     ProcessSessionListReport,
     ProcessSessionStore,
     process_completion_deadline,
@@ -50,7 +52,7 @@ _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS = 300.0
 _PROCESS_COMPLETION_RETENTION_SECONDS = 86400.0
 # 历史清理节流最多记住的会话存储根数量。
 _PROCESS_COMPLETION_PRUNE_MAX_ROOTS_COUNT = 256
-_PROCESS_COMPLETION_PRUNE_TIMES: OrderedDict[str, float] = OrderedDict()
+_PROCESS_COMPLETION_PRUNE_TIMES: OrderedDict[str, tuple[float, ProcessPruneSweep | None]] = OrderedDict()
 _PROCESS_COMPLETION_PRUNE_LOCK = threading.Lock()
 _PROCESS_SCAN_INCOMPLETE_STREAK: OrderedDict[str, int] = OrderedDict()
 _AGENT_PROCESS_ROOTS: WeakKeyDictionary[object, tuple[str, str, Path]] = WeakKeyDictionary()
@@ -84,18 +86,30 @@ def _completion_prune_due(store) -> bool:
     key, now = str(store.storage.root), time.monotonic()
     with _PROCESS_COMPLETION_PRUNE_LOCK:
         previous = _PROCESS_COMPLETION_PRUNE_TIMES.get(key)
-        if previous is not None and now - previous < _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS:
+        if previous is not None and now - previous[0] < _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS:
             return False
-        _PROCESS_COMPLETION_PRUNE_TIMES[key] = now
+        _PROCESS_COMPLETION_PRUNE_TIMES[key] = now, None
         _PROCESS_COMPLETION_PRUNE_TIMES.move_to_end(key)
         while len(_PROCESS_COMPLETION_PRUNE_TIMES) > _PROCESS_COMPLETION_PRUNE_MAX_ROOTS_COUNT:
             _PROCESS_COMPLETION_PRUNE_TIMES.popitem(last=False)
     return True
 
 
-def _prune_consumed_process_records(store, authority, *, session_id=None, deadline=None) -> None:
+# 函数用途: 前后台会话库对象可能不同，沿原节流表按根交接未完的一页，不另开定时任务。
+def _take_prune_sweep(store):
+    key = str(store.storage.root)
+    with _PROCESS_COMPLETION_PRUNE_LOCK:
+        last = _PROCESS_COMPLETION_PRUNE_TIMES.get(key)
+        if last is not None and last[1] is not None:
+            _PROCESS_COMPLETION_PRUNE_TIMES[key] = last[0], None
+            return last[1]
+    return ProcessPruneSweep() if _completion_prune_due(store) else None
+
+
+# 函数用途: 安全点或后台仅按已核候选裁剪，通知是否消费仍从原会话库读取。
+def _prune_consumed_process_records(store, authority, *, session_id=None, deadline=None, sweep=None) -> None:
     prune = getattr(authority, "prune_finished", None)
-    if not callable(prune) or (session_id is None and not _completion_prune_due(store)):
+    if not callable(prune) or (session_id is None and sweep is None and not _completion_prune_due(store)):
         return
     current_root = Path(store.storage.root).resolve()
 
@@ -122,17 +136,29 @@ def _prune_consumed_process_records(store, authority, *, session_id=None, deadli
 
     consumed._accepts_record = True  # type: ignore[attr-defined]
 
+    due = sweep if sweep is not None else ProcessPruneSweep()
+    due.local_store = current_root
     try:
-        options = {} if session_id is None else {"session_id": session_id}
+        options = {"due": due} if session_id is None else {"session_id": session_id}
         prune(max_age_seconds=_PROCESS_COMPLETION_RETENTION_SECONDS, is_notice_consumed=consumed, **options)
+    # keep: 短暂争锁不算走完末页，前台与后台都把原游标交给下一片。
     except (BlockingIOError, TimeoutError) as exc:
         _LOG.debug(
             "PROCESS_COMPLETION_PRUNE_DEFERRED error_type=%s side_effects=unknown "
             "next_action=recheck_on_next_eligible_sweep",
             type(exc).__name__,
         )
-    except Exception:
+    # keep: 非临时错误终止本轮并留下原因，不能冒充全部核验完成。
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
+        due.failure = True
         _LOG.exception("PROCESS_COMPLETION_PRUNE_RETRY")
+        return
+    if session_id is None and sweep is None and not due.complete:
+        key = str(store.storage.root)
+        with _PROCESS_COMPLETION_PRUNE_LOCK:
+            last = _PROCESS_COMPLETION_PRUNE_TIMES.get(key)
+            if last is not None:
+                _PROCESS_COMPLETION_PRUNE_TIMES[key] = last[0], due
 
 
 # LLM: 目标由宿主当前主会话身份冻结，子代理生命周期仍由直属父级协议负责，不额外启动影子主代理。
@@ -311,7 +337,7 @@ def reconcile_process_completions(agent: object, *, deadline: float | None = Non
 @dataclass
 class _ProcessCompletionSweep:
     root: Path
-    prune: bool
+    prune: ProcessPruneSweep | None
     cursor: dict = field(default_factory=dict)
     names: deque = field(default_factory=deque)
     complete: bool = False
@@ -331,14 +357,16 @@ class _ProcessCompletionRest:
     next_check: float
 
 
-def _begin_completion_sweep(agent, store, root: Path) -> _ProcessCompletionSweep:
-    """早已结束的记录会留在目录里越积越多。目录没变就不再逐条重读；五分钟一次的清理照旧整个看一遍。"""
-    prune, stamp = _completion_prune_due(store), settled_process_folder_stamp(root)
+def _begin_completion_sweep(agent, store, root: Path, *, prune=None) -> _ProcessCompletionSweep:
+    """清理只查待办，不因清理到期丢弃已验证的通知名单。"""
+    if prune is None:
+        prune = _take_prune_sweep(store)
+    stamp = settled_process_folder_stamp(root)
     # absent: 第一轮看完之前还没有结论。
     rest = getattr(agent, "_process_completion_rest", None)
-    if not prune and rest is not None and (rest.root, rest.stamp) == (root, stamp):
+    if rest is not None and (rest.root, rest.stamp) == (root, stamp):
         now = time.monotonic()
-        progress = _ProcessCompletionSweep(root, False, complete=True, stamp=stamp)
+        progress = _ProcessCompletionSweep(root, prune, complete=True, stamp=stamp)
         for name in rest.names:
             due = rest.live_until.get(name)
             if due is None or now >= due:
@@ -359,7 +387,8 @@ def _end_completion_sweep(agent, progress: _ProcessCompletionSweep) -> None:
         names = tuple(dict.fromkeys(progress.open_names))
         with _PROCESS_COMPLETION_PRUNE_LOCK:
             last = _PROCESS_COMPLETION_PRUNE_TIMES.get(str(agent.conversation_store.storage.root))
-        next_check = last + _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS if last is not None else 0.0
+        next_check = (last[0] + _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS
+                      if last is not None and last[1] is None else 0.0)
         for name in names:
             due = progress.live_until.get(name)
             next_check = min(next_check, due) if due is not None else 0.0
@@ -388,6 +417,10 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
     if not enabled and not progress.prune:
         agent._process_completion_sweep = None
         return 0
+    if not enabled:
+        progress.names.clear()
+        progress.complete = True
+        progress.stamp = None
     if not progress.names and not progress.complete:
         try:
             names, progress.cursor, progress.complete = directory_page(
@@ -413,10 +446,6 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
                                                       live_until=progress.live_until)
                 if payload is not None and _may_still_notify(store, payload):
                     progress.open_names.append(name)
-                if (progress.prune and payload is not None and payload["status"] in PROCESS_TERMINAL_STATUSES):
-                    if time.monotonic() >= deadline:
-                        return sent
-                    _prune_consumed_process_records(store, authority, session_id=session_id, deadline=deadline)
             except BlockingIOError:
                 return sent
             except (OSError, ValueError, TypeError, RuntimeError):
@@ -424,8 +453,13 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
                 _LOG.warning("PROCESS_COMPLETION_RECORD_DEFERRED name=%s next_action=recheck_canonical_record",
                              name, exc_info=True)
             progress.names.popleft()
+        if progress.prune is not None and progress.prune.pending and time.monotonic() < deadline:
+            _prune_consumed_process_records(store, authority, sweep=progress.prune, deadline=deadline)
     if not progress.names and progress.complete:
         _end_completion_sweep(agent, progress)
+        if progress.prune is not None and progress.prune.pending:
+            # 裁剪未完也要照常开始下一轮探活，不能等整个目录接管完才报退出。
+            agent._process_completion_sweep = _begin_completion_sweep(agent, store, authority.root, prune=progress.prune)
     return sent
 
 

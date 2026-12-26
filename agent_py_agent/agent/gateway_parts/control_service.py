@@ -5250,7 +5250,8 @@ def _session_background_roots(owner, scope, *, include_current=False):
                         and dispatch.conversation_request_id == turn_id else "wake")
                 add(thread, kind, claim.get("started_at"), authority.get("run_id") or turn_id)
         home = owner.home_paths
-        projected = list_background_processes(home.owner_home_dir, active_only=True, expected_owner_id=home.owner_id)
+        projected = list_background_processes(home.owner_home_dir, active_only=True, expected_owner_id=home.owner_id,
+                                              thread_ids=frozenset(by_id))
         for row in projected["items"]:
             thread = by_id.get(row["thread_id"])
             if thread is not None and row["alive"]:

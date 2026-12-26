@@ -1297,6 +1297,18 @@ class ThreadStore:
             return _workspace_thread_report(self, limit=limit, workspace_dir=workspace_dir)
         return self._get_read_index().report(limit=limit, workspace_dir=workspace_dir)
 
+    # 函数用途: 最近会话按调用方原有的可见性判定补齐，返回本次检查到的读取错误。
+    def visible_report(self, *, limit: int, include: Callable[[ConversationThread], bool]):
+        return self._get_read_index().visible_report(limit=limit, include=include)
+
+    # 函数用途: 工作分块按编号取候选，保留公开名单的精确计数与版本。
+    def work_page(self, *, owner_home, after, limit, item, include):
+        return self._get_read_index().work_page(owner_home=owner_home, after=after, limit=limit, item=item, include=include)
+
+    # 函数用途: 按用量候选核对会话与排序，同时给出本户名单的损坏条数和是否存在会话。
+    def audit_candidates(self, candidates):
+        return self._get_read_index().audit_candidates(candidates)
+
     def page_report(self, *, cursor: dict | None = None, limit: int = 16, budget):
         """后台只分页发现规范ID；正文由同一Store的快照读口在剩余预算读取。"""
         state = dict(cursor or {})

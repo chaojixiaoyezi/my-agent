@@ -5,8 +5,10 @@ from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import TypeVar
 
+from ..agent.common.nofollow_fs import regular_file_exists_beneath, unlink_file_beneath
 from ..agent.io.readonly_sqlite import readonly_sqlite_connection
 from ..agent.user_space import kept_files
+from ..agent.user_space.storage_lane_proof import EmptyWakeProofs
 
 TableExport = tuple[tuple[str, ...], Callable[[Path], list[Path]]]
 _Export = TypeVar("_Export", bound=tuple[tuple[str, ...], Callable[[Path], object]])
@@ -14,12 +16,16 @@ _Export = TypeVar("_Export", bound=tuple[tuple[str, ...], Callable[[Path], objec
 # 只是定位行、能从小文件重建的表：退回前清空，以后再升级时重建，不留过期的行。
 PERSON_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "message_dedupe", "message_dedupe_state", "message_dedupe_rotations",
+    "kept_legacy_empty",
 )
 GATEWAY_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
     "gw_ingress_auth", "gw_ingress_correlation", "gw_ingress_quarantine", "gw_ingress_meta",
     "gateway_inbox_reservations", "gateway_inbox_usage", "gw_seg_receipts", "gw_seg_receipts_source",
+    "gw_owner_quiet", "orphan_checked",
 )
+# 库外的可重建证明沿用写入方的相对路径，只清登记的普通文件。
+GATEWAY_PROJECTION_FILES = (EmptyWakeProofs.parts,)
 
 
 # LLM: 新增旧版没有的表时在这里加一行（表名、导出函数）；漏加的表退回旧版后就看不到了，由 test_fc_kept_export 逐表核对。
@@ -98,7 +104,7 @@ def gateway_table_exports() -> tuple[tuple[tuple[str, ...], Callable[[Path], obj
 
 
 # LLM: 有的专用表不在 kept_families 里留标记（例如网关历史的待补交），只数小文件会以为这个人没有要导的。
-# 函数用途: 数一处库里要导回的内容：（小文件行加专用表的行，已进库的类数）；(0, 0) 就是不用导。
+# 函数用途: 数一处库里要导回的行和待处理的类，(0, 0) 就是不用导。
 def _count(root: Path, scope: str, tables: Iterable[str], *, files: bool = True) -> tuple[int, int]:
     db_path = kept_files.db_path_for_root(root, scope)
     if not db_path.exists():
@@ -113,6 +119,11 @@ def _count(root: Path, scope: str, tables: Iterable[str], *, files: bool = True)
                     if "kept_families" in present else 0)
         if not any(counted) and not families and kept_files.has_kept_state(conn):
             families = 1  # 早期版本留在 kept_files_meta 里的“已进库”标记
+        # 中断后可能只剩派生表。仅在整库看似已空时点查，不能让它们触发专用表的重复导出。
+        if files and not families and not any(counted):
+            projections = GATEWAY_PROJECTIONS if scope == "gateway" else PERSON_PROJECTIONS
+            families = sum(1 for table in projections if table in present
+                           and conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None)
     return sum(counted), families
 
 
@@ -124,7 +135,8 @@ def count_person(owner_home: Path) -> tuple[int, int]:
 
 # 函数用途: 数网关自己还有多少内容要导回。
 def count_gateway(gateway_root: Path) -> tuple[int, int]:
-    return _count(gateway_root, "gateway", [table for tables, _export in gateway_table_exports() for table in tables])
+    rows, families = _count(gateway_root, "gateway", [table for tables, _export in gateway_table_exports() for table in tables])
+    return rows, families + sum(regular_file_exists_beneath(gateway_root, parts) for parts in GATEWAY_PROJECTION_FILES)
 
 
 # 函数用途: 清空一处库里能重建的定位表；没建过的表跳过。
@@ -169,4 +181,7 @@ def export_gateway(gateway_root: Path) -> list[Path]:
         export(gateway_root)
         _forget_projections(gateway_root, "gateway", tables)
     _forget_projections(gateway_root, "gateway", GATEWAY_PROJECTIONS)
+    for parts in GATEWAY_PROJECTION_FILES:
+        if regular_file_exists_beneath(gateway_root, parts):
+            unlink_file_beneath(gateway_root, parts)
     return kept_files.export_all(gateway_root, scope="gateway")

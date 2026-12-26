@@ -4190,6 +4190,26 @@ class _SchedulerStoreSupport:
             store["runs"].pop(run_id, None)
         return cancelled
 
+    # 函数用途: 只省掉本进程未过期运行的原账重读，续租独立读取，缺终态证明必须仍覆盖本页每一条。
+    def _local_runs_current(self, generation, runs, now, page):
+        from .recovery import _read_recovery_claims
+
+        if len(runs) > page.limit:
+            return False
+        if not self._tick_history_is_new():
+            proof = self._history_maintenance_complete
+            absent = self._recovery_history_absent
+            if (not proof or not absent or time.monotonic() >= proof[1]
+                    or absent[0] != (generation, _history_file_stamp(self.history_path), proof)
+                    or not absent[1].issuperset(runs)
+                    or self._history_index.maintenance_stamp() != proof[0]):
+                return False
+        renewed = _read_recovery_claims(
+            self, runs, {key: row["claim_id"] for key, row in runs.items()}, deadline=page.deadline,
+        )
+        return all(type(expiry := row["claim_expires_at"]) in (int, float) and expiry > now
+                   for row in renewed.values())
+
     def _tick_history_is_new(self):
         try:
             self.history_path.lstat()

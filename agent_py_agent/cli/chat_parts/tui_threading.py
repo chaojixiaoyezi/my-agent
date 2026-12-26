@@ -1623,6 +1623,7 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
     watch_active = bool(getattr(navigation.snapshot(), "background_watch_active", False))
     result = list_background_processes(
         Path(home), thread_id=thread_id, active_only=not watch_active, expected_owner_id=owner_id,
+        watch_limit=128 if watch_active else None,
     )
     if not result["projection_ok"]:
         if _background_watch_hard_projection(result):
@@ -1647,6 +1648,8 @@ def _refresh_background_watch(agent: object, navigation: object | None, *, threa
                         f"未读取日志，未改变进程状态。{log_error['next_action']}"
                     ]
                 rows[index] = detail
+        if rows and result.get("history_complete") is False:
+            rows[0] = {**rows[0], "history_incomplete": True}
     with getattr(root, "_lock", nullcontext()):
         if (not _background_poll_current(agent, root, _BackgroundPollReport(context))
                 or getattr(navigation, "_background_watch_scope", None) != scope):

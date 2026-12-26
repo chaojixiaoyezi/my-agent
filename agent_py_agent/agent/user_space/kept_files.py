@@ -2078,7 +2078,9 @@ def probe_dir_generation(
             if on_db_error is None:
                 raise
             on_db_error(exc)
-        disk_info = _older_directory_stat(resolved.root, resolved.family, directory)
+        # 本进程接管过整类也挡不住旧版再写。目录是否存在由这一次的磁盘事实决定。
+        disk_info = (None if step_looks.missing_directory(resolved.root, directory) else
+                     _verified_legacy_directory_stat(resolved.root, directory))
         if db_part is None and disk_info is None:
             return None
         disk_part = (
@@ -2138,7 +2140,8 @@ def probe_dir_page(
                 db_eof = True
 
         if len(names) < limit and not disk_eof:
-            disk_info = _older_directory_stat(resolved.root, resolved.family, directory)
+            disk_info = (None if step_looks.missing_directory(resolved.root, directory) else
+                         _verified_legacy_directory_stat(resolved.root, directory))
             if disk_info is None:
                 disk_eof = True
                 disk_cur = {}
@@ -2156,6 +2159,9 @@ def probe_dir_page(
                     if item not in seen_set and (pattern == "*" or fnmatchcase(item, pattern)):
                         names.append(item)
                         seen_set.add(item)
+                # 没有旧记录的空目录不触发接管。旧版重发的同名记录也要交给原有的两边比新旧逻辑。
+                if any(pattern == "*" or fnmatchcase(item, pattern) for item in disk_names):
+                    look_again(resolved.root, resolved.family.name, scope=resolved.family.scope)
 
     eof = db_eof and disk_eof
     next_cursor: dict[str, Any] = {"last_scanned": scanned}
@@ -2637,12 +2643,15 @@ def _scan_family_legacy_files(root: Path, family: KeptFileFamily) -> list[tuple[
 
 # 函数用途: 每类只存一行。整批相同只读行头的摘要，变化时才取连续的指纹核出哪些叶子仍没变。
 def _legacy_empty_proof(root, family, current):
+    # 函数用途: 冷户核对旧目录只借只读连接，避免为了已存的证明再安装运行库结构。
+    def read_proof(conn):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='kept_legacy_empty' AND type='table'").fetchone():
+            return None
+        return conn.execute("SELECT digest, CASE WHEN digest<>? THEN entries END "
+                            "FROM kept_legacy_empty WHERE family=?", (current, family.name)).fetchone()
+
     try:
-        with read_connection(root, scope=family.scope) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='kept_legacy_empty' AND type='table'").fetchone():
-                return None, set()
-            row = conn.execute("SELECT digest, CASE WHEN digest<>? THEN entries END "
-                               "FROM kept_legacy_empty WHERE family=?", (current, family.name)).fetchone()
+        row = peek(root, read_proof, scope=family.scope)
         if row is None or row[0] == current:
             return (current if row is not None else None), set()
         digest, entries = row
