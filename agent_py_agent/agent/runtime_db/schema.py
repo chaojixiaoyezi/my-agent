@@ -1661,7 +1661,7 @@ def one_read_snapshot(conn: sqlite3.Connection | RuntimeWriteFence) -> Iterator[
 
 class JoinedRuntimeTransaction(RuntimeWriteFence):
     def __init__(self, outer):
-        super().__init__(outer._connection)
+        super().__init__(outer._connection, outer._db_path, outer._checkpoint)
         self._outer = outer
         self.after_commits = outer.after_commits
         self._savepoint = ''

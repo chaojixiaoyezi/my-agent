@@ -34,7 +34,7 @@ def test_foreground_commit_never_backfills_another_writers_pages(tmp_path, scope
                 yield db
 
     if scope == "user":
-        RuntimeRepository(path)
+        repo = RuntimeRepository(path)
     with writer() as db:
         db.execute("CREATE TABLE history(id INTEGER PRIMARY KEY, body BLOB)")
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
@@ -67,7 +67,17 @@ def test_foreground_commit_never_backfills_another_writers_pages(tmp_path, scope
             assert size > 1000 * page
             try:
                 with writer() as db:
-                    db.execute("UPDATE history SET body=zeroblob(1500) WHERE id=1")
+                    update = "UPDATE history SET body=zeroblob(1500) WHERE id=1"
+                    if scope == "user":
+                        # 结清运行和任务时会先释放内层保存点。真正的落盘与回填通知都属于外层。
+                        with repo._runtime_connection() as joined:
+                            joined.execute(update)
+                            joined.commit()
+                        assert db.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] == 1500
+                        assert seed.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] == 1800
+                        assert not entered.is_set()
+                    else:
+                        db.execute(update)
                 assert path.stat().st_size == before
                 assert 0 < wal.stat().st_size - size <= 2 * (page + 24)
                 assert seed.execute("SELECT length(body) FROM history WHERE id=1").fetchone() == (1500,)
