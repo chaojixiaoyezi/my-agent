@@ -13,6 +13,7 @@ from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_au
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.subagents.manager import SubAgentManager
+from agent_py_agent.agent.subagents.models import FailureType
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
@@ -20,6 +21,9 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     home_paths_with_owner,
 )
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+
+
+PROVIDER_FAILURE = FailureType.PROVIDER_TIMEOUT.value
 
 
 def _owner_manager(tmp_path: Path, owner: str, monkeypatch) -> tuple[SubAgentManager, SimpleNamespace]:
@@ -86,6 +90,8 @@ def test_unreadable_rows_warn_once_per_interval_and_stay_visible(tmp_path, monke
     for idx in range(6):
         task = manager.create_run(goal=f"failed {idx}", thought="", plan=["run"], depth=1)
         task.status = ("FAILED", "TIMEOUT", "BLOCKED")[idx % 3]
+        # A failure of the provider is started again, so the patrol has to read its record on every sweep.
+        task.failure_type = PROVIDER_FAILURE
         manager.save(task)
         _corrupt(manager, task.id)
         bad.append(task)
@@ -122,6 +128,7 @@ def test_unreadable_rows_warn_once_per_interval_and_stay_visible(tmp_path, monke
     # A newly unreadable row is reported on its own; the old ones stay quiet.
     extra = manager.create_run(goal="failed later", thought="", plan=["run"], depth=1)
     extra.status = "FAILED"
+    extra.failure_type = PROVIDER_FAILURE
     manager.save(extra)
     _corrupt(manager, extra.id)
     caplog.clear()

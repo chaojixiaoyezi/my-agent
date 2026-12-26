@@ -289,7 +289,8 @@ def test_idle_step(paths, monkeypatch, product_clock, capsys):
                     print("idle", counts, "stat+lstat+scandir", file_calls)
                 # 两次原定的整分钟重验保留，其他十拍不重复打开规划。
                 assert counts == (2, 2, 2)
-                assert file_calls <= 340
+                # 十二拍合计，每拍约三十次，跟历史多少无关。目录是否缺失只看上级，会多走几层上级目录。
+                assert file_calls <= 400
                 assert scheduler.gateway_step_idle(start + 171)
                 assert not scheduler.gateway_step_idle(start + 300)
                 store.wakes.raise_signal({"thread_id": "t", "urgency": "normal", "reason": "timer_due", "summary": "tick"})

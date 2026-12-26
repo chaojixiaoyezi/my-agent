@@ -1043,8 +1043,8 @@ def _task_days_changed_since(tasks_dir: Path, checked_at: float) -> list[Path]:
         for entry in entries:
             try:
                 info = entry.stat(follow_symlinks=False)
+            # absent: 这一天刚被清理掉，里面不会再有旧目录。
             except FileNotFoundError:
-                # absent: 这一天刚被清理掉，里面不会再有旧目录。
                 continue
             if stat.S_ISREG(info.st_mode) or (
                     stat.S_ISDIR(info.st_mode) and max(info.st_mtime, info.st_ctime) < checked_at):
