@@ -6,7 +6,7 @@ import json
 import os
 from collections import Counter
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
 
@@ -17,6 +17,10 @@ from agent_py_agent.agent.conversation.models import (
     ThreadTaskLink,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.memory_store.curator_models import (
+    MemoryCuratorConfig,
+    MemoryCuratorState,
+)
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.agent.user_space.runtime_paths import _workspace_scope_id
@@ -209,3 +213,17 @@ def conversations(owner, tasks, source):
                                  mtime_ns=int(thread.updated_at * 1e9))
                 index.publish(path)
     return root, counts
+
+
+# 函数用途: 记录已处理的最后一条消息及已审核候选的水位，不能把全部历史消息留成待处理输入。
+def finish_curator(owner, tasks, count):
+    cursors = {task.thread: "msg-" + digest(task.key, 1, 16) for task in tasks}
+    stamp = tasks[-1].stamp + 2
+    at = iso(stamp)
+    local = datetime.fromtimestamp(stamp)
+    finalized = local.date() - timedelta(days=int(local.hour < MemoryCuratorConfig().daily_finalize_hour))
+    state = MemoryCuratorState(last_processed_message_id=cursors[tasks[-1].thread], per_thread_cursors=cursors,
+                               last_success_at=at, last_run_at=at, processed_count=2 * len(tasks), candidate_count=count,
+                               last_daily_finalize_date=finalized.isoformat(),
+                               candidate_scan_cursor={"scan_active": False, "last_at": at})
+    write_json(owner.home_dir / "memory/curator/state.json", state.to_dict(), stamp)
