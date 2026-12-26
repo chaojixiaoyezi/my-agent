@@ -30,15 +30,15 @@ _REST_LIMIT_SECONDS = 1800
 # 函数用途: 合成旧家第一次要转换和整理，等这些只做一次的活做完，空闲窗口才代表平时。
 def settle(calls):
     start = time.monotonic()
-    before = calls.so_far()
+    minutes = []
     while time.monotonic() - start < _REST_LIMIT_SECONDS:
+        before = calls.so_far()
         threading.Event().wait(60)
-        now = calls.so_far()
-        if now - before <= _REST_CALLS_PER_MINUTE:
-            print(f"旧资料整理完，用时 {time.monotonic() - start:.0f} 秒", file=sys.stderr)
+        minutes.append(calls.so_far() - before)
+        if minutes[-1] <= _REST_CALLS_PER_MINUTE:
+            print(f"旧资料整理完，用时 {time.monotonic() - start:.0f} 秒，每分钟次数 {minutes}", file=sys.stderr)
             return
-        before = now
-    print(f"{_REST_LIMIT_SECONDS} 秒后仍未静下来，最近一分钟 {now - before} 次", file=sys.stderr)
+    print(f"{_REST_LIMIT_SECONDS} 秒后仍未静下来，每分钟次数 {minutes}", file=sys.stderr)
 
 
 # 函数用途: 启动、预热及保护期独立归因，正式窗口不交叠，最后另测飞书首问。
@@ -104,20 +104,29 @@ def measure(tree, cache, count):
         return result
 
 
-# 函数用途: 各规模缺包才生成；两次均完整结束后才打印同一张表。
+# 函数用途: 各规模缺包才生成；两个家各用一个进程同时测，都完整结束后才打印同一张表。
 def main():
     parser = make_home.options(__doc__)
+    parser.add_argument("--one-home", action="store_true", help="只测 --conversations 这一个规模，由主进程分头调用")
     parser.add_argument("--max-extra-calls", type=int, default=32, help="各阶段每个位置和线程允许的绝对增量")
     args = parser.parse_args()
     if args.max_extra_calls < 0:
         parser.error("--max-extra-calls 必须为非负整数")
     tree, cache = make_home.locations(args)
+    if args.one_home:
+        measure(tree, cache, args.conversations)
+        return 0
     sizes = (args.conversations, 10 * args.conversations)
     for n in sizes:
         if not (cache / f"history-{n}.tar").exists():
             subprocess.run([sys.executable, "-I", "-B", make_home.__file__, "--tree", str(tree),
                             "--cache", str(cache), "--conversations", str(n)], check=True)
-    small, large = (measure(tree, cache, n) for n in sizes)
+    runs = [subprocess.Popen([sys.executable, "-I", "-B", __file__, "--tree", str(tree), "--cache", str(cache),
+                              "--conversations", str(n), "--one-home"]) for n in sizes]
+    codes = [run.wait() for run in runs]
+    if any(codes):
+        raise RuntimeError(f"有一个规模没有测完，见 {cache} 里的日志")
+    small, large = (json.loads((cache / f"profile-{n}.json").read_text(encoding="utf-8")) for n in sizes)
     return write_comparison(small, large, args.max_extra_calls, sys.stdout)
 
 
