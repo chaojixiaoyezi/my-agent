@@ -90,3 +90,101 @@ def test_model_record_boundary(tmp_path, monkeypatch):
     llm_metrics.make_record_sink(agent)(replace(record, call_id="unlimited"))
     with database(root) as conn:
         assert conn.execute("SELECT count(*) FROM llm_call_records").fetchone()[0] == 4
+
+
+# 函数用途: 原子发布一个已有目录内的新文件，模拟另一进程的旧版写入。
+def _other_writer(path, content):
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-I", "-c",
+                    "import sys, pathlib; p=pathlib.Path(sys.argv[1]); t=p.with_suffix('.tmp'); "
+                    "t.write_bytes(sys.stdin.buffer.read()); t.replace(p)", str(path)],
+                   input=content, check=True)
+
+
+# 函数用途: 验证重复准入跳过已结清的命令，同代未确认停止仍要阻断准入。
+def test_activation_records(tmp_path, monkeypatch):
+    import json
+    import os
+    from dataclasses import asdict
+
+    import pytest
+
+    from agent_py_agent.agent import plugin_runtime
+    from agent_py_agent.agent.tooling import process_session_store as sessions
+    from agent_py_agent.agent.tooling.process_scope import ProcessActivationScope
+
+    read = sessions.read_process_record
+    metadata = sessions._listed_metadata
+    events = []
+
+    # 函数用途: 统计逐文件正文读取。
+    def counted(root, session_id):
+        events.append(session_id)
+        return read(root, session_id)
+
+    # 函数用途: 把逐文件核验也算入总成本。
+    def stat_entry(root, name, dir_fd):
+        events.append(name)
+        return metadata(root, name, dir_fd)
+
+    monkeypatch.setattr(sessions, "read_process_record", counted)
+    monkeypatch.setattr(sessions, "_listed_metadata", stat_entry)
+    monkeypatch.setattr(plugin_runtime, "_plugin_process_instance_gone", lambda pid, birth: False)
+    counts = []
+    require = plugin_runtime.PluginMCPClient.require_settled_previous_resources
+    for n in (200, 2_000):
+        home = tmp_path / str(n) / "home"
+        home.mkdir(parents=True)
+        scope = ProcessActivationScope("local/main", str(home), "sample", "a" * 64)
+        owner = SimpleNamespace(home_dir=home)
+        client = SimpleNamespace(activation_ref=SimpleNamespace(owner=lambda: owner, scope=scope))
+        root = sessions.process_session_store_root(home, home)
+        root.mkdir(parents=True)
+        record = dict(schema="managed_process_session.v3", activation_scope=None, completion_target={},
+                      access_scope=dict(owner_id=scope.owner_id, owner_home=str(home), conversation_id=""),
+                      execution_scope=dict(owner_home=str(home), thread_id="", root_task_id="", run_id="", attempt_id=""),
+                      launcher_pid=40001, launcher_birth_token="proc:50001", pid=40002, pid_birth_token="proc:50002",
+                      child_pid=0, child_pid_birth_token="", revision=0, stop_requested=False, handoff_confirmed=False,
+                      child_launch_started=False, reserved_at=1., started_at=2., status="not_started", finished_at=3.,
+                      exit_code=None, command="echo", cwd=str(home), output_file="", host_state_file="",
+                      completion_notice_id="")
+        for i in range(n):
+            path = root / f"bg-{i}.json"
+            path.write_text(json.dumps(dict(record, session_id=path.stem)))
+            os.utime(path, (1, 1))
+        with sessions.ProcessSessionStore(root).transaction():
+            os.utime(root, (1, 1))
+        require(client)
+        events.clear()
+        require(client)
+        counts.append(len(events))
+
+        path = root / "bg-new.json"
+        _other_writer(path, b"{")
+        with pytest.raises(ValueError, match="目录不可读"):
+            require(client)
+        changed = dict(record, session_id=path.stem, activation_scope=asdict(scope), stop_requested=True)
+        _other_writer(path, json.dumps(changed).encode())
+        os.utime(path, (2, 2))
+        os.utime(root, (2, 2))
+        for _ in range(2):
+            with pytest.raises(plugin_runtime.PluginResourceUnsettledError):
+                require(client)
+        client.activation_ref.scope = ProcessActivationScope(scope.owner_id, str(home), "other", "a" * 64)
+        require(client)
+        changed.update(status="unknown", stop_requested=False, finished_at=None)
+        _other_writer(path, json.dumps(changed).encode())
+        client.activation_ref.scope = scope
+        with pytest.raises(plugin_runtime.PluginResourceUnsettledError):
+            require(client)
+    _bounded("activation read/stat", counts)
+    # 旧清理证据损坏不能变成已退出，也不影响另一激活。
+    changed.update(status="not_started", finished_at=4., stop_requested=True, termination="broken")
+    _other_writer(path, json.dumps(changed).encode())
+    client.activation_ref.scope = ProcessActivationScope(scope.owner_id, str(home), "other", "a" * 64)
+    require(client)
+    client.activation_ref.scope = scope
+    with pytest.raises(ValueError, match="清理"):
+        require(client)
