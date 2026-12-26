@@ -369,14 +369,15 @@ class LocalStoreMaintenanceMixin:
                 return original_prepare()
             return _fts_prepare(self)
 
+        # 人工重建仍逐批提交，但准备耗时不能耗尽后台时间片而中断整次操作。
+        limits = (256, 8 * 1024 * 1024, math.inf)
         while True:
-            limits = _fts_limits(256, 8 * 1024 * 1024, 250, None)
             try:
                 result = self._advance_fts_rebuild(limits, None, start_new, prepare)
             except _FtsByteBudget as exc:
                 if not limits[1] < exc.required_bytes <= _FTS_SYNC_SINGLE_MAX_BYTES:
                     raise
-                single = _fts_limits(1, exc.required_bytes, 250, None)
+                single = (1, exc.required_bytes, math.inf)
                 result = self._advance_fts_rebuild(single, None, start_new, prepare)
             if result['status'] == 'complete':
                 return int(result['copied'])

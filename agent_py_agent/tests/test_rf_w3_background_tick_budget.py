@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,7 +33,10 @@ from agent_py_agent.agent.gateway_parts import loop_health as loop_health_module
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.recovery import repair_gateway_terminal_projections
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.owner_wake_discovery import _unfinished_task_scan_steps
+from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.cli import gateway_loops
+from agent_py_agent.tests.support.slice_clock import slice_clock
 
 _TASKS = 5000
 _NOW = 1000.0
@@ -47,8 +51,26 @@ class _Repo:
     def __init__(self, rows=()) -> None:
         self.rows: dict[tuple[str, str], dict] = {}
         self.calls: list[tuple] = []
+        self.page_threads: list[str] = []
         for row in rows:
-            self.rows[(row["root_task_id"], row["kind"])] = dict(row, status="pending")
+            self._put(row)
+
+    # 函数用途: 每张待核字条有单独的身份，同一任务的期限和目标不能相互覆盖。
+    def _put(self, row):
+        key = row["root_task_id"], row["kind"]
+        self.rows[key] = dict(row, status="pending", wake_id=":".join(key), created_at=_NOW)
+
+    # 函数用途: 按到期时刻和同刻的插入顺序续页，每轮首读都包含上轮已写入的字条。
+    def pending_wakes_reconcile_page(self, after, limit):
+        self.page_threads.append(threading.current_thread().name)
+        if after is None:
+            self._pending = sorted(self.rows.values(), key=lambda row: row["next_due_at"])
+            start = 0
+        else:
+            due, start = after
+            assert self._pending[start - 1]["next_due_at"] == due
+        page = [dict(row) for row in self._pending[start:start + limit]]
+        return page, (page[-1]["next_due_at"], start + limit) if len(page) == limit else None
 
     def wakes_need_attention(self, *, now):
         return False
@@ -58,7 +80,7 @@ class _Repo:
 
     def upsert_wake(self, *, root_task_id, next_due_at, kind="goal_tick", **_extra):
         self.calls.append(("upsert", root_task_id, kind, next_due_at))
-        self.rows[(root_task_id, kind)] = {"root_task_id": root_task_id, "kind": kind, "next_due_at": next_due_at, "status": "pending"}
+        self._put({"root_task_id": root_task_id, "kind": kind, "next_due_at": next_due_at})
 
     def retire_wakes(self, wakes):
         removed = False
@@ -94,8 +116,8 @@ def _number(task_id: str) -> int:
     return int(digits) if digits else 1
 
 
-def _unfinished() -> list[str]:
-    return [f"task-{index:05d}" for index in range(1, _TASKS + 1)]
+def _unfinished(count: int = _TASKS) -> list[str]:
+    return [f"task-{index:05d}" for index in range(1, count + 1)]
 
 
 # 函数用途: 合成初始字条：部分未完成任务已有 goal_tick，另有已终结任务的旧字条与输入期限字条。
@@ -111,6 +133,8 @@ def _seed_rows() -> list[dict]:
 
 
 def _agent(tmp_path: Path, repo: _Repo, *, entries: int = 128, ms: int = 25) -> SimpleNamespace:
+    repo.db_path = runtime_db_path(tmp_path / "owner")
+    (tmp_path / "links").mkdir(parents=True)
     return SimpleNamespace(
         home_paths=SimpleNamespace(owner_home_dir=str(tmp_path / "owner")),
         subagents=SimpleNamespace(runtime_db=repo),
@@ -140,17 +164,18 @@ def _tick(agent: SimpleNamespace, *, failing: dict | None = None) -> _TickFake:
 
 
 # 函数用途: 安装发现与输入依赖替身，返回记录表（发现调用的线程、补期限、依赖对账）。
-def _install(monkeypatch, *, gate: threading.Event | None = None) -> dict:
+def _install(monkeypatch, *, gate: threading.Event | None = None, task_count: int = _TASKS) -> dict:
     seen = {"discovery_threads": [], "deadline": [], "dependencies": []}
 
-    def discover(owner_home, *, conversation_tasks_dir=None, deadline_out=None):
+    # 函数用途: 让实际发现游标读完每页字条，只在末页提供合成的未完成任务。
+    def discover(cursor, queue):
         seen["discovery_threads"].append(threading.current_thread().name)
         if gate is not None:
             assert gate.wait(10.0)
-        return _unfinished()
+        receipt = yield from _unfinished_task_scan_steps(cursor, queue)
+        return replace(receipt, task_ids=tuple(_unfinished(task_count)))
 
-    monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids_slice",
-                        lambda owner_home, **_kw: _complete_scan(discover(owner_home)))
+    monkeypatch.setattr(owner_wake_discovery, "_unfinished_task_scan_steps", discover)
     monkeypatch.setattr(conversation_runtime, "_retire_reconciled_wakes",
                         lambda repo, wakes, thread_id: repo.retire_wakes(wakes))
     monkeypatch.setattr(conversation_runtime, "_insert_missing_goal_wake",
@@ -165,10 +190,6 @@ def _install(monkeypatch, *, gate: threading.Event | None = None) -> dict:
                         lambda agent, *, task_id, now, schedule: seen["dependencies"].append((task_id, schedule)))
     monkeypatch.setattr(process_events, "reconcile_process_completions", lambda agent, **_kw: None)
     return seen
-
-
-def _complete_scan(task_ids):
-    return SimpleNamespace(task_ids=task_ids, complete=True, cursor=None)
 
 
 # 单次完整发现的参考算法。终态按具体字条版本回收。
@@ -223,7 +244,7 @@ def _reference_reconcile(tick: _TickFake, agent, *, now: float) -> None:
 def _effects(repo: _Repo, seen: dict) -> dict:
     return {
         "upserts": sorted(call for call in repo.calls if call[0] == "upsert"),
-        "cancelled": sorted({call[1] for call in repo.calls if call[0] == "cancel"}),
+        "cancelled": sorted(call[1] for call in repo.calls if call[0] == "cancel"),
         "rows": sorted(repo.rows),
         "deadline": sorted(seen["deadline"]),
         "dependencies": sorted(seen["dependencies"]),
@@ -277,6 +298,7 @@ def test_t3_1_sliced_reconcile_matches_reference_reconcile_within_tick_budget(tm
     assert expected["upserts"] and expected["cancelled"] and expected["deadline"] and expected["dependencies"]
     assert seen["discovery_threads"] and all(name != threading.current_thread().name
                                               for name in seen["discovery_threads"])
+    assert len(repo.page_threads) > 1 and set(repo.page_threads) == set(seen["discovery_threads"])
     worked = [count for _deadline, _ended, count in calls if count]
     assert max(worked) <= 128 and len(worked) >= (_TASKS // 128)
     # 每拍至多越过 deadline 一个候选的工作量；替身候选是微秒级，留足调度抖动余量。
@@ -286,9 +308,7 @@ def test_t3_1_sliced_reconcile_matches_reference_reconcile_within_tick_budget(tm
 def test_t3_1_time_budget_stops_between_candidates_but_always_completes_one(tmp_path, monkeypatch):
     repo = _Repo()
     agent = _agent(tmp_path, repo, entries=1000, ms=25)
-    _install(monkeypatch)
-    monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids_slice",
-                        lambda owner_home, **_kw: _complete_scan([f"task-{index:05d}" for index in range(1, 41)]))
+    _install(monkeypatch, task_count=40)
     tick = _tick(agent)
     original = tick._reconcile_wake_candidate
 
@@ -338,7 +358,9 @@ def test_t3_2_mid_slice_failure_and_runtime_restart_neither_lose_nor_duplicate(t
     failing = {"task-00042": 1}
     tick = _tick(agent, failing=failing)
     _drive(tick)
-    assert ("task-00042", "goal_tick") not in repo.rows
+    missing = ("task-00042", "goal_tick")
+    assert failing["task-00042"] == 0 and missing in expected_rows
+    assert sorted(repo.rows) == [key for key in expected_rows if key != missing]
     _drive(tick, now=_NOW + conversation_runtime._WAKE_RECONCILE_INTERVAL_SECONDS)
     assert sorted(repo.rows) == expected_rows
     upserted = [call[1] for call in repo.calls if call[0] == "upsert"]
@@ -388,12 +410,25 @@ def test_t3_3_discovery_never_runs_on_tick_thread_and_once_per_interval(tmp_path
                for name in seen["discovery_threads"])
 
 
-def test_t3_3_direct_scheduler_without_deadline_keeps_single_pass(tmp_path, monkeypatch):
+@pytest.mark.parametrize("entries", [128, _TASKS])
+def test_t3_3_direct_scheduler_without_deadline_keeps_single_pass(tmp_path, monkeypatch, entries):
+    slice_clock(monkeypatch, owner_wake_discovery)
     repo = _Repo(_seed_rows())
-    agent = _agent(tmp_path, repo)
+    agent = _agent(tmp_path, repo, entries=entries)
     seen = _install(monkeypatch)
     tick = _tick(agent)
     tick.prepare_tick(now=_NOW, include_orphan_supervision=False)
+    assert seen["discovery_threads"] == [threading.current_thread().name]
+    assert repo.page_threads == seen["discovery_threads"]
+    if entries == 128:
+        # 小片只续同一轮，冻结全部字条前不能应用半份名单。
+        assert not repo.calls and tick._wake_reconcile_scan
+        for _ in range(len(_seed_rows())):
+            tick.prepare_tick(now=_NOW, include_orphan_supervision=False)
+            if "_wake_reconcile_scan" not in tick.__dict__:
+                break
+        assert len(repo.page_threads) > 1 and set(repo.page_threads) == {threading.current_thread().name}
+    assert "_wake_reconcile_scan" not in tick.__dict__
     assert seen["discovery_threads"] == [threading.current_thread().name]
     assert "_wake_reconcile_job" not in tick.__dict__ and repo.calls
 

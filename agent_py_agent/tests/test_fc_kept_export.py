@@ -4,16 +4,21 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 
 from agent_py_agent.agent import run_intent_index
+from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.storage_lane_proof import EmptyWakeProofs
 from agent_py_agent.cli import prepare_runtime_db_rollback as rollback
 from agent_py_agent.cli.kept_export import (
     GATEWAY_PROJECTIONS,
     PERSON_PROJECTIONS,
+    count_gateway,
     export_gateway,
     export_person,
     gateway_table_exports,
@@ -45,9 +50,15 @@ def _tables(owner: Path) -> dict[str, int]:
                 for name in names if not name.startswith("sqlite_")}
 
 
-def test_every_new_table_of_a_person_has_an_export_and_goes_back_to_files(tmp_path: Path) -> None:
+def test_every_new_table_of_a_person_has_an_export_and_goes_back_to_files(tmp_path: Path, monkeypatch) -> None:
     owner = _person(tmp_path)
+    # 空目录证明在首次核实通配目录后才建表，仍要逐表核对登记和清空。
+    (owner / "memory_archive/runtime_facts/old").mkdir(parents=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(cache_freshness, "cache_entry_trustworthy", lambda stamp: True)
+        assert kept_files._scan_reappeared_legacy_files(owner, kept_files.FAMILIES["user_runtime_fact_task"]) == []
     before = _tables(owner)
+    assert before["kept_legacy_empty"] == 1
     new_tables = set(before) - _TABLES_OF_1208 - {"kept_files", "kept_families"}
     registered = [*PERSON_PROJECTIONS, *(name for tables, _export in (*person_table_exports(), *person_exports_after_files()) for name in tables)]
     assert sorted(registered) == sorted(new_tables)
@@ -110,9 +121,54 @@ def test_every_table_of_the_gateway_database_is_registered(tmp_path: Path) -> No
 
     gateway = tmp_path / "gateway"
     gateway.mkdir()
+    index = OwnerActivityIndex(kept_files.db_path_for_root(gateway, "gateway"))
+    index.note_facts(("local", "main", "main"), False, False, revision=1, digest="quiet")
     with kept_files.transaction(gateway, scope="gateway", durable=True) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gw_owner_quiet").fetchone()[0] == 1
         conn.execute("CREATE TABLE gw_ingress_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         conn.execute("INSERT INTO gw_ingress_meta VALUES ('covered', '1')")
     assert export_gateway(gateway) == []
     with closing(sqlite3.connect(gateway / "gateway_state.sqlite3")) as conn:
         assert conn.execute("SELECT COUNT(*) FROM gw_ingress_meta").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM gw_owner_quiet").fetchone()[0] == 0
+
+
+# 函数用途: 模拟导出中断后只剩孤儿核对行或空唤醒文件。两者都能单独触发清理，且不碰旁边的文件。
+def test_gateway_projection_only_restarts_export(tmp_path):
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.cli.gateway_loops import _GatewayOrphanReconciler
+    from agent_py_agent.tests.test_gateway_cold_wake_slices import _context
+
+    context = _context(tmp_path)
+    gateway = tmp_path / "gateway"
+    gateway.mkdir()
+    context.paths = gateway_paths_from_root(gateway)
+    controller = _GatewayOrphanReconciler(context)
+    try:
+        controller._remember_orphan_page([("providers/feishu/users/old", time.time_ns(), "checked")])
+    finally:
+        controller._shutdown_executors()
+    with kept_files.read_connection(gateway) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM orphan_checked").fetchone()[0] == 1
+    assert any(count_gateway(gateway))
+    assert export_gateway(gateway) == []
+    with kept_files.read_connection(gateway) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM orphan_checked").fetchone()[0] == 0
+    assert count_gateway(gateway) == (0, 0)
+
+    book = EmptyWakeProofs(gateway, capacity=2000)
+    for number in range(book.capacity):
+        book.note(book.token(("feishu", "user", str(number)), gateway / str(number), (number,)))
+    book.flush()
+    proof = gateway.joinpath(*book.parts)
+    other = proof.with_name("other.bin")
+    other.write_bytes(b"keep")
+    assert proof.is_file() and any(count_gateway(gateway))
+    assert export_gateway(gateway) == []
+    assert not proof.exists() and other.read_bytes() == b"keep"
+    assert count_gateway(gateway) == (0, 0)
+    assert export_gateway(gateway) == []
+    # 同名的多链接文件不属于空库证明，回退不能移走。
+    proof.hardlink_to(other)
+    assert export_gateway(gateway) == []
+    assert proof.samefile(other) and other.read_bytes() == b"keep"
