@@ -92,25 +92,20 @@ def test_fts_body_reads_outside_sqlite_write_transaction(tmp_path, monkeypatch, 
     monkeypatch.setattr(store, '_read_content', observed)
     if first_batch_expired:
         limits = maintenance._fts_limits
-        calls = 0
+
+        # 函数用途: 只让后台首批到期，随后人工重建须接着同一份任务完成。
         def expired_first(max_rows, max_bytes, max_ms, max_records):
-            nonlocal calls
             result = limits(max_rows, max_bytes, max_ms, max_records)
-            calls += 1
-            return (*result[:2], 0.0) if calls == 1 else result
-        monkeypatch.setattr(maintenance, '_fts_limits', expired_first)
-    # 同步包装允许当前批无进展时明确延期；保留原250ms产品预算并沿持久job续作。
-    rebuilt, deferred = None, 0
-    for _ in range(16):
-        try:
-            rebuilt = store.rebuild_fts()
-            break
-        except maintenance._FtsRebuildDeferred as error:
-            if error.args != ('fts rebuild deferred: batch budget exhausted',):
-                raise
-            deferred += 1
-    assert rebuilt == 3
-    assert not first_batch_expired or deferred > 0
+            return (*result[:2], 0.0)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(maintenance, '_fts_limits', expired_first)
+            first = store.rebuild_fts_step(start_new=True)
+        assert first['status'] == 'partial' and not first['progressed']
+        assert first['copied'] == 0 and not observations
+    assert store.rebuild_fts() == 3
+    if first_batch_expired:
+        assert _fts_revision_job(store)['job_id'] == first['job_id']
     assert observations and all(observations)
 
 
