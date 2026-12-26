@@ -34,6 +34,7 @@ from agent_py_agent.agent.agent_core.model import llm_metrics
 from agent_py_agent.agent.agent_core.model.call_runtime import record_model_call_finished
 from agent_py_agent.agent.backends import ModelResponse, gateway_helpers
 from agent_py_agent.agent.capability.learnpack_store import LearnpackStore
+from agent_py_agent.agent.common import tool_output_paths
 from agent_py_agent.agent.common.cancellation import (
     CancellationToken,
     ToolCancelled,
@@ -685,12 +686,20 @@ def test_prepare_negative_reuse_expires_at_request_boundary(tmp_path, monkeypatc
     assert reader.prepare_tool_output_artifact_read(request).record is not None
 
 
-@pytest.mark.parametrize("change", ["append", "replace", "truncate", "same_size_mtime", "same_observed_stamp", "corrupt"])
+@pytest.mark.parametrize("change", [
+    "append", "replace", "truncate", "same_size_mtime", "replace_same_size_mtime",
+    "same_observed_stamp", "corrupt", "deadline",
+])
 def test_prepare_reopens_and_revalidates_changed_primary(tmp_path, monkeypatch, change):
     index = tmp_path / "blobs/tool_outputs/index.jsonl"
     index.parent.mkdir(parents=True)
     index.write_text(json.dumps({"pad": "x" * 4096}) + "\n", encoding="utf-8")
     monkeypatch.setattr(reader, "_ARTIFACT_INDEX_CACHE", reader._VerifiedArtifactCache(128))
+    # 只在指定交错点用尽预算，慢盘上的写入不应替代重开核验。
+    now = time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(reader, "time", clock)
+    monkeypatch.setattr(tool_output_paths, "time", clock)
     if change == "same_observed_stamp":
         signature = reader._blob_stat_signature
         monkeypatch.setattr(reader, "_blob_stat_signature", lambda info: (*signature(info)[:3], 0, 0))
@@ -698,14 +707,25 @@ def test_prepare_reopens_and_revalidates_changed_primary(tmp_path, monkeypatch, 
     record = {"scoped_call_id": "wanted:call", "run_id": "wanted", "path": ""}
     seen = []
     original = reader.iter_decoded_tool_index_objects
+    opened = []
+    open_index = reader._ArtifactIndexSource.open
+
+    def observed_open(source, mode, *, directory_observations=None):
+        handle = open_index(source, mode, directory_observations=directory_observations)
+        if source.path == index:
+            opened.append(os.fstat(handle.fileno()))
+        return handle
 
     def counted(*args, **kwargs):
         seen.append(1)
         yield from original(*args, **kwargs)
 
     def changed(*args, **kwargs):
+        nonlocal now
         # 在主索引首次未命中后、精确来源扫描记录代次前写入。
         assert len(seen) == 1
+        before = index.stat()
+        assert len(opened) == 1 and os.path.samestat(opened[0], before)
         data = json.dumps(record) + "\n"
         if change == "append":
             with index.open("a") as handle:
@@ -716,25 +736,40 @@ def test_prepare_reopens_and_revalidates_changed_primary(tmp_path, monkeypatch, 
             replacement.replace(index)
         elif change == "truncate":
             index.write_text(data)
-        elif change in {"same_size_mtime", "same_observed_stamp"}:
-            before = index.stat()
-            index.write_text(data.rstrip() + " " * (before.st_size - len(data)) + "\n")
-            os.utime(index, ns=(before.st_atime_ns, before.st_mtime_ns))
-            assert index.stat().st_size == before.st_size
+        elif change in {"same_size_mtime", "replace_same_size_mtime", "same_observed_stamp", "deadline"}:
+            target = index.with_suffix(".new") if change == "replace_same_size_mtime" else index
+            target.write_text(data.rstrip() + " " * (before.st_size - len(data)) + "\n")
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+            if target != index:
+                target.replace(index)
+                assert not os.path.samestat(before, index.stat())
+            after = index.stat()
+            assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+            if change == "deadline":
+                now = reader.TOOL_OUTPUT_INDEX_DEADLINE.get()
         else:
             index.write_text('{"bad":' + "1" * 5000 + '}\n')
         return scan_sources(*args, **kwargs)
 
+    monkeypatch.setattr(reader._ArtifactIndexSource, "open", observed_open)
     monkeypatch.setattr(reader, "iter_decoded_tool_index_objects", counted)
     monkeypatch.setattr(reader, "_scan_exact_artifact_sources", changed)
     request = reader.ReadToolOutputArtifactRequest(tmp_path, "wanted:call")
-    if change == "corrupt":
-        with pytest.raises(ValueError):
-            reader.prepare_tool_output_artifact_read(request)
+    if change == "deadline":
+        prepared = reader.prepare_tool_output_artifact_read(request)
+        assert prepared.index_state == "lookup_incomplete"
+        assert prepared.record is None and prepared.primary_binding is None
+        assert len(seen) == 1
     else:
-        assert reader.prepare_tool_output_artifact_read(request).record == record
-    assert len(seen) == 2
+        if change == "corrupt":
+            with pytest.raises(ValueError):
+                reader.prepare_tool_output_artifact_read(request)
+        else:
+            assert reader.prepare_tool_output_artifact_read(request).record == record
+        assert len(seen) == 2
+        assert len(opened) >= 2 and os.path.samestat(opened[-1], index.stat())
     assert reader._PREPARE_INDEX_READ.get() is None
+    assert reader.TOOL_OUTPUT_INDEX_DEADLINE.get() is None
 
 
 def test_prepare_tokens_are_isolated_between_concurrent_threads(tmp_path, monkeypatch):
