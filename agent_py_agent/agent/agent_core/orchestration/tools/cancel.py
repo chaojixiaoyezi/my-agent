@@ -176,7 +176,7 @@ def execute_cancel_subagents(
             payload = {"ok": False, **run_ids_result.error_payload}
             return _cancel_failure(json.dumps(payload, ensure_ascii=False, indent=2), "TOOL_INVALID_ARGUMENTS")
         return _cancel_failure(
-            "缺少 run_id/run_ids/root_id/status，未取消任何子代理。",
+            "缺少 run_id 或 run_ids，未取消任何子代理。",
             "TOOL_PARAMETER_REQUIRED",
         )
     status_filter_result = _status_filter(params.get("status"))
@@ -418,6 +418,9 @@ def _cancel_failure(output: str, error_code: str) -> ToolHandlerOutcome:
         output,
         error_code=error_code,
         effect_outcome="not_started",
+        next_action=("先调 list_agents({}) 核对本人可见的直接下级。确认是要停止的目标后，"
+                     "单个填 run_id，多个填 run_ids 数组。"
+                     if error_code in {"TOOL_PARAMETER_REQUIRED", "TOOL_INVALID_ARGUMENTS"} else ""),
     )
 
 

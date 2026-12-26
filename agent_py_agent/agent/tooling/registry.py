@@ -69,6 +69,8 @@ from .registry_bootstrap import build_tool_retriever, register_base_tools
 from .registry_workspace import effective_registry_cwd, workspace_ref_from_boundary
 from .runtime_contracts import ToolCall
 from .schema_detail import (
+    can_suggest_schema_detail,
+    current_schema_page_bytes,
     read_schema_detail,
     schema_detail_page_budget,
     scoped_schema_presentation,
@@ -430,6 +432,10 @@ class ToolSearchTool(BaseTool):
     def __init__(self, registry: Any):
         self.registry = registry
 
+    @property
+    def schema_page_bytes(self) -> int:
+        return schema_detail_page_budget(self.registry._construction_params.live_config)
+
     # LLM: 直接调用使用 registry 默认快照；真实调用由 execute_scoped 固定到本轮快照。
     # 函数用途: 为兼容调用者执行一次默认范围的 deferred 工具搜索。
     def execute(self, params: dict[str, Any]) -> ToolHandlerOutcome:
@@ -464,43 +470,37 @@ class ToolSearchTool(BaseTool):
             else None
         )
         if action_enum == ["catalog"] and action != "catalog":
-            return _tool_search_invalid_arguments("旧目录授权只允许catalog，不允许搜索或加载")
+            return _tool_search_invalid_arguments(snapshot, "旧目录授权只允许catalog，不允许搜索或加载", catalog=True)
         if isinstance(action_enum, list) and action not in action_enum:
             return _tool_search_invalid_arguments(
+                snapshot,
                 f"当前工具发现授权只允许动作: {', '.join(str(item) for item in action_enum)}"
             )
         if "schema_request" in params:
             if action != "search" or set(params) - {"action", "schema_request"}:
-                return _tool_search_invalid_arguments('schema_request 只能独用或配 action=search。'
-                                                      '例如 {"schema_request":{"name":"已授权工具"}}。')
-            presentation = scoped_schema_presentation(snapshot) if context is not None else None
-            if presentation is None:
-                config = getattr(self.registry._construction_params, "live_config", None)
-                page_bytes = schema_detail_page_budget(config)
-            else:
-                page_bytes = presentation.page_bytes
-            return read_schema_detail(snapshot, params["schema_request"], page_bytes=page_bytes)
+                return _tool_search_invalid_arguments(snapshot, "schema_request 只能独用或配 action=search。")
+            return read_schema_detail(snapshot, params["schema_request"], page_bytes=current_schema_page_bytes(snapshot))
         if action == "catalog":
             if set(params) != {"action"}:
-                return _tool_search_invalid_arguments("catalog只接受action，不接受搜索参数")
+                return _tool_search_invalid_arguments(snapshot, "catalog只接受action，不接受搜索参数", catalog=True)
             return tool_catalog_result(self.registry, snapshot, context)
         if action != "search" or set(params) - {"action", "query", "names", "category", "limit"}:
-            return _tool_search_invalid_arguments("未知动作或字段")
+            return _tool_search_invalid_arguments(snapshot, "未知动作或字段")
         query = params.get("query", "")
         if not isinstance(query, str) or ("query" in params and not query.strip()):
-            return _tool_search_invalid_arguments("query 必须是非空字符串")
+            return _tool_search_invalid_arguments(snapshot, "query 必须是非空字符串")
         names = params.get("names", [])
         if "names" in params and (not isinstance(names, list) or not 1 <= len(names) <= 16
                                   or any(not isinstance(name, str) or not name.strip() for name in names)):
-            return _tool_search_invalid_arguments("names 必须是1-16项非空工具名列表")
+            return _tool_search_invalid_arguments(snapshot, "names 必须是1-16项非空工具名列表")
         if not query.strip() and not names:
-            return _tool_search_invalid_arguments("query 或 names 至少提供一项")
+            return _tool_search_invalid_arguments(snapshot, "query 或 names 至少提供一项")
         limit = params.get("limit", self._DEFAULT_SEARCH_LIMIT)
         if type(limit) is not int or not 1 <= limit <= 20:
-            return _tool_search_invalid_arguments("limit 必须在 1-20 之间")
+            return _tool_search_invalid_arguments(snapshot, "limit 必须在 1-20 之间")
         category = params.get("category", "")
         if not isinstance(category, str):
-            return _tool_search_invalid_arguments("category 必须是字符串")
+            return _tool_search_invalid_arguments(snapshot, "category 必须是字符串")
         return _search_deferred_tool_result(
             self.registry,
             query.strip(),
@@ -513,13 +513,19 @@ class ToolSearchTool(BaseTool):
 
 # LLM: 参数错误不产生加载信封或触发检索；所有调用入口共用此失败分类。
 # 函数用途: 返回可修正的工具发现参数错误。
-def _tool_search_invalid_arguments(message: str) -> ToolHandlerOutcome:
+def _tool_search_invalid_arguments(snapshot: ToolRuntimeSnapshot, message: str, *, catalog: bool = False) -> ToolHandlerOutcome:
+    if catalog:
+        advice = '目录查询只传 tool_search({"action":"catalog"})。'
+    elif can_suggest_schema_detail(snapshot, "tool_search"):
+        advice = '先调 tool_search({"schema_request":{"name":"tool_search"}}) 核对参数，搜索时填写非空 query 或 names。'
+    else:
+        advice = ""
     return ToolHandlerOutcome(
         "tool_search",
         False,
         hot_json.dumps({"error": message}, ensure_ascii=False),
         error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started",
-        next_action='使用 action=catalog、query、names 或 schema_request 对应的独立参数。',
+        next_action=advice,
     )
 
 
@@ -1825,6 +1831,7 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
 # 函数用途: 为保存的旧目录白名单生成最窄规范合同。
 def _catalog_only_model_spec(spec):
     return fast_replace(spec, schema_hash="", description="只读本人完整工具目录，不允许搜索或加载。",
+        hints=fast_replace(spec.hints, schema_error_hint='目录查询只传 tool_search({"action":"catalog"})。'),
         input_schema={"type": "object", "properties": {"action": {"type": "string", "enum": ["catalog"]}},
             "required": ["action"], "additionalProperties": False})
 

@@ -89,10 +89,25 @@ def test_scoped_cleanup_uses_same_eligibility_as_local(tmp_path, admin_entry, ca
                 rows = json.loads(outcome.output)["scheduler_cancellations"]
                 assert len(rows) == 1 and rows[0]["reason_code"] == blocked_reason
                 assert rows[0]["settled"] is False
+                row = rows[0]
+                assert row["run_id"] == run_id and row["job_id"] == job["job_id"]
+                assert row["status"] == "unknown" and row["age_seconds"] >= 0
+                assert "next_call" not in row and run_id in row["hint"] and "原因码" not in row["hint"]
                 if owner == "feishu-user":
-                    assert not outcome.ok
+                    assert not outcome.ok and outcome.next_action == row["hint"]
+                assert repo.get_job(job["job_id"])["cancel_cleanup_checks"][run_id] == check
             else:
                 assert outcome.ok, (owner, outcome.output)
                 assert after["admin_acknowledged_at"] >= now
                 row, = json.loads(outcome.output)["scheduler_cancellations"]
                 assert row["settled"] and row["settlement"]["cleanup_outcome"] == "unknown"
+                repeat = _governance(admin, args)
+                assert repeat.ok and "tool-recovery" not in repeat.render_for_prompt()
+                payload = json.loads(repeat.output)
+                previous, = payload["scheduler_cancellations"]
+                assert previous["reason_code"] == "SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED", repeat.output
+                assert not previous["settled"] and previous["settlement"]["cleanup_outcome"] == "unknown"
+                assert repo.get_job(job["job_id"])["cancel_cleanup_checks"][run_id] == after
+                assert "next_call" not in previous and not repeat.next_action and "next_action" not in payload
+                assert "之前已确认，本次无新操作。" in previous["hint"]
+                assert "清理结果仍未知。" in previous["hint"] and "未结清" not in previous["hint"]

@@ -360,6 +360,14 @@ def _cancelled_create_subagents_result(exc: ToolCancelled) -> ToolHandlerOutcome
     )
 
 
+def _invalid_create_items(message: str) -> ToolHandlerOutcome:
+    return ToolHandlerOutcome(
+        "create_subagents", False, message, error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started",
+        next_action=('整批未创建。格式示例 create_subagents({"items":[{"goal":"核对资料并列出差异"}]})。'
+                     '请换成真实分工，保留各项约束，修正后提交完整数组。'),
+    )
+
+
 # LLM: 递归与根工具共用规范items，不推断旧顶层goal；仅转换为原层级服务children，不改变权限。
 # 函数用途: 将每个独立派工项交给下一层原创建事务。
 def _nested_create_params(
@@ -368,13 +376,7 @@ def _nested_create_params(
 ) -> dict[str, object] | ToolHandlerOutcome:
     items = create_items_from_params(params)
     if isinstance(items, str):
-        return ToolHandlerOutcome(
-            "create_subagents",
-            False,
-            items,
-            error_code="TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-        )
+        return _invalid_create_items(items)
     delegated_items = items
     allowed_tool_values = [subagent_allowed_tools(item.params) for item in delegated_items]
     if invalid := _planned_delegation_result(agent, delegated_items, allowed_tool_values):
@@ -759,13 +761,7 @@ def _prepare_create_subagents(agent: SimpleAgent, params: dict[str, object]) -> 
         )
     items = create_items_from_params(params)
     if isinstance(items, str):
-        return ToolHandlerOutcome(
-            "create_subagents",
-            False,
-            items,
-            error_code="TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-        )
+        return _invalid_create_items(items)
     try:
         prepared = _prepare_items(agent, items, params)
     except DelegationConstraintError as exc:

@@ -11,7 +11,9 @@ from .text_file_window import text_file_fingerprint
 # LLM: 版本过期不得重试同一旧内容；调用方应返回 STALE_VERSION，并要求重新读取与合并。
 # 类用途: 表示文件状态已变化，当前修改尚不应提交。
 class StaleFileVersionError(OSError):
-    pass
+    def __init__(self, message: str, *, changed_path: Path | None = None):
+        super().__init__(message)
+        self.changed_path = changed_path
 
 
 # LLM: 版本只投影 inode/size/mtime/ctime，不读整文件，也不能作为内容真伪或授权凭据。
@@ -32,5 +34,5 @@ def check_file_version(path: Path, expected: object = None) -> str:
         raise ValueError("expected_version 必须是 read_file 返回的非空版本字符串")
     actual = file_version(path)
     if expected is not None and actual != expected:
-        raise StaleFileVersionError("STALE_VERSION: 文件已变化，请重新 read_file 并合并修改，不要重放旧内容")
+        raise StaleFileVersionError("STALE_VERSION: 文件已变化，请重新 read_file 并合并修改，不要重放旧内容", changed_path=path if actual != "absent" else None)
     return actual

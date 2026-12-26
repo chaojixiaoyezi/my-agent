@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import os
 from collections import deque
 from collections.abc import Callable
@@ -155,7 +156,39 @@ class MissingPathRecovery:
         }
 
 
-def missing_path_result(request: MissingPathRequest) -> ToolHandlerOutcome:
+def locate_path_hint() -> str:
+    return '先调 list_files({"path":".","max_depth":1}) 核对工作区目录，确认目标后再填路径。'
+
+
+def reread_file_hint(path: str, *, read_params: dict[str, Any] | None = None,
+                     candidate: bool = False, for_write: bool = False) -> str:
+    # 只带回公开的阅读窗口，不带过期游标、版本和宿主注入参数。
+    params = read_params or {}
+    arguments = {"path": path}
+    for key in ("start_line", "end_line", "offset", "max_chars"):
+        value = params.get("start_char") if key == "offset" and params.get(key) is None else params.get(key)
+        if type(value) is int:
+            arguments[key] = value
+    call = json.dumps(arguments, ensure_ascii=False)
+    hint = f"先调 read_file({call}) 核对最新内容和 file_version"
+    hint += "，再决定如何合并，勿重放旧写入。" if for_write else "。"
+    if candidate:
+        hint = "仅当唯一候选符合目标时，" + hint
+    # next_action 只保留前 2048 字，不能给出被截断的 JSON。
+    return hint if len(hint) <= 2048 else locate_path_hint()
+
+
+def stale_write_hint(tool, error) -> str:
+    # 多文件预检只提示确切失败的目标，已不存在时先重新定位。
+    return reread_file_hint(tool.display_path(error.changed_path), for_write=True) if error.changed_path else locate_path_hint()
+
+
+def stale_write_result(tool, error) -> ToolHandlerOutcome:
+    return ToolHandlerOutcome(tool.model_spec.name, False, str(error), error_code="STALE_VERSION",
+                              effect_outcome="not_started", retryable=True, next_action=stale_write_hint(tool, error))
+
+
+def missing_path_result(request: MissingPathRequest, *, read_params: dict[str, Any] | None = None) -> ToolHandlerOutcome:
     candidates = suggest_missing_path_candidates(
         raw_path=request.raw_path,
         target=request.target,
@@ -170,11 +203,14 @@ def missing_path_result(request: MissingPathRequest) -> ToolHandlerOutcome:
         candidate_paths=tuple(str(candidate) for candidate in candidates),
         expected_kind=request.expected_kind,
     )
+    hint = locate_path_hint()
+    if request.expected_kind == "file" and len(candidates) == 1:
+        hint = reread_file_hint(str(candidates[0]), read_params=read_params, candidate=True)
     return ToolHandlerOutcome(
         request.tool_name,
         False,
         _render_missing_path(recovery, retry_tool=request.retry_tool or request.tool_name),
-        result_envelope=recovery.envelope(),
+        result_envelope=recovery.envelope(), next_action=hint,
         error_code="PATH_NOT_FOUND",
     )
 

@@ -33,7 +33,7 @@ from .file_syntax_diagnostics import (
     attach_syntax_diagnostics,
     update_syntax_diagnostics,
 )
-from .filesystem_path_recovery import MissingPathRequest, missing_path_result
+from .filesystem_path_recovery import MissingPathRequest, missing_path_result, stale_write_result
 from .models import (
     EffectResolverPolicy,
     IdempotencyPolicy,
@@ -173,7 +173,7 @@ class EditFileTool(FileSystemTool):
                 content, old, new, replace_all=replace_all, allow_fuzzy=params.get("allow_fuzzy") is True,
             )
         except StaleFileVersionError as exc:
-            return ToolHandlerOutcome("edit_file", False, str(exc), error_code="STALE_VERSION", effect_outcome="not_started", retryable=True)
+            return stale_write_result(self, exc)
         except _EditMatchError as exc:
             return _edit_match_failure(self.display_path(target), content, old, observed_version, str(exc))
         except FileTooLargeError as exc:
@@ -231,7 +231,7 @@ class EditFileTool(FileSystemTool):
                 write_started = True
                 observation = _atomic_write_bytes(target, updated_bytes, expected_version=observed_version, diagnostics=diagnostics)
         except StaleFileVersionError as exc:
-            return ToolHandlerOutcome("edit_file", False, str(exc), error_code="STALE_VERSION", effect_outcome="not_started", retryable=True)
+            return stale_write_result(self, exc)
         except (OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
             outcome = owner_quota_error_result("edit_file", exc)
             if not write_started and not outcome.effect_outcome:

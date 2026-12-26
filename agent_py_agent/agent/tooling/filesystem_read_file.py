@@ -37,7 +37,7 @@ from .filesystem_artifact_guard import (
     tool_output_artifact_read_redirect,
     tool_output_artifact_typo_hint,
 )
-from .filesystem_path_recovery import MissingPathRequest, missing_path_result
+from .filesystem_path_recovery import MissingPathRequest, missing_path_result, reread_file_hint
 from .host_output_redaction import (
     credential_projection_receipt,
     redact_host_tool_outcome,
@@ -297,7 +297,8 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
         except StaleFileVersionError as exc:
             if isinstance(checkpoint := request.params.get("checkpoint"), dict):
                 return _cursor_source_changed("read_file", _CursorSourceChanged("file_id", _checkpoint_last_line(checkpoint)))
-            return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", read_only_call=True)
+            return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", read_only_call=True,
+                                      next_action=reread_file_hint(request.raw_path, read_params=request.params))
         except OSError as exc:
             return os_error_outcome("read_file", exc, action_label="读取文件", effect_outcome="not_started",
                                     stage="read", is_mutating=False)
@@ -343,7 +344,7 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
             expected_kind="file",
             retry_tool="read_file",
             decide_access=request.tool.check_path_access,
-        ))
+        ), read_params=request.params)
     if not target.is_file():
         if isinstance(checkpoint := request.params.get("checkpoint"), dict):
             return _cursor_source_changed(
@@ -363,7 +364,8 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
     except StaleFileVersionError as exc:
         if checkpoint := request.params.get("checkpoint"):
             return _cursor_source_changed("read_file", _CursorSourceChanged("file_id", str(checkpoint["line"] - 1)))
-        return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", read_only_call=True)
+        return ToolHandlerOutcome("read_file", False, str(exc), error_code="STALE_VERSION", read_only_call=True,
+                                  next_action=reread_file_hint(request.raw_path, read_params=request.params))
     except OSError as exc:
         return os_error_outcome(
             "read_file",
