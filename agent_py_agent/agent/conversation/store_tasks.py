@@ -1792,16 +1792,21 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         from .runtime_reconciliation import link_from_run
 
         def finish(data):
-            nonlocal updated
-            # 先读缺失、后取得写权时，维护可能已经发表活动链接。仍按本次原账收口。
-            proof = link_from_run(store, None, task_id, default_config_int("retention_scan_slice_bytes"), {"bytes": 0})
-            if proof is None or (request.get("thread_id") and request["thread_id"] != proof.record["thread_id"]):
-                raise _UnconfirmedTaskEnd
+            nonlocal updated, already_satisfied
             status = requested_status.lower()
-            if proof.status != status and (proof.status, status) != ("done", "completed"):
+            equivalent = {"done", "completed"} if status in {"done", "completed"} else {status}
+            already_satisfied = str(data.get("status") or "").lower() in equivalent
+            proof = link_from_run(store, None, task_id, default_config_int("retention_scan_slice_bytes"), {"bytes": 0},
+                                  existing_end=already_satisfied, attempt_id=request.get("attempt_id"))
+            if (proof is None or proof.status not in equivalent
+                    or (request.get("thread_id") and request["thread_id"] != proof.record["thread_id"])):
                 raise _UnconfirmedTaskEnd
             if data:
-                if data.get("thread_id") != proof.record["thread_id"] or data.get("status") != "active":
+                if data.get("thread_id") != proof.record["thread_id"] or data.get("task_id") != task_id:
+                    raise _UnconfirmedTaskEnd
+                if already_satisfied:
+                    return data
+                if data.get("status") != "active":
                     raise _UnconfirmedTaskEnd
                 return updater(data)
             if _record_written(path) or _current_link_payload(path, data):

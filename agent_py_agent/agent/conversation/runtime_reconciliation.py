@@ -479,7 +479,7 @@ class RunLinkProof:
         return self.record["status"]
 
 
-def link_from_run(store, thread, run_id: str, remaining, costs):
+def link_from_run(store, thread, run_id: str, remaining, costs, *, existing_end=False, attempt_id=""):
     """日常整理只核实已登记的活动编号，不领取执行，也不按目标或相邻任务补身份。"""
     from ..common.opaque_id import is_opaque_id
     from ..contracts.protocol_status import (
@@ -531,9 +531,14 @@ def link_from_run(store, thread, run_id: str, remaining, costs):
         if not isinstance(thread_id, str) or not thread_id:
             return None
         thread, error = store._load_thread_report(thread_id)
-        if (error or thread is None or not same_owner(thread)
-                or thread.thread_id != thread_id or run_id not in thread.active_task_ids):
+        if error or thread is None or not same_owner(thread) or thread.thread_id != thread_id:
             return None
+        if run_id not in thread.active_task_ids:
+            from . import task_history
+
+            # 维护可能刚摘掉活动号。只有写门内已见同一终态时才能用历史成员作证。
+            if not existing_end or not task_history.contains(store.storage.thread_path(thread_id), thread, run_id):
+                return None
 
     def proof(status, goal, created_at, task_path=""):
         # 只保留原账能证明的字段，代次只供本次单链接写入核对。
@@ -548,6 +553,8 @@ def link_from_run(store, thread, run_id: str, remaining, costs):
 
     ended = False
     if row is not None:
+        if attempt_id and row["current_attempt_id"] != attempt_id:
+            return None
         if (row["owner_id"], row["thread_id"]) != (thread.owner_id, thread.thread_id):
             return None
         ended = row["status"] in AGENT_RUN_TERMINAL_STATUSES

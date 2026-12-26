@@ -170,7 +170,7 @@ class RunnerCompletionNotifier:
             thread = parent_thread or self.tasks.thread_for(task_id)
             if thread is None:
                 # 掉电可能只丢失关联。由原收尾入口核实本户原账，补成后再按原关联找父级。
-                if self.tasks.update_status({"task_id": task_id, "status": status}) is None:
+                if self.tasks.update_status({"task_id": task_id, "status": status, "attempt_id": attempt_id}) is None:
                     return "skipped"
                 thread = self.tasks.thread_for(task_id)
                 if thread is None:
