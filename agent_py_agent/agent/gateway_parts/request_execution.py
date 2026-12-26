@@ -1402,12 +1402,14 @@ def _explain_missing_receipt_steps(context, conversation, prompt, *, park):
     check_claim()
     repo = context.agent.subagents.runtime_db
     operations = repo.unsettled_attempt_operations(binding["attempt_id"])
+    later = [packet["text"] for packet in _gateway_recovered_active_turn_user_inputs(context)]
     request = AuxiliaryModelCallRequest(
         context.agent, json.dumps({
-            "原请求": prompt, "已保存摘要": conversation.compact_summary,
+            "原请求": prompt, "做的过程中又补充的消息": later, "已保存摘要": conversation.compact_summary,
             "正在核对的操作": [{"工具": item["operation_type"], "调用": item["operation_id"]} for item in operations],
         }, ensure_ascii=False),
         system_instruction="服务重启时上一步结果未知，不能假设成功或失败。你可以核对已保存的信息。"
+                           "补充的消息和原请求同样算数，还没办的要一起说明。"
                            "不可重做、调用工具或派工。此处没有可用的只读凭据。只说明进度和需要用户决定的事项，不要让用户输入命令。",
         request_id=rid, thread_id=conversation.thread_id, task_id=binding["task_id"],
         run_id=binding["run_id"], attempt_id=transport, purpose="gateway_restart_check",

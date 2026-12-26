@@ -122,3 +122,39 @@ def test_messages_of_another_turn_and_order_are_kept(tmp_path):
     store.guidance.recovery.release_dead_turn("turn-1")
     assert [row.message for row in store.guidance.recovery.consumed_in_turn("turn-1")] == ["先说的", "后说的"]
     assert _states(store, "别的回合", "别的回合还没答") == ["consumed", "submitted"]
+
+
+@pytest.mark.parametrize("owner", ("tui", "feishu"))
+def test_the_explanation_of_an_unclear_step_covers_the_later_message(tmp_path, monkeypatch, owner):
+    """停在写操作中间、结果说不准时不重做，由模型说明后停下：后补的那句也要交给它，不能只说第一句。"""
+    agent = _owner_agent(tmp_path, owner)
+    paths = gateway_paths(agent)
+    ensure_gateway_folders(paths)
+    rid, pending, _ = _ask(paths, agent, owner, "第一句：写今天的记录")
+    claim = claim_request(paths, pending)
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=4) as pool:
+        turns = GatewayRequestContinuations(pool)
+        patch.setattr(http, "post_json", _Wire(None))
+        _interrupt_phase(patch, "side_effect", claim, turns, [], [])
+        _drive(agent, paths, claim, turns)
+    asked = read_json_file(claim.path)
+    _later(_store_of(agent, asked), rid, "后补的一句：再写明天的", "consumed", asked["conversation_claim"]["thread_id"])
+
+    monkeypatch.setattr(store_claims, "process_identity_is_live", lambda _identity: False)
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", lambda _identity: False)
+    successor = _owner_agent(tmp_path, owner)
+    assert _recover(paths, successor)["requeued"] == 1
+    wire, bodies = _Wire(None), []
+
+    def answer(request):
+        reply = wire(request)
+        if wire.main_calls:
+            bodies.append(json.dumps(request.payload, ensure_ascii=False))
+        return reply
+
+    monkeypatch.setattr(http, "post_json", answer)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        _drive(successor, paths, claim_request(paths, pending), GatewayRequestContinuations(pool))
+    assert len(bodies) == 1 and "正在核对的操作" in bodies[0]
+    assert "第一句：写今天的记录" in bodies[0] and "后补的一句：再写明天的" in bodies[0]
+    assert "没有重复操作" in read_json_file(paths.terminal / claim.path.name)["terminal_response"]["response"]
