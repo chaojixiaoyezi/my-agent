@@ -24,7 +24,7 @@ def read_current(folder: Path) -> None:
 
 # 函数用途: 在两个新进程中只打开指定的本地合成文件。
 def measure_sample(folder: Path) -> None:
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="history-worker") as pool:
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hist-io") as pool:
         pool.submit(scan_finished, folder).result()
         pool.submit(read_current, folder).result()
 
@@ -55,7 +55,7 @@ def test_native_history_gate(tmp_path):
             assert any(op in ("pread", "pread64") and count == 1 and "test_hist_gate.py:read_current" in frames
                        for _, _, _, op, _, frames, count in counter.detail)
         profiles.append(rows)
-        calls = sum(n for thread, place, n in rows if thread == "history-worker" and place.endswith(":scan_finished"))
+        calls = sum(n for thread, place, n in rows if thread == "hist-io" and place.endswith(":scan_finished"))
         assert calls >= size + 1
     small, large = profiles
     fixed = [[row for row in rows if row[1].endswith(":read_current")] for rows in profiles]
