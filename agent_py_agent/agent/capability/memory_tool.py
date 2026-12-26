@@ -242,7 +242,7 @@ def _remember_parameter_descriptions() -> dict[str, str]:
         "kind": "事实、事件或项目。",
         "tags": "检索标签。",
         "origin": "增改删必填，按用户明示、工具核实或模型推断选择。",
-        "evidence_refs": "tool_verified 附本轮成功操作、调用或产物引用。",
+        "evidence_refs": "tool_verified 附本轮成功操作、调用或产物引用；user_explicit 不填。",
         "subject_key": "新增事实或项目必填稳定主题键，改删保持原键。",
         "scope": (
             "默认 personal/personal。session 由宿主绑定真实 thread；global 等须填 scope_key。"
@@ -1412,8 +1412,8 @@ def _remember_required_repairs(
                     "action": "retry_remember",
                     "required_fields": ["origin", "evidence_refs"],
                     "origin_rule": (
-                        "用户亲口提供或明确要求保存时使用 user_explicit；"
-                        "事实来自成功工具结果时使用 tool_verified 并提交精确 evidence_refs。"
+                        "用户亲口提供或明确要求保存时使用 user_explicit，并去掉 evidence_refs，"
+                        "自己写的说明不算工具证据；事实来自成功工具结果时使用 tool_verified 并提交精确 evidence_refs。"
                     ),
                 }
             )

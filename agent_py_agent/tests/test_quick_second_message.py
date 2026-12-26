@@ -1,9 +1,13 @@
 # LLM: 后到消息都在模型生成期间写进同一回合的真实邮箱；循环、认领、原生历史和会话库都是真的，只有供应商是替身。
 # 模块用途: 用户连发几句时，每一句都要有答复，已经写完的答复不重写也不丢。
 """用户连发几句时，每一句都要有答复。"""
+import json
+from dataclasses import replace
+
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime.guidance import _UNANSWERED_NOTE
+from agent_py_agent.agent.agent_core.tool_loop import background_public_receipt
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.tests.test_cli_run_conversation import _agent, _StaticBackend
 
@@ -34,8 +38,9 @@ class _Backend(_StaticBackend):
         return ModelResponse(backend=self.name, **response)
 
 
-def _run(tmp_path, steps):
+def _run(tmp_path, steps, *, tools=True):
     agent = _agent(tmp_path)
+    agent.config = replace(agent.config, enable_tools=tools)
     agent.backend = _Backend(agent, steps)
     result = agent.run("先写一篇短文", source="cli_run", save=False)
     thread = agent.conversation_store.threads.list()[0]
@@ -47,11 +52,12 @@ def _wire(messages):
     return [(row["role"], str(row["content"])) for row in messages]
 
 
+@pytest.mark.parametrize("tools", [True, False])
 @pytest.mark.parametrize("later", [("另外 3+4 等于几",), ("另外 3+4 等于几", "再报一下日期")])
-def test_every_finished_answer_is_sent(tmp_path, later):
+def test_every_finished_answer_is_sent(tmp_path, later, tools):
     texts = ["短文正文 Cedar47", "答案是 7", "今天是周六"][:len(later) + 1]
     steps = [({"text": text}, arrives) for text, arrives in zip(texts, (*later, ""), strict=True)]
-    backend, result, saved = _run(tmp_path, steps)
+    backend, result, saved = _run(tmp_path, steps, tools=tools)
     expected = "\n\n".join(texts)
     assert (result.runtime_status, result.response, saved) == ("ok", expected, [expected])
     assert backend.calls == len(texts)
@@ -75,3 +81,19 @@ def test_an_unfinished_answer_is_written_again_with_both_requests(tmp_path, draf
     question = [i for i, (role, content) in enumerate(wire) if role == "user" and "另外 3+4 等于几" in content]
     assert len(note) == 1 and len(question) == 1 and note[0] <= question[0]
     assert not any(role == "assistant" and draft["text"] in content for role, content in wire)
+
+
+def test_a_background_report_is_written_again_together_with_the_answer(tmp_path, monkeypatch):
+    monkeypatch.setattr(background_public_receipt, "explicit_public_receipt_active", lambda _params: True)
+
+    def report(public):
+        return json.dumps({"schema": "background-result.v1", "internal_result": "查完了", "notification_intent": "publish",
+                           "public_reply": public}, ensure_ascii=False)
+
+    backend, result, saved = _run(tmp_path, [
+        ({"text": report("巡检正常 Cedar47")}, "另外 3+4 等于几"), ({"text": report("巡检正常 Cedar47，答案是 7")}, ""),
+    ])
+    assert (result.response, saved) == ("巡检正常 Cedar47，答案是 7", ["巡检正常 Cedar47，答案是 7"])
+    wire = _wire(backend.sent[-1])
+    assert sum(_UNANSWERED_NOTE in content for _role, content in wire) == 1
+    assert not any(role == "assistant" and "Cedar47" in content for role, content in wire)

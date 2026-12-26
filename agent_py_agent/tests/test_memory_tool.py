@@ -112,9 +112,12 @@ def test_remember_repairs_mislabeled_tool_origin_with_current_user_evidence(tmp_
         "scope": {"scope_type": "project", "scope_key": "project:moneywise"},
     }
 
+    # 真实模型把“用户本轮明确要求记住”写进工具证据栏，连试四次都被拒：拒绝时要说清去掉哪个字段。
+    invented = tool.execute({**common, "origin": "user_explicit", "evidence_refs": ["用户本轮明确要求记住"]})
     blocked = tool.execute({**common, "origin": "tool_verified"})
     repaired = tool.execute({**common, "origin": "user_explicit"})
 
+    assert "去掉 evidence_refs" in json.loads(invented.output)["required_repairs"][0]["origin_rule"]
     assert json.loads(blocked.output)["results"][0]["reason_code"] == "TOOL_EVIDENCE_MISSING"
     assert json.loads(repaired.output)["active_memory_changed"] is True
     candidate = agent.memory_candidates.list()[0]
