@@ -130,8 +130,7 @@ def _canonical_terminal(home, row):
             current = stat_regular_file_beneath(owner, parts)
             return (preview.get('eligible') is True and current.st_nlink == 1
                     and (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino))
-    except (ImportError, AttributeError, KeyError, OSError, ValueError, RuntimeError, sqlite3.Error):
-        # keep: 终态证据不完整时保留原任务和轮次。
+    except (ImportError, AttributeError, KeyError, OSError, ValueError, RuntimeError, sqlite3.Error):  # keep: 终态证据不完整时保留原任务和轮次。
         return False
 
 
