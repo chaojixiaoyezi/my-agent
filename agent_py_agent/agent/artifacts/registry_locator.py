@@ -159,7 +159,7 @@ def discover(owner, store, owner_id):
     """每次正式查询只补四个原run定位；持久keyset续页，不枚举运行目录。"""
     from ..subagents.services.persistence.run_index import SubagentRunIndex
     from .registry import REGISTRY_RELATIVE_PATH, _record_from_payload
-    from .registry_reader import latest_records_from_lines
+    from .registry_reader import latest_records_from_lines, registry_text
 
     owner = Path(owner).absolute()
     workspace = Path(store.storage.root).parent / 'subagents'
@@ -198,7 +198,7 @@ def discover(owner, store, owner_id):
             if len(raw) > _REGISTRY_DISCOVERY_MAX_BYTES:
                 raise ValueError('ARTIFACT_REGISTRY_READ_BUDGET')
             records, bad = latest_records_from_lines(root / REGISTRY_RELATIVE_PATH,
-                jsonl_lines(raw.decode('utf-8')), _record_from_payload)
+                jsonl_lines(registry_text(raw)), _record_from_payload)
             if bad:
                 raise ValueError('ARTIFACT_REGISTRY_UNREADABLE')
             publications.extend((root, record) for record in records.values() if record.run_id == run_id)
@@ -220,7 +220,7 @@ def discover(owner, store, owner_id):
 def discover_main(owner, store, owner_id, runtime=None):
     """沿宿主主run账每次核四个关联根；缺失或坏关联保留未知，不补造旧登记。"""
     from .registry import REGISTRY_RELATIVE_PATH, _record_from_payload
-    from .registry_reader import latest_records_from_lines
+    from .registry_reader import latest_records_from_lines, registry_text
 
     if runtime is None:
         return {'coverage': 'unknown', 'after': 0}
@@ -279,7 +279,7 @@ def discover_main(owner, store, owner_id, runtime=None):
             if len(raw) > _REGISTRY_DISCOVERY_MAX_BYTES:
                 raise ValueError('ARTIFACT_REGISTRY_READ_BUDGET')
             records, bad = latest_records_from_lines(root / REGISTRY_RELATIVE_PATH,
-                jsonl_lines(raw.decode('utf-8')), _record_from_payload)
+                jsonl_lines(registry_text(raw)), _record_from_payload)
             if bad:
                 raise ValueError('ARTIFACT_REGISTRY_UNREADABLE')
             publications.extend((root, record) for record in records.values()

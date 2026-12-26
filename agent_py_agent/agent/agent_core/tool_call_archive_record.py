@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import logging
 from operator import attrgetter
@@ -693,6 +694,7 @@ def _register_tool_result_artifacts(
     output_record: dict[str, object],
     record: ToolCallRecordParams,
 ) -> None:
+    output_record.pop("artifact_registration_failures", None)
     refs = output_record.get("tool_result_refs")
     if not isinstance(refs, list):
         return
@@ -700,7 +702,7 @@ def _register_tool_result_artifacts(
     scope = scope if isinstance(scope, dict) else {}
     workspace_root = current_run_artifact_registry_root(agent, record.params)
     seen: set[tuple[str, str]] = set()
-    for ref in refs:
+    for index, ref in enumerate(refs):
         if not isinstance(ref, dict):
             continue
         deleted = ref.get("status") == "deleted"
@@ -743,7 +745,17 @@ def _register_tool_result_artifacts(
         except (InterruptedError, KeyboardInterrupt):
             raise
         except (OSError, TypeError, ValueError) as exc:
-            _LOGGER.warning("failed to register tool result artifact: %s", exc, exc_info=True)
+            # keep: 文件操作已经完成。只报告登记阶段的首因，不能让上游重放追加或删除。
+            number = exc.errno if isinstance(exc, OSError) else None
+            failure = {
+                "error_code": "ARTIFACT_REGISTRATION_FAILED", "ref_index": index,
+                "error_type": type(exc).__name__, "errno": number,
+                "reason": errno.errorcode.get(number, type(exc).__name__),
+                "effect_outcome": "deleted" if status == "deleted" else "file_written",
+                "registration": "unconfirmed",
+            }
+            output_record.setdefault("artifact_registration_failures", []).append(failure)
+            _LOGGER.warning("ARTIFACT_REGISTRATION_FAILED %s", failure)
 
 
 # LLM: 删除记录只接受绝对路径且当前确实缺失；普通引用继续要求实际文件，不把失败正文当文件。

@@ -186,9 +186,10 @@ def _write_append(descriptor: int, payload: bytes, before: int, seal_bytes: int 
 def read_text_beneath(
     root: str | Path,
     relative_parts: tuple[str, ...],
+    decode: Callable[[bytes], str] = bytes.decode,
 ) -> str | None:
     content = read_bytes_beneath(root, relative_parts)
-    return content.decode("utf-8") if content is not None else None
+    return decode(content) if content is not None else None
 
 
 # LLM: 严格只读打开复用原逐段目录和普通单链接文件校验；调用方拥有返回 fd，权限仍由原业务合同检查。

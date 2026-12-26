@@ -1029,12 +1029,13 @@ def _read_registry_report_beneath(owner_root: Path, root: Path):
         _projection_report,
     )
     from ..artifacts.registry_projection_cache import registry_projection, trusted_root_identity
+    from ..artifacts.registry_reader import registry_text
     from ..common.nofollow_fs import NoFollowPathError, read_text_beneath
 
     relative = root.relative_to(owner_root)
     path = root / REGISTRY_RELATIVE_PATH
     try:
-        text = read_text_beneath(owner_root, (*relative.parts, *REGISTRY_RELATIVE_PATH.parts))
+        text = read_text_beneath(owner_root, (*relative.parts, *REGISTRY_RELATIVE_PATH.parts), registry_text)
         if text is None:
             return ArtifactRegistryReadReport()
         identity = (*trusted_root_identity(owner_root), "delivery_registry", *relative.parts)

@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..artifacts.registry import REGISTRY_RELATIVE_PATH, SCHEMA_VERSION, _record_from_payload
-from ..artifacts.registry_reader import latest_records_from_lines
+from ..artifacts.registry_reader import latest_records_from_lines, registry_text
 from ..common.nofollow_fs import open_readonly_file_beneath
 from ..path_access_policy import (
     host_config_root_for_path,
@@ -106,7 +106,7 @@ def _registry(context, scope):
     path = scope.workspace_root / REGISTRY_RELATIVE_PATH
     raw = _owner_bytes(context, path)
     try:
-        rows, errors = latest_records_from_lines(path, raw.decode("utf-8").split("\n"), _registry_record)
+        rows, errors = latest_records_from_lines(path, registry_text(raw).split("\n"), _registry_record)
     except UnicodeError:
         rows, errors = {}, [True]
     rows = {key: row for key, row in rows.items() if row.task_id == scope.task_id}

@@ -294,6 +294,12 @@ def test_jsonl_registry_paths_preserve_unicode_separators_and_physical_row_numbe
 
     with path.open("ab") as handle:
         handle.write(b"\n{")
+    # 拒写只留下对象开头，末行没有发表。补上 LF 后它就是必须诊断的第三行。
+    assert registry.latest_artifact_records_report(tmp_path).records == updated.records
+    partial = registry.latest_artifact_records_report(tmp_path, max_bytes=2048, max_rows=3)
+    assert not partial.errors and partial.records == updated.records
+    with path.open("ab") as handle:
+        handle.write(b"\n")
     full = registry.latest_artifact_records_report(tmp_path)
     bounded = registry.latest_artifact_records_report(tmp_path, max_bytes=2048, max_rows=3)
     assert [error["line"] for error in full.errors] == [3]
