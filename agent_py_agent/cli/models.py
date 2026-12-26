@@ -14,6 +14,7 @@ daemon/gateway 的调度参数用 DaemonOptions。
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -119,6 +120,15 @@ class GatewayRunContext:
     @property
     def config(self):
         return self.agent.config
+
+    # 升级以后替大家转旧数据：开门以前做一段，剩下的开门以后接着做，两段是同一个对象。每个阶段在日志里写一行。
+    @cached_property
+    def older_data(self):
+        from ..agent.gateway_parts.older_data_pass import OlderDataPass
+
+        home = self.agent.home_paths
+        return OlderDataPass(self.paths.root, home.owners_dir, home.owner_home_dir,
+                             lambda line: print(f"[gateway-older-data] {line}", flush=True))
 
 
 

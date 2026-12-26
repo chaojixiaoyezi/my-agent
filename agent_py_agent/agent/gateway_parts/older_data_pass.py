@@ -104,6 +104,7 @@ class OlderDataPass:
         self._owners_dir = Path(owners_dir)
         self._main_home = main_home
         self._tell = tell
+        self._left: deque[_Work] | None = None  # 开门以前没转完的；没有那一段的，从头排
 
     def _people(self, stop: threading.Event) -> list[Path]:
         homes = {} if self._main_home is None else {Path(self._main_home): None}
@@ -130,7 +131,7 @@ class OlderDataPass:
             return False
         started = time.monotonic()
         try:
-            with kept_files.leave_when(leaving), kept_files.removing_in_place():
+            with kept_files.leave_when(leaving):
                 for _ in work(home):
                     if leaving():
                         return False
@@ -144,6 +145,7 @@ class OlderDataPass:
         return True
 
     # LLM: 开门以前没有人在说话，也没有别的后台跟着抢，几个人的一起转最快；安装程序正等着网关就绪，所以到点就开门，剩下的交给 run。
+    #   数据全接好就开门，不等原件收完：收原件时谁都不用等，有的系统删几十万份文件要几分钟。
     #   checkpoint 在有人要取消这次启动时抛出：几个人手上没写完的都整笔撤掉，再往外抛。
     # 函数用途: 第一次从旧版升上来，开门以前替大家转旧数据，最多转 _BEFORE_OPENING_SECONDS 秒；都转过的机器只看一眼标记。
     def before_opening(self, checkpoint: Callable[[str], None]) -> None:
@@ -151,8 +153,7 @@ class OlderDataPass:
             return
         started, stop = time.monotonic(), threading.Event()
         people = self._people(stop)
-        waiting, done, left = _all_work(people), [], []
-        total = len(waiting)
+        waiting, left, kinds, ready = _all_work(people), [], [], []
         self._tell(f"status=before_opening people={len(people)} at_most_seconds={_BEFORE_OPENING_SECONDS}")
 
         def leaving() -> bool:
@@ -164,21 +165,25 @@ class OlderDataPass:
                     one = waiting.popleft()
                 except IndexError:  # absent: 剩下的最后一样刚被另一个线程拿走，这里没有活了
                     return
-                (done if self._take_over(one, leaving, lambda _seconds: None) else left).append(one)
+                if not self._take_over(one, leaving, kinds.append):
+                    left.append(one)
+                elif one[1] is _the_rest:
+                    ready.append(one)
 
         at_once = min(_PEOPLE_AT_ONCE_COUNT, max(1, (os.process_cpu_count() or 1) // 4))
         with ThreadPoolExecutor(at_once, thread_name_prefix="older-data") as hands:
             working = [hands.submit(work_off) for _ in range(at_once)]
             try:
                 while wait(working, timeout=_LOOK_AGAIN_SECONDS).not_done:
-                    checkpoint(f"正在把旧版留下的数据接进数据库：{len(people)} 个人，共 {total} 步，做完了 {len(done)} 步")
+                    checkpoint(f"正在把旧版留下的数据接进数据库：{len(people)} 个人里转完了 {len(ready)} 个，一共接好了 {len(kinds)} 类")
             finally:
                 stop.set()
         broken = [error for error in (one.exception() for one in working) if error is not None]
         for error in broken:  # 开不了门比转得慢严重得多：记下来，照常开门
             _LOGGER.error("OLDER_DATA_PASS_BROKE", exc_info=error)
         left.extend(waiting)
-        if not left and not broken:
+        self._left = deque(left)
+        if not left and not broken and not kept_files.originals_waiting():
             self._note_done()
         self._tell(f"status=opening seconds={time.monotonic() - started:.0f} left_for_later={len(left)}")
 
@@ -187,10 +192,10 @@ class OlderDataPass:
         if self._is_done():
             return
         started = time.monotonic()
-        people = self._people(stop)
-        waiting = _all_work(people)
-        self._tell(f"status=started people={len(people)}")
-        failed, held, not_ready, put_off = set(), 0, len(people), 0
+        waiting = _all_work(self._people(stop)) if self._left is None else self._left
+        not_ready = sum(work is _needed_to_answer for _home, work in waiting)
+        self._tell(f"status=started left={len(waiting)}")
+        failed, held, put_off = set(), 0, 0
         while waiting and not stop.is_set():
             home, work = one = waiting.popleft()
             finished = self._take_over(one, lambda home=home: stop.is_set() or is_speaking(home), stop.wait)
@@ -208,7 +213,9 @@ class OlderDataPass:
                 not_ready -= 1
                 if not not_ready:
                     self._tell(f"status=everybody_answers_at_once seconds={time.monotonic() - started:.0f}")
-        if waiting:
+        while kept_files.originals_waiting() and not stop.wait(_LOOK_AGAIN_SECONDS):  # 原件也收完了才算转完
+            continue
+        if stop.is_set():
             self._tell(f"status=stopped seconds={time.monotonic() - started:.0f} left={len(waiting)}")
             return
         if not held:

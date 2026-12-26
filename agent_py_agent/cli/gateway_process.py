@@ -152,7 +152,6 @@ from .gateway_loops import (
     _print_gateway_loop_error,
     _report_processing_recovery_failures,
     _write_gateway_heartbeat,
-    older_data_pass,
 )
 from .gateway_restart_handover import (
     announce_restart_completed,
@@ -1956,7 +1955,7 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     try:
         requeued, pid = _cmd_gateway_run_setup(agent, paths, context=run_context, restart_marker=restart_marker)
         startup_checkpoint()
-        older_data_pass(run_context).before_opening(_StartingHeartbeat(run_context, agent, pid).checkpoint)
+        run_context.older_data.before_opening(_StartingHeartbeat(run_context, agent, pid).checkpoint)
     except BaseException:
         if startup is not None:
             startup.scan.close()

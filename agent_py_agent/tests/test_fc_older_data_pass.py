@@ -100,7 +100,7 @@ def test_everybody_is_ready_after_the_first_start_and_the_next_start_only_looks_
     made = {path: body for home in (main, *others) for path, body in _old_home(home).items()}
     said = _run(gateway, owners, main)
     assert [line.split()[0] for line in said] == ["status=started", "status=everybody_answers_at_once", "status=done"]
-    assert said[0].endswith("people=4") and said[2].endswith("left_for_first_use=0")
+    assert said[0].endswith("left=8") and said[2].endswith("left_for_first_use=0")
     assert {path: kept_files.read(path) for path in made} == made
     for home in (main, *others):
         assert not any((home / _WAKES).iterdir())
@@ -130,12 +130,46 @@ def test_everybody_is_converted_before_the_door_opens_and_the_background_has_not
         return take(home)
 
     monkeypatch.setattr(older_data_pass, "_needed_to_answer", needed)
-    said = _open(gateway, owners, main)
+    shown, said = [], []
+    monkeypatch.setattr(older_data_pass, "_LOOK_AGAIN_SECONDS", 0.001)
+    older = OlderDataPass(gateway, owners, main, said.append)
+    older.before_opening(shown.append)
     assert said[0].startswith("status=before_opening people=4 ") and said[1].endswith("left_for_later=0")
-    assert not kept_files.originals_waiting() and not any(path.exists() for path in made)  # 原件也当场收走了
+    assert shown[0].startswith("正在把旧版留下的数据接进数据库：4 个人里转完了 0 个") and len(set(shown)) > 3
     assert {path: kept_files.read(path) for path in made} == made
     monkeypatch.setattr(OlderDataPass, "_people", lambda *_args: pytest.fail("looked at the people again"))
+    older.run(threading.Event())
+    assert not kept_files.originals_waiting() and not any(path.exists() for path in made)
     assert _run(gateway, owners, main) == _open(gateway, owners, main) == []
+
+
+def test_the_door_does_not_wait_for_the_old_files_to_go_away_and_the_mark_does(homes, monkeypatch):
+    """旧文件收得慢也照常开门；全收完才记成转完，中途被杀，下次启动接着收。"""
+    gateway, owners, main, _others = homes
+    monkeypatch.setattr(kept_files, "_OLDER_REMOVED_AT_ONCE_COUNT", 1)
+    made, may_go, take_away, said = _old_home(main, 30), threading.Event(), kept_files.OlderFiles.retire_from, []
+
+    def slowly(*args):
+        assert threading.current_thread().name != "older-files-away" or may_go.wait(20)
+        return take_away(*args)
+
+    monkeypatch.setattr(kept_files.OlderFiles, "retire_from", slowly)
+    older = OlderDataPass(gateway, owners, main, said.append)
+    older.before_opening(lambda _progress: None)
+    try:
+        assert said[-1].endswith("left_for_later=0") and all(path.exists() for path in made)
+        assert {path: kept_files.read(path) for path in made} == made
+        assert not kept_files.is_name_marked(gateway, older_data_pass._EVERYBODY_DONE, scope="gateway")
+        stopped = threading.Event()
+        stopped.set()
+        older.run(stopped)
+        assert said[-1].startswith("status=stopped")
+        assert not kept_files.is_name_marked(gateway, older_data_pass._EVERYBODY_DONE, scope="gateway")
+    finally:
+        may_go.set()
+    older.run(threading.Event())
+    assert said[-1].endswith("left_for_first_use=0") and not any(path.exists() for path in made)
+    assert kept_files.is_name_marked(gateway, older_data_pass._EVERYBODY_DONE, scope="gateway")
 
 
 def test_the_door_opens_in_time_and_the_rest_is_converted_afterwards(homes, monkeypatch):
@@ -151,10 +185,13 @@ def test_the_door_opens_in_time_and_the_rest_is_converted_afterwards(homes, monk
 
     monkeypatch.setattr(older_data_pass.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(older_data_pass, "_needed_to_answer", needed)
-    said = _open(gateway, owners, main)
+    said = []
+    older = OlderDataPass(gateway, owners, main, said.append)
+    older.before_opening(lambda _progress: None)
     assert len(taken) == 2 and said[1].endswith("left_for_later=6")
     monkeypatch.undo()
-    assert _run(gateway, owners, main)[-1].endswith("left_for_first_use=0")
+    older.run(threading.Event())
+    assert said[2].endswith("left=6") and said[-1].endswith("left_for_first_use=0")
     assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
 
 

@@ -130,7 +130,7 @@ def test_standalone_dispatches_inventory_only_on_successful_publication(tmp_path
     monkeypatch.setattr(process, "_gateway_run_context_from_args", lambda _: context)
     monkeypatch.setattr(process, "_preflight_required_local_credential", lambda _: None)
     monkeypatch.setattr(process, "take_restart_marker", lambda _: None)
-    monkeypatch.setattr(process, "older_data_pass", older_data)
+    monkeypatch.setitem(context.__dict__, "older_data", older_data(context))
     monkeypatch.setattr(process, "_cmd_gateway_run_threads", publish)
     monkeypatch.setattr(io, "start_gateway_lock_inventory", inventory)
     # 发布后即终止模拟，避免安装宿主信号处理器或启动服务。

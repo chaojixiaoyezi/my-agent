@@ -3324,7 +3324,7 @@ class OlderFiles:
 
         if self.all_seen:
             _CHECKED_LEGACY_FAMILIES.add(key)
-        if scope == "gateway" or _LEAVING.in_place or self.file_count() <= _OLDER_REMOVED_AT_ONCE_COUNT:
+        if scope == "gateway" or self.file_count() <= _OLDER_REMOVED_AT_ONCE_COUNT:
             work()
             return self.removed
         _OLDER_REMOVER.later(work)
@@ -3508,7 +3508,6 @@ class TakeOverStopped(Exception):
 
 class _Leaving(threading.local):
     asked: Callable[[], bool] | None = None
-    in_place = False
 
 
 _LEAVING = _Leaving()
@@ -3522,16 +3521,6 @@ def leave_when(asked: Callable[[], bool]) -> Iterator[None]:
         yield
     finally:
         _LEAVING.asked = before
-
-
-# 函数用途: 这个线程接旧数据的时候没有人在等它：原件接完当场收走，不交给只有一个线程的后台。
-@contextmanager
-def removing_in_place() -> Iterator[None]:
-    before, _LEAVING.in_place = _LEAVING.in_place, True
-    try:
-        yield
-    finally:
-        _LEAVING.in_place = before
 
 
 def _leave_if_asked() -> None:
