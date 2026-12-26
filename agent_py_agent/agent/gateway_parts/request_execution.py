@@ -1385,8 +1385,8 @@ def verify_interrupted_writes(context, conversation, repo, binding, facts) -> li
 def _recorded_final_result(context, conversation, prompt):
     from ..core import AgentRunResult
 
-    if not (conversation.thread_id
-            and request_binding.gateway_request_is_active_turn_recovery(context.request, context.request_id)):
+    if not (request_binding.gateway_request_is_active_turn_recovery(context.request, context.request_id)
+            and conversation.thread_id):
         return None
     for row in reversed(context.agent.conversation_store.messages.recent(conversation.thread_id)):
         facts = row.metadata
