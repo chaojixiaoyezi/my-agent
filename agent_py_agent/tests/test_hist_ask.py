@@ -364,3 +364,72 @@ def test_learned_step(tmp_path, monkeypatch):
     assert max(repeated) <= 20
     if hasattr(os, "O_NOFOLLOW_ANY"):
         assert max(first) <= 20
+
+
+# 函数用途: 两个渠道各从已有运行库正常记账，统计独立打开、事务、扩展索引和重复回执。
+@pytest.mark.parametrize("owner", ["local/main", "feishu/person"])
+def test_call_writer(tmp_path, monkeypatch, owner):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.model import llm_metrics
+    from agent_py_agent.agent.contracts.model_call_ledger import ModelCallRecord
+    from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.runtime_db.schema import parked_runtime_connection_reuse
+    from agent_py_agent.agent.user_space import kept_files
+
+    counts = []
+    record = ModelCallRecord(call_id="new", backend="echo", model="m", input_tokens=2, accounted_input_tokens=2, output_tokens=4,
+                             status="finished", started_at=100., finished_at=102.)
+    for n in (5_000, 50_000):
+        home = tmp_path / str(n) / owner
+        home.mkdir(parents=True)
+        config = SimpleNamespace(llm_call_records_enabled=True, llm_call_records_max_rows=n * 2)
+        agent = SimpleNamespace(config=config, home_paths=SimpleNamespace(owner_id=owner, owner_home_dir=home))
+        repo = kept_files._user_repo(home, writable=True)
+        with repo.transaction() as conn:
+            conn.executemany(
+                "INSERT INTO llm_call_records(record_id,call_id,owner_id,status,started_at,created_at,metadata_json) "
+                "VALUES(?,?,?,'completed',0,?,'{')", ((str(i), str(i), owner, i) for i in range(n)),
+            )
+        statements, opens = [], []
+        connect = sqlite_pool.open_budgeted_sqlite
+
+        # 函数用途: 额外连接也跟踪提交，避免只统计运行库借用。
+        def tracked(path, *, timeout):
+            db = connect(path, timeout=timeout)
+            opens.append(str(path))
+            db.set_trace_callback(statements.append)
+            return db
+
+        database = llm_metrics._record_database
+
+        # 函数用途: 从实际借用的连接取得提交事件。
+        @contextmanager
+        def observed(root):
+            with database(root) as conn:
+                conn.set_trace_callback(statements.append)
+                yield conn
+
+        with parked_runtime_connection_reuse():
+            with repo._runtime_connection() as conn:
+                assert not conn.in_transaction
+            with monkeypatch.context() as watch:
+                watch.setattr(sqlite_pool, "open_budgeted_sqlite", tracked)
+                watch.setattr(llm_metrics, "_record_database", observed)
+                sink = llm_metrics.make_record_sink(agent)
+                for call in (record, record, replace(record, call_id="second")):
+                    sink(call)
+            with repo._runtime_connection() as conn:
+                conn.set_trace_callback(None)
+                rows = conn.execute("SELECT call_id,input_tokens,output_tokens FROM llm_call_records "
+                                    "WHERE owner_id=? AND call_id IN ('new','second') ORDER BY call_id", (owner,))
+                assert list(map(tuple, rows)) == [("new", 2, 4), ("second", 2, 4)]
+                plan = conn.execute("EXPLAIN QUERY PLAN SELECT record_id FROM llm_call_records WHERE owner_id=? "
+                                    "ORDER BY created_at DESC,record_id DESC LIMIT 1", (owner,))
+                print("model plan", [r[3] for r in plan])
+        counts.append((len(opens), sum(sql.startswith("CREATE ") for sql in statements),
+                       sum(sql.startswith("COMMIT") for sql in statements)))
+    print("model open ddl commit", owner, counts)
+    assert counts == [(0, 0, 3)] * 2
