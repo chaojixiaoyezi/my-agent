@@ -262,7 +262,10 @@ def test_observation_version(person):
         with pytest.raises(ValueError, match="观察回滚"):
             with kept_files.transaction(owner, scope="user") as conn:
                 conn.execute("DELETE FROM conversation_guidance_errors WHERE conv_scope=?", (scope,))
+                sql.clear()
                 assert obs.query_conv_turn_flags(owner, scope, storage=store.storage) == before
+                assert any("conversation_guidance_errors" in s for s in sql)
+                assert "PRAGMA data_version" not in sql
                 raise ValueError("观察回滚")
         assert obs.query_conv_turn_flags(owner, scope, storage=store.storage) == after
         assert checks == 1

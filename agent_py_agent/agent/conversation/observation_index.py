@@ -535,11 +535,11 @@ def query_conv_turn_flags(
     cache_key = ("fc119_turn_flags", str(owner_root), conv_scope)
     fams, prefix, upper = _turn_batch_family_query_params(conv_scope)
     with kept_files.read_leaf(owner_root, "user") as conn:
-        conn_tok, dv = _physical_conn_version(conn)
         # 持有写事务时的改动还可能回滚，不能复用或发布已提交视图的结论。
         if not isinstance(conn, RuntimeWriteFence) or conn.read_data_version is None:
             scope = None
         if scope is not None:
+            conn_tok, dv = _physical_conn_version(conn)
             # 搬入标记和待办行取同一时刻；本连接自己写标记时 data_version 不变。
             token = (local_mark, dv, obs_plan_rev, conn.total_changes)
             cached = scope.directories.get(cache_key)
