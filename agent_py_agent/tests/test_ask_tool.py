@@ -613,7 +613,7 @@ def test_closeout_tool_calls(homes, monkeypatch):
     from agent_py_agent.agent.settings import AgentConfig
 
     totals, counts = [], []
-    for home in homes:
+    for home, count in zip(homes, (200, 2_000), strict=True):
         monkeypatch.setenv("HOME", str(home.root.parent))
         monkeypatch.setenv("MY_AGENT_HOME", str(home.root))
         config = AgentConfig(model_backend="echo", my_agent_home=str(home.root),
@@ -626,8 +626,12 @@ def test_closeout_tool_calls(homes, monkeypatch):
         agent = SimpleAgent(config, home.owner_workspace_dir)
         assert agent.home_paths.owner_home_dir == home.owner_home_dir
         store = agent.conversation_store
+        bad, error = store.tasks.load_report("damaged")
+        assert bad is None and error["error_type"] == "JSONDecodeError"
+        assert store.tasks.load(f"closed-{count - 1}").status == "completed"
         thread = store.threads.get_or_create({"canonical_user_id": home.owner_id, "owner_id": home.owner_id})
         link = store.tasks.bind({"thread_id": thread.thread_id, "task_id": "closeout", "goal": "检查", "status": "active"})
+        assert store.tasks.load(link.task_id).status == "active"
         registry = agent.tools
         snapshot = registry.runtime_snapshot
         snapshot()
@@ -665,7 +669,10 @@ def test_closeout_tool_calls(homes, monkeypatch):
 
 # 函数用途: 声明中相同的配置来源只解析一次，链接切换后仍按当前实际位置保护。
 def test_host_source_calls(homes, monkeypatch):
-    from agent_py_agent.agent.path_access_policy import configured_host_source_paths, custom_hidden_paths
+    from agent_py_agent.agent.path_access_policy import (
+        configured_host_source_paths,
+        custom_hidden_paths,
+    )
 
     totals = []
     for home in homes:
