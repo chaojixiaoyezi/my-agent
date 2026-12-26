@@ -1,6 +1,7 @@
 """两档合成历史下，已完成的后台工作在重启后仍能休息。"""
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import replace
@@ -125,3 +126,125 @@ print(json.dumps(True))
     assert any("idx_task_runs_task" in plan for plan in plans)
     assert any("idx_agent_runs_task_run" in plan for plan in plans)
     assert costs[1][3] <= costs[0][3] + 10 and costs[1][4] <= costs[0][4] + 10
+
+
+# 函数用途: 生成有正式顺序链的旧日记和本地投影，叠加另一来源的五千至五万行历史。
+def _daily_history(home, count):
+    from agent_py_agent.agent.local_storage.store import LocalStore
+    from agent_py_agent.agent.memory_store.daily import DailyMemoryEvent, merge_daily_events
+    from agent_py_agent.agent.memory_store.daily_index import daily_event_record
+
+    root = home / "memory/daily"
+    root.mkdir(parents=True)
+    store = LocalStore(home / "local_store/local.db")
+    events, _ = merge_daily_events([], [
+        DailyMemoryEvent(event_type="todo", summary=f"历史事项 {i}", actor="user", request_id=f"prior-{i}",
+                         created_at="2026-12-08T00:00:00+00:00", origin="user_explicit")
+        for i in range(count)
+    ])
+    (root / "2026-12-08.jsonl").write_text(
+        "".join(json.dumps(event.to_record()) + "\n" for event in events), encoding="utf-8")
+    (root / "2026-12-07.jsonl").write_text("{\n", encoding="utf-8")
+    os.utime(root, (1, 1))
+    with store._connection() as conn:
+        conn.execute("INSERT INTO records(id,source_type,source_id,title,content_path,content_hash,created_at,updated_at) "
+                     "WITH RECURSIVE history(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM history WHERE i<?) "
+                     "SELECT 'other-'||i,'other',i,'旧条目','','',1,1 FROM history", (count * 25,))
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone()
+        conn.commit()
+    store.upsert_records([daily_event_record(store, event) for event in events])
+    return store, root, events
+
+
+# 函数用途: 每片重建整理器，累计读页和实际 SQL 查询计划，检查坏分片、跨进程替换和次日自愈。
+@pytest.mark.parametrize("owner", wakes._OWNERS)
+def test_daily_index_restart(tmp_path, monkeypatch, owner):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.common.cleanup_calendar import DAY_SECONDS
+    from agent_py_agent.agent.memory_store import daily_index
+    from agent_py_agent.agent.memory_store.daily_index import (
+        DAILY_EVENT_SOURCE_TYPE,
+        DailyEventIndex,
+    )
+    from agent_py_agent.tests._old_release_trees import child, release_1208
+    from agent_py_agent.tests.support.slice_clock import module_clock
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs = []
+    for count in (200, 2000):
+        home = tmp_path / str(count) / "owners" / owner
+        store, daily, events = _daily_history(home, count)
+        pages, plans = [], set()
+        read = store.record_page
+
+        # 函数用途: 记录实际读入的投影行数，单独计量 SQL 读取和打开次数。
+        def observed(source_type, *, after_source_id="", limit=64, source_ids=None):
+            if source_ids is None:
+                rows = read(source_type, after_source_id=after_source_id, limit=limit)
+            else:
+                rows = read(source_type, after_source_id=after_source_id, limit=limit, source_ids=source_ids)
+            pages.append(len(rows))
+            return rows
+
+        monkeypatch.setattr(store, "record_page", observed)
+        with store._connection() as conn:
+            plans.update(row[3] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id,source_id,title,metadata_json,content_hash FROM records "
+                "WHERE source_type=? AND source_id>? ORDER BY source_id LIMIT ?", (DAILY_EVENT_SOURCE_TYPE, "", 64)))
+            plans.update(row[3] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT id,source_id,title,metadata_json,content_hash FROM records "
+                "WHERE source_type=? AND source_id IN (SELECT value FROM json_each(?)) LIMIT ?",
+                (DAILY_EVENT_SOURCE_TYPE, json.dumps(["2026-12-08:" + events[0].event_id]), 512)))
+        assert any("idx_records_source " in plan and "source_id>?" in plan for plan in plans)
+        assert any("idx_records_source " in plan and "source_id=?" in plan for plan in plans)
+        first = DailyEventIndex(store, daily).maintain(max_rows=count // 2, max_shards=1)
+        assert first["unreadable"] >= 1 and first["checked"] == count // 2
+        for _ in range(8):
+            report = DailyEventIndex(store, daily).maintain(max_rows=count // 2, max_shards=1)
+            if report["prune_complete"] and report["backfill_complete"]:
+                break
+        pages.clear()
+        with wakes._measure(monkeypatch, home) as (calls, _):
+            idle = DailyEventIndex(store, daily).maintain(max_rows=count + 1)
+        costs.append((calls["total"], len(pages), sum(pages)))
+        print("日记", owner, count, costs[-1], plans, idle)
+        # 旧版只删除投影而不改日记目录，不能沿用原有完成证明。
+        with store._connection() as conn:
+            target = conn.execute("SELECT id FROM records WHERE source_type=? AND source_id=?",
+                                  (DAILY_EVENT_SOURCE_TYPE, "2026-12-08:" + events[0].event_id)).fetchone()[0]
+        assert child(release_1208(), """
+from agent_py_agent.agent.local_storage.store import LocalStore
+print(json.dumps(LocalStore(Path(sys.argv[1])).delete_record(sys.argv[2])))
+""", store.db_path, target)
+        assert store.count_records(source_type=DAILY_EVENT_SOURCE_TYPE) == count - 1
+        for _ in range(8):
+            report = DailyEventIndex(store, daily).maintain(max_rows=count + 1)
+            if report["prune_complete"] and report["backfill_complete"]:
+                break
+        assert store.count_records(source_type=DAILY_EVENT_SOURCE_TYPE) == count
+        assert report["prune_complete"] and report["backfill_complete"]
+        assert child(release_1208(), """
+from agent_py_agent.agent.memory_store.daily import DailyMemoryEvent, DailyMemoryStore
+event = DailyMemoryStore(Path(sys.argv[1])).append(DailyMemoryEvent(
+    event_type="todo", summary="外部事项", actor="user", origin="user_explicit", created_at="2026-12-09T00:00:00+00:00"))
+print(json.dumps(event.event_id))
+""", daily)
+        for _ in range(8):
+            changed = DailyEventIndex(store, daily).maintain(max_rows=count + 2)
+            if changed["prune_complete"] and changed["backfill_complete"]:
+                break
+        assert store.count_records(source_type=DAILY_EVENT_SOURCE_TYPE) == count + 1
+        assert changed["prune_complete"] and changed["backfill_complete"]
+        with monkeypatch.context() as patch:
+            tomorrow = SimpleNamespace(time=lambda: time.time() + DAY_SECONDS + 1)
+            patch.setattr(daily_index, "time", tomorrow, raising=False)
+            healing = DailyEventIndex(store, daily).maintain(max_rows=count + 2)
+            assert healing["checked"] == count + 1
+        with store._connection() as conn:
+            conn.execute("UPDATE metadata SET value='{' WHERE key='daily_index_progress'")
+            conn.commit()
+        assert DailyEventIndex(store, daily).maintain(max_rows=64)["checked"] == 64
+    assert all(n == rows == 0 for _, n, rows in costs)
+    assert costs[1][0] <= costs[0][0] + 4
