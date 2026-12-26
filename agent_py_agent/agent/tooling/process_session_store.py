@@ -422,9 +422,13 @@ _LOG_RETIREMENT_DEFAULT_DAYS = 7
 # 函数用途: 取进程记录目录的身份指纹,供便宜检查判定缓存是否仍绑定当前目录状态。
 def _process_dir_stat_key(root: Path) -> tuple[int, int, int, int, int] | None:
     try:
-        status = root.lstat()
-    except OSError:
+        return _process_directory_signature(root)
+    except OSError:  # absent: 这条读口只问是否有可复用的目录依据，缺失或不可读均须回原事务。
         return None
+
+
+def _process_directory_signature(root: Path) -> tuple[int, int, int, int, int] | None:
+    status = root.lstat()
     return cache_stat_signature(status) if stat.S_ISDIR(status.st_mode) else None
 
 
@@ -490,9 +494,8 @@ def process_observation_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], 
 
 
 # 函数用途: 只认整轮核验过且原子换名后未再变化的目录，活跃项仍要读原件。
-def _current_process_folder(root: Path) -> _ProcessRecordsProjection | None:
-    stat_key = settled_process_folder_stamp(root)
-    if stat_key is None:
+def _current_process_folder(root: Path, stat_key) -> _ProcessRecordsProjection | None:
+    if stat_key is None or not cache_entry_trustworthy(stat_key[3]):
         return None
     key = str(root)
     with _PROCESS_RECORDS_PROJECTION_LOCK:
@@ -505,7 +508,7 @@ def _current_process_folder(root: Path) -> _ProcessRecordsProjection | None:
 
 # 函数用途: 通知和清单直接使用正文，仍按原核验周期重读。
 def _lookup_process_records_projection(root: Path) -> _ProcessRecordsProjection | None:
-    entry = _current_process_folder(root)
+    entry = _current_process_folder(root, _process_directory_signature(root))
     if entry is not None and 0 <= time.time() - entry.verified_at < _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS:
         return entry
     return None
@@ -816,7 +819,7 @@ class ProcessSessionTransaction:
     # 函数用途: 在原目录锁内用已核验的列表定位本激活可能欠清理的记录，逐个重读后再交给调用者。
     def activation_records(self, scope: dict) -> list[dict[str, object]]:
         self._require_active()
-        hit = _current_process_folder(self.root)
+        hit = _current_process_folder(self.root, _process_dir_stat_key(self.root))
         if hit is None or hit.errors:
             before = settled_process_folder_stamp(self.root)
             # 目录变化时核对逐文件指纹。待通知读口的免核 inode 不能证明插件已退出。
@@ -2094,7 +2097,17 @@ class ProcessSessionStore:
                                         pending_only: bool = False, task_id: str = "", active_only: bool = False):
         started = time.monotonic()
         timeout = (scan_budget or {}).get("max_ms", _PROCESS_SESSION_SCAN_BASE_MS)
-        hit = _lookup_process_records_projection(self.root)
+        if not math.isfinite(timeout) or timeout <= 0:
+            exc = ValueError("invalid process record scan budget")
+            return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
+        try:
+            hit = _lookup_process_records_projection(self.root)
+        except FileNotFoundError:  # absent: 根目录还没有，记录和恢复日志也都不在，不占用后台读者。
+            if (time.monotonic() - started) * 1000 >= timeout:
+                return self._incomplete_list("deadline")
+            return [], []
+        except OSError as exc:
+            return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
         if hit is not None and (pending_only or active_only or hit.records_complete):
             try:
                 _raise_if_process_redo_pending(self.root)
@@ -2105,9 +2118,6 @@ class ProcessSessionStore:
             if pending_only:
                 return hit.pending_records, hit.errors
             return (hit.active_records if active_only else hit.records), hit.errors
-        if not math.isfinite(timeout) or timeout <= 0:
-            exc = ValueError("invalid process record scan budget")
-            return [], [process_session_error_report(exc, "process_session_store.list", path=self.root)]
         # 同根、同范围、同预算的冷读取合并。控制线程永远不接手卡住的文件系统读取。
         key = (str(self.root), pending_only, *sorted((scan_budget or {}).items()))
         if task_id:
