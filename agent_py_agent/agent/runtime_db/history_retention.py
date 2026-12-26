@@ -758,6 +758,15 @@ def _legacy_rebuild_deferral(db_path: Path, request) -> str | None:
     return None
 
 
+def _idle_history_receipt(db_path: Path, receipt: dict) -> dict:
+    # 没有逻辑清理任务也要说明尚待回填的日志，不为此启动删除、页回收或旧库转换。
+    from ..io.sqlite_pool import wal_checkpoint_due
+
+    if wal_checkpoint_due(db_path):
+        receipt.update(complete=False, deferred_reason="wal_checkpoint_pending")
+    return receipt
+
+
 def _runtime_history_vacuum(repo, db_path, request, budget, *, receipt=None) -> int:
     """原写门内推进一片页回收，并将未完成的物理责任留在通道回执中。"""
     from ..io.sqlite_connection import sqlite_error_details
@@ -1045,7 +1054,7 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
             steps.append(("tool_result_blobs", sweep_days, sweep_tool_result_blobs_step))
     steps = [(table, days, step) for table, days, step in steps if days > 0]
     if not steps:
-        return receipt
+        return _idle_history_receipt(db_path, receipt)
     # 只打开既有库，避免维护入口隐式补表、补索引或在删除后的 owner 目录重新建库。
     repo = RuntimeRepository(db_path, existing_only=True)
     with repo._runtime_connection() as conn:
@@ -1061,7 +1070,7 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
             idle.add("tool_operation_tombstones")
         steps = [(table, days, step) for table, days, step in steps if table not in idle]
         if not steps:
-            return receipt
+            return _idle_history_receipt(db_path, receipt)
         allowance = request.budget.max_items if request.budget.max_items is not None else RETENTION_SCAN_SLICE_ENTRIES
         if allowance > RETENTION_SCAN_SLICE_ENTRIES:
             allowance = max(RETENTION_SCAN_SLICE_ENTRIES, allowance - STORAGE_LANE_SLICE_ENTRIES)
