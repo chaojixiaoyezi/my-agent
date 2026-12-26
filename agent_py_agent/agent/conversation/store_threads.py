@@ -1301,6 +1301,10 @@ class ThreadStore:
     def visible_report(self, *, limit: int, include: Callable[[ConversationThread], bool]):
         return self._get_read_index().visible_report(limit=limit, include=include)
 
+    # 函数用途: 工作分块按编号取候选，保留公开名单的精确计数与版本。
+    def work_page(self, *, owner_home, after, limit, item, include):
+        return self._get_read_index().work_page(owner_home=owner_home, after=after, limit=limit, item=item, include=include)
+
     def page_report(self, *, cursor: dict | None = None, limit: int = 16, budget):
         """后台只分页发现规范ID；正文由同一Store的快照读口在剩余预算读取。"""
         state = dict(cursor or {})
