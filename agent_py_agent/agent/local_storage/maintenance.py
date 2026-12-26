@@ -289,24 +289,25 @@ class LocalStoreMaintenanceMixin:
                 limit = options[2] if deadline is None else min(options[2] - selected, _EVENT_PRUNE_SQL_ROWS_PER_SLICE)
                 batch = (*options[:2], limit, options[3])
                 with locked_json_path(lock_path, blocking=deadline is None):
-                    if idle is not None and not idle():
+                    first = selected == 0
+                    if not first and idle is not None and not idle():
                         reason = "foreground"
                         break
                     chosen, removed, targets = _event_step_transaction(
                         self, lambda conn: _event_step_prepare(conn, batch),
                         commit_gate=commit_gate, deadline=deadline,
                     )
-                    first = selected == 0
                     selected += chosen
                     deleted += len(removed)
                     if event_maintenance_expired():
                         raise _EventStepBudgetExhausted
-                    if idle is not None and not idle():
-                        reason = "foreground"
-                        break
                     if first:
                         progress = _event_jsonl_step(self, targets, max_bytes, age_before=options[3],
                                                      commit_gate=commit_gate)
+                    # 只对加跑让步，首批已清完时不能因别户有请求而反复挂起。
+                    if (chosen == limit or not progress["complete"]) and idle is not None and not idle():
+                        reason = "foreground"
+                        break
                 if len(removed) != chosen:
                     progress["complete"] = False
                     break

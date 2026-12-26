@@ -77,6 +77,18 @@ def test_event_lane_commits_yields_and_reloads_policy(tmp_path, monkeypatch, kin
         return result
 
     monkeypatch.setattr(maintenance, "_event_step_transaction", track)
+    # 另一户持续占用前台时，连续两轮都应能各提交首批，不能开始加跑。
+    with foreground_activity():
+        for _ in range(2):
+            busy = run()
+            assert batches == [16] and busy["deleted_db"] == 16
+            assert busy["partial"] and busy["deferred_reason"] == "foreground"
+            first += busy["deleted_db"]
+            batches.clear()
+        with events.event_maintenance_slice(stamp[0] + STORAGE_LANE_SLICE_MS / 1000):
+            done = store.prune_events_step(before=1, idle=owner_maintenance._event_idle_check())
+        assert batches == [0] and not done["partial"] and "deferred_reason" not in done
+        batches.clear()
     sliced = run()
     with capsys.disabled():
         print("events", kind, count, "batches", len(batches), "deleted", sliced.get("deleted_db"),
