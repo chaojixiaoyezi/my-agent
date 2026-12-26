@@ -72,12 +72,9 @@ def _with_failure_split(row: dict) -> dict:
 
 
 # LLM: 用量文件修改时间早于窗口的整份跳过（不读内容），否则按事件 created_at 过滤；坏账本行只计数。
-# 函数用途: 统计一个会话在时间窗内的决策计数，返回（计数行或 None、无用途旧账条数、是否有坏行）。
-def _thread_usage(usage: object, thread_id: str, since: float) -> tuple[dict | None, int, int]:
-    revision = usage.revision(thread_id)
-    if not revision or revision[3] / 1e9 < since:
-        return None, 0, 0
-    events, errors = usage.events_report(thread_id)
+# 函数用途: 统计一个会话在时间窗内的决策计数，返回（计数行、无用途旧账条数、是否有坏行）。
+def _thread_usage(usage: object, thread_id: str, since: float) -> tuple[dict, int, int]:
+    events, errors = usage.audit_events_report(thread_id, since=since)
     row, legacy = _zero_row(), 0
     for event in events:
         if event.created_at >= since:
@@ -85,7 +82,7 @@ def _thread_usage(usage: object, thread_id: str, since: float) -> tuple[dict | N
     return row, legacy, int(bool(errors))
 
 
-# LLM: 只读 model_usage 领域的 revision/events_report；in_flight = 调用次数 − 已结束（finished/failed/timed_out），
+# LLM: 只读 model_usage 领域的审计窗口；in_flight = 调用次数 − 已结束（finished/failed/timed_out），
 #   表示记账时尚未结束的调用。会话明细按调用次数取前 _THREAD_ROWS_COUNT 条。
 #   jev_failures / not_sent_calls 在合计与每个会话上都按跨事件累加后的原始次数推导。
 # 函数用途: 汇总这些会话在时间窗内的决策调用次数、成败与已报输入 token，并给出调用最多的会话明细。
@@ -96,7 +93,7 @@ def decision_usage_summary(store: object, thread_ids: list[str], *, since: float
         row, legacy, unreadable = _thread_usage(store.model_usage, thread_id, since)
         totals["legacy_events_without_purpose"] += legacy
         totals["unreadable_threads"] += unreadable
-        if row and row["calls"]:
+        if row["calls"]:
             count += 1
             for key in accumulated:
                 accumulated[key] += row[key]

@@ -2,14 +2,15 @@
 # 模块用途: 登记本 owner 与当前代理的工作元信息，正文和唤醒/维护副作用不进入目录。
 from ..tooling.self_map_registry import SectionDescriptor, SectionProjection, map_item, next_read
 from ..tooling.self_map_remote_peers import remote_peers_projection, restricted_owner_scope
+from ..tooling.self_map_tool import IndexedProjection, IndexedSection
 from .goal_binding import goal_binding
 
 
 # LLM: work保留原总览，节点和调度专项只进完整登记，避免无参调用额外读取专项来源。
 # 函数用途: 接入工作状态及两个按需专项分块。
 def register_work_section(registry):
-    registry.register(SectionDescriptor("work", "工作状态", 100, work_projection, "项目工作位置、会话与受管任务状态",
-                                        summary_reader=work_summary))
+    registry.register(IndexedSection("work", "工作状态", 100, work_projection, "项目工作位置、会话与受管任务状态",
+                                        summary_reader=work_summary, page_reader=_work_page))
     registry.register(SectionDescriptor("remote_peers", "远端推送节点", 130, remote_peers_projection,
                                         "本Owner可用的单向推送节点别名，不读取凭据或联机", include_in_overview=False))
     registry.register(SectionDescriptor("schedules", "监控与定时任务", 150, schedules_projection,
@@ -30,13 +31,29 @@ def work_summary(context):
 # LLM: 复用原读者及准入后的启用节点摘要；各来源失败保留安全码，不扫描项目或把元数据入口当业务数量。
 # 函数用途: 组合现有合法读侧的元信息，不改变生命周期。
 def work_projection(context):
+    return _work(context, None)
+
+
+# 函数用途: 仅管理员详情走编号页，普通身份仍只能检查当前会话。
+def _work_page(context, *, after, limit, item):
+    return _work(context, (after, limit, item) if context.admin else None)
+
+
+# 函数用途: 本页和非会话来源在同一读域合并，后者始终完整参与分块指纹。
+def _work(context, page):
     from ..user_space import kept_files
 
     items, errors = [], []
+    indexed = None
     with kept_files.readonly_probe_scope(context.agent.home_paths.owner_home_dir, scope="user"):
         for reader in (_sessions, _goals, _schedules, _processes, _terminals, _remote_peers):
             try:
-                rows, problems = reader(context)
+                if reader is _sessions and page is not None:
+                    indexed = _session_page(context, *page)
+                if reader is _sessions and indexed is not None:
+                    rows, problems = indexed[:2]
+                else:
+                    rows, problems = reader(context)
                 items.extend(rows)
                 errors.extend(problems)
             except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
@@ -47,9 +64,32 @@ def work_projection(context):
     items.extend(map_item(name, title, fields={"kind": name, "count": None, "next_read": next_read(name, arguments)})
                  for name, title, arguments in (("list_agents", "代理树", {}), ("audit_records", "运行审计", {"topic": "requests"}))
                  if name in context.snapshot.available_tool_names)
-    return SectionProjection(tuple(items), "partial" if errors else "complete", errors=tuple(sorted(set(errors))),
+    if indexed is None:
+        projection, fields = SectionProjection, {}
+    else:
+        sessions, _, count, version, lower, positions = indexed
+        others = items[len(sessions):]
+        projection, fields = IndexedProjection, {
+            "inventory_size": count + len(others), "snapshot": (version, others),
+            "after_key": "thread:" + lower if lower else "",
+            "positions": {"thread:" + name: pos for name, pos in positions.items()},
+        }
+    return projection(tuple(items), "partial" if errors else "complete", errors=tuple(sorted(set(errors))), **fields,
                              source="bound ConversationStore / SchedulerRepository / process and PTY registries", count_known=False,
                               summary="项目工作目录：" + str(context.agent.tools.workspace_root) + "；业务任务目录：" + str(context.agent.home_paths.owner_tasks_dir) + "。")
+
+
+# 函数用途: 已核验的可见编号只用于定位，读取当前记录后再次核对归属。
+def _session_page(context, after, limit, item):
+    from ..agent_core.orchestration.tools.list_owner_sessions import _listable, _owner_home
+
+    home = _owner_home(context.agent)
+    page = context.agent.conversation_store.threads.work_page(
+        owner_home=home, after=after, limit=limit, item=item, include=lambda row: _listable(row, home))
+    if page is None:
+        return None
+    rows, count, errors, version, lower, positions = page
+    return (*_session_items(context, rows, errors), count, version, lower, positions)
 
 
 # LLM: 管理员列本owner全会话，普通人/子仅exact当前线程；复用原内部线程/归属过滤，不显示标题或正文。
@@ -58,7 +98,6 @@ def _sessions(context):
     from ..agent_core.orchestration.tools.list_owner_sessions import (
         _listable,
         _owner_home,
-        _thread_channel,
     )
 
     threads = context.agent.conversation_store.threads
@@ -66,10 +105,18 @@ def _sessions(context):
     if not context.admin and context.thread_id:
         thread, error = threads.load_report(context.thread_id)
         rows, errors = ([thread] if thread else []), ([error] if error else [])
+    home = _owner_home(context.agent)
+    return _session_items(context, (row for row in rows if _listable(row, home)), errors)
+
+
+# 函数用途: 会话页、精确读取和旧名单使用同一公开字段。
+def _session_items(context, rows, errors):
+    from ..agent_core.orchestration.tools.list_owner_sessions import _thread_channel
+
     items = [map_item("thread:" + thread.thread_id, thread.thread_id, state=thread.status,
              fields={"kind": "conversation", "channel": _thread_channel(thread), "current": thread.thread_id == context.thread_id,
                      "last_activity_at": thread.updated_at, "next_read": next_read("list_owner_sessions", {})})
-             for thread in rows if _listable(thread, _owner_home(context.agent))]
+             for thread in rows]
     return items, ["SELF_MAP_SESSION_RECORD_UNREADABLE"] if errors else []
 
 

@@ -1,12 +1,19 @@
 """线程列表的可重建定位投影；原 JSON 和继任发表条件始终是唯一事实源。"""
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
+from contextlib import ExitStack, contextmanager
+from copy import copy
 from pathlib import Path
 
+from ..common.opaque_id import is_opaque_id
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.schema import one_read_snapshot
+from ..user_space.kept_file_families import resolve_kept_dir_ref
 from .session_list_index import (
+    _REBUILD_BATCH,
     SessionListIndex,
     _is_readonly_fallback_sqlite_error,
     _record_probe_repair_hints,
@@ -31,6 +38,42 @@ def _workspace(value):
     if not value:
         return ""
     return str(_resolve_root_path(Path(value).expanduser(), strict=False))
+
+
+# 函数用途: 名单计数和最终展示共用相同的归属与内部会话判定。
+def public_thread(metadata, recorded_home, owner_home):
+    if isinstance(metadata, dict) and str(metadata.get("thread_kind") or "").strip() == "agent":
+        return False
+    recorded = str(recorded_home or "").strip()
+    return not recorded or not owner_home or recorded == owner_home or os.path.realpath(recorded) == os.path.realpath(owner_home)
+
+
+# 函数用途: 同一活动时间沿旧目录的正序，跨时间倒序。等时组也按索引分批读，不让同分行撑大排序。
+def _activity_rows(threads, conn, scope):
+    source, args = ((" FROM threadlist_entries WHERE conv_scope=? AND ", (scope,)) if scope is not None
+                    else (" FROM entries WHERE ", ()))
+    top = "SELECT sort_at,path" + source
+    order = " ORDER BY sort_at DESC,path DESC LIMIT 1"
+    head = conn.execute(top + "1" + order, args).fetchone()
+    # 库里排首位的会话再次发言，索引时间允许滞后。先核这一条，避免旧时间同分时被截到下一页。
+    first = head[1] if head is not None and scope is not None else None
+    if first is not None and first.endswith(".json") and is_opaque_id(first[:-5], kind="thread_id"):
+        leading = threads.load_report(first[:-5])
+        advanced = leading[0] is not None and leading[0].updated_at > head[0]
+        if advanced:
+            yield first[:-5], *leading
+    while head is not None:
+        stamp = head[0]
+        cursor = conn.execute("SELECT path" + source + "sort_at=? ORDER BY path", (*args, stamp))
+        while paths := cursor.fetchmany(_REBUILD_BATCH):
+            for (name,) in paths:
+                if not name.endswith(".json") or not is_opaque_id(name[:-5], kind="thread_id"):
+                    continue
+                if name != first:
+                    yield name[:-5], *threads.load_report(name[:-5])
+                elif not advanced:
+                    yield name[:-5], *leading
+        head = conn.execute(top + "sort_at<?" + order, (*args, stamp)).fetchone()
 
 
 class ThreadReadIndex(SessionListIndex):
@@ -82,6 +125,301 @@ class ThreadReadIndex(SessionListIndex):
 
     def _filter_field(self):
         return "workspace_root"
+
+    # 函数用途: 同名次改归属时 revision 可以不变，目录水位也须纳入证明。
+    def _work_source(self, conn):
+        keys = ("page_epoch", "generation", "revision", "directory")
+        values = self._page_meta_values(conn, keys, runtime=True)
+        return json.dumps(values, sort_keys=True)
+
+    # 函数用途: 旧写者只推进主名单，旧布尔标记或不同版的计数一律不能作答。
+    def _work_current(self, conn):
+        ready = self._rt_meta(conn, "work_ready")
+        return bool(ready) and ready == self._work_source(conn)
+
+    # 函数用途: 复用名单元数据的有序主键，补工作目录独有的编号顺序和可见总数。只在成员变化时改计数。
+    def _work_member(self, conn, path, thread, error):
+        target = self._rt_info
+        key = "work:" + path.stem
+        state = ""
+        if error and error.get("error_code") == "THREAD_INDEX_RECORD_TOO_LARGE":
+            # 这里只知道单步配额不足。交给后台完整读口，核实前不计入任何一类。
+            self._rt_put_meta(conn, "check:" + path.stem, 1)
+        elif error:
+            state = "unreadable"
+        elif thread and public_thread(thread.get("metadata"), thread.get("owner_home"), str(target.owner_root)):
+            state = "visible"
+        before = self._rt_meta(conn, key)
+        if before == state:
+            return
+        if state:
+            self._rt_put_meta(conn, key, state)
+        else:
+            conn.execute("DELETE FROM conv_list_meta WHERE index_kind='threadlist' AND conv_scope=? AND key=?",
+                         (target.conv_scope, key))
+        for kind in ("visible", "unreadable"):
+            delta = int(state == kind) - int(before == kind)
+            if delta:
+                counter = "work_" + kind
+                self._rt_put_meta(conn, counter, int(self._rt_meta(conn, counter, "0")) + delta)
+
+    # 函数用途: 接管或修复名单时，直接用本次已核对的规范记录登记工作目录。
+    def _rt_record(self, conn, path, generation, seen=None):
+        version, payload, error = seen or self._rt_look(path)
+        super()._rt_record(conn, path, generation, (version, payload, error))
+        if version != "missing":
+            self._work_member(conn, path, payload, error)
+
+    # 函数用途: 接管与完成标记在同一事务，接管前的名单由后台按页补齐。
+    def _adopt_older_list(self, conn, first, older):
+        super()._adopt_older_list(conn, first, older)
+        if first:
+            self._rt_put_meta(conn, "work_ready", self._work_source(conn))
+
+    # 函数用途: 删除和后台剔除过期条目同时撤销工作目录成员。
+    def _rt_delete_entry_row(self, conn, relative):
+        deleted = super()._rt_delete_entry_row(conn, relative)
+        if deleted:
+            self._work_member(conn, self.root / relative, None, None)
+        return deleted
+
+    # 函数用途: 名单发布时直接复用它读到的记录；只给本次发布绑定读者，不改其它线程共用的实例。
+    def _rt_publish(self, path, *, source_before=None, wait_ms=None):
+        from ..user_space import kept_files
+
+        # 函数用途: 即使仍排第一，归属和内部身份也须随原名单的同一事务更新。
+        def read_for_publish(source):
+            payload, error = self.reader(source)
+            if source == path:
+                self._work_member(conn, source, payload, error)
+            return payload, error
+
+        publishing = copy(self)
+        publishing.reader = read_for_publish
+        with kept_files.transaction(self._rt_info.owner_root, scope="user", durable=False, wait_ms=wait_ms) as conn:
+            before = self._work_source(conn)
+            SessionListIndex._rt_publish(publishing, path, source_before=source_before, wait_ms=wait_ms)
+            # 新写者只能为自己同时更新的成员续签，不能替中间的旧写者确认完整。
+            for mark in ("work_ready", "work_build"):
+                if before and self._rt_meta(conn, mark) == before:
+                    self._rt_put_meta(conn, mark, self._work_source(conn))
+
+    # 函数用途: 旧写者可能已从主名单删行，用工作目录自己的主键逐页撤掉孤立成员。
+    def _prune_work(self, conn, after, budget):
+        if after == "work;":
+            return True
+        rows = conn.execute(
+            "SELECT m.key,t.path FROM conv_list_meta m LEFT JOIN threadlist_entries t "
+            "ON t.conv_scope=m.conv_scope AND t.path=substr(m.key,6)||'.json' "
+            "WHERE m.index_kind='threadlist' AND m.conv_scope=? AND m.key>? AND m.key<'work;' "
+            "ORDER BY m.key LIMIT ?", (self._rt_info.conv_scope, after, _REBUILD_BATCH),
+        ).fetchall()
+        for key, path in rows:
+            if budget is not None and budget.exhausted():
+                break
+            if budget is not None:
+                budget.charge(entries=1)
+            if path is None:
+                self._work_member(conn, self.root / (key[5:] + ".json"), None, None)
+            after = key
+        else:
+            if len(rows) < _REBUILD_BATCH:
+                after = "work;"
+        self._rt_put_meta(conn, "work_prune", after)
+        return after == "work;"
+
+    # 函数用途: 超额项有自己的主键范围，普通发布不必重扫所有会话。
+    def _pending_checks(self, conn, limit):
+        return conn.execute(
+            "SELECT key FROM conv_list_meta WHERE index_kind='threadlist' AND conv_scope=? "
+            "AND key>'check:' AND key<'check;' ORDER BY key LIMIT ?",
+            (self._rt_info.conv_scope, limit),
+        ).fetchall()
+
+    # 函数用途: 用完整读者区分真坏件和大会话，同事务补准活动顺序、归属与计数。
+    def _check_deferred(self, conn, budget):
+        pending = self._pending_checks(conn, _REBUILD_BATCH)
+        if not pending:
+            return True
+        generation = int(self._rt_meta(conn, "generation"))
+        changed = False
+        for (key,) in pending:
+            if budget is not None and budget.exhausted():
+                break
+            name = key[6:]
+            if budget is not None:
+                budget.charge(entries=1)
+            if is_opaque_id(name, kind="thread_id"):
+                path = self.root / (name + ".json")
+                version = _stamp(path)
+                if version != "missing":
+                    if budget is not None:
+                        budget.charge(size=_source_size(path))
+                    thread, error = self.threads._load_path_report(path, clone=False, use_cache=False)
+                    payload = thread.to_dict() if thread else {}
+                    if thread:
+                        payload["workspace_root"] = _workspace(thread.workspace_root)
+                    self._rt_record(conn, path, generation, (version, payload, error))
+                    changed = True
+            conn.execute("DELETE FROM conv_list_meta WHERE index_kind='threadlist' AND conv_scope=? AND key=?",
+                         (self._rt_info.conv_scope, key))
+        if changed:
+            self._rt_put_meta(conn, "revision", int(self._rt_meta(conn, "revision")) + 1)
+            self._rt_put_meta(conn, "work_ready", self._work_source(conn))
+        return not self._pending_checks(conn, 1)
+
+    # 函数用途: 旧名单未记录可见条数，沿原维护配额按文件名续建；并发发布单独更新自己的成员。
+    def _backfill_work(self, conn, budget):
+        source = self._work_source(conn)
+        build = self._rt_meta(conn, "work_build")
+        after = self._rt_meta(conn, "work_after") if build else ""
+        prune = self._rt_meta(conn, "work_prune") if build else "work:"
+        if not build:
+            build = source
+            self._rt_put_meta(conn, "work_build", build)
+        pruned = self._prune_work(conn, prune, budget)
+        rows = conn.execute(
+            "SELECT path,sort_at FROM threadlist_entries WHERE conv_scope=? AND path>? ORDER BY path LIMIT ?",
+            (self._rt_info.conv_scope, after, _REBUILD_BATCH),
+        ).fetchall()
+        for name, sort_at in rows:
+            if budget is not None and budget.exhausted():
+                break
+            after = name
+            if budget is not None:
+                budget.charge(entries=1)
+            if name.endswith(".json") and is_opaque_id(name[:-5], kind="thread_id"):
+                path = self.root / name
+                if budget is not None:
+                    budget.charge(size=_source_size(path))
+                thread, error = self.threads._load_path_report(path, clone=False, use_cache=False)
+                self._work_member(conn, path, thread.to_dict() if thread else None, error)
+                # 不认识待核标记的旧写者会把超额项的活动时间写成零。
+                if sort_at == 0 and thread and thread.updated_at and self._oversize(path):
+                    self._rt_put_meta(conn, "check:" + path.stem, 1)
+        else:
+            if len(rows) < _REBUILD_BATCH and pruned:
+                self._rt_put_meta(conn, "work_build", "")
+                self._rt_put_meta(conn, "work_after", "")
+                # 旧写者可能改过已经走过的前缀。本轮走完再核对，期间仍由原读口作答。
+                if build == source:
+                    self._rt_put_meta(conn, "work_ready", source)
+                    return True
+                return False
+        self._rt_put_meta(conn, "work_after", after)
+        return False
+
+    # 函数用途: 用量候选按原来全量名单的时间、文件名正序排，坏账数独立于窗口和观察记录。
+    def audit_candidates(self, candidates):
+        with self._tool_snapshot() as source:
+            if source is None:
+                rows, errors = self.threads.list_report(limit=0)
+                return [row.thread_id for row in rows if row.thread_id in candidates], len(errors), bool(rows)
+            conn, scope = source
+            selected = []
+            for name in candidates:
+                if is_opaque_id(name, kind="thread_id"):
+                    thread, error = self.threads.load_report(name)
+                    if thread is not None and not error:
+                        selected.append((thread.updated_at, name + ".json", name))
+            if scope is not None:
+                unreadable = int(self._rt_meta(conn, "work_unreadable", "0"))
+                available = bool(selected) or int(self._rt_meta(conn, "work_visible", "0")) > 0
+            else:
+                # 旧库的坏件和超额项都记在时间零，快照已经排除了这类库。
+                unreadable = 0
+                available = bool(selected)
+            if not available:
+                available = any(row is not None for _, row, error in _activity_rows(self.threads, conn, scope))
+            return [name for _, _, name in sorted(selected)], unreadable, available
+
+    # 函数用途: 工作分块最终按公开编号而非文件名排序；用上页末编号定位，同一快照核对原会话。
+    def work_page(self, *, owner_home, after, limit, item, include):
+        with self._tool_snapshot() as source:
+            if source is None or source[1] is None or owner_home != os.path.realpath(self._rt_info.owner_root):
+                return None
+            conn, scope = source
+            size = int(self._rt_meta(conn, "work_visible", "0"))
+            errors = int(self._rt_meta(conn, "work_unreadable", "0"))
+            version = (self._rt_meta(conn, "page_epoch"), self._rt_meta(conn, "directory"),
+                       self._rt_meta(conn, "revision"), size, errors)
+            ref = resolve_kept_dir_ref(self.root)
+            lower = ""
+            if after:
+                bound = conn.execute("SELECT key FROM kept_files WHERE rowid=? AND family=?",
+                                     (after, ref.family.name)).fetchone()
+                if bound is not None and bound[0].startswith(ref.key_prefix):
+                    lower = bound[0][len(ref.key_prefix):-5]
+            if item:
+                names = [item[7:]] if item.startswith("thread:") and is_opaque_id(item[7:], kind="thread_id") else []
+            else:
+                names = [key[5:] for (key,) in conn.execute(
+                    "SELECT key FROM conv_list_meta WHERE index_kind='threadlist' AND conv_scope=? "
+                    "AND key>? AND key<'work;' AND value='visible' ORDER BY key LIMIT ?",
+                    (scope, "work:" + lower, limit),
+                )]
+            result, positions = [], {}
+            for name in names:
+                if not is_opaque_id(name, kind="thread_id"):
+                    return None
+                thread, error = self.threads.load_report(name)
+                if thread is not None and include(thread):
+                    result.append(thread)
+                    if not item:
+                        positions[name] = conn.execute("SELECT rowid FROM kept_files WHERE family=? AND key=?",
+                                                       (ref.family.name, ref.key_prefix + name + ".json")).fetchone()[0]
+                elif not item:
+                    return None
+            return result, size, errors, version, lower, positions
+
+    # 函数用途: 名单和会话共用一个只读快照。旧库未接手或投影没追上时，不能拿半张名单报完整结果。
+    @contextmanager
+    def _tool_snapshot(self):
+        from ..user_space import kept_files
+
+        target = self._rt_info
+        # 在检查任何标记前就进入只读域，连旧名单和原记录的读取也不能触发接管。
+        with ExitStack() as stack:
+            if target is not None:
+                conn = stack.enter_context(kept_files.readonly_snapshot(target.owner_root))
+                if conn is not None and kept_files._query_family_enabled_in_db(conn, target.marker_family, "user"):
+                    if (self._rt_meta(conn, "complete") == "1"
+                            and self._rt_meta(conn, "directory") == self._rt_kept_dir_stamp(conn)
+                            and self._work_current(conn) and not self._pending_checks(conn, 1)):
+                        yield conn, target.conv_scope
+                    else:
+                        yield None
+                    return
+            with self._connection(read_only=True) as conn:
+                if conn is not None:
+                    ready, changed = self._readonly_index_ready(conn)
+                    if changed:
+                        _record_probe_repair_hints(self.path, changed)
+                    # 旧独立库没有待核标记，零时间行可能是超额的最新会话。
+                    if ready and conn.execute("SELECT 1 FROM entries WHERE sort_at=0 LIMIT 1").fetchone() is None:
+                        yield conn, None
+                        return
+            yield None
+
+    # 函数用途: 按索引取候选，仍从规范记录核对归属、内部会话和继任发表，凑足可见条数即停。
+    def visible_report(self, *, limit, include):
+        with self._tool_snapshot() as source:
+            if source is None:
+                rows, errors = self.threads.list_report(limit=0)
+                rows.sort(key=lambda row: row.updated_at, reverse=True)
+                return [row for row in rows if include(row)][:limit], len(errors)
+            conn, scope = source
+            indexed = scope is not None
+            unreadable = int(self._rt_meta(conn, "work_unreadable", "0")) if indexed else 0
+            result = []
+            for name, thread, error in _activity_rows(self.threads, conn, scope):
+                if error and (not indexed or self._rt_meta(conn, "work:" + name) != "unreadable"):
+                    unreadable += 1
+                if thread is not None and include(thread):
+                    result.append(thread)
+                    if len(result) == limit:
+                        break
+            return result, unreadable
 
     @staticmethod
     def _partial_error() -> dict[str, object]:
@@ -290,6 +628,8 @@ class ThreadReadIndex(SessionListIndex):
                 if (
                     self._rt_meta(ro_conn, "complete") == "1"
                     and self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
+                    and self._work_current(ro_conn)
+                    and not self._pending_checks(ro_conn, 1)
                 ):
                     return {"coverage": "complete", "side_effects": "projection_only"}
             with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
@@ -297,6 +637,10 @@ class ThreadReadIndex(SessionListIndex):
                 self._uncached_refresh = True
                 try:
                     complete = self._rt_refresh(conn, budget=budget)
+                    if complete and not self._work_current(conn):
+                        complete = self._backfill_work(conn, budget)
+                    if complete:
+                        complete = self._check_deferred(conn, budget)
                 finally:
                     self._uncached_refresh = False
                 ended = self._rt_meta(conn, "passes_completed", "0") != passes
