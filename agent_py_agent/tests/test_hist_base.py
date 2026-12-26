@@ -53,3 +53,87 @@ def test_changed_source_slice(tmp_path, monkeypatch, owner):
         costs.append(1024 - cursors[0].remaining)
     print(owner, "changed-link-steps", costs)
     assert costs[0] == costs[1] <= 440
+
+
+# 函数用途: 给同一个线程加两档已完成历史，按正式分页和成员格式保存。
+def _thread_history(store, thread_id, count):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation import task_history
+    from agent_py_agent.agent.conversation.models import ThreadTaskLink
+
+    thread = store.threads.require(thread_id)
+    ids = tuple(f"old-link-{i}" for i in range(count))
+    for key in ids:
+        link = ThreadTaskLink(thread_id, key, "旧任务", status="completed")
+        store.storage.task_path(key).write_text(json.dumps(link.to_dict()))
+    path = store.storage.thread_path(thread_id)
+    task_history.initialize(path, replace(thread, task_ids=ids))
+    store.threads.write(replace(thread, task_ids=ids[-task_history.PAGE_SIZE:], task_history_version=1))
+
+
+# 函数用途: 批量复制同一类已结束的真实失败，不给旧索引预写新版筛选结果。
+def _failed_helpers(manager, count):
+    from dataclasses import replace
+    from pathlib import Path
+
+    from agent_py_agent.tests.test_rf_w2_provider_supply_redispatch import _settled
+
+    task = _settled(manager, failure="model_error")
+    locator = (manager.workspace / task.id / "task.json").read_text()
+    source = Path(json.loads(locator)["canonical_state_ref"])
+    body = source.read_text()
+    keys = [f"subagent-old-{i}" for i in range(count)]
+    for key in keys:
+        target = Path(str(source).replace(task.id, key))
+        target.parent.mkdir(parents=True)
+        target.write_text(body.replace(task.id, key))
+        folder = manager.workspace / key
+        folder.mkdir()
+        (folder / "task.json").write_text(locator.replace(task.id, key))
+    index = manager.persistence.run_index
+    with index.connect(write=True) as db:
+        for key in keys:
+            projection = index._prepare_projection(replace(task, id=key, root_id=key))
+            index._write_projection(db, projection, watch=False)
+        db.execute("DELETE FROM membership WHERE kind='supply_excluded'")
+    assert manager.load(keys[-1]).failure_type == "model_error"
+
+
+# 函数用途: 启动核过失败类型后，新来一轮主执行，只应处理仍在等待的孩子和它的父关联。
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_orphan_after_change(tmp_path, monkeypatch, kind):
+    import time
+
+    from agent_py_agent.agent.subagents.services.persistence import service
+    from agent_py_agent.tests.test_fc_owner_idle_calls import _make_owner_scheduler
+    from agent_py_agent.tests.test_gateway_orphan_reconciler import _context
+
+    monkeypatch.setattr(service, "_now", lambda: time.time() + 10)
+    costs = []
+    for count in wakes._COUNTS:
+        base, agent, _, _, thread = _make_owner_scheduler(tmp_path / str(count), kind)
+        home = agent.home_paths.owner_home_dir
+        store = agent.conversation_store
+        _thread_history(store, thread, count)
+        _failed_helpers(agent.subagents, count)
+        task = agent.subagents.create_run(goal="待核对", thought="检查", plan=["检查"], depth=1)
+        task.status = "PAUSED"
+        task.attributes.update(conversation_thread_id=thread, conversation_task_id="parent")
+        agent.subagents.save(task)
+        store.tasks.bind({"thread_id": thread, "task_id": task.id, "goal": "等待", "status": "active"})
+        label = "base" if kind == "main" else "owner"
+        controller = wakes.loops._GatewayOrphanReconciler(_context(agent, base))
+        try:
+            initial = controller._sweep_and_check(agent, label)
+            assert initial["parent_recovery_held"] == 1 and not initial["canonical_row_load_errors"]
+            wakes._other_writer(home, agent.home_paths.owner_id)
+            store.tasks.bind({"thread_id": thread, "task_id": "parent", "goal": "恢复", "status": "active"})
+            with wakes._measure(monkeypatch, home) as (calls, _):
+                result = controller._sweep_and_check(agent, label)
+            assert not result["parent_recovery_held"] and not result["orphan_idle"]
+            costs.append(calls["total"])
+            print(kind, "orphan", count, calls, flush=True)
+        finally:
+            controller._shutdown_executors()
+    assert max(costs) < 100 and costs[1] <= costs[0] + 4

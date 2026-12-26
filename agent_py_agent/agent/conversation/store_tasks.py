@@ -1488,6 +1488,12 @@ class TaskStore:
         except (OSError, ValueError, TypeError) as error:
             return [], [runtime_error_report(error, context='conversation.task_history.read')], [], coverage
 
+    # 函数用途: 按父子编号核对线程成员，再沿原路径读取关联和损坏回执。
+    def selected_links_report(self, thread_id, task_ids):
+        thread = self._require_thread(thread_id)
+        selected = task_history.selected_members(self.storage.thread_path(thread_id), thread, task_ids)
+        return self._links_for_ids(selected)
+
     # LLM: store_tasks 的持久化合同：从线程历史任务身份读取关联及错误，不扫描其它线程；修改须同步本领域调用方与存储回归。
     # 函数用途: 从线程历史任务身份读取关联及错误，不扫描其它线程。
     def list_report(self, thread_id: str, *, classify_missing: bool = False):

@@ -82,6 +82,7 @@ from ...models import (
     TaskStatus,
     VerificationEvidence,
     failure_type_from_task_status,
+    known_failure_type,
     task_has_failure_status,
     task_has_status,
     task_status_in,
@@ -1100,6 +1101,34 @@ class SubAgentPersistenceService:
             generation=generation,
             complete=complete,
         )
+
+    # 函数用途: 旧失败首次读规范记录，非供应失败随页签收，读坏或未提交的记录不签收。
+    def supply_failures_report(self):
+        if self.workspace_has_no_subagents(verify_disk=False):
+            return SubAgentListRunsReport(coverage="complete", complete=True)
+        identity = self._run_index_identity()
+        self.prepare_run_index_for_read()
+        runs, errors, pending = [], [], []
+        after = ""
+        while True:
+            selected, busy, after, generation = self.run_index.supply_review_page(after, RETENTION_SCAN_SLICE_ENTRIES)
+            pending.extend(busy)
+            report = self.list_runs_by_ids_report(selected)
+            errors.extend(report.load_errors)
+            checked = []
+            for task in report.runs:
+                if task.id not in selected or task.status not in SUBAGENT_RETRYABLE_FAILURE_STATUSES:
+                    raise SubagentRunIndexUnavailable("供应失败索引与规范运行不符，请核对运行索引 " + task.id)
+                if known_failure_type(task.failure_type) in PROVIDER_SUPPLY_FAILURE_TYPES:
+                    runs.append(task)
+                else:
+                    checked.append((task.id, selected[task.id]))
+            self._require_run_index_identity(identity)
+            self.run_index.exclude_supply_failures(checked)
+            if not after:
+                break
+        runs.sort(key=lambda item: item.updated_at or item.created_at, reverse=True)
+        return SubAgentListRunsReport(runs, errors, pending, "complete", str(generation), True)
 
     def list_current_runs_report(self, *, statuses: tuple[str, ...] = (), thread_id: str = "",
                                  include_unbound_thread: bool = False,

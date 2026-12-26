@@ -326,6 +326,11 @@ def _select_supervision_current_runs(
         include_open_capabilities=include_open_capabilities,
         tolerate_pending=True,
     )
+    return _supervision_current_report(report, predicate, errors_out)
+
+
+# 函数用途: 普通当前索引和供应失败索引共用逐条错误隔离与未提交回执。
+def _supervision_current_report(report, predicate, errors_out):
     report_errors = list(getattr(report, "load_errors", ()) or ())
     if report_errors:
         _raise_on_index_errors(report_errors, "subagent current index unavailable")
@@ -543,12 +548,15 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     if manager is None:
         return summary
     load_errors: list[dict[str, Any]] = []
-    tasks = _select_supervision_current_runs(
-        manager,
-        lambda task: known_failure_type(getattr(task, "failure_type", "")) in PROVIDER_SUPPLY_FAILURE_TYPES,
-        statuses=tuple(sorted(SUBAGENT_RETRYABLE_FAILURE_STATUSES)),
-        errors_out=load_errors,
-    )
+    if isinstance(manager, SubAgentManager):
+        tasks = _supervision_current_report(manager.persistence.supply_failures_report(), None, load_errors)
+    else:
+        tasks = _select_supervision_current_runs(
+            manager,
+            lambda task: known_failure_type(getattr(task, "failure_type", "")) in PROVIDER_SUPPLY_FAILURE_TYPES,
+            statuses=tuple(sorted(SUBAGENT_RETRYABLE_FAILURE_STATUSES)),
+            errors_out=load_errors,
+        )
     deferred, _ = _split_pending_load_errors(load_errors)
     if deferred:
         summary["pending_deferred"] = deferred

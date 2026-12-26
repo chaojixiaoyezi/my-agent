@@ -83,6 +83,35 @@ def contains(thread_path: Path, thread, task_id: str) -> bool:
     return _contains_member(root, manifest, task_id)
 
 
+# 函数用途: 只核对指定成员和它指向的页槽，缺页、未复制完和已移除的成员均不授予执行权。
+def selected_members(thread_path: Path, thread, task_ids):
+    root = history_root(thread_path)
+    manifest = read_manifest(root, thread)
+    if manifest is None:
+        if thread.task_history_version == 1:
+            raise FileNotFoundError(f"线程历史索引缺失 {root}")
+        return tuple(key for key in thread.task_ids if key in task_ids)
+    if manifest.get("incomplete"):
+        raise ValueError(f"线程历史索引未完成 {root}")
+    pages = {}
+    selected = []
+    for key in task_ids:
+        record = _read_member(root, key)
+        if not _member_visible(record, manifest, key):
+            continue
+        slot = record["position"]
+        if type(slot) is not int or slot < 0:
+            raise ValueError(f"线程任务位置无效 {root} {key}")
+        number, offset = divmod(slot, PAGE_SIZE)
+        if number not in pages:
+            pages[number] = _read(root, ("pages", f"{number}.json"))
+        rows = pages[number]
+        if not isinstance(rows, list) or offset >= len(rows) or rows[offset] != key:
+            raise ValueError(f"线程任务分页与成员不符 {root} {key}")
+        selected.append(key)
+    return tuple(selected)
+
+
 def _contains_member(root, manifest, task_id, *, position=None):
     return _member_visible(_read_member(root, task_id), manifest, task_id, position=position)
 

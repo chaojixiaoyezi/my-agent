@@ -83,7 +83,14 @@ def conversation_lifecycle_decisions(
         if not callable(report):
             _hold_scopes(decisions, scopes, "conversation_store_unavailable")
             continue
-        snapshot = _load_thread_snapshot(report, thread_id)
+        selected = getattr(store.tasks, "selected_links_report", None)
+        if callable(selected):
+            from functools import partial
+
+            keys = dict.fromkeys(key for scope in scopes for key in (scope.parent_task_id, scope.run_id))
+            snapshot = _load_thread_snapshot(partial(selected, task_ids=keys), thread_id)
+        else:
+            snapshot = _load_thread_snapshot(report, thread_id)
         if snapshot is None:
             _hold_scopes(decisions, scopes, "conversation_thread_unavailable")
             continue
