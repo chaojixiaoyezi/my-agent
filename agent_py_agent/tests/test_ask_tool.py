@@ -337,3 +337,53 @@ def test_selection_calls(homes, monkeypatch):
             assert _selected_task_workspace(task) == target
             assert _selected_task_workspace(task / ".." / task.name) == target
     _bounded("续接任务目录", totals, 12)
+
+
+# 函数用途: 重放已提交状态仍须修补缺失的摘要字段值，换成外部目录或别的任务后不能写。
+def test_workspace_status_calls(homes, monkeypatch):
+    from agent_py_agent.agent.conversation.store_tasks import sync_task_workspace_status
+
+    totals = []
+    for home in homes:
+        owner = home.owner_home_dir
+        task = owner / "runs/2026-12-26/ask"
+        directory = task / "work/summaries"
+        directory.mkdir(parents=True)
+        state = task / "work/state.json"
+        summary = directory / "current_summary.md"
+        state.write_text(json.dumps(dict(task_id="ask", status="RUNNING", current_step="RUNNING")))
+        summary.write_text("- status: RUNNING\n- current_step: RUNNING\n")
+        link = ThreadTaskLink("ask-thread", "ask", "状态同步", status="completed", task_path=str(task))
+        with step_looks.one_step(), _count_calls(monkeypatch) as calls:
+            sync_task_workspace_status(link, 100, owner_home=str(owner))
+            totals.append(calls.total())
+            print(home.owner_id, "状态", calls)
+        saved = state.read_bytes()
+        assert json.loads(saved)["status"] == "DONE"
+        summary.write_text("- status: RUNNING\n- current_step: RUNNING\n")
+        with step_looks.one_step():
+            sync_task_workspace_status(link, 101, owner_home=str(owner))
+            assert state.read_bytes() == saved
+            assert summary.read_text() == "- status: DONE\n- current_step: DONE\n"
+        for unsafe in (b"{", b'{"task_id":"another","status":"RUNNING"}'):
+            state.write_bytes(unsafe)
+            with step_looks.one_step():
+                sync_task_workspace_status(link, 102, owner_home=str(owner))
+                assert state.read_bytes() == unsafe
+        state.write_bytes(saved)
+        summary.unlink()
+        external_summary = home.root.parent / "foreign-summary"
+        external_summary.write_text("- status: RUNNING\n- current_step: RUNNING\n")
+        summary.symlink_to(external_summary)
+        with step_looks.one_step():
+            sync_task_workspace_status(link, 103, owner_home=str(owner))
+            assert external_summary.read_text() == "- status: RUNNING\n- current_step: RUNNING\n"
+        outside = home.root.parent / "external"
+        (task / "work").rename(outside)
+        (task / "work").symlink_to(outside, target_is_directory=True)
+        (outside / "state.json").write_text('{"task_id":"ask","status":"RUNNING"}')
+        with step_looks.one_step():
+            sync_task_workspace_status(link, 104, owner_home=str(owner))
+            assert json.loads((outside / "state.json").read_text())["status"] == "RUNNING"
+    # 包含持久目录归属校验和提交门内的留存引用复核，飞书目录多两级。
+    _bounded("任务状态", totals, 160)

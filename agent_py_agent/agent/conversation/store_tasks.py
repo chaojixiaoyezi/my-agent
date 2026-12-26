@@ -31,6 +31,7 @@ from ..gateway_parts.io import (
     locked_file_transition,
     update_json_file_atomic,
 )
+from ..path_access_policy import resolve_access_path
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import task_history
 from .capability_selection_state import TaskCapabilitySelection
@@ -480,7 +481,7 @@ def sync_task_workspace_status(
         unresolved_state_path = task_root / "work" / "state.json"
         if unresolved_state_path.is_symlink() or unresolved_state_path.parent.is_symlink():
             raise ValueError("task workspace state path cannot use symbolic links")
-        state_path = unresolved_state_path.resolve(strict=False)
+        state_path = resolve_access_path(unresolved_state_path)
         state_path.relative_to(task_root)
     except ValueError as exc:
         _STORE_LOGGER.warning(
@@ -543,7 +544,7 @@ def sync_task_workspace_status(
                 _publish_task_workspace_index(task_root, Path(owner_path), existing_raw)
                 return
         commit_scope = None
-        if workspace_pin_owner(state_path) == Path(owner_path).resolve():
+        if workspace_pin_owner(state_path) == resolve_access_path(Path(owner_path)):
             def commit_scope():
                 return workspace_pin_publication(state_path)
         updated_state = update_json_file_atomic(state_path, updater, require_existing=True, commit_scope=commit_scope)
@@ -600,7 +601,7 @@ def _sync_task_workspace_summary_status(
         return
     if summary_path.is_symlink() or summary_path.parent.is_symlink():
         raise ValueError("task workspace summary path cannot use symbolic links")
-    summary_path.resolve(strict=False).relative_to(task_root)
+    resolve_access_path(summary_path).relative_to(task_root)
     status = str(state.get("status") or "UNKNOWN").strip().upper() or "UNKNOWN"
     # 这个函数会按行重写文件，所以边界必须与写回时用的 "\n" 一致：用 splitlines() 会把
     # 摘要正文里的 NEL/U+2028 等字符当成换行切开，重写时又被落成 LF——静默改写任务产物。
