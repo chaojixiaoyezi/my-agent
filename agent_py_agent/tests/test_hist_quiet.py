@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 from contextlib import closing
+from functools import partial
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -16,16 +18,22 @@ import pytest
 from agent_py_agent.agent import owner_activity_index
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+from agent_py_agent.agent.gateway_parts import control_operation_service as ops
+from agent_py_agent.agent.gateway_parts import control_service
+from agent_py_agent.agent.gateway_parts import stop_convergence as stops
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.subagents import cancellation
+from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
 from agent_py_agent.agent.user_space import automatic_storage_upgrade as upgrade
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id, resolve_owner_home_location
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
 from agent_py_agent.cli import gateway_loops as loops
+from agent_py_agent.tests import test_hist_receipts as receipts
 from agent_py_agent.tests.test_s2w4_due_wakeup import context_for
 
 KEPT_VIEW = False
@@ -181,3 +189,74 @@ def test_view_rotation_quiet_until_publication(tmp_path, relative, finished, has
             assert not installs.called
     finally:
         kept_files.close_connections(home, scope="user")
+
+
+# 函数用途: 走真实的子代理定位文件和规范正文，让原轮在停止退避期间转入历史。
+@OWNERS
+@HISTORY
+def test_finished_runner_after_first_proof_check(tmp_path, relative, finished, monkeypatch):
+    home = tmp_path / "owners" / relative
+    _history(home, finished)
+    paths = gateway_paths_from_root(home / "workspace/runtime/services/gateway")
+    for folder in ("control_operations", "stop_obligations"):
+        (paths.root / folder).mkdir(parents=True)
+    clock = SimpleNamespace(now=receipts._NOW, monotonic=time.monotonic)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(ops, "time", clock)
+    monkeypatch.setattr(stops, "time", clock)
+    monkeypatch.setattr(stops, "_INDEXES", {})
+    monkeypatch.setattr(control_service, "_request_agent_for_scope", lambda agent, scope: agent)
+    number = finished + int(relative != "local/main")
+    receipt = receipts._waiting(paths, number)
+    run = f"run-{number}"
+    manager = SimpleNamespace(workspace=home / "workspace/subagents")
+    manager.persistence = SubAgentPersistenceService(manager, read_only=True)
+    manager.load = manager.persistence.load
+    manager.lifecycle = SimpleNamespace(checkpoint_stopped_runner=partial(cancellation.checkpoint_stopped_runner, manager))
+    agent = SimpleNamespace(subagents=manager)
+    locator = manager.workspace / run / "task.json"
+    canonical = home / "runs/task/work/agents" / run / "canonical_state.json"
+    locator.parent.mkdir(parents=True)
+    canonical.parent.mkdir(parents=True)
+    locator.write_text(json.dumps(dict(schema_version="subagent-state-locator.v1", run_id=run,
+                                       task_workspace_dir=str(home / "runs/task"),
+                                       agent_run_workspace_dir=str(canonical.parent))))
+    session = dict(schema_version="runner_session_pool.v1", run_id=run, attempt_id="attempt",
+                   session_id="session", started_at=10, status="running")
+    task = dict(id=run, goal="工作", thought="", plan=[], status="CANCELLED", attributes={"runner_session": session})
+    canonical.write_text(json.dumps(task))
+    for item in (canonical, locator):
+        os.utime(item, (30, 30))
+    assert receipts._drain(agent, paths) == stops._STOP_CHECK_BASE_SECONDS
+    clock.now += stops._STOP_CHECK_BASE_SECONDS
+    with patch.object(manager.persistence, "load", wraps=manager.persistence.load) as read:
+        with patch.object(manager, "load", read):
+            assert receipts._drain(agent, paths) == 2 * stops._STOP_CHECK_BASE_SECONDS
+        repeated = read.call_count
+    # 坏记录和已经退出的后继会话都不能证明原代退出。
+    canonical.write_text("{")
+    clock.now += 2 * stops._STOP_CHECK_BASE_SECONDS
+    assert receipts._drain(agent, paths) == 4 * stops._STOP_CHECK_BASE_SECONDS
+    task["attributes"] = dict(runner_session=dict(session, attempt_id="next", status="completed", ended_at=20))
+    canonical.write_text(json.dumps(task))
+    clock.now += 4 * stops._STOP_CHECK_BASE_SECONDS
+    assert receipts._drain(agent, paths) == 8 * stops._STOP_CHECK_BASE_SECONDS
+    # 只有原会话的物证有效，不能借后继会话结清。
+    task["attributes"] = dict(runner_session=dict(session, attempt_id="next", session_id="new"),
+                              runner_session_history=[dict(session, status="completed", ended_at=20)])
+    staged = canonical.with_suffix(".next")
+    staged.write_text(json.dumps(task))
+    subprocess.run([sys.executable, "-I", "-c", "import os,sys; os.replace(sys.argv[1],sys.argv[2])",
+                    staged, canonical], check=True)
+    clock.now += 8 * stops._STOP_CHECK_BASE_SECONDS
+    with patch.object(cancellation, "runner_attempt_occupies_slot", return_value=True):
+        assert receipts._drain(agent, paths) == 16 * stops._STOP_CHECK_BASE_SECONDS
+    clock.now += 16 * stops._STOP_CHECK_BASE_SECONDS
+    remaining = receipts._drain(agent, paths)
+    saved = ops.read_gateway_control_operation(paths, receipt.operation_id)
+    assert remaining is None and saved.result["details"]["convergence"]["identity_observation_closed"]
+    assert saved.state == "physical_exit_unconfirmed"
+    assert repeated == 0
+    stops._INDEXES.clear()
+    clock.now += stops._STOP_QUIET_MAX_SECONDS
+    assert receipts._drain(agent, paths) is None
