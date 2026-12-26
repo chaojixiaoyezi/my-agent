@@ -286,7 +286,13 @@ class Gateway:
         for body in ({"operation": "add", "conversation_id": person.conv, "profile_id": pid, "profile": profile},
                      {"operation": "set_default", "profile_id": pid},
                      {"operation": "select", "conversation_id": person.conv, "profile_id": pid}):
-            status, reply = self.http_json("POST", "/client/models", person, body)
+            # 同一个人的另一件短事正占着模型资料时，回答是“忙”；机器慢时常见。与客户端一样，等它做完再说一次。
+            until = time.monotonic() + 20
+            while True:
+                status, reply = self.http_json("POST", "/client/models", person, body)
+                if reply.get("error_code") != "MODEL_METADATA_BUSY" or time.monotonic() > until:
+                    break
+                time.sleep(0.1)
             assert status == 200 and reply.get("ok") is True, (status, reply)
 
     def submit(self, person: Person, goal: str, conv: str | None = None) -> str:

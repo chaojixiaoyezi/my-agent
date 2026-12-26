@@ -2825,21 +2825,66 @@ def _stamp_of(info: os.stat_result) -> _FileStamp:
     return int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns)
 
 
+# LLM: 几万份旧文件都在同几个文件夹里；读每一份都从头核对着打开它的文件夹，比读文件本身还慢，几个读者还互相等。
+#   只在连着处理一批的这段时间里留着上一个文件夹的句柄。打开的时候已经逐级核对过，之后这个文件夹被换掉，手里的也还是原来那个。
+# 函数用途: 这个线程连着处理一批旧文件时，手里正打开着的那个文件夹。
+class _FolderInHand(threading.local):
+    def __init__(self) -> None:
+        self.keeping = False
+        self.folder: str | None = None
+        self.descriptor: int | None = None
+
+    def put_down(self) -> None:
+        descriptor, self.folder, self.descriptor = self.descriptor, None, None
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+_FOLDER_IN_HAND = _FolderInHand()
+
+
+# 函数用途: 这期间本线程接连处理的旧文件，同一个文件夹只打开一次；结束时关掉。
+@contextmanager
+def _one_folder_after_another() -> Iterator[None]:
+    if _FOLDER_IN_HAND.keeping:
+        yield
+        return
+    _FOLDER_IN_HAND.keeping = True
+    try:
+        yield
+    finally:
+        _FOLDER_IN_HAND.keeping = False
+        _FOLDER_IN_HAND.put_down()
+
+
 # LLM: 个人的旧文件夹归这个人管，列完以后它可能被换成通向别人文件夹的链接。看、读、删都从这个人的根起逐级不跟随链接
 #   打开所在目录，再在目录句柄下按名字做：换成链接的打不开，别人的文件读不进来，也删不掉。
-# 函数用途: 个人目录下的旧文件给出所在目录的句柄；不在个人目录下、或系统没有目录句柄时给 None，按路径做。
-@contextmanager
-def _older_place(path: Path) -> Iterator[int | None]:
+# 函数用途: 打开一份旧文件所在的目录；不在个人目录下、或系统没有目录句柄时给 None，按路径做。
+def _open_older_folder(path: Path) -> int | None:
     found = extract_user_owner_root(path.parts)
     if found is None or not found[1] or not _OPEN_BY_DIR_FD:
-        yield None
-        return
+        return None
     root, rest = found
-    descriptor = open_directory_beneath(root, rest[:-1], require_dir_fd=True)
+    return open_directory_beneath(root, rest[:-1], require_dir_fd=True)
+
+
+# 函数用途: 个人目录下的旧文件给出所在目录的句柄；连着处理一批的时候，下一份还在同一个文件夹就接着用。
+@contextmanager
+def _older_place(path: Path) -> Iterator[int | None]:
+    hand, folder = _FOLDER_IN_HAND, os.path.dirname(path)
+    if hand.keeping:
+        if hand.folder != folder:
+            hand.put_down()
+            hand.descriptor = _open_older_folder(path)
+            hand.folder = folder
+        yield hand.descriptor
+        return
+    descriptor = _open_older_folder(path)
     try:
         yield descriptor
     finally:
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def _look_in(place: int | None, path: Path) -> os.stat_result:
@@ -3110,11 +3155,12 @@ class OlderFiles:
         settled = True
         for source in self._sources:
             settled = source.retire() and settled
-        for path, stamp in self._files.items():
-            with _stays_when_stuck(path):
-                removed = _unlink_legacy_file_and_lock(path, stamp)
-                settled = removed is not None and settled
-                self.removed += bool(removed)
+        with _one_folder_after_another():
+            for path, stamp in self._files.items():
+                with _stays_when_stuck(path):
+                    removed = _unlink_legacy_file_and_lock(path, stamp)
+                    settled = removed is not None and settled
+                    self.removed += bool(removed)
         for path, stamps in self._databases.items():
             with _stays_when_stuck(path):
                 settled = _unlink_older_database(path, stamps) and settled
@@ -3251,16 +3297,17 @@ class _OlderRecord(NamedTuple):
 
 def _read_older_pile(family: KeptFileFamily, pile: Iterable[tuple[str, Path]]) -> list[_OlderRecord]:
     seen, got = OlderFiles(), []
-    for key, path in pile:
-        try:
-            body = seen.read(path)
-        except OLDER_CONTENT_ERRORS as exc:  # keep: 一份读不了只影响它自己；错误跟着它交回去，接的人记日志、留原件
-            got.append(_OlderRecord(key, path, fault=exc))
-            continue
-        if body is None:
-            got.append(_OlderRecord(key, path))
-        else:
-            got.append(_OlderRecord(key, path, seen.stamp(path), body if family.looks_inside else b"", family.stored(body)))
+    with _one_folder_after_another():
+        for key, path in pile:
+            try:
+                body = seen.read(path)
+            except OLDER_CONTENT_ERRORS as exc:  # keep: 一份读不了只影响它自己；错误跟着它交回去，接的人记日志、留原件
+                got.append(_OlderRecord(key, path, fault=exc))
+                continue
+            if body is None:
+                got.append(_OlderRecord(key, path))
+            else:
+                got.append(_OlderRecord(key, path, seen.stamp(path), body if family.looks_inside else b"", family.stored(body)))
     return got
 
 
