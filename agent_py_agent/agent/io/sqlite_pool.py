@@ -1797,20 +1797,15 @@ def _dispatch_checkpoint(registry: _Registry) -> None:
         logging.getLogger(__name__).warning("SQLITE_WAL_SUBMIT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
 
 
-def resume_wal_checkpoint(path: Path | str | None = None) -> None:
-    """借用结束只唤起本库。常规清退每片只取一库，兼顾其他进程的读者。"""
+def resume_wal_checkpoint() -> None:
+    """常规清退每片只取一库，兼顾其他进程的读者。"""
     registry = _REGISTRY
     if not registry.checkpoints:
         return
     with _EXTERNAL_POOL_LOCK:
-        if path is None:
-            if not registry.checkpoints:
-                return
-            path = next(iter(registry.checkpoints))
-        elif isinstance(path, str):
-            path = Path(path)
-        if path not in registry.checkpoints:
+        if not registry.checkpoints:
             return
+        path = next(iter(registry.checkpoints))
         registry.checkpoint_ready[path] = None
     _dispatch_checkpoint(registry)
 

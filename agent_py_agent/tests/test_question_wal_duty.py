@@ -1,12 +1,13 @@
-"""按归还、工位释放和维护的先后顺序，核对最后一笔提交留下的日志。"""
+"""按提交、工位释放和维护的先后顺序，核对最后一笔提交留下的日志。"""
 import sqlite3
 import threading
 from contextlib import closing, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.io import history_maintenance, sqlite_pool
 from agent_py_agent.agent.user_space import kept_files
 
 
@@ -30,45 +31,74 @@ def _gateway(root, count):
         kept_files.close_connections(root, scope="gateway")
 
 
+@pytest.fixture
+def copies(monkeypatch):
+    jobs = []
+    pool = history_maintenance.HISTORY_REPAIR_WORKERS
+    submit = pool.submit
+
+    def track(fn, *args, **kwargs):
+        job = submit(fn, *args, **kwargs)
+        jobs.append(job)
+        return job
+
+    monkeypatch.setattr(pool, "submit", track)
+    yield jobs
+    for job in jobs:
+        job.result()
+
+
 @pytest.mark.parametrize("count", (4500, 45000))
-@pytest.mark.parametrize("blocker", ("borrowed", "reader", "external"))
-def test_last_write_survives_until_release_or_maintenance(tmp_path, blocker, count):
-    attempted, done = threading.Event(), threading.Event()
-    attempts = []
+@pytest.mark.parametrize("scope", ("gateway", "user", "search", "readonly"))
+def test_only_maintenance_resumes_a_log_after_reads(tmp_path, count, scope, copies):
+    from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.agent.local_storage.schema import _checkpoint_search
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.runtime_db.schema import one_read_snapshot
 
-    def copy(path):
-        result = kept_files._checkpoint_gateway(path)
-        attempts.append(Path(f"{path}-wal").stat().st_size)
-        (attempted if len(attempts) == 1 else done).set()
-        return result
+    if scope == "gateway":
+        path = kept_files.db_path_for_root(tmp_path, "gateway")
+        borrow = partial(kept_files._borrow_gateway_connection, path)
+        maintain = kept_files._checkpoint_gateway
+    elif scope == "search":
+        path = tmp_path / "local.db"
+        store = LocalStore(path, _operations_elsewhere=True)
+        borrow, maintain = store._connection, _checkpoint_search
+    else:
+        path = tmp_path / "runtime.db"
+        store = RuntimeRepository(path)
+        borrow = RuntimeRepository(path, read_only=True)._runtime_connection if scope == "readonly" else store._runtime_connection
+        maintain = store._checkpoint_runtime
 
-    with _gateway(tmp_path, count) as (path, writer):
-        borrow = nullcontext(writer) if blocker == "external" else kept_files._borrow_gateway_connection(path)
-        with borrow as reader:
-            if blocker != "borrowed":
-                # 另借一条归还。后台可以做 PASSIVE，但不能截断前一条的快照。
-                with kept_files._borrow_gateway_connection(path):
-                    pass
-                reader.execute("BEGIN")
-                assert reader.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] > 0
-                with closing(sqlite3.connect(path, isolation_level=None)) as other:
-                    other.execute("PRAGMA wal_autocheckpoint=0")
-                    other.execute("UPDATE history SET body=x'' WHERE id=1")
-            sqlite_pool.request_wal_checkpoint(path, copy)
-            assert attempted.wait(5)
+    seed = _gateway(tmp_path, count) if scope == "gateway" else nullcontext()
+    with seed, closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        if scope != "gateway":
+            writer.execute("CREATE TABLE history(id INTEGER PRIMARY KEY, body BLOB)")
+            writer.execute(
+                "WITH RECURSIVE h(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM h WHERE i<?) "
+                "INSERT INTO history SELECT i,zeroblob(?) FROM h", (count, 36000000 // count),
+            )
+        with borrow() as db, one_read_snapshot(db):
+            assert db.execute("SELECT count(*) FROM history").fetchone()[0] == count
+            writer.execute("UPDATE history SET body=x'' WHERE id=1")
+            # 给网关留一条空闲连接，确保第一轮确实被读快照拦住。
+            with borrow() as short:
+                assert short.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] == 0
+            sqlite_pool.request_wal_checkpoint(path, maintain)
+            copies[0].result()
             assert sqlite_pool.wal_checkpoint_due(path)
-            if blocker != "borrowed":
-                assert reader.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] > 0
-                if blocker != "external":
-                    reader.execute("COMMIT")
-        if blocker == "external":
-            writer.execute("COMMIT")
-            sqlite_pool.schedule_idle_retirement(max_entries=1, max_ms=75)
-        assert done.wait(5), attempts
-        assert attempts == [attempts[0], 0]
-        assert writer.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] == (
-            36000000 // count if blocker == "borrowed" else 0
-        )
+            for _ in range(2):
+                with borrow() as short:
+                    assert short.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] == 0
+                copies[-1].result()
+            assert db.execute("SELECT length(body) FROM history WHERE id=1").fetchone()[0] > 0
+            assert len(copies) == 1
+        assert len(copies) == 1
+        sqlite_pool.schedule_idle_retirement(max_entries=1, max_ms=75)
+        copies[1].result()
+        assert len(copies) == 2 and Path(f"{path}-wal").stat().st_size == 0
+        assert writer.execute("SELECT count(*) FROM history").fetchone() == (count,)
 
 
 @pytest.mark.parametrize("count", (4500, 45000))
@@ -103,49 +133,3 @@ def test_free_worker_picks_next_database_and_late_commit(tmp_path, count, monkey
         assert late.wait(5), order
         assert order == [a, b, a]
         assert not sqlite_pool.wal_checkpoint_due(a) and not sqlite_pool.wal_checkpoint_due(b)
-
-
-@pytest.mark.parametrize("count", (4500, 45000))
-@pytest.mark.parametrize("scope", ("user", "search", "readonly"))
-def test_releasing_read_lease_wakes_only_its_database(tmp_path, count, scope):
-    from agent_py_agent.agent.local_storage import LocalStore
-    from agent_py_agent.agent.local_storage.schema import _checkpoint_search
-    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-    from agent_py_agent.agent.runtime_db.schema import one_read_snapshot
-
-    if scope == "search":
-        path = tmp_path / "local.db"
-        store = LocalStore(path, _operations_elsewhere=True)
-        borrow = store._connection
-        maintain = _checkpoint_search
-    else:
-        path = tmp_path / "runtime.db"
-        store = RuntimeRepository(path)
-        borrow = RuntimeRepository(path, read_only=True)._runtime_connection if scope == "readonly" else store._runtime_connection
-        maintain = store._checkpoint_runtime
-
-    attempted, finished = threading.Event(), threading.Event()
-    sizes = []
-
-    def copy(db_path):
-        result = maintain(db_path)
-        sizes.append(Path(f"{db_path}-wal").stat().st_size)
-        (attempted if len(sizes) == 1 else finished).set()
-        return result
-
-    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
-        writer.execute("PRAGMA wal_autocheckpoint=0")
-        writer.execute("CREATE TABLE history(id INTEGER PRIMARY KEY, body BLOB)")
-        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
-        with borrow() as db, one_read_snapshot(db):
-            assert db.execute("SELECT count(*) FROM history").fetchone()[0] == 0
-            writer.execute(
-                "WITH RECURSIVE h(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM h WHERE i<?) "
-                "INSERT INTO history SELECT i,zeroblob(?) FROM h", (count, 36000000 // count),
-            )
-            sqlite_pool.request_wal_checkpoint(path, copy)
-            assert attempted.wait(5)
-            assert db.execute("SELECT count(*) FROM history").fetchone()[0] == 0
-        assert finished.wait(5), sizes
-        assert len(sizes) == 2 and sizes[0] > 0 and sizes[1] == 0
-        assert writer.execute("SELECT count(*) FROM history").fetchone()[0] == count

@@ -564,7 +564,6 @@ def _release_gateway_connection(db_key: str, conn: sqlite3.Connection) -> None:
     pool = _pool_for(db_key)
     if len(pool) < _GATEWAY_IDLE_POOL_MAX_COUNT:
         pool.append(conn)
-        sqlite_pool.resume_wal_checkpoint(db_key)
     else:
         conn.close()
 

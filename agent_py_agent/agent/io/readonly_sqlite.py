@@ -500,7 +500,6 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
         SQLITE_POOLED_CAPACITY_WAIT_SECONDS,
         check_read_cancelled,
         reserve_readonly_sqlite_connection,
-        resume_wal_checkpoint,
     )
     from .sqlite_scope import (
         borrow_reused_projection_read,
@@ -751,5 +750,3 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
     finally:
         if directory_capacity is not None:
             directory_capacity.release()
-        if stage != "not_started":
-            resume_wal_checkpoint(path)

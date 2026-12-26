@@ -1262,8 +1262,6 @@ def scoped_guarded_connection(path: Path, read_only: bool, connect: Callable[[],
         if sqlite_error_details(error).get("category") == "structural":
             _cleanup_preserving_error(lambda: request_runtime_db_recovery(path, reason="sqlite_structural_error"), error)
         raise
-    finally:
-        sqlite_pool.resume_wal_checkpoint(path)
 
 
 def retire_scoped_database(path: Path) -> bool:
