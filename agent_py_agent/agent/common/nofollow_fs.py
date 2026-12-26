@@ -111,6 +111,10 @@ class ManagedFileReadLimitExceeded(ValueError):
         self.observed_bytes = int(observed_bytes)
 
 
+class ShortWriteError(OSError):
+    """写入没有推进，系统也没有提供 errno。"""
+
+
 # LLM: Append is anchored at an already trusted root; relative parts are fixed application data,
 # not model input. Parent creation and the final file open both use dir_fd and O_NOFOLLOW.
 # 函数用途: 在可变工作区内安全创建父目录并向宿主管理的文本账本追加一段内容。
@@ -121,9 +125,12 @@ def append_text_beneath(
     *,
     directory_mode: int = 0o700,
     file_mode: int = 0o600,
-) -> None:
-    append_volume_record_beneath(
+    close_line: bytes = b"",
+) -> int | None:
+    """只在实际补行尾时返回原文件大小，供调用方记一次诊断。"""
+    return append_volume_record_beneath(
         root, relative_parts, text, seal_bytes=None, directory_mode=directory_mode, file_mode=file_mode,
+        close_line=close_line,
     )
 
 
@@ -136,12 +143,12 @@ def append_volume_record_beneath(
     seal_bytes: int | None,
     directory_mode: int = 0o700,
     file_mode: int = 0o600,
-) -> None:
+    close_line: bytes = b"",
+) -> int | None:
     _validate_relative_parts(relative_parts)
     payload = text.encode("utf-8") if isinstance(text, str) else text
     if not _supports_dir_fd():
-        _append_text_portable(root, relative_parts, payload, directory_mode, file_mode, seal_bytes)
-        return
+        return _append_text_portable(root, relative_parts, payload, directory_mode, file_mode, seal_bytes, close_line)
     parent_fd = open_directory_beneath(
         root,
         relative_parts[:-1],
@@ -153,7 +160,7 @@ def append_volume_record_beneath(
         descriptor = _openat_file(
             parent_fd,
             relative_parts[-1],
-            os.O_WRONLY | os.O_APPEND | os.O_CREAT,
+            (os.O_RDWR if close_line else os.O_WRONLY) | os.O_APPEND | os.O_CREAT,
             file_mode,
         )
         pre_info = os.fstat(descriptor)
@@ -162,7 +169,7 @@ def append_volume_record_beneath(
              int(pre_info.st_mtime_ns), int(pre_info.st_ctime_ns))
             if pre_info.st_nlink == 1 else None
         )
-        _write_append(descriptor, payload, pre_info.st_size, seal_bytes)
+        return _write_append(descriptor, payload, pre_info.st_size, seal_bytes, close_line)
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -170,15 +177,28 @@ def append_volume_record_beneath(
 
 
 # 函数用途: 根据实际打开的文件判断卷首和卷尾，避免用打开前的路径快照判断是否新建。
-def _write_append(descriptor: int, payload: bytes, before: int, seal_bytes: int | None) -> None:
+def _write_append(descriptor: int, payload: bytes, before: int, seal_bytes: int | None,
+                  close_line: bytes) -> int | None:
+    closed = None
+    if close_line and before:
+        # 只核对已验证句柄的最后一个字节。补行尾与新记录一起追加，不重开、不改写旧行。
+        if hasattr(os, "pread"):
+            last = os.pread(descriptor, 1, before - 1)
+        else:
+            os.lseek(descriptor, before - 1, os.SEEK_SET)
+            last = os.read(descriptor, 1)
+        if last != b"\n":
+            closed = before
+            payload = close_line + payload
     view = memoryview(payload)
     while view:
         written = os.write(descriptor, view)
         if written <= 0:
-            raise OSError("short write while appending managed file")
+            raise ShortWriteError("short write while appending managed file")
         view = view[written:]
     if seal_bytes is None or not before or before + len(payload) >= seal_bytes:
         os.fsync(descriptor)
+    return closed
 
 
 # LLM: 文本复用同一二进制 no-follow 链；缺失返回 None，路径违规与 UTF-8 损坏显式失败，不缓存未验证内容。
@@ -745,7 +765,7 @@ def write_chunks_atomic_beneath(
             while view:
                 written = os.write(descriptor, view)
                 if written <= 0:
-                    raise OSError("short write while replacing managed file")
+                    raise ShortWriteError("short write while replacing managed file")
                 view = view[written:]
         if durable:
             os.fsync(descriptor)
@@ -1453,7 +1473,8 @@ def _append_text_portable(
     directory_mode: int,
     file_mode: int,
     seal_bytes: int | None,
-) -> None:
+    close_line: bytes,
+) -> int | None:
     _ = directory_mode
     target = _portable_path(root, parts, create=True)
     if target.is_symlink() or (
@@ -1462,7 +1483,7 @@ def _append_text_portable(
         raise NoFollowPathError("managed file is not regular")
     descriptor = os.open(
         target,
-        os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        (os.O_RDWR if close_line else os.O_WRONLY) | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
         file_mode,
     )
     try:
@@ -1474,7 +1495,7 @@ def _append_text_portable(
         )
         if not stat.S_ISREG(pre_info.st_mode) or pre_info.st_nlink != 1:
             raise NoFollowPathError("managed file is not regular")
-        _write_append(descriptor, payload, pre_info.st_size, seal_bytes)
+        return _write_append(descriptor, payload, pre_info.st_size, seal_bytes, close_line)
     finally:
         os.close(descriptor)
 
@@ -1625,6 +1646,7 @@ def _same_identity(left: os.stat_result, right: os.stat_result) -> bool:
 __all__ = [
     "ManagedFileReadLimitExceeded",
     "NoFollowPathError",
+    "ShortWriteError",
     "append_text_beneath",
     "append_volume_record_beneath",
     "last_append_pre_stamp",
