@@ -33,7 +33,7 @@ from ..io.readonly_sqlite import (
     _regular_identity,
     _verify_sidefiles,
 )
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, main_table_exists
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import ensure_private_sqlite_birth
 from ..local_storage.cold_segment_engine import (
@@ -273,8 +273,7 @@ def rehydrate_repository_result(repo: Any, result: Any) -> Any:
 
 
 def _ref_table_present(conn) -> bool:
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_operation_result_blobs'"
-                        ).fetchone() is not None
+    return main_table_exists(conn, "tool_operation_result_blobs")
 
 
 def _chunks(values: tuple, size: int = 500):

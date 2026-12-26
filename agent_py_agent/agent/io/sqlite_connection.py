@@ -1,5 +1,5 @@
 # LLM: SQLite 的 in_transaction 不覆盖未结束 SELECT；弱跟踪游标。归还只结束语句、释放读锁，不做 checkpoint：
-#   WAL 由 SQLite 自动检查点与维护连接收口；换库路径在代次 EX 与排空证明下先删侧车（S2-8）。
+#   WAL 由各库的维护策略收口；换库路径在代次 EX 与排空证明下先删侧车（S2-8）。
 # 模块用途: 为可复用连接提供可证明的语句清理，归还时释放 WAL 读锁。
 
 from __future__ import annotations
@@ -10,6 +10,14 @@ from weakref import WeakSet
 # S2-8：不是活跃 WAL 的硬上限；长读者挡住回绕时 WAL 仍会变大，健康快照的 wal_bytes_top 对超过它的库告警。
 # runtime.db 与 local.db 的 WAL 在回绕（重置）时截到这个大小。
 SQLITE_JOURNAL_SIZE_LIMIT_BYTES = 32 * 1024 * 1024
+
+
+def main_table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    """按原拼写只核对主库表，跳过视图和临时库，不逐页读取 sqlite_master。"""
+    return conn.execute(
+        "SELECT 1 FROM pragma_table_list(?) WHERE schema='main' AND type<>'view' AND name=? LIMIT 1",
+        (name, name),
+    ).fetchone() is not None
 
 
 # LLM: 仅消费 SQLite 异常的原生数值主码，缺码不解析文案；供只读重试与结构故障诊断共用。

@@ -24,6 +24,7 @@ from typing import Any, NamedTuple
 
 from ..common import step_looks
 from ..common.packed_body import pack, size_sql, unpack
+from ..io.sqlite_connection import main_table_exists as table_exists
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.schema import RuntimeWriteFence, one_read_snapshot
 from ..runtime_errors import DataCorruptionError
@@ -93,16 +94,6 @@ def family_name_for_space(space: str) -> str:
 
 def _family_cache_key(owner_root: Path, space: str) -> str:
     return f"user:{owner_root}:{family_name_for_space(space)}"
-
-
-def table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM pragma_table_list(?) WHERE schema='main' AND type='table' AND name=? LIMIT 1",
-            (table_name, table_name),
-        ).fetchone()
-        is not None
-    )
 
 
 def encode_scope_key(scope: tuple[str, ...]) -> str:

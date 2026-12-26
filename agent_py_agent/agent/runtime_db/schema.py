@@ -37,7 +37,7 @@ from types import EllipsisType
 from ..common.strict_json import load_strict_json
 from ..contracts.optimization_contracts import require_schema_generation
 from ..io import sqlite_pool
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection, main_table_exists
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
     current_commit_durability,
@@ -1436,10 +1436,7 @@ def _publish_blob_generation(conn, header):
 
 def has_live_tool_result_blobs(conn: sqlite3.Connection) -> bool:
     """按主键索引存在性检查是否存在 tool_operation_result_blobs 外置引用行。"""
-    present = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_operation_result_blobs'"
-    ).fetchone()
-    if present is None:
+    if not main_table_exists(conn, "tool_operation_result_blobs"):
         return False
     return conn.execute("SELECT 1 FROM tool_operation_result_blobs LIMIT 1").fetchone() is not None
 
