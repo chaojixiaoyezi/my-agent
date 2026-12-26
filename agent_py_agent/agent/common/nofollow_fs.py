@@ -182,7 +182,7 @@ def _write_append(descriptor: int, payload: bytes, before: int, seal_bytes: int 
     closed = None
     if close_line and before:
         # 只核对已验证句柄的最后一个字节。补行尾与新记录一起追加，不重开、不改写旧行。
-        if hasattr(os, "pread"):
+        if hasattr(os, "pread"):  # absent: 缺少定位读的平台在同一追加句柄上定位后读尾字节
             last = os.pread(descriptor, 1, before - 1)
         else:
             os.lseek(descriptor, before - 1, os.SEEK_SET)
@@ -1488,6 +1488,7 @@ def _append_text_portable(
         raise NoFollowPathError("managed file is not regular")
     descriptor = os.open(
         target,
+        # absent: 无 O_NOFOLLOW 的平台沿用便携路径的链接预检和句柄复核
         (os.O_RDWR if close_line else os.O_WRONLY) | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
         file_mode,
     )

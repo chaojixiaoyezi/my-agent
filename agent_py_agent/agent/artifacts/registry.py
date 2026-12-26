@@ -503,7 +503,7 @@ def _append_record(
         from .registry_locator import prepare_record
 
         prepare_record(workspace_root, record)
-    except (OSError, ValueError, sqlite3.Error) as error:
+    except (OSError, ValueError, sqlite3.Error) as error:  # keep: ARTIFACT_LOCATOR_PREPARE_FAILED 仅提示失败，原登记照常写入
         logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_PREPARE_FAILED error_type=%s next_action=check_original_run_registry', type(error).__name__)
     # 正常行仍用 LF。只在补封旧尾时用 JSONL 已支持的 CRLF，让读者能区分原有 LF 坏行。
     closed = None
@@ -526,7 +526,7 @@ def _append_record(
         from .registry_locator import publish_record
 
         publish_record(workspace_root, record)
-    except (OSError, ValueError, sqlite3.Error) as error:
+    except (OSError, ValueError, sqlite3.Error) as error:  # keep: ARTIFACT_LOCATOR_UPDATE_FAILED 保留已同步的原登记供核对
         logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_UPDATE_FAILED canonical_registry_committed=true error_type=%s next_action=check_original_run_registry', type(error).__name__)
 
 
