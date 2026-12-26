@@ -764,6 +764,10 @@ def _word_window(conn, coordinates, expression, expiry, now, paths, scopes, scop
                           (*scope_args, size)).fetchall()
     if not sample:
         return []
+    # 多取一行已证明整个范围只有一个候选。直接按行号匹配，避免 FTS5 为排序再读全库词频。
+    if len(sample) == 1 and size > 1:
+        return conn.execute("SELECT " + coordinates + source + " AND f.rowid=?" + expiry + scope_sql,
+                            (expression, sample[0][0], now, paths, *scope_args)).fetchall()
     if len(sample) == size:
         # 全库只命中一页时直接过滤这一页，避免为稀有词遍历当前项目的所有行号。
         probe = conn.execute("SELECT f.rowid" + source + " LIMIT ?", (expression, size)).fetchall()
