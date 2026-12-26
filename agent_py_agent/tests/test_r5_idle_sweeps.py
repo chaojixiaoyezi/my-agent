@@ -11,6 +11,7 @@ import pytest
 from agent_py_agent.agent.gateway_parts import http_handlers, read_views
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry, discovery_record_scope
+from agent_py_agent.agent.user_space import storage_lane_proof
 from agent_py_agent.agent.user_space import storage_migration as migration
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -114,7 +115,7 @@ def _quiet(owner, **budget):
 
 def _clock(monkeypatch):
     clock = Clock()
-    for module in (loops, read_views, http_handlers):
+    for module in (loops, read_views, http_handlers, storage_lane_proof):
         monkeypatch.setattr(module, "time", clock)
     return clock
 

@@ -527,8 +527,8 @@ def test_automatic_upgrade_discovers_every_owner_and_store_beyond_old_cursor_lim
     stop = Event()
     seen = []
 
-    def observe_store(db, *, cursor, budget, is_idle, directory_page):
-        assert not cursor and budget.max_items > 0 and is_idle()
+    def observe_store(db, *, cursor, budget, is_idle, directory_page, may_delete):
+        assert not cursor and budget.max_items > 0 and is_idle() and may_delete()
         seen.append(db)
         if set(seen) == expected:
             stop.set()

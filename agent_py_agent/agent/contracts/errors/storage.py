@@ -1203,7 +1203,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         "OWNER_STATE_HEADER_MISSING", "storage",
-        RecoveryAction.MANUAL_REVIEW,
+        RecoveryAction.REPORT_BLOCKER,
         "个人状态库缺少主记录，无法确认所属代次和已提交版本。请保留原库与日志，核对该用户的备份和迁移记录后恢复主记录。",
     ),
     error_entry(
