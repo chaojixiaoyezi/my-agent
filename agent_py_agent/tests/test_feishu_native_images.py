@@ -171,13 +171,14 @@ def test_bad_image_is_durably_settled_and_failed_error_reply_only_retries_reply(
     manager._delivery_worker.enqueue(record)
     monkeypatch.setattr(manager, '_submit_gateway_payload', lambda *_: pytest.fail('invalid image must not POST'))
     replies = []
-    monkeypatch.setattr(manager, '_send_gateway_reply', lambda *args: replies.append(args) or len(replies) > 1)
+    monkeypatch.setattr(manager, '_send_gateway_reply', lambda *args: replies.append(args) or len(replies) > 2)
+    # 没送出去就换到回话自己的车道再试，同会话后面的消息先走；还不行就按退避只重发这一句。
     assert manager._delivery_worker.run_once() == 0
     pending, = manager._delivery_worker.store.pending()
-    assert pending.state == 'submitted' and pending.submission['error_code'] == 'INPUT_MEDIA_INVALID'
+    assert pending.state == 'stop_reply_pending' and pending.submission['error_code'] == 'INPUT_MEDIA_INVALID'
     assert manager._delivery_worker.store.compare_and_swap(pending, replace(pending, next_attempt_at=0))
     assert manager._delivery_worker.run_once() == 1 and len(downloads) == 1
-    assert len(replies) == 2 and replies[0][1:] == replies[1][1:]
+    assert len(replies) == 3 and replies[0][1:] == replies[1][1:] == replies[2][1:]
 
 
 def test_real_resource_reader_has_actual_byte_limit_and_closes_response(monkeypatch):
