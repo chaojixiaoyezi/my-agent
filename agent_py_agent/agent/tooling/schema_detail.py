@@ -86,7 +86,7 @@ def current_schema_page_bytes(snapshot: ToolRuntimeSnapshot) -> int:
     if presentation is not None:
         return presentation.page_bytes
     search = snapshot.runtime("tool_search")
-    return getattr(search.handler, "schema_page_bytes", 0) if search is not None else 0
+    return search.handler.schema_page_bytes if search is not None else 0
 
 
 def can_suggest_schema_detail(snapshot: ToolRuntimeSnapshot, name: str) -> bool:
