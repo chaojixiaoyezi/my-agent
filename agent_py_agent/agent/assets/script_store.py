@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sqlite3
 import stat
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, replace
 from hashlib import sha256
 from pathlib import Path
@@ -370,6 +371,74 @@ class ScriptStore(_AssetStore):
                     raise
                 record_asset_load_error(errors, kind='script', asset_id=row.get('id', '<unknown>'), exc=exc)
         return projected
+
+    # 函数用途: 在原来源的读取边界内按小批取指纹，批次之间不持根锁或集合锁。
+    @contextmanager
+    def _hash_read(self):
+        from .workspace_assets import _read_lock
+
+        gate = _read_lock(self.owner_home, ('.asset-batch.lock',)) if self._read_only else nullcontext()
+        with gate, self._locked():
+            yield
+
+    # 函数用途: 同一把锁内核验定义和入口，匹配代码不需要打开运行摘要库。
+    def _script_digest(self, view, name):
+        from ..workflows.datasource_runtime import script_execution_record
+
+        text = view._metadata_text(name)
+        if text is None:
+            return None
+        prepared = view._prepared_metadata(name, text)
+        snapshot = script_execution_record(self.owner_home, name, self.workspace_root)
+        code = snapshot["code"] if snapshot is not None else view._text(name, prepared["entrypoint"])
+        if code is None:
+            raise ValueError("脚本代码文件缺失")
+        raw = code.encode("utf-8")
+        # 运行栈冻结的正文不能冒充磁盘上同名文件的当前内容。
+        path = None if snapshot is not None else str(view.owner_home / view.collection / name / prepared["entrypoint"])
+        return sha256(raw).hexdigest(), path, len(raw)
+
+    # 函数用途: 保持原项目、本人、全局的遮蔽顺序，按 ID 依次给出指纹；坏项不暴露低层同名脚本。
+    def iter_code_hashes(self):
+        from .workspace_assets import _ASSET_LIST_CHUNK_ROWS, WorkspaceAssetOverlay
+
+        overlay = WorkspaceAssetOverlay(self.workspace_root, owner_home=self.owner_home,
+                                        builtin_roots=self._global_roots)
+        layers, names = [], set()
+        for root, layer in overlay._layers():
+            view = self if layer == "owner" and self.workspace_root is None else self._global_view(root)
+            errors = []
+            with view._hash_read():
+                identifiers = set(view._ids(errors=errors))
+            for error in errors:
+                logging.getLogger(__name__).warning("SCRIPT_HASH_INVALID_ID id=%s error=%s",
+                                                    error["id"], error["error_type"])
+            layers.append((view, identifiers))
+            names.update(identifiers)
+        ordered = sorted(names)
+        for start in range(0, len(ordered), _ASSET_LIST_CHUNK_ROWS):
+            page = ordered[start:start + _ASSET_LIST_CHUNK_ROWS]
+            pending, digests = set(page), {}
+            for view, identifiers in layers:
+                selected = pending & identifiers
+                if not selected:
+                    continue
+                with view._hash_read():
+                    for name in selected:
+                        try:
+                            digest = self._script_digest(view, name)
+                        except (OSError, ValueError, TypeError, KeyError) as exc:
+                            pending.remove(name)
+                            logging.getLogger(__name__).warning("SCRIPT_HASH_UNAVAILABLE id=%s error=%s",
+                                                                name, type(exc).__name__)
+                        else:
+                            if digest is not None:
+                                pending.remove(name)
+                                digests[name] = digest
+            for name in page:
+                if name in digests:
+                    digest, path, size = digests[name]
+                    yield digest, name, path, size
 
     # LLM: 删除前验证代码及元数据，基座拒绝所有链接和未支持目录；不执行文件。
     # 函数用途: 删除单个脚本目录，缺失返回False。

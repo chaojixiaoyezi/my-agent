@@ -106,6 +106,11 @@ def _monitor_inventory(home, scheduler_jobs=(), *, errors=None):
         if identifier in jobs:
             raise ValueError('重复的Scheduler job_id')
         jobs[identifier] = job
+    return jobs, _monitor_identifiers(home, jobs, errors=errors)
+
+
+# 函数用途: 按绑定文件和已读出的任务确定展示顺序，删除状态优先。
+def _monitor_identifiers(home, jobs, *, errors=None):
     try:
         names = list_names_beneath(home, ('data', 'monitors'))
     except FileNotFoundError:
@@ -121,8 +126,8 @@ def _monitor_inventory(home, scheduler_jobs=(), *, errors=None):
             if errors is None:
                 raise
             record_asset_load_error(errors, kind='monitor', asset_id=stem, exc=exc)
-    return jobs, [identifier for identifier in sorted(identifiers)
-                  if jobs.get(identifier, {}).get('status') != 'deleted']
+    return [identifier for identifier in sorted(identifiers)
+            if jobs.get(identifier, {}).get('status') != 'deleted']
 
 
 def _monitor_badge(home, identifier, job):

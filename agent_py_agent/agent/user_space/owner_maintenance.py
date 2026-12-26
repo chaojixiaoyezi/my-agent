@@ -1103,8 +1103,9 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
             local_events_store_absent=_local_events_store_absent(effects.get('local_store_events_maintenance')))
         if projection is not None:
             effects['local_store_fts_upgrade'] = projection
-        from ..assets.usage_store import run_owner_usage_maintenance_isolated
-        effects['asset_usage'] = run_owner_usage_maintenance_isolated(home, now=current)
+        if daily_due:
+            from ..assets.usage_store import run_owner_usage_maintenance_isolated
+            effects['asset_usage'] = run_owner_usage_maintenance_isolated(home, now=current)
         report = _write_maintenance_result(state_path, retention, previous, current, effects, config=config)
         return replace(report, **signals)
 

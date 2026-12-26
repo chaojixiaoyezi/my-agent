@@ -13,13 +13,14 @@ import uuid
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import fields, replace
+from hashlib import sha256
 from heapq import nsmallest
 from itertools import chain, islice
 from pathlib import Path
 
 from ..capability.skills import split_skill_frontmatter
 from ..common import step_looks
-from ..common.cache_freshness import cache_entry_trustworthy
+from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import _flock_shared_descriptor, _funlock_descriptor, locked_json_path
 from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
@@ -196,8 +197,26 @@ def _catalog_row(row):
 
 
 class _CatalogRows(tuple):
+    # 函数用途: 内部只读快照按字段共用重复值，展示和完整列表对外逐行深拷贝。
+    def __new__(cls, rows):
+        samples = {}
+
+        # 函数用途: 每列只与首个同型字符串或空容器比较，不索引任意正文。
+        def shared(key, value):
+            if type(value) is str or (type(value) in (list, dict) and not value):
+                first = samples.setdefault((key, type(value)), value)
+                if first == value:
+                    return first
+            return value
+
+        return super().__new__(cls, ({key: shared(key, value) for key, value in row.items()} for row in rows))
+
     def __init__(self, rows):
         self._display = {}
+        # 只随本页保存读前的来源戳，不另存正文、任务或文件句柄。
+        self.names = None
+        self.sources = {}
+        self.failed = frozenset()
 
     def display_row(self, index):
         # 只投影遮蔽后选中的一页。并发首读可分别计算，换代时随原快照释放。
@@ -358,7 +377,8 @@ def committed_monitor_badges(root, *, allow_stale=False):
 
 def _remember_catalog(root, kind, stamp, rows, *, verified_at=None, complete=True):
     key = root, kind
-    rows = _CatalogRows(rows)
+    if not isinstance(rows, _CatalogRows):
+        rows = _CatalogRows(rows)
     if verified_at is None and complete and not rows and kind != 'monitor' and _stays_empty(root, kind, stamp):
         verified_at = math.inf
     with _CATALOG_LOCK:
@@ -401,7 +421,13 @@ def publish_asset_catalog(root, previous_marker, changes):
                             rows.pop(asset_id, None)
                         else:
                             rows[asset_id] = value
-            _remember_catalog(root, kind, stamp, tuple(rows[key] for key in sorted(rows)), verified_at=verified_at)
+            published = _CatalogRows(rows[key] for key in sorted(rows))
+            if verified_at is not None:
+                prior = entry[1]
+                published.sources = {key: source for key, source in prior.sources.items() if key not in modified}
+                if stamp[1] == entry[0][1]:
+                    published.names = prior.names
+            _remember_catalog(root, kind, stamp, published, verified_at=verified_at)
         except (OSError, ValueError, TypeError) as exc:
             _LOGGER.warning('ASSET_CATALOG_PUBLISH_FAILED kind=%s error=%s; canonical commit is retained', kind,
                             type(exc).__name__)
@@ -626,6 +652,7 @@ class WorkspaceAssetOverlay:
         if asset_kind not in _CATALOG_KINDS:
             raise ValueError('未知资产kind')
         found = {}
+        failed = set()
         complete = True
         for root, layer in self._layers(once_per_step=allow_stale):
             if allow_stale:
@@ -638,8 +665,10 @@ class WorkspaceAssetOverlay:
             else:
                 rows = _committed_catalog_rows(root, asset_kind, _catalog_stamp(root, asset_kind))
             for i, row in enumerate(rows[:_CATALOG_PAGE_ROWS]):
-                if row['id'] not in found:
+                if row['id'] not in found and row['id'] not in failed:
                     found[row['id']] = rows, i, layer
+            if isinstance(rows, _CatalogRows):
+                failed.update(rows.failed)
             if len(found) > _CATALOG_PAGE_ROWS:
                 found = {key: found[key] for key in sorted(found)[:_CATALOG_PAGE_ROWS]}
         page = []
@@ -731,9 +760,21 @@ def _refresh_catalogs():
             work.close()
 
 
+# 函数用途: 核验后仍是同一页时只更新核验时间，不重复打开集合或覆盖并发提交。
+def _renew_catalog(key, rows, observed):
+    with _CATALOG_LOCK:
+        entry = _CATALOG_SNAPSHOTS.get(key)
+        if entry is None or entry[1] is not rows or entry[0] != observed:
+            return False
+        _CATALOG_SNAPSHOTS[key] = observed, rows, time.monotonic(), entry[3]
+        _CATALOG_SNAPSHOTS.move_to_end(key)
+        return True
+
+
 def _drain_catalog_refreshes():
     global _CATALOG_REFRESH_WORKER
 
+    # measured: 12-25 两类用户 200 和 2000 项的稳定集合均只核验一次；原循环轮转各根的分片，失败即出队。
     while True:
         with _CATALOG_LOCK:
             if not _CATALOG_REFRESH_PENDING:
@@ -748,9 +789,10 @@ def _drain_catalog_refreshes():
         except StopIteration as done:
             rows, observed, complete = done.value
             try:
-                current = _monitor_catalog_stamp(root) if kind == 'monitor' else _catalog_stamp(root, kind)
-                if current == observed:
-                    _remember_catalog(root, kind, observed, rows, complete=complete)
+                if not _renew_catalog(key, rows, observed):
+                    current = _monitor_catalog_stamp(root) if kind == 'monitor' else _catalog_stamp(root, kind)
+                    if current == observed:
+                        _remember_catalog(root, kind, observed, rows, complete=complete)
             except (OSError, ValueError) as exc:
                 _LOGGER.debug('ASSET_CATALOG_INITIALIZING kind=%s reason=%s', kind, type(exc).__name__)
         except (OSError, ValueError, TypeError, AssetCatalogInitializing, _SnapshotMiss) as exc:
@@ -787,29 +829,141 @@ def _capture_store_texts(view, names, *, read, tolerate_errors=False):
     return captured
 
 
+# 函数用途: 戳在观察时就要可信，刚改过的文件下一次仍需实读。
+def _settled_at(started, timestamps):
+    return cache_entry_trustworthy(max(timestamps) + time.time_ns() - started)
+
+
+# 函数用途: 原地写不改变目录时间，展示页还要看元数据本身；链接不参与复用。
+def _catalog_leaf(path):
+    try:
+        info = os.lstat(path)
+    # absent: 绑定或描述文件尚不存在，出现后会得到实际文件戳
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise NoFollowPathError('资产目录来源不是单链接普通文件')
+    return cache_stat_signature(info)
+
+
+# 函数用途: 文件戳只有整数和缺失标记，按完整元组取摘要，避免每页长驻数千个整数对象。
+def _stamp_digest(signature):
+    return sha256(repr(signature).encode('ascii')).digest() if signature is not None else None
+
+
+# 函数用途: 子目录戳证明上次读到的事务文件仍缺席，元数据戳识别文件内容变化。
+def _store_source(view, name):
+    directory = view.owner_home / view.collection / name
+    started = time.time_ns()
+    info = os.lstat(directory)
+    if not stat.S_ISDIR(info.st_mode) or (os.name == 'nt' and directory.is_junction()):
+        raise NoFollowPathError('资产条目不是普通目录')
+    folder = cache_stat_signature(info)
+    leaf = _catalog_leaf(directory / view.filename)
+    if _settled_at(started, folder[3:] + (leaf[3:] if leaf else ())):
+        return _stamp_digest((folder, leaf)), leaf[2] if leaf is not None else None
+    return None
+
+
+# 函数用途: 只在同一个实际根内复用上次结果，集合变化时重新选出首页。
+def _previous_page(root, kind, observed):
+    entry = _catalog_entry(root, kind)
+    if entry is None or entry[0][0] != observed[0]:
+        return _CatalogRows(()), None
+    # 有命中时不再为每批取锁，仍须拒绝锁文件被换成链接。
+    _catalog_leaf(root / '.asset-batch.lock')
+    if kind != 'monitor':
+        _catalog_leaf(root / (kind + 's') / '.assets.lock')
+    rows = entry[1]
+    return rows, rows.names if entry[0][1] == observed[1] else None
+
+
+# 函数用途: 按原名单顺序发布一页，损坏的高层记录仍遮蔽低层同名项，不充当完整列表。
+def _background_page(names, records, sources, errors, settled):
+    rows = _CatalogRows(records[name] for name in names[:_CATALOG_PAGE_ROWS] if name in records)
+    rows.names = tuple(names[:_CATALOG_PAGE_ROWS + 1]) if settled else None
+    rows.sources = sources
+    rows.failed = frozenset(error['id'] for error in errors)
+    for error in errors:
+        _LOGGER.warning('ASSET_CATALOG_RECORD_INVALID kind=%s id=%s error=%s',
+                        error['kind'], error['id'], error['error_type'])
+    return rows
+
+
+# 函数用途: 只记任务定义的摘要，公共调度文件换代时仅重算其中变动的任务。
+def _monitor_source(directory, identifier, job):
+    started = time.time_ns()
+    binding = _catalog_leaf(directory / (identifier + '.json')) if directory is not None else None
+    if binding and not _settled_at(started, binding[3:]):
+        return None
+    return _stamp_digest(binding), sha256(json.dumps(job).encode()).digest() if job is not None else None
+
+
+# 函数用途: 监控名单由两份共享定义和绑定目录决定；原地修改只需重读受影响的绑定。
 def _read_background_monitors(root):
-    from .monitor_adapter import _monitor_badge, _monitor_inventory
+    from .monitor_adapter import _monitor_badge, _monitor_identifiers, _monitor_inventory
 
+    started = time.time_ns()
+    observed = _monitor_catalog_stamp(root)
+    if observed[1] is None:
+        return (), observed, True
+    prior, names = _previous_page(root, 'monitor', observed)
+    directory = root / 'data' / 'monitors' if observed[1][0] is not None else None
+    settled = all(_settled_at(started, part[2:4]) for part in observed[1] if part is not None)
+    if names is not None and settled and not prior.failed:
+        # 没有绑定的任务只依赖已核过的目录和共享文件，不逐个试打开。
+        for name in names[:_CATALOG_PAGE_ROWS]:
+            old = prior.sources.get(name)
+            if old is None or (old[0] is not None and _stamp_digest(_catalog_leaf(directory / (name + '.json'))) != old[0]):
+                break
+        else:
+            return prior, observed, len(names) <= _CATALOG_PAGE_ROWS
+    errors = []
     with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
-        observed = _monitor_catalog_stamp(root)
-        jobs, identifiers = _monitor_inventory(root)
-    rows = []
-    for start in range(0, min(len(identifiers), _CATALOG_PAGE_ROWS), _ASSET_LIST_CHUNK_ROWS):
-        page = identifiers[start:min(start + _ASSET_LIST_CHUNK_ROWS, _CATALOG_PAGE_ROWS)]
-        with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
-            if _monitor_catalog_stamp(root) != observed:
-                raise AssetCatalogChanged()
-            rows.extend(_monitor_badge(root, identifier, jobs.get(identifier)) for identifier in page)
+        if _monitor_catalog_stamp(root) != observed:
+            raise AssetCatalogChanged()
+        if any(observed[1][1:]):
+            jobs, names = _monitor_inventory(root, errors=errors)
+        else:
+            jobs = {}
+            if names is None:
+                names = _monitor_identifiers(root, jobs, errors=errors)
+    records = {row['id']: row for row in prior[:_CATALOG_PAGE_ROWS]}
+    sources = {}
+    for start in range(0, min(len(names), _CATALOG_PAGE_ROWS), _ASSET_LIST_CHUNK_ROWS):
+        page = names[start:min(start + _ASSET_LIST_CHUNK_ROWS, _CATALOG_PAGE_ROWS)]
+        changed = []
+        for name in page:
+            source = _monitor_source(directory, name, jobs.get(name))
+            sources[name] = source
+            if source is None or prior.sources.get(name) != source:
+                changed.append(name)
+        if changed:
+            with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
+                if _monitor_catalog_stamp(root) != observed:
+                    raise AssetCatalogChanged()
+                for name in changed:
+                    try:
+                        records[name] = _monitor_badge(root, name, jobs.get(name))
+                    except _FATAL_ASSET_READ_ERRORS:
+                        raise
+                    except (OSError, ValueError, TypeError, KeyError) as exc:
+                        records.pop(name, None)
+                        sources.pop(name, None)
+                        record_asset_load_error(errors, kind='monitor', asset_id=name, exc=exc)
         yield
-    return tuple(rows), observed, len(identifiers) <= _CATALOG_PAGE_ROWS
+    rows = _background_page(names, records, sources, errors, settled)
+    return rows, observed, len(names) <= _CATALOG_PAGE_ROWS and not errors
 
 
+# 函数用途: 集合未换代沿用首页名单，逐项复用仍可信的已提交行，只有变动项进入读锁。
 def _read_background_catalog(root, kind):
     if kind == 'monitor':
         return (yield from _read_background_monitors(root))
     view = _store_view(root, kind)
     remaining = _CATALOG_COLD_MAX_BYTES
 
+    # 函数用途: 按本页剩余预算读取发生变化的元数据或事务文件。
     def read(name, filename):
         nonlocal remaining
         try:
@@ -821,27 +975,55 @@ def _read_background_catalog(root, kind):
         remaining -= len(raw)
         return raw.decode('utf-8')
 
+    started = time.time_ns()
     observed = _catalog_stamp(root, kind)
     if observed[1] is None:
         return (), observed, True
-    # 扫 ID 从不持根锁。只保留最先一页和是否存在后续页，内容分小批按原锁验证。
-    names = []
-    with os.scandir(_verify_directory_beneath(root, (view.collection,))) as entries:
-        while page := list(islice(entries, _CATALOG_SCAN_SLICE_ENTRIES)):
-            names = nsmallest(_CATALOG_PAGE_ROWS + 1, chain(names, (
-                safe_asset_id(entry.name) for entry in page if not entry.name.startswith('.'))))
-            yield
-    rows = []
+    prior, names = _previous_page(root, kind, observed)
+    settled = _settled_at(started, observed[1][2:])
+    same = names is not None and settled
+    if names is None or not settled:
+        # 扫 ID 从不持根锁。多留一个名字辨别是否还有后续页。
+        names = []
+        with os.scandir(_verify_directory_beneath(root, (view.collection,))) as entries:
+            while page := list(islice(entries, _CATALOG_SCAN_SLICE_ENTRIES)):
+                names = nsmallest(_CATALOG_PAGE_ROWS + 1, chain(names, (
+                    safe_asset_id(entry.name) for entry in page if not entry.name.startswith('.'))))
+                yield
+    records = {row['id']: row for row in prior[:_CATALOG_PAGE_ROWS]}
+    sources, errors = {}, []
     for start in range(0, min(len(names), _CATALOG_PAGE_ROWS), _ASSET_LIST_CHUNK_ROWS):
         page = names[start:min(start + _ASSET_LIST_CHUNK_ROWS, _CATALOG_PAGE_ROWS)]
-        with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
-            if _catalog_stamp(root, kind) != observed:
-                raise AssetCatalogChanged()
-            with view._locked():
-                texts = _capture_store_texts(view, page, read=read)
-        rows.extend(_decode_store_texts(root, kind, page, texts))
+        changed = []
+        for name in page:
+            source = _store_source(view, name)
+            sources[name] = source
+            if source is None or prior.sources.get(name) != source:
+                changed.append(name)
+                records.pop(name, None)
+            elif source[1] is not None:
+                remaining -= source[1]
+                if remaining < 0:
+                    raise AssetCatalogInitializing()
+        if changed:
+            same = False
+            with bounded_asset_locks(time.monotonic() + 0.02), _read_lock(root, ('.asset-batch.lock',)):
+                if _catalog_stamp(root, kind) != observed:
+                    raise AssetCatalogChanged()
+                with view._locked():
+                    texts = _capture_store_texts(view, changed, read=read, tolerate_errors=True)
+                    if any(texts[name, TRANSACTION_FILE] is not None for name in changed):
+                        raise AssetCatalogPending()
+            failed = set()
+            for row in _decode_store_texts(root, kind, changed, texts, errors=errors, failed_ids=failed):
+                records[row['id']] = row
+            for name in failed:
+                sources.pop(name, None)
         yield
-    return tuple(rows), observed, len(names) <= _CATALOG_PAGE_ROWS
+    if same and not prior.failed and len(prior) <= _CATALOG_PAGE_ROWS:
+        return prior, observed, len(names) <= _CATALOG_PAGE_ROWS
+    rows = _background_page(names, records, sources, errors, settled)
+    return rows, observed, len(names) <= _CATALOG_PAGE_ROWS and not errors
 
 
 def _load_complete_catalog(root, kind, excluded, *, errors=None, failed_ids=None):
@@ -868,14 +1050,26 @@ def _read_complete_catalog(root, kind, excluded, *, errors=None, failed_ids=None
     # 显式完整结果保留 ID 名单，原文只在固定的小批次内存活，批次间释放根锁。
     tolerate = errors is not None
     view = _store_view(root, kind)
+    page, sources = [], {}
+
+    # 函数用途: 完整列表也能为下次展示提供首页，排除过低层同名项的名单不能复用。
+    def read(name, filename):
+        if filename == TRANSACTION_FILE and not excluded and len(page) <= _CATALOG_PAGE_ROWS:
+            page.append(name)
+            if len(page) <= _CATALOG_PAGE_ROWS:
+                sources[name] = _store_source(view, name)
+        return view._text(name, filename)
+
     with _read_lock(root, ('.asset-batch.lock',)):
+        started = time.time_ns()
         observed = _catalog_stamp(root, kind)
+        settled = observed[1] is not None and _settled_at(started, observed[1][2:])
         with view._locked():
             raw_ids = (view._ids(excluded=excluded, errors=errors, failed_ids=failed_ids)
                        if tolerate else (name for name in view._ids() if name not in excluded))
             ids = iter(raw_ids)
             names = list(islice(ids, _ASSET_LIST_CHUNK_ROWS))
-            texts = _capture_store_texts(view, names, read=view._text, tolerate_errors=tolerate)
+            texts = _capture_store_texts(view, names, read=read, tolerate_errors=tolerate)
     rows = []
     while names:
         batch_errors = [] if tolerate else None
@@ -908,8 +1102,12 @@ def _read_complete_catalog(root, kind, excluded, *, errors=None, failed_ids=None
                 if _catalog_stamp(root, kind) != observed:
                     raise AssetCatalogChanged()
                 with view._locked():
-                    texts = _capture_store_texts(view, names, read=view._text, tolerate_errors=tolerate)
-    return tuple(rows), observed
+                    texts = _capture_store_texts(view, names, read=read, tolerate_errors=tolerate)
+    published = _CatalogRows(rows)
+    published.sources = sources
+    if settled:
+        published.names = tuple(page)
+    return published, observed
 
 
 # LLM: 解码沿原 Store 的 _local_records/_list_entry 严格路径，只把 _ids/_text 两个读口换成锁内拷下的快照，结果与锁内实读同源；
