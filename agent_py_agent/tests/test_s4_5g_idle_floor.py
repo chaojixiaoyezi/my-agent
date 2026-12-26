@@ -102,7 +102,7 @@ def test_retention_idle_slice_is_constant_fs_work(tmp_path):
         assert sum(counts.values()) <= 2, counts
 
 
-# LLM: 证明成立后新增一条回执（原子写口同目录换名，目录戳必变），下一片立即恢复整轮扫描并看到新条目。
+# LLM: 新增回执撤销目录免扫证明，既有文件代次的到龄依据仍有效。
 # 函数用途: 验证新回执在下一片内被处理，不被证明挡住。
 @pytest.mark.skipif(fcntl is None, reason="需要原文件事务和目录句柄")
 def test_retention_new_receipt_is_examined_on_next_slice(tmp_path):
@@ -114,7 +114,7 @@ def test_retention_new_receipt_is_examined_on_next_slice(tmp_path):
     _full_pass(paths, now=now)
     fresh = _receipt(paths, "late-old", updated_at=now - 30 * DAY)
     result = _full_pass(paths, now=now)
-    assert result["examined"] == 21 and result["removed"] == 1
+    assert result["examined"] == 1 and result["removed"] == 1
     assert not fresh.exists()
 
 
@@ -158,7 +158,7 @@ def test_inert_nonterminal_receipt_keeps_proof_until_atomic_state_change(tmp_pat
     ops._write_control_receipt(paths, receipt.operation_id, completed)
 
     result = _full_pass(paths, now=now, max_entries=200)
-    assert result["examined"] == 151 and result["removed"] == 1
+    assert result["examined"] == 1 and result["removed"] == 1
     assert not pending.exists()
 
 
@@ -171,7 +171,10 @@ def test_retention_recent_directory_stamp_is_not_trusted(tmp_path):
     for index in range(4):
         _receipt(paths, f"young-{index}", updated_at=now - DAY)
     _full_pass(paths, now=now)
-    assert _full_pass(paths, now=now)["examined"] == 4
+    assert paths.root not in ops._CONTROL_RETENTION_PROOFS
+    with _fs_calls() as counts:
+        assert _full_pass(paths, now=now)["examined"] == 0
+    assert counts["scandir"] and paths.root not in ops._CONTROL_RETENTION_PROOFS
 
 
 # LLM: 只替换模型无关的规划业务（同 test_gateway_owner_idle_backoff），用真实目录、真实登记表和可控单调时钟。

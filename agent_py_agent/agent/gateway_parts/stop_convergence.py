@@ -10,11 +10,13 @@ completed；期限内没收敛的回执是 stop_convergence_pending，由后台�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
 import sqlite3
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -26,10 +28,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
 
+from ..common import nofollow_fs
+from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import (
     check_io_deadline,
     write_private_json_file_atomic_unlocked,
 )
+from ..common.strict_json import load_strict_json
 from ..common.subprocess_admission import (
     occupied_runner_attempt_run_ids,
     occupied_runner_attempts_for_run,
@@ -47,12 +52,14 @@ from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError
 from . import _due_waker_index as due_index
 from ._due_waker_index import root_key as _root_key
+from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
 
 logger = logging.getLogger(__name__)
 
 STOP_MANIFEST_SCHEMA = "gateway_stop_manifest.v1"
 _OBLIGATION_SCHEMA = "gateway_stop_obligation.v1"
 _OBLIGATION_DIRECTORY = "stop_obligations"
+_QUIET_CALENDAR = ("projection_state", "stop_obligation_calendar.log")
 STOP_TARGET_KINDS = ("requests", "roots", "turns", "processes")
 STOP_PROOF_NAMES = ("cancel_delivered", "physical_exit", "terminal_committed", "capacity_released")
 # 停止结果详情里的结构化标记：未确认只因子代理可重试的准备步骤留给锁外清理重做（没有永久失败），值是该次清理的登记键；
@@ -1508,6 +1515,28 @@ def _checkpoint_missing_process(owner, manifest, session_id):
     return "observed" if result.confirmed else "unknown"
 
 
+# 函数用途: 核对已转入历史的原会话或撤权时已证实的空集。不能借后继会话或仅凭任务终态签退出。
+def _checkpoint_stop_runner(owner, target, *, check_history):
+    state = owner.subagents.lifecycle.checkpoint_stopped_runner(*target, now=time.time())
+    if state == "unknown" and check_history:
+        if not _missing_runner_proofs(owner, [target]):
+            return "original"
+    return state
+
+
+# 函数用途: 同一回执超过一页时记住已核完的原代页，不能因详情截断永久等证。
+def _original_pages_checked(index, receipt, targets, page, pages, complete):
+    version = receipt.input_digest, receipt.updated_at, tuple(targets)
+    with _LOCK:
+        record = index.records.get(receipt.operation_id) if index else None
+        if record is None:
+            return False
+        seen = record["original_pages"] if record.get("original_version") == version else 0
+        seen = seen | (1 << page) if complete else seen & ~(1 << page)
+        index.records[receipt.operation_id] = dict(record, original_version=version, original_pages=seen)
+        return seen == (1 << pages) - 1
+
+
 def checkpoint_stopped_identities(agent, paths, scope, receipt, targets):
     """只核对原停止清单，过期后也只补物证，不重选目标、不重发动作。"""
     from .control_service import _request_agent_for_scope
@@ -1518,29 +1547,39 @@ def checkpoint_stopped_identities(agent, paths, scope, receipt, targets):
         record = index.records.get(receipt.operation_id) if index else None
         turn = int(record["checks"]) if record else 0
     cap = _STOP_PENDING_DETAIL_RECORDS
-    start = (turn % ((len(targets) + cap - 1) // cap)) * cap
+    pages = (len(targets) + cap - 1) // cap
+    page = turn % pages
+    start = page * cap
     owner = _request_agent_for_scope(agent, scope)
-    states = {"unknown"} if len(targets) > cap else set()
+    states = set()
+    check_history = record is None or not record.get("proof_only") or record.get("restored") or turn < pages
     for kind, *target in targets[start:start + cap]:
         if not gateway_request_remaining_seconds():
             states.add("unknown")
             break
         try:
             if kind == "runner":
-                states.add(owner.subagents.lifecycle.checkpoint_stopped_runner(*target, now=time.time()))
+                states.add(_checkpoint_stop_runner(owner, target, check_history=check_history))
             else:
                 states.add(_checkpoint_missing_process(owner, receipt.stop_manifest, *target))
         except Exception:
             # 读不出原代、锁忙都保留原义务，不能阻止同页其他目标退出。
             states.add("unknown")
+    if pages > 1 and not _original_pages_checked(index, receipt, targets, page, pages, states == {"original"}):
+        states.add("unknown")
     return "observed" if "observed" in states else "unknown" if "unknown" in states else "original"
 
 
 def _descendant_missing_proofs(owner, refs, acted_roots):
-    pending = []
-    inventory = {}
     selected_refs = sorted({(run_id, attempt, session_id) for root, run_id, attempt, session_id in refs
                             if root in acted_roots})
+    return _missing_runner_proofs(owner, selected_refs)
+
+
+# 函数用途: 复用四证核验的同代会话、物理槽和中断登记判据。
+def _missing_runner_proofs(owner, selected_refs):
+    pending = []
+    inventory = {}
     for run_id, attempt_id, session_id in selected_refs:
         try:
             if run_id not in inventory:
@@ -2571,7 +2610,7 @@ def note_cleanup_abandoned(target_id: str) -> None:
     with _LOCK:
         if target_id in _CLEANUPS and _CLEANUPS[target_id] is None:
             _CLEANUPS[target_id] = False
-    _note_stop_facts_changed(None)
+    _note_stop_facts_changed(None, target_id)
 
 
 # LLM: T4-05：清理作业里漏出的异常原先随线程退出打到 threading.excepthook；改用池后 Future 无人读取，异常静默消失。
@@ -2603,7 +2642,7 @@ def run_tracked_cleanup(target_id: str, cleanup: Callable[[], dict | tuple[bool,
         with _LOCK:
             if target_id in _CLEANUPS:
                 _CLEANUPS[target_id] = confirmed
-        _note_stop_facts_changed(None)
+        _note_stop_facts_changed(None, target_id)
     return report
 
 
@@ -2653,11 +2692,15 @@ class _ObligationIndex(due_index.DueIndex):
     def __init__(self) -> None:
         super().__init__()
         self.abandoned: OrderedDict[str, None] = OrderedDict()
-        # 清理结果仍是进程级提示。终态按目标反查，不在 JSON 写者里遍历义务。
-        self.changed = False
+        # 清理结果和终态都只唤醒原目标；关权清理沿用同一目标的派生键。
+        self.cleanup_targets: set[str] = set()
         self.watching: dict[str, frozenset[str]] = {}
         self.waiters: dict[str, set[str]] = {}
         self.changed_targets: set[str] = set()
+        self.quiet_dirty: set[str] = set()
+        self.quiet_loaded = False
+        self.quiet_writing = False
+        self.quiet_size = 0
 
     def watch(self, operation_id, targets):
         # 每根最多登记 4096 条义务，每条至多三类各 512 个目标；脏提示仅能来自仍有登记的目标。
@@ -2669,12 +2712,14 @@ class _ObligationIndex(due_index.DueIndex):
             if not group:
                 del self.waiters[target]
                 self.changed_targets.discard(target)
+                self.cleanup_targets.discard(target)
         if targets and len(self.watching) < _STOP_OBLIGATION_LIMIT_RECORDS:
             self.watching[operation_id] = targets
             for target in targets:
                 self.waiters.setdefault(target, set()).add(operation_id)
 
     def discard(self, key):
+        self.quiet_dirty.discard(key)
         self.watch(key, None)
         super().discard(key)
 
@@ -2684,22 +2729,244 @@ class _ObligationIndex(due_index.DueIndex):
             self.records.setdefault(operation_id, record)
 
 
+# 函数用途: 退避只对原登记和原回执这一对文件有效。缺件、链接或换代都必须重新核验。
+def _quiet_binding(paths, operation_id):
+    name = f"{operation_id}.json"
+    try:
+        obligation = (_obligation_directory(paths) / name).lstat()
+        receipt = (paths.root / "control_operations" / name).lstat()
+    # absent: 未发表或已被结清的文件没有可跨进程复用的退避依据。
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        _counted("quiet_binding_unavailable")
+        logger.warning("GATEWAY_STOP_QUIET_BINDING_UNAVAILABLE %s %s", operation_id, exc)
+        return None
+    if all(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 for info in (obligation, receipt)):
+        return obligation.st_ino, receipt.st_ino
+    return None
+
+
+# 函数用途: 过期、回拨或跨机器启动后立刻核验，同时保留原有退避档位与轮转位置。
+def _quiet_row(row, now, same_boot):
+    operation, binding, noted, last, due, delay, checks, late, proof_only, targets = row
+    if (not isinstance(operation, str) or not operation or not isinstance(binding, list) or len(binding) != 2
+            or any(type(ino) is not int or ino <= 0 for ino in binding)
+            or any(type(t) not in (int, float) or not math.isfinite(t) for t in (noted, last, due, delay, late))
+            or not 0 < delay <= _STOP_QUIET_MAX_SECONDS or not last <= due <= last + _STOP_QUIET_MAX_SECONDS
+            or type(checks) is not int or checks <= 0 or type(proof_only) is not bool or not _string_list(targets)):
+        raise ValueError("STOP_QUIET_RECORD_INVALID")
+    if not same_boot or not last <= now < due:
+        due = now
+    return operation, (dict(noted_at=noted, last_check_at=min(now, last), next_check_at=due, delay=delay, checks=checks,
+                            late_deadline=late, proof_only=proof_only, binding=tuple(binding), restored=True),
+                       frozenset(targets))
+
+
+# 函数用途: 按页检查校验和，崩溃断尾不影响之前完整的预约，损坏的片不推迟原登记。
+def _read_quiet_calendar(paths, now):
+    from ..session_lock.service import _host_boot_id
+
+    raw = nofollow_fs.read_bytes_beneath(paths.root, _QUIET_CALENDAR, max_bytes=GATEWAY_STATE_MAX_BYTES)
+    if not raw:
+        return {}, 0
+    saved = {}
+    size = len(raw) if raw.endswith(b"\n") else 0
+    boot = _host_boot_id()
+    for number, line in enumerate(raw.splitlines(), 1):
+        try:
+            checksum, data = line.split(b" ", 1)
+            if hashlib.sha256(data).hexdigest().encode("ascii") != checksum:
+                raise ValueError("STOP_QUIET_CHECKSUM_MISMATCH")
+            schema, origin, rows = load_strict_json(data)
+            if schema != "stop_quiet.v1" or not isinstance(origin, str) or not isinstance(rows, list):
+                raise ValueError("STOP_QUIET_SCHEMA_MISMATCH")
+            for row in rows:
+                operation, recovered = _quiet_row(row, now, origin == boot)
+                saved[operation] = recovered
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            _counted("quiet_calendar_damaged")
+            logger.warning("GATEWAY_STOP_QUIET_CALENDAR_DAMAGED %s %s %s", paths.root, number, exc)
+            size = 0
+    return saved, size
+
+
+# 函数用途: 核对退避时只在原根下列名，不跟随被换成链接的回执或登记目录。
+@contextmanager
+def _stop_directory_entries(root, folder):
+    if nofollow_fs._supports_dir_fd():
+        descriptor = nofollow_fs.open_directory_beneath(root, (folder,), require_dir_fd=True)
+        try:
+            with os.scandir(descriptor) as entries:
+                yield entries
+        finally:
+            os.close(descriptor)
+    else:
+        directory = nofollow_fs._portable_directory(root, (folder,), create=False)
+        with os.scandir(directory) as entries:
+            yield entries
+
+
+# 函数用途: 保留车道只跳过停止车道仍持有的原代待证回执；登记缺失或换代时仍从正文补登。
+def registered_stop_proofs(paths):
+    try:
+        stamp = cache_stat_signature(_obligation_directory(paths).lstat())
+        key = _root_key(paths)
+        with _LOCK:
+            index = _INDEXES.get(key)
+            cold = index is None or not index.quiet_loaded
+            if not cold:
+                waiting = {op + ".json": record["binding"] for op, record in index.records.items()
+                           if record.get("proof_only") and record.get("binding")}
+        if cold:
+            # 保留车道可能先于停止车道启动。只读预约，不抢先建立停止车道的运行账。
+            saved, _ = _read_quiet_calendar(paths, time.time())
+            waiting = {op + ".json": record["binding"] for op, (record, _) in saved.items() if record["proof_only"]}
+        if not waiting:
+            return {}, None
+        with _stop_directory_entries(paths.root, _OBLIGATION_DIRECTORY) as entries:
+            present = {entry.name: binding[1] for entry in entries if (binding := waiting.get(entry.name))
+                       and entry.inode() == binding[0] and entry.is_file(follow_symlinks=False)}
+    except FileNotFoundError:
+        # absent: 登记目录被删除时，所有待证回执都需要走原恢复入口。
+        return {}, None
+    except (OSError, nofollow_fs.ManagedFileReadLimitExceeded) as exc:
+        _counted("quiet_inventory_unavailable")
+        logger.warning("GATEWAY_STOP_QUIET_INVENTORY_UNAVAILABLE %s %s", paths.root, exc)
+        return {}, None
+    return present, stamp
+
+
+# 函数用途: 登记目录变化与回执变化一样撤销整轮免扫证明，避免漏掉删档后的补登记。
+def stop_proofs_still_registered(paths, stamp):
+    try:
+        return cache_entry_trustworthy(stamp[3]) and cache_stat_signature(_obligation_directory(paths).lstat()) == stamp
+    # absent: 原登记目录已不可核验，免扫证明随即失效。
+    except OSError:
+        return False
+
+
+# 函数用途: 冷启动只列名核对文件代次。旧版增加、替换或删除的登记不能继承过时的预约。
+def _restore_quiet_calendar(paths, index, now):
+    try:
+        saved, size = _read_quiet_calendar(paths, now)
+        for position, folder in enumerate((_OBLIGATION_DIRECTORY, "control_operations")):
+            if not saved:
+                break
+            matched = {}
+            with _stop_directory_entries(paths.root, folder) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".json"):
+                        operation = entry.name[:-5]
+                        pair = saved.get(operation)
+                        if pair and entry.inode() == pair[0]["binding"][position] and entry.is_file(follow_symlinks=False):
+                            matched[operation] = pair
+            saved = matched
+    except (OSError, nofollow_fs.ManagedFileReadLimitExceeded) as exc:
+        _counted("quiet_calendar_unavailable")
+        logger.warning("GATEWAY_STOP_QUIET_CALENDAR_UNAVAILABLE %s %s", paths.root, exc)
+        return
+    with _LOCK:
+        index.quiet_size = size
+        for operation, (record, targets) in saved.items():
+            if operation not in index.records:
+                index.records[operation] = record
+                index.watch(operation, targets)
+
+
+# 函数用途: 在车道锁内只截取不可变的预约引用，序列化和磁盘写入均在锁外。
+def _quiet_snapshot(index, operations):
+    return [(operation, record, index.watching.get(operation, ())) for operation in operations
+            if (record := index.records.get(operation)) and record.get("binding")]
+
+
+# 函数用途: 只保存核证进度和通知目标，不能据此证明停止成功或重发取消。
+def _encode_quiet_page(snapshot):
+    from ..session_lock.service import _host_boot_id
+
+    rows = [[op, record["binding"], record["noted_at"], record["last_check_at"], record["next_check_at"],
+             record["delay"], record["checks"], record.get("late_deadline", 0.0), record["proof_only"], sorted(targets)]
+            for op, record, targets in snapshot]
+    data = json.dumps(["stop_quiet.v1", _host_boot_id(), rows], separators=(",", ":"), allow_nan=False).encode("ascii")
+    return hashlib.sha256(data).hexdigest().encode("ascii") + b" " + data + b"\n"
+
+
+# 函数用途: 一页只追加一次，达到投影字节上限时只保留当前仍在退避的预约。
+def checkpoint_quiet_obligations(paths):
+    key = _root_key(paths)
+    with _LOCK:
+        index = _INDEXES.get(key)
+        if index is None or not index.quiet_dirty or index.quiet_writing:
+            return
+        index.quiet_writing = True
+        size = index.quiet_size
+        snapshot = _quiet_snapshot(index, index.quiet_dirty if size else index.records)
+        index.quiet_dirty.clear()
+    try:
+        data = _encode_quiet_page(snapshot)
+        if size and size + len(data) > GATEWAY_STATE_MAX_BYTES:
+            with _LOCK:
+                snapshot = _quiet_snapshot(index, index.records)
+            data = _encode_quiet_page(snapshot)
+            size = 0
+        if len(data) > GATEWAY_STATE_MAX_BYTES:
+            raise ValueError("STOP_QUIET_CALENDAR_CAPACITY")
+        if size:
+            nofollow_fs.append_text_beneath(paths.root, _QUIET_CALENDAR, data)
+        else:
+            nofollow_fs.write_bytes_atomic_beneath(paths.root, _QUIET_CALENDAR, data)
+        size += len(data)
+    except (OSError, ValueError) as exc:
+        _counted("quiet_calendar_write_failed")
+        logger.warning("GATEWAY_STOP_QUIET_CALENDAR_WRITE_FAILED %s %s", paths.root, exc)
+        size = 0
+    finally:
+        with _LOCK:
+            index.quiet_writing = False
+            index.quiet_size = size
+
+
 def _obligation_directory(paths) -> Path:
     return Path(paths.root) / _OBLIGATION_DIRECTORY
 
 
-def _obligation_names(directory: Path, *, limit: int | None = None, deadline: float | None = None) -> list[str]:
+def _obligation_names(directory: Path, *, limit: int | None = None, deadline: float | None = None,
+                      generations: dict[str, int] | None = None) -> list[str]:
     names = []
     try:
-        with os.scandir(directory) as entries:
+        with _stop_directory_entries(directory.parent, directory.name) as entries:
             for entry in entries:
                 check_io_deadline(deadline)
-                if entry.name.endswith(".json") and not entry.name.startswith("."):
+                if entry.name.endswith(".json") and not entry.name.startswith(".") and entry.is_file(follow_symlinks=False):
                     names.append(entry.name)
+                    if generations is not None:
+                        generations[entry.name[:-5]] = entry.inode()
                     if limit is not None and len(names) >= limit:
                         break
     except FileNotFoundError:
         return []
+    return names
+
+
+# 函数用途: 公共到期索引只发现新增的名称。目录变化时，还要让同名新登记退出旧预约。
+def _discover_stop_obligations(directory, index, current):
+    with _LOCK:
+        bound = {op: record for op, record in index.records.items() if record.get("binding")}
+    if not bound:
+        return _obligation_names(directory)
+    generations = {}
+    names = _obligation_names(directory, generations=generations)
+    for op, record in bound.items():
+        if op not in generations or generations[op] == record["binding"][0]:
+            continue
+        fresh = _new_obligation_record(directory / f"{op}.json", op, current)
+        with _LOCK:
+            if index.records.get(op) is record:
+                index.discard(op)
+                if fresh is not None:
+                    index.records[op] = fresh
+                else:
+                    index.dirty = True
     return names
 
 
@@ -2788,22 +3055,21 @@ def _wake(paths) -> None:
     due_index.wake(_LOCK, _WAKERS, paths, logger, "GATEWAY_STOP_OBLIGATION_WAKE_FAILED")
 
 
-# LLM: 写前钩子按根和请求点查，只记一次尚未消费的提示，既不查回执也不把提示当作证明。
-def _note_stop_facts_changed(key: str | None, target: str = "") -> None:
+# 函数用途: 终态写前按根通知，清理完成按原目标通知；提示本身不能签退出证明。
+def _note_stop_facts_changed(key: str | None, target: str) -> None:
+    callbacks = []
     with _LOCK:
-        if key is not None:
-            index = _INDEXES.get(key)
+        roots = _INDEXES.keys() if key is None else (key,)
+        if key is None:
+            target = target.removesuffix("/authority_close")
+        for root in roots:
+            index = _INDEXES.get(root)
             if index is None or target not in index.waiters:
-                return
-            wake = not index.changed_targets
-            index.changed_targets.add(target)
-            if not wake:
-                return
-            callbacks = tuple(_WAKERS.get(key, ()))
-        else:
-            for index in _INDEXES.values():
-                index.changed = True
-            callbacks = tuple(callback for registered in _WAKERS.values() for callback in registered)
+                continue
+            if not index.changed_targets and not index.cleanup_targets:
+                callbacks.extend(_WAKERS.get(root, ()))
+            changes = index.cleanup_targets if key is None else index.changed_targets
+            changes.add(target)
     for callback in callbacks:
         try:
             callback()
@@ -2811,23 +3077,24 @@ def _note_stop_facts_changed(key: str | None, target: str = "") -> None:
             logger.warning("GATEWAY_STOP_OBLIGATION_WAKE_FAILED", exc_info=True)
 
 
-# LLM: 终态写前提示只碰命中的义务，留一个基础间隔等写入落盘。上次复查后至少等原封顶间隔；
-#   不把后续退避也重置成 0.25 秒。原清理结果通知仍沿用进程级语义。
+# 函数用途: 终态预告沿原限速，清理结果可立即提前；一次提示不清空已过晚窗的核证退避。
 def _rouse_quiet_records(index: _ObligationIndex, now: float) -> None:
-    if index.changed:
-        selected = index.records.keys()
-    else:
-        selected = {op for target in index.changed_targets for op in index.waiters.get(target, ())}
+    cleanup = {op for target in index.cleanup_targets for op in index.waiters.get(target, ())}
+    selected = cleanup | {op for target in index.changed_targets for op in index.waiters.get(target, ())}
     for operation_id in selected:
         record = index.records[operation_id]
         if record["next_check_at"] > now + _STOP_CHECK_MAX_SECONDS:
             when = now + _STOP_CHECK_BASE_SECONDS
-            if not index.changed:
+            if operation_id not in cleanup:
                 when = max(when, record["last_check_at"] + _STOP_CHECK_MAX_SECONDS)
-            index.records[operation_id] = dict(
-                record, next_check_at=when, delay=_STOP_CHECK_BASE_SECONDS if index.changed else _STOP_CHECK_MAX_SECONDS)
+            delay = _STOP_CHECK_BASE_SECONDS if operation_id in cleanup else _STOP_CHECK_MAX_SECONDS
+            if record.get("proof_only"):
+                delay = record["delay"]
+            index.records[operation_id] = dict(record, next_check_at=when, delay=delay)
+            if record.get("binding"):
+                index.quiet_dirty.add(operation_id)
     index.changed_targets.clear()
-    index.changed = False
+    index.cleanup_targets.clear()
 
 
 # 函数用途: 由收敛车道启动时登记唤醒回调（含本 spool 的终态写前钩子），返回注销函数。
@@ -2850,8 +3117,8 @@ def register_stop_obligation_waker(paths, callback: Callable[[], object]) -> Cal
     return unregister_both
 
 
-# LLM: 目录 mtime 未变且本进程没有新登记时只做一次 stat；有变化才补读新出现的义务（重启后的旧义务一律立即到期）。
-#   停止事实记过变化时先把退到兜底节拍的义务提前（只改内存账）。
+# LLM: 原版登记和换代文件立即核验，原代未到期的核证预约跨重启保留。
+#   停止事实记过变化时仅把相应目标的核证提前。
 #   返回按到期先后排的至多一页 operation_id，以及距下一条未到期义务的秒数（账空时 None）。
 # 函数用途: 取停止义务里已到期的有界工作页。
 def due_stop_obligations(paths, *, now: float | None = None) -> tuple[list[str], float | None]:
@@ -2871,15 +3138,33 @@ def due_stop_batches(paths):
 def _due_stop_page(paths, now):
     directory = _obligation_directory(paths)
     key = _root_key(paths)
+    current = time.time() if now is None else now
     with _LOCK:
         index = _INDEXES.setdefault(key, _ObligationIndex())
-        if index.changed or index.changed_targets:
-            _rouse_quiet_records(index, time.time() if now is None else now)
-    return index.page(
-        _LOCK, directory, names=_obligation_names, read=_new_obligation_record,
-        field="next_check_at", limit=_STOP_OBLIGATION_PAGE_RECORDS, clock=time.time, now=now,
+        restore = not index.quiet_loaded
+        index.quiet_loaded = True
+    if restore:
+        _restore_quiet_calendar(paths, index, current)
+    with _LOCK:
+        if index.cleanup_targets or index.changed_targets:
+            _rouse_quiet_records(index, current)
+        dirty = bool(index.quiet_dirty)
+    if dirty:
+        checkpoint_quiet_obligations(paths)
+    page, wait = index.page(
+        _LOCK, directory, names=lambda folder: _discover_stop_obligations(folder, index, current),
+        read=_new_obligation_record,
+        field="next_check_at", limit=_STOP_OBLIGATION_LIMIT_RECORDS, clock=time.time, now=now,
         suffix=".json", due_on_discovery=True,
     )
+    with _LOCK:
+        if index.stamp is not None and not cache_entry_trustworthy(index.stamp):
+            index.dirty = True
+    if len(page) > _STOP_OBLIGATION_PAGE_RECORDS:
+        # 停机期间到期的旧补证不能挤掉刚登记的首送。同类仍按原到期次序，每拍页宽不变。
+        page.sort(key=lambda item: item[1].get("proof_only") is True)
+        del page[_STOP_OBLIGATION_PAGE_RECORDS:]
+    return page, wait
 
 
 def _new_obligation_record(path, operation_id, current):
@@ -2891,16 +3176,18 @@ def _new_obligation_record(path, operation_id, current):
 
 def _read_obligation(path: Path, operation_id: str) -> float | None:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        logger.warning("GATEWAY_STOP_OBLIGATION_UNREADABLE")
+        raw = nofollow_fs.read_bytes_beneath(path.parent, (path.name,), max_bytes=GATEWAY_STATE_MAX_BYTES)
+        if raw is None:
+            return None
+        value = load_strict_json(raw)
+        if (not isinstance(value, dict) or value.get("schema_version") != _OBLIGATION_SCHEMA
+                or value.get("operation_id") != operation_id or type(value.get("noted_at")) not in (int, float)):
+            raise ValueError("STOP_OBLIGATION_SCHEMA_INVALID")
+        return float(value["noted_at"])
+    # absent: 坏登记没有可用的原始时刻，未结责任仍由原回执补登。
+    except (OSError, ValueError, OverflowError, RecursionError, nofollow_fs.ManagedFileReadLimitExceeded) as exc:
+        logger.warning("GATEWAY_STOP_OBLIGATION_UNREADABLE %s %s", path, exc)
         return None
-    noted_at = value.get("noted_at") if isinstance(value, dict) else None
-    if (not isinstance(value, dict) or value.get("schema_version") != _OBLIGATION_SCHEMA
-            or value.get("operation_id") != operation_id or type(noted_at) not in (int, float)):
-        logger.warning("GATEWAY_STOP_OBLIGATION_UNREADABLE")
-        return None
-    return float(noted_at)
 
 
 # 函数用途: 返回本进程索引里距下一条到期义务的秒数（不做 IO；账空时 None）。
@@ -2940,8 +3227,10 @@ def abandon_stop_obligation(paths, operation_id: str) -> None:
 def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
                           failed: bool = False, quiet_until: float | None = None) -> tuple[int, bool]:
     current = time.time() if now is None else now
+    binding = _quiet_binding(paths, operation_id) if quiet_until is not None and quiet_until > current else None
+    key = _root_key(paths)
     with _LOCK:
-        index = _INDEXES.get(_root_key(paths))
+        index = _INDEXES.get(key)
         record = None if index is None else index.records.get(operation_id)
         if record is None:
             return 0, False
@@ -2951,7 +3240,10 @@ def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
         next_check_at = current + delay if quiet_until is None else min(current + delay, max(current, quiet_until))
         failures = int(record.get("failures", 0)) + 1 if failed else 0
         index.records[operation_id] = dict(
-            record, checks=checks, failures=failures, delay=delay, next_check_at=next_check_at, last_check_at=current)
+            record, checks=checks, failures=failures, delay=delay, next_check_at=next_check_at, last_check_at=current,
+            binding=binding, proof_only=quiet_until == math.inf, restored=False)
+        if binding:
+            index.quiet_dirty.add(operation_id)
     deadline = float(record["noted_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS
     expired = current >= max(deadline, record.get("late_deadline", 0.0))
     return failures, failures >= _STOP_OBLIGATION_FAILURE_LIMIT_COUNT and expired and not record.get("closing")
@@ -2961,15 +3253,17 @@ def mark_stop_obligation_state(paths, operation_id, late_deadline, *, manifest=N
     # 只给已有的有界车道索引标出确证的阶段；磁盘回执仍是唯一权威。
     key = _root_key(paths)
     acted = (manifest or {}).get("acted") or {}
-    targets = frozenset(target for kind in ("requests", "roots", "turns")
-                        for target in acted.get(kind, ())[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS])
+    targets = {target for kind in ("requests", "roots", "turns")
+               for target in acted.get(kind, ())[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]}
+    if manifest and acted:
+        targets.update(_acted_runner_roots(manifest, acted))
     with _LOCK:
         index = _INDEXES.get(key)
         record = index.records.get(operation_id) if index is not None else None
         if record is not None:
             index.records[operation_id] = dict(record, late_deadline=late_deadline,
                                                closing=bool(manifest and manifest.get("pending_authority_close")))
-            index.watch(operation_id, targets)
+            index.watch(operation_id, frozenset(targets))
 
 
 # LLM: /status 的停止水位（S0-5 表中的“收尾与停止”一行）：只读本进程索引与计数，不做 IO、不持业务锁。索引还没建
