@@ -776,7 +776,8 @@ def _activate_artifact_manifest(path: Path, request: EnsureRunWorkspaceRequest) 
     """Move workspace-level artifact metadata to the current execution identity."""
 
     incoming = _artifact_manifest_payload(request)
-    if not path.exists():
+    # 断电后只剩空文件时没有要保住的产物记录，和没建过一样重写。
+    if not path.exists() or not path.stat().st_size:
         write_private_json_file_atomic(path, incoming, durable=False)
         return
     current = _read_json_object(path)

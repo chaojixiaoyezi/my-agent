@@ -604,18 +604,18 @@ def _bind_and_publish_successor(store, previous, request, *, selection):
 def _reserve_successor_creation(store, request, *, selection):
     from ..gateway_parts.io import update_json_file_atomic
     from .models import ThreadTaskLink
-    from .store_tasks import _merged_task_link
+    from .store_tasks import _merged_task_link, _record_written
 
     path, created = store.storage.task_path(request['task_id']), False
 
-    # LLM: 已有记录原样保留；空但存在的坏文件沿原合并器报错，不能覆盖成新任务。
+    # LLM: 已有记录原样保留；有内容却读不出记录的坏文件沿原合并器报错，不能覆盖成新任务；断电留下的零字节文件等于没建过。
     # 函数用途: 在原JSON锁内建立本次新任务，冻结创建归属而不是依赖锁外load快照。
     def reserve(data):
         nonlocal created
         if data:
             return data
         initial = _merged_task_link(data, request=request, thread_id=request['thread_id'],
-            task_id=request['task_id'], current=time.time(), path_exists=path.exists(), capability_selection=selection)
+            task_id=request['task_id'], current=time.time(), path_exists=_record_written(path), capability_selection=selection)
         created = True
         return initial.to_dict()
 

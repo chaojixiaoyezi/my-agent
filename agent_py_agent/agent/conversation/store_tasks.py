@@ -633,10 +633,7 @@ def _sync_task_workspace_summary_status(
 
 # 函数用途: 这条任务记录写进过内容没有；断电后剩下的空文件等于没建过。
 def _record_written(path: Path) -> bool:
-    try:
-        return path.stat().st_size > 0
-    except FileNotFoundError:  # absent: 还没有这个任务的记录
-        return False
+    return path.exists() and path.stat().st_size > 0
 
 
 # LLM: 重复绑定保留终态/身份/已发布路径及选择marker；typed pending只传给真正新建分支，不为旧任务补资格。
@@ -1260,7 +1257,7 @@ class TaskStore:
                     thread_id=thread.thread_id,
                     task_id=task_id,
                     current=current,
-                    path_exists=_record_written(path),
+                    path_exists=bool(data) or _record_written(path),
                     capability_selection=capability_selection,
                     pack_origin=pack_origin,
                 ), host_channel_actor, thread), host_message_context).to_dict()

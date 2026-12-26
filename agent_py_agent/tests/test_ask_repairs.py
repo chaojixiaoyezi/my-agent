@@ -165,3 +165,24 @@ def test_independent_task_registration_waits(tmp_path, monkeypatch):
         store.tasks.bind({"thread_id": thread.thread_id, "task_id": "alone", "goal": "独立任务"})
     waited = [stack for name, level, stack in commits if name == "runtime" and level == 2]
     assert any("update_thread_index" in stack for stack in waited), commits
+
+
+# 函数用途: 产物清单断电后是空的，同一任务再开工时重写；写坏的留着不覆盖，已有的产物记录不丢。
+def test_empty_artifact_list_is_written_again(tmp_path):
+    from agent_py_agent.agent.user_space.run_workspace import (
+        EnsureRunWorkspaceRequest,
+        _activate_artifact_manifest,
+    )
+
+    path = tmp_path / "work/artifact_manifest.json"
+    path.parent.mkdir()
+    request = EnsureRunWorkspaceRequest(home=tmp_path, template="", task_name="报告", user_prompt="", owner_home=str(tmp_path),
+                                        owner_id="local/main", task_id="task", run_id="run", request_id="request")
+    _activate_artifact_manifest(path, request)
+    first = path.read_bytes()
+    os.truncate(path, 0)
+    _activate_artifact_manifest(path, request)
+    assert json.loads(path.read_bytes())["artifacts"] == json.loads(first)["artifacts"] == []
+    path.write_text("{", encoding="utf-8")
+    _activate_artifact_manifest(path, request)
+    assert path.read_text(encoding="utf-8") == "{"
