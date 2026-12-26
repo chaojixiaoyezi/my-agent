@@ -290,3 +290,46 @@ def test_restart_after_cut(tmp_path, monkeypatch, owner, gw_cut, user_cut):
         assert not kept_files.exists(paths.processing / pending.name)
         assert recovery.repair_gateway_terminal_projections(paths, agent=successor, full_scan=True)[1] == []
         assert read_json_file(paths.terminal / pending.name) == terminal
+
+
+# 函数用途: 计数时仍然同步真实文件和目录，不替换写入行为。
+def _sync_count(monkeypatch):
+    calls = []
+    sync = os.fsync
+
+    # 函数用途: 只保留描述符编号。
+    def counted(fd):
+        calls.append(fd)
+        return sync(fd)
+
+    monkeypatch.setattr(os, "fsync", counted)
+    return calls
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
+# 函数用途: 断电后标记可能缺失、空白或截短，每次新扫描都能发现扫描中的下一次发布。
+def test_pin_witness_does_not_outlive_its_scan(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.common import json_io
+
+    home = tmp_path / "owners" / owner
+    state = home / "runs/2026-12-26/task/work/state.json"
+    marker = home / "data/retention_workspace_pin_revision"
+    calls = _sync_count(monkeypatch)
+    for data in (None, b"", b"cafe"):
+        if data is not None:
+            marker.write_bytes(data)
+        before = json_io.workspace_pin_revision(home)
+        assert before == data
+        with json_io.workspace_pin_publication(state):
+            assert marker.read_bytes() != before
+        with json_io.workspace_pin_commit(home, before) as unchanged:
+            assert not unchanged
+        fresh = json_io.workspace_pin_revision(home)
+        assert len(fresh) == 32
+        with json_io.workspace_pin_commit(home, fresh) as unchanged:
+            assert unchanged
+    assert not calls
+    formal = home / "memory/long_term/memory.jsonl"
+    with json_io.formal_pin_publication(formal, formal, formal):
+        assert marker.read_bytes() != fresh
+    assert calls
