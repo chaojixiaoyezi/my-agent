@@ -729,7 +729,8 @@ class OwnerActivityIndex:
         query = (f"SELECT 1 FROM {self._table} WHERE provider=? AND owner_kind=? AND owner_id=? "
                  "AND hard_facts=? AND soft_facts=? AND facts_checked_at IS NOT NULL "
                  "AND (last_activity_at IS NULL OR last_activity_at<=facts_checked_at)")
-        with self._read_connection() as conn:
+        # 网关借公用读连接。独立活动投影沿用原登记租期，单纯 SELECT 不起写事务。
+        with (self._read_connection() if self._use_gateway_db else self._write()) as conn:
             changed = [row for row in rows if conn.execute(query, row).fetchone() is None]
         if changed:
             self._publish_facts(changed, revision)

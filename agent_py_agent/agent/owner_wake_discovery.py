@@ -123,7 +123,7 @@ _WAKE_REPAIR_TICK = ContextVar("owner_wake_repair_tick", default=None)
 _DISCOVERY_DB_ERROR_HANDLER: ContextVar[Any] = ContextVar("owner_discovery_db_error_handler", default=None)
 # 本次判定含未读完的页、没读出的来源、在册执行或进程内退避；结论照常返回，下一轮必须重读。
 _FACTS_UNSETTLED = ContextVar("owner_facts_unsettled", default=False)
-# 完整判定给出的最早重判时刻（墙钟）；None 表示这次没有可供下一轮复用的安静结论。
+# 发现页收集完整判定的最早重判时刻（墙钟）。独立调用不收集，空表表示没有可复用的结论。
 _FACTS_VALID_UNTIL = ContextVar("owner_facts_valid_until", default=None)
 
 _PROVIDER_BUCKET_KINDS = {"users": "user", "groups": "group"}
@@ -538,7 +538,7 @@ class _ActivityDiscovery:
 
     def _settle(self, key, home, old, stamp, started, kind):
         """只留下能证明的安静结论。签名须隔着读缓存的最长复用时间见过两次：判定所用的旧快照、同一刻度内的后续写入都不会漏掉。"""
-        until = _FACTS_VALID_UNTIL.get()
+        until = min(_FACTS_VALID_UNTIL.get(), default=None)
         same = old is not None and old.stamp == stamp
         if until is None:
             if same and old.kind == ("none" if kind == "unknown" else kind):
@@ -652,7 +652,7 @@ class _ActivityDiscovery:
             # 先取签名再读事实：读期间的改写只会让下一轮对不上，不会留下过时的安静依据。
             stamp = _owner_fact_signature_or_none(target.home_dir, _owner_proof_digest)
         started = time.monotonic()
-        _FACTS_VALID_UNTIL.set(None)
+        validity = _FACTS_VALID_UNTIL.set([])
         try:
             kind = _owner_fact_kind(target.home_dir)
             # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
@@ -690,6 +690,8 @@ class _ActivityDiscovery:
                 self.index.note_facts(key, None, None, revision=revision)
             except Exception:
                 pass  # 辅助索引故障不能抹掉已由原谓词证实的hard/soft事实。
+        finally:
+            _FACTS_VALID_UNTIL.reset(validity)
         if self.revisions is not None:
             self.revisions.finish(key, quiet, time.monotonic() + self.freshness_seconds)
         return kind
@@ -1242,12 +1244,14 @@ def _owner_fact_kind(owner_home: Path) -> str:
     kind: str | None = None
     try:
         with kept_files.readonly_probe_scope(owner_home, scope="user"):
-            # 旧账本有自己的续点与正事实复核。不能在另一个缓存里把未完页当成无活。
-            if _has_task_discovery_sources(owner_home):
+            # 发现页自己收集有效期，不再进另一套会逐文件签名、重复判定的缓存。
+            # 独立调用看见旧账本也必须走它自己的续点和正事实复核。
+            validity = _FACTS_VALID_UNTIL.get()
+            if validity is not None or _has_task_discovery_sources(owner_home):
                 deadlines = []
                 kind = _evaluate_owner_fact_kind(owner_home, deadlines)
-                if kind in ("none", "soft") and not _FACTS_UNSETTLED.get():
-                    _FACTS_VALID_UNTIL.set(min(deadlines, default=math.inf))
+                if validity is not None and kind in ("none", "soft") and not _FACTS_UNSETTLED.get():
+                    validity.append(min(deadlines, default=math.inf))
             else:
                 kind = _owner_fact_kind_cached(owner_home)
         return kind
@@ -1487,6 +1491,7 @@ def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) 
         _curator_settings_revision(),
         _entries_stamp(process_session_store_root(owner_home, owner_home), "bg-", deadline, sources),
         _pending_subagent_signature(owner_home, sources),
+        *(_dir_own_signature(see(owner_home / name)) for name in ("tasks", "runs")),
         _entries_stamp(owner_home / "audit", "", deadline, sources),
         _dir_own_signature(see(owner_home / "compact" / "archive")),
         *(_home_file_stamp(owner_home, name, see) for name in _PROOF_FILE_NAMES),
@@ -5275,7 +5280,7 @@ class _ClosedLinks:
 def _link_receipt_error(home, receipt, exc):
     path = home.joinpath(*receipt)
     if _OwnerHomeDiagnosticLedger.claim(f"link-receipt:{path}:{type(exc).__name__}"):
-        _LOGGER.warning("OWNER_LINK_RECEIPT_UNAVAILABLE path=%s reason=%s 关联未改动，继续分页，请检查回执和目录权限",
+        _LOGGER.warning("OWNER_LINK_RECEIPT_UNAVAILABLE path=%s reason=%r 关联未改动，继续分页，请检查回执和目录权限",
                         path, exc)
 
 

@@ -116,7 +116,8 @@ def _links(home, count):
 # 函数用途: 走完一轮有界任务分页，未决页不能算作已经读完。
 def _finish_links(home):
     for _ in range(128):
-        found = discovery._has_unfinished_task_ledger(home)
+        read = discovery._RetirementRead(float("inf"))
+        found = discovery._has_unfinished_task_ledger(home, read=read)
         if found is not None:
             return found
     raise AssertionError("任务发现没有走到末页")
@@ -229,3 +230,83 @@ def test_interrupted_link_page_and_damaged_receipt(tmp_path, monkeypatch):
             assert len(set(visited)) > size
     print("links-replayed", costs)
     assert costs == [0, 0]
+
+# 函数用途: 把已经结束的运行放进正式运行库，保留数据库本来的索引和空闲写前日志行为。
+def _history(home, count):
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+
+    path = runtime_db_path(home)
+    repo = RuntimeRepository(path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany("INSERT INTO agent_runs(agent_run_id,task_run_id,status,created_at,updated_at) "
+                       "VALUES(?,?,'DONE',1,2)", ((f"past-{i}", f"task-{i}") for i in range(count)))
+    return repo
+
+
+# 函数用途: 记录一次真实发现读取本户文件的系统调用，另记目录外共享读和完整探测。
+def _measure(monkeypatch, home, look):
+    import os
+
+    from agent_py_agent.tests.test_quiet_owner_probe import _file_operations
+
+    paths = []
+    prefix, original = str(home) + os.sep, os.lstat
+
+    # 函数用途: 保留相对打开的参数和异常行为。
+    def read(path, *, dir_fd=None):
+        if str(path) == str(home) or str(path).startswith(prefix):
+            paths.append(str(path).removeprefix(prefix) if str(path) != str(home) else ".")
+        return original(path, dir_fd=dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", read)
+        result, calls = _file_operations(patch, look)
+    return result, paths, calls
+
+
+# 函数用途: 没有旧任务目录的两类用户也能留下依据。WAL 有新提交时下一次检查必须重读。
+def test_unmodified_database_only_owner_does_not_repeat_full_probe(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_activity_index as activity
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_request_scope
+
+    costs = []
+    for kind in ("local", "feishu"):
+        for count in (200, 2_000):
+            root = tmp_path / kind / str(count)
+            with _gateway(root, count) as (hints, owners, _), monkeypatch.context() as patch:
+                key = ("local", "main", "main") if kind == "local" else owners[0]
+                home = hints.home.owner_home_dir if kind == "local" else root / "owners/providers/feishu/users" / key[-1]
+                home.mkdir(exist_ok=True, parents=True)
+                repo = _history(home, count)
+                probe = hints.discovery
+                target = discovery.OwnerHomeDiscoveryTarget(discovery._identity(*key), home)
+                shift = 0
+                clock = SimpleNamespace(time=lambda: time.time() + shift, monotonic=lambda: time.monotonic() + shift,
+                                        perf_counter=time.perf_counter, time_ns=lambda: time.time_ns() + int(1e9 * shift))
+                patch.setattr(discovery, "time", clock)
+
+                # 函数用途: 在真正的一页上下文内经过登记、核对和签收，仅推进发现时钟。
+                def look():
+                    nonlocal shift
+                    shift += 61
+                    with step_looks.one_step(), sqlite_request_scope():
+                        looks = discovery._QuietLooks([key] if probe._proven(key) else [], key, activity.next_hint_revision())
+                        kind_seen = probe._look(key, target, looks)
+                        probe._note_quiet_facts(looks)
+                        return kind_seen, key in looks.rows
+
+                with closing(sqlite3.connect(repo.db_path)) as reader:
+                    reader.execute("SELECT agent_run_id FROM agent_runs LIMIT 1").fetchone()
+                    for _ in range(3):
+                        assert look()[0] == "none"
+                    result, paths, calls = _measure(patch, home, look)
+                    print("runtime-only", kind, count, result, len(paths), dict(calls), sorted(set(paths))[:10])
+                    costs.append((result, len(paths), calls["connect"], calls["scandir"]))
+                    stamp = repo.db_path.stat().st_mtime_ns
+                    repo.upsert_wake(root_task_id="new", next_due_at=time.time() - 1)
+                    assert repo.db_path.stat().st_mtime_ns == stamp
+                    assert look() == ("hard", False)
+    assert all(result == ("none", True) and files <= 3 and connections <= 2 and listed == 0
+               for result, files, connections, listed in costs), costs
