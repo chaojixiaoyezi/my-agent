@@ -176,7 +176,7 @@ def _other_writer(home, owner):
 @pytest.mark.parametrize("owner", _OWNERS)
 @pytest.mark.parametrize("gateway", (False, True), ids=("direct", "gateway"))
 def test_five_minutes_follow_only_open_work(tmp_path, monkeypatch, owner, gateway):
-    costs, plans = [], set()
+    costs, plans = [], []
     for count in _COUNTS:
         home = tmp_path / str(count) / "owners" / owner
         scheduler = _history(home, owner, count)
@@ -192,22 +192,68 @@ def test_five_minutes_follow_only_open_work(tmp_path, monkeypatch, owner, gatewa
         repo.settle_agent_run(agent_run_id=run["agent_run_id"], status="done", attempt_id=run["attempt_id"])
         with _measure(monkeypatch, home) as (calls, explained):
             _round(scheduler, 1300, gateway)
-        plans.update(explained)
+        plans.append(explained)
         costs.append(calls)
         notes = {row["root_task_id"]: row for row in repo.list_pending_wakes()}
         assert notes.keys() == {"missing", "fresh", "sleep"}
         assert notes["fresh"]["kind"] == "goal_tick" and notes["sleep"]["next_due_at"] == 5000
         assert repo.get_task_run(run["task_run_id"])["closed_at"] > 0
-    print("五分钟", owner, gateway, costs, sorted(plans))
+    print("五分钟", owner, gateway, costs, sorted(plans[-1]))
     assert costs[1]["total"] <= costs[0]["total"] + 12
     assert max(cost["total"] for cost in costs) < 800
     assert all(not cost["task_pages"] and not cost["run_pages"] for cost in costs)
     assert all(cost["ledger"] == 2 for cost in costs)
-    assert any("idx_agent_runs_current_run" in row for row in plans)
-    assert any("idx_task_runs_open_page" in row for row in plans)
-    assert any("idx_wake_queue_" in row for row in plans)
-    assert not any(row.startswith(("SCAN agent_runs", "SCAN task_runs", "SCAN wake_queue"))
-                   and "INDEX" not in row for row in plans)
+    for plan in plans:
+        assert any("idx_agent_runs_current_run" in row for row in plan)
+        assert any("idx_task_runs_open_page" in row for row in plan)
+        assert any("idx_wake_queue_due" in row for row in plan)
+        assert not any(row.startswith(("SCAN agent_runs", "SCAN task_runs", "SCAN wake_queue"))
+                       and "INDEX" not in row for row in plan)
+
+
+# 函数用途: 同时到期的末页、同名执行的末页都要处理，损坏或越界的关联只保护它自己的字条。
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_independent_notes_across_equal_due_pages(tmp_path, monkeypatch, owner):
+    costs = []
+    for count in _COUNTS:
+        home = tmp_path / str(count) / "owners" / owner
+        scheduler = _history(home, owner, count)
+        repo = scheduler.runtime.agent.subagents.runtime_db
+        _round(scheduler, 1000, True)
+        scheduler = _scheduler(home, owner)
+        links = scheduler.store.storage.tasks_dir
+        (links / "broken.json").write_text("{", encoding="utf-8")
+        other = home.parent / "other.json"
+        other.write_text('{"task_id":"alias","status":"completed","thread_id":"thread"}', encoding="utf-8")
+        (links / "alias.json").symlink_to(other)
+        (links / "foreign.json").write_text(json.dumps({
+            "task_id": "foreign", "owner_id": "another-owner", "status": "completed", "thread_id": "thread",
+        }), encoding="utf-8")
+        _files(scheduler, "open-129", "active")
+        with repo.transaction() as conn:
+            conn.executemany(
+                "INSERT INTO tasks(task_id,owner_id,created_at,updated_at) VALUES(?,?,1,1)",
+                [(f"open-{index:03d}", owner) for index in range(130)],
+            )
+            conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at) "
+                         "SELECT task_id,task_id,'running',1,1 FROM tasks WHERE task_id LIKE 'open-%'")
+            conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,run_id,role,status,created_at,updated_at) "
+                         "SELECT task_id,task_id,'','main','running',1,1 FROM tasks WHERE task_id LIKE 'open-%'")
+            tasks = ["broken", "alias", "foreign", "old-1", *(f"absent-{i}" for i in range(1001)), "old-2"]
+            conn.executemany(
+                "INSERT INTO wake_queue(wake_id,root_task_id,next_due_at,created_at,updated_at) VALUES(?,?,5000,1,1)",
+                [(task_id, task_id) for task_id in tasks],
+            )
+        with _measure(monkeypatch, home) as (calls, plans):
+            _round(scheduler, 1300, True)
+        costs.append(calls)
+        notes = {row["root_task_id"] for row in repo.list_pending_wakes(limit=2000)}
+        assert notes == (set(tasks) - {"old-1", "old-2"}) | {"open-129"}
+        assert not calls["task_pages"] and not calls["run_pages"] and calls["ledger"] == 1
+        assert any("idx_wake_queue_due" in row and "rowid>?" in row for row in plans)
+        assert any("idx_agent_runs_current_run" in row and "rowid)" in row for row in plans)
+    print("同刻跨页", owner, costs, sorted(plans))
+    assert costs[1]["total"] <= costs[0]["total"] + 12
 
 
 # 函数用途: 重启和次日均能自愈无库旧任务，坏记录和并发写入不反复触发历史扫描。
@@ -222,18 +268,33 @@ def test_daily_repair_finishes_on_busy_home(tmp_path, monkeypatch, owner):
         (links / "broken.json").write_text("{", encoding="utf-8")
         scheduler = _scheduler(home, owner)
         repo = scheduler.runtime.agent.subagents.runtime_db
-        with _measure(monkeypatch, home) as (start, _):
-            scheduler._advance_wake_reconcile(now=1000, deadline=float("inf"))
-            (links / "changed.json").write_text('{"task_id":"changed","status":"completed"}', encoding="utf-8")
+        with _measure(monkeypatch, home) as (start, _), monkeypatch.context() as patch:
+            page = discovery.directory_page
+            changed = []
+
+            # 函数用途: 保证目录变动发生在第一页之后、末页之前。
+            def during_scan(root, parts, cursor, limit, *, require_dir_fd):
+                result = page(root, parts, cursor, limit, require_dir_fd=require_dir_fd)
+                if not changed and Path(root).joinpath(*parts) == links and not result[2]:
+                    (links / "changed.json").write_text('{"task_id":"changed","status":"completed"}', encoding="utf-8")
+                    changed.append(True)
+                return result
+
+            patch.setattr(discovery, "directory_page", during_scan)
             _round(scheduler, 1000, True)
+        assert changed
         assert {row["root_task_id"] for row in repo.list_pending_wakes()} == {"legacy"}
         _files(scheduler, "tomorrow", "active")
+        assert not scheduler.gateway_ready_planning_incomplete()
+        [claimed] = repo.pop_due_wakes(now=1300)
+        assert repo.settle_runtime_wake(claimed)
+        assert not repo.list_pending_wakes()
+        rebuilt = _scheduler(home, owner)
         with _measure(monkeypatch, home) as (normal, _):
-            _round(scheduler, 1001, True)
-            _round(scheduler, 1301, True)
+            _round(rebuilt, 1301, True)
         assert {row["root_task_id"] for row in repo.list_pending_wakes()} == {"legacy"}
         with _measure(monkeypatch, home) as (daily, _):
-            _round(scheduler, 88000, True)
+            _round(rebuilt, 88000, True)
         assert {row["root_task_id"] for row in repo.list_pending_wakes()} == {"legacy", "tomorrow"}
         costs.append((start, normal, daily))
     print("自愈", owner, costs)
@@ -281,6 +342,7 @@ def _visits(scheduler, clock, *, discovery_running):
 @pytest.mark.parametrize("owner", _OWNERS)
 def test_reading_does_not_keep_planner_awake(tmp_path, monkeypatch, owner):
     costs = []
+    completed = []
     clock = [1000.0]
     monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]))
     monkeypatch.setattr(loops, "owner_wake_schedule", lambda home, owner_id, root, planner_deadline: (True, False, None))
@@ -318,7 +380,8 @@ def test_reading_does_not_keep_planner_awake(tmp_path, monkeypatch, owner):
                 release.set()
             receipt = future.result(timeout=20)
             other.result(timeout=5)
-            if receipt.cursor is None:
+            completed.append(receipt.cursor is None)
+            if completed[-1]:
                 assert steps[:3] == ["scan", "other", "scan"]
                 assert scheduler.gateway_ready_planning_incomplete()
                 assert not repo.list_pending_wakes()
@@ -329,4 +392,4 @@ def test_reading_does_not_keep_planner_awake(tmp_path, monkeypatch, owner):
     print("规划", owner, costs)
     assert [visits for visits, _ in costs] == [len(idle), len(idle)]
     assert costs[1][1] <= costs[0][1] + 4
-    assert receipt.cursor is None
+    assert all(completed)
