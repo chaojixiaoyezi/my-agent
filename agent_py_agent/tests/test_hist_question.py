@@ -522,3 +522,74 @@ def test_skill_signatures(tmp_path, monkeypatch):
         assert service.snapshot_for(primary_workspace_root=owner).resolve("manual-0").description == "核对新记录"
     print("skill lstat", counts)
     assert counts == [(119, 119, 1)] * 2
+
+
+# 函数用途: 同一步反复创建策略时只解析每个不同的危险根，换成链接和切换用户仍立即可见。
+def test_policy_roots(tmp_path, monkeypatch):
+    import os
+    import time
+    from collections import Counter
+    from pathlib import Path
+
+    from agent_py_agent.agent import path_access_policy as policy
+    from agent_py_agent.agent.common import cache_freshness, step_looks
+
+    root_calls = []
+    file_calls = []
+    lstat = os.lstat
+    resolve = policy._resolve_root_path
+    clock = time.time() + cache_freshness.CACHE_TRUST_AGE_SECONDS * 2
+    monkeypatch.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: clock))
+    for n in (200, 2_000):
+        base = tmp_path / str(n)
+        home = base / "home"
+        other = base / "other"
+        user = base / "user"
+        user.mkdir(parents=True)
+        other.mkdir()
+        monkeypatch.setenv("HOME", str(user))
+        owner = home / "owners" / "local" / "main"
+        peer = home / "owners" / "providers" / "feishu" / "users" / "example"
+        owner.mkdir(parents=True)
+        peer.mkdir(parents=True)
+        roots = tuple(user / f"root-{i}" for i in range(10))
+        for root in roots:
+            root.mkdir()
+        declarations = [roots[i % len(roots)] for i in range(n)]
+        calls = Counter()
+        observed = Counter()
+
+        # 函数用途: 区分命中进程内字典与真正到文件系统查询的次数。
+        def counted_lstat(path, *, dir_fd=None):
+            observed[Path(path)] += 1
+            return lstat(path, dir_fd=dir_fd)
+
+        # 函数用途: 统计进入根路径解析的次数，含重复声明和不同策略对象。
+        def counted(path, memo=None):
+            calls[path] += 1
+            return resolve(path, memo)
+
+        # 函数用途: 两种 owner 共用同一批危险根，各自保留自己的权限。
+        def build(scope):
+            return policy.PathAccessPolicy.from_values(dangerous_roots=declarations, owner_scope_root=scope,
+                                                       agent_home_root=home)
+
+        with step_looks.one_step(), monkeypatch.context() as watch:
+            watch.setattr(policy, "_resolve_root_path", counted)
+            watch.setattr(os, "lstat", counted_lstat)
+            for scope in (owner, peer, owner, peer):
+                current = build(scope)
+                assert current.dangerous_roots == roots
+                assert current.owner_scope_root == scope
+            root_calls.append(sum(calls[root] for root in roots))
+            file_calls.append(sum(observed[root] for root in roots))
+            roots[0].rename(user / "retired")
+            roots[0].symlink_to(other, target_is_directory=True)
+            switched = build(peer)
+            assert switched.dangerous_roots[0] == other
+            assert switched.check(owner / "private").code == "PATH_CROSS_OWNER_BLOCKED"
+            assert current.dangerous_roots[0] == roots[0]
+    _bounded("policy lstat", file_calls)
+    _bounded("policy root resolutions", root_calls)
+    assert max(file_calls) <= 10
+    assert max(root_calls) <= 10
