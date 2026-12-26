@@ -1386,6 +1386,7 @@ def _no_tool_calls_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDec
                 f"[task-progress-continue {count}]\n"
                 "本轮 task_progress 仍有待办或进行中项目。请从清单接着执行下一项，"
                 "用原 id 更新实际进度；工作完成或确实需要等待用户时再回复。"
+                "刚才那段回复还没有作为答复发给用户：收尾时请把给用户的完整答复写全，不要只说已经完成。"
             )
             return ToolLoopResponseDecision(
                 "continue", None, [], fast_replace(request.counters, task_progress_auto_continuations=count)
@@ -1437,6 +1438,10 @@ def _continue_open_task_progress(request: _NoToolCallsRequest) -> bool:
     from ...subagents.manager import creation_run_index
     from ...subagents.services.persistence.run_index import SubagentRunIndexUnavailable
     from ...task_progress import read_task_progress_report, task_progress_open_for_generation
+    from ..orchestration.dispatch_progress_seed import (
+        reconcile_completed_child_covers,
+        reconcile_completed_child_items,
+    )
     from ..runtime.owner_roots import runtime_owner_root
     from ..runtime.task_identity import progress_display_generation_id, progress_ledger_id
     from .completion import _delegated_work_task_id
@@ -1446,9 +1451,17 @@ def _continue_open_task_progress(request: _NoToolCallsRequest) -> bool:
     ledger_id = progress_ledger_id(agent, active)
     if not generation or not ledger_id:
         return False
-    progress, error = read_task_progress_report(runtime_owner_root(agent), ledger_id)
+    root = runtime_owner_root(agent)
+    progress, error = read_task_progress_report(root, ledger_id)
     if error or not task_progress_open_for_generation(progress, generation):
         return False
+    # 派出去的子代理早就办完、只是清单里那几条还没勾时，宿主自己勾掉，不为这个把模型叫回去：
+    #   叫回去以后它常常只回一句“都完成了”，刚写好的结果用户就看不到了。
+    closed = reconcile_completed_child_covers(agent, root, ledger_id)
+    if reconcile_completed_child_items(agent, root, ledger_id) or closed:
+        progress, error = read_task_progress_report(root, ledger_id)
+        if error or not task_progress_open_for_generation(progress, generation):
+            return False
     task_id = _delegated_work_task_id(active)
     try:
         index = creation_run_index(getattr(agent, "subagents", None), repair_under_creation_guard=False)
