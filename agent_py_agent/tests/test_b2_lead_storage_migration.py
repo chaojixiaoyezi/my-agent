@@ -1396,10 +1396,9 @@ def test_gateway_legacy_packing_requires_ready_and_reloads_grace_without_overrid
 
 
 def test_gateway_legacy_pack_waits_for_idle_without_stalling_archive_and_pays_cpu_debt(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
     from agent_py_agent.agent.settings.config import AgentConfig
     from agent_py_agent.cli import gateway_loops
+    from agent_py_agent.tests.support.slice_clock import module_clock
 
     context, _, base = _legacy_pack_context(tmp_path, AgentConfig(
         storage_migration_cpu_budget_percent=25, retention_scan_slice_entries=16,
@@ -1422,7 +1421,7 @@ def test_gateway_legacy_pack_waits_for_idle_without_stalling_archive_and_pays_cp
     monkeypatch.setattr(sm, "run_storage_migration_slice", archive)
     monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", pack)
     monkeypatch.setattr(gateway_loops, "_thread_time", lambda: clocks["cpu"])
-    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: clocks["wall"]))
+    module_clock(monkeypatch, gateway_loops, monotonic=lambda: clocks["wall"])
     with sm.foreground_activity():
         assert controller.tick()
         assert not call_options and archive_calls == [(base, True)]
