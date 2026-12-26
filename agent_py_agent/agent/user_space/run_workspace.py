@@ -307,6 +307,11 @@ def activate_run_workspace(
     ):
         ensure_private_dir(directory)
     _write_task_yaml(paths.task_yaml, request)
+    # 状态一经发表即可被查询。先完成所有首次激活的依赖，拒写时不能留下 RUNNING。
+    _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
+    _write_seed_file(paths.collab_messages_jsonl, "")
+    _write_seed_file(paths.collab_findings_jsonl, "")
+    _activate_artifact_manifest(paths.artifact_manifest_json, request)
     # work/ 下的运行投影走私有写（0600/0700），存量宽权限文件下次写入即收紧；内容逐字节不变。
     # 同一任务的交付合同首写冻结；重试不得因配置或日期变化改交付落点。
     with locked_json_path(paths.workspace_json):
@@ -351,10 +356,6 @@ def activate_run_workspace(
             # 同一任务原先冻结的交付位置和会话库不能从重启后的配置推断。
             write_private_json_file_atomic_unlocked(paths.workspace_json, payload)
     paths = replace(paths, delivery_contract=payload.get("delivery_contract"))
-    _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
-    _write_seed_file(paths.collab_messages_jsonl, "")
-    _write_seed_file(paths.collab_findings_jsonl, "")
-    _activate_artifact_manifest(paths.artifact_manifest_json, request)
     if repeated is not None:
         _activate_task_state(paths.state_json, request, repeated=repeated)
     elif not created:
