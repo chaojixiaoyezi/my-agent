@@ -2389,6 +2389,13 @@ def _retirement_links_present(home, root, read):
     before = read.stamp(directory, directory=True)
     if before is None:
         return False
+    # 发现车道已逐页查到末尾的全终态目录，不再由退席车道从第一页重读。
+    # 只认本户同一目录代次，读后与最终退席前仍通过 read 的见证核对。
+    if directory.is_relative_to(home):
+        coverage = _closed_links(home, directory, step_looks.entry(directory))
+        if (coverage is not None and coverage.complete and coverage.generation == before
+                and before == read.stamp(directory, directory=True)):
+            return False
     key = f"{directory}:link:*.json"
     if _DIRECTORY_SCAN_LOCK.acquire(blocking=False):
         try:

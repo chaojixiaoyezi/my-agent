@@ -2686,8 +2686,10 @@ def _capture_notice_path_stamps(
             stamp = _notice_path_stamp(path)
             if stamp is None:
                 return None
+            # 固定文件名按整类变更号保守失效。工作区路径中的通配符不要求为此读取大正文末尾的版本。
+            # 每条记录各有文件名时仍按行隔离，另一会话变化不重读当前页。
             if (ref is not None and stamp[0] == "kept_file" and stamp[-1] < 0
-                    and (ref.family.wildcard_count or ref.family.filename_suffix.startswith("."))):
+                    and ref.family.filename_suffix.startswith(".")):
                 old = previous[position] if position < len(previous) else None
                 if (isinstance(old, _NoticeRowStamp) and old.path == path
                         and old.database == stamp[1:3] and old.family_version == stamp[-1]):
