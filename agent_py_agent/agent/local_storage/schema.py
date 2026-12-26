@@ -20,6 +20,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ..common.nofollow_fs import ensure_private_dir, tighten_private_dir
+from ..io import sqlite_pool
 from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
 from ..io.sqlite_connection import (
     SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
@@ -37,7 +38,9 @@ from ..io.sqlite_scope import (
 )
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
+    close_runtime_connection,
     current_sqlite_wakeup,
+    guarded_runtime_connect,
     parked_runtime_facts,
     suppress_close_checkpoint,
 )
@@ -275,6 +278,23 @@ def _configure_local_wal_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys=ON")
 
 
+def _checkpoint_search(path: Path) -> None:
+    # 遇到清退或影子库切换，保留原日志。不初始化目录、不装表，也不代替业务发起修复。
+    if not _ordinary_store(path):
+        return
+
+    def connect():
+        require_plain_sqlite_files(path, beneath=path.parent)
+        return sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=0)
+
+    conn = guarded_runtime_connect(path, connect, admission_wait_seconds=0)
+    try:
+        conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+        sqlite_pool.checkpoint_wal(conn)
+    finally:
+        close_runtime_connection(conn)
+
+
 # LLM: 初始化按库内摘要跳过且恢复FTS实例状态；完整迁移与盖章同事务，有界批次只优化连接生命周期。
 # LLM: C仅固定初始化/事务叶复用原global scope，所有source/callback只在当前借用栈，不新增上下文或状态权威。
 # 类用途: 管理原schema与连接，确保旧库迁移和C每次末写来源都准确。
@@ -448,7 +468,7 @@ class LocalStoreSchemaMixin:
             conn = sqlite3.connect(self.db_path, timeout=timeout, factory=sqlite_connection_factory())
         try:
             if not shareable:
-                # 最后一条短连接关闭也只还资源。回填仍由 SQLite 自动检查点和显式维护负责。
+                # 短连接关闭只还资源。托管库由后台回填，独立工具仍由 SQLite 自动检查点回填。
                 # 停放到期才关的那条相反：由后台把日志折进主库。日志留着，下次头一个打开的人要把它从头读一遍（每页一次调用）。
                 suppress_close_checkpoint(conn)
             conn.row_factory = sqlite3.Row
@@ -465,6 +485,8 @@ class LocalStoreSchemaMixin:
                         raise
                 conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
             _configure_local_wal_connection(conn)
+            if self._operations_elsewhere:
+                conn.execute("PRAGMA wal_autocheckpoint=0")
             if fresh or not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
             ).fetchone():
@@ -527,7 +549,10 @@ class LocalStoreSchemaMixin:
                     admission_wait_seconds=timeout, database_deadline=deadline,
                     shared=(LocalStoreSchemaMixin, self.enable_fts) if reuse else None,
                     prepare=prepare if reuse else None)))
+            before = conn.total_changes
             yield conn
+            if self._operations_elsewhere and conn.total_changes != before:
+                sqlite_pool.request_wal_checkpoint(self.db_path, _checkpoint_search)
 
     # 托管执行的用户，操作账在 runtime.db，对话在会话目录；这里是检索记录、工具正文和任务投影，文件丢了本来就从空库开始。
     # 写坏了同样办理，坏文件留在旁边：否则这位用户再也得不到回答，管理员的坏了整个网关起不来。

@@ -3,23 +3,39 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 import pytest
 
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import kept_files
 
 
 @pytest.mark.parametrize("count", (4500, 45000))
-@pytest.mark.parametrize("scope", ("user", "gateway"))
+@pytest.mark.parametrize("scope", ("user", "gateway", "search"))
 def test_foreground_commit_never_backfills_another_writers_pages(tmp_path, scope, count, monkeypatch):
-    path = kept_files.db_path_for_root(tmp_path, scope)
+    if scope == "search":
+        path = tmp_path / "local.db"
+        store = LocalStore(path, _operations_elsewhere=True)
+    else:
+        path = kept_files.db_path_for_root(tmp_path, scope)
+
+    @contextmanager
+    def writer():
+        if scope == "search":
+            with store._connection() as db:
+                yield db
+                db.commit()
+        else:
+            with kept_files.transaction(tmp_path, scope=scope) as db:
+                yield db
+
     if scope == "user":
         RuntimeRepository(path)
-    with kept_files.transaction(tmp_path, scope=scope) as db:
+    with writer() as db:
         db.execute("CREATE TABLE history(id INTEGER PRIMARY KEY, body BLOB)")
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
     original = sqlite_pool.checkpoint_wal
@@ -50,7 +66,7 @@ def test_foreground_commit_never_backfills_another_writers_pages(tmp_path, scope
             page = seed.execute("PRAGMA page_size").fetchone()[0]
             assert size > 1000 * page
             try:
-                with kept_files.transaction(tmp_path, scope=scope) as db:
+                with writer() as db:
                     db.execute("UPDATE history SET body=zeroblob(1500) WHERE id=1")
                 assert path.stat().st_size == before
                 assert 0 < wal.stat().st_size - size <= 2 * (page + 24)
@@ -58,7 +74,7 @@ def test_foreground_commit_never_backfills_another_writers_pages(tmp_path, scope
                 if size >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES:
                     assert entered.wait(10)
                     assert workers[0] != threading.get_ident()
-                    with kept_files.transaction(tmp_path, scope=scope) as db:
+                    with writer() as db:
                         db.execute("UPDATE history SET body=zeroblob(1600) WHERE id=2")
                     assert path.stat().st_size == before
             finally:
@@ -73,4 +89,5 @@ def test_foreground_commit_never_backfills_another_writers_pages(tmp_path, scope
                 assert not entered.is_set()
             assert seed.execute("SELECT count(*) FROM history").fetchone() == (count,)
     finally:
-        kept_files.close_connections(tmp_path, scope=scope)
+        if scope != "search":
+            kept_files.close_connections(tmp_path, scope=scope)
