@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import threading
 import time
@@ -50,7 +51,7 @@ _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS = 300.0
 _PROCESS_COMPLETION_RETENTION_SECONDS = 86400.0
 # 历史清理节流最多记住的会话存储根数量。
 _PROCESS_COMPLETION_PRUNE_MAX_ROOTS_COUNT = 256
-_PROCESS_COMPLETION_PRUNE_TIMES: OrderedDict[str, float] = OrderedDict()
+_PROCESS_COMPLETION_PRUNE_TIMES: OrderedDict[str, tuple[float, ProcessPruneSweep | None]] = OrderedDict()
 _PROCESS_COMPLETION_PRUNE_LOCK = threading.Lock()
 _PROCESS_SCAN_INCOMPLETE_STREAK: OrderedDict[str, int] = OrderedDict()
 _AGENT_PROCESS_ROOTS: WeakKeyDictionary[object, tuple[str, str, Path]] = WeakKeyDictionary()
@@ -84,15 +85,27 @@ def _completion_prune_due(store) -> bool:
     key, now = str(store.storage.root), time.monotonic()
     with _PROCESS_COMPLETION_PRUNE_LOCK:
         previous = _PROCESS_COMPLETION_PRUNE_TIMES.get(key)
-        if previous is not None and now - previous < _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS:
+        if previous is not None and now - previous[0] < _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS:
             return False
-        _PROCESS_COMPLETION_PRUNE_TIMES[key] = now
+        _PROCESS_COMPLETION_PRUNE_TIMES[key] = now, None
         _PROCESS_COMPLETION_PRUNE_TIMES.move_to_end(key)
         while len(_PROCESS_COMPLETION_PRUNE_TIMES) > _PROCESS_COMPLETION_PRUNE_MAX_ROOTS_COUNT:
             _PROCESS_COMPLETION_PRUNE_TIMES.popitem(last=False)
     return True
 
 
+# 函数用途: 前后台会话库对象可能不同，沿原节流表按根交接未完的一页，不另开定时任务。
+def _take_prune_sweep(store):
+    key = str(store.storage.root)
+    with _PROCESS_COMPLETION_PRUNE_LOCK:
+        last = _PROCESS_COMPLETION_PRUNE_TIMES.get(key)
+        if last is not None and last[1] is not None:
+            _PROCESS_COMPLETION_PRUNE_TIMES[key] = last[0], None
+            return last[1]
+    return ProcessPruneSweep() if _completion_prune_due(store) else None
+
+
+# 函数用途: 安全点或后台仅按已核候选裁剪，通知是否消费仍从原会话库读取。
 def _prune_consumed_process_records(store, authority, *, session_id=None, deadline=None, sweep=None) -> None:
     prune = getattr(authority, "prune_finished", None)
     if not callable(prune) or (session_id is None and sweep is None and not _completion_prune_due(store)):
@@ -129,7 +142,11 @@ def _prune_consumed_process_records(store, authority, *, session_id=None, deadli
         prune(max_age_seconds=_PROCESS_COMPLETION_RETENTION_SECONDS, is_notice_consumed=consumed, **options)
         if session_id is None and sweep is None and not due.complete:
             # 前台只处理一页，后台在原清理周期内接手剩余页或尚未完成的接管。
-            store._process_prune_remaining = due
+            key = str(store.storage.root)
+            with _PROCESS_COMPLETION_PRUNE_LOCK:
+                last = _PROCESS_COMPLETION_PRUNE_TIMES.get(key)
+                if last is not None:
+                    _PROCESS_COMPLETION_PRUNE_TIMES[key] = last[0], due
     except (BlockingIOError, TimeoutError) as exc:
         if sweep is not None:
             sweep.complete = True
@@ -138,7 +155,7 @@ def _prune_consumed_process_records(store, authority, *, session_id=None, deadli
             "next_action=recheck_on_next_eligible_sweep",
             type(exc).__name__,
         )
-    except Exception:
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
         if sweep is not None:
             sweep.complete = True
         _LOG.exception("PROCESS_COMPLETION_PRUNE_RETRY")
@@ -331,14 +348,10 @@ class _ProcessCompletionRest:
     names: tuple[str, ...]
 
 
-def _begin_completion_sweep(agent, store, root: Path) -> _ProcessCompletionSweep:
+def _begin_completion_sweep(agent, store, root: Path, *, prune=None) -> _ProcessCompletionSweep:
     """清理只查待办，不因清理到期丢弃已验证的通知名单。"""
-    # absent: 没有安全点移交的余页时仍由原五分钟门决定是否启动裁剪。
-    prune = getattr(store, "_process_prune_remaining", None)
-    if prune is not None:
-        store._process_prune_remaining = None
-    elif _completion_prune_due(store):
-        prune = ProcessPruneSweep()
+    if prune is None:
+        prune = _take_prune_sweep(store)
     stamp = settled_process_folder_stamp(root)
     # absent: 第一轮看完之前还没有结论。
     rest = getattr(agent, "_process_completion_rest", None)
@@ -414,8 +427,7 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
         _end_completion_sweep(agent, progress)
         if progress.prune is not None and not progress.prune.complete:
             # 裁剪未完也要照常开始下一轮探活，不能等整个目录接管完才报退出。
-            store._process_prune_remaining = progress.prune
-            agent._process_completion_sweep = _begin_completion_sweep(agent, store, authority.root)
+            agent._process_completion_sweep = _begin_completion_sweep(agent, store, authority.root, prune=progress.prune)
     return sent
 
 

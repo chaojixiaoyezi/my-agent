@@ -20,7 +20,10 @@ from agent_py_agent.agent.conversation import background_process_view as view
 from agent_py_agent.agent.conversation import process_events
 from agent_py_agent.agent.gateway_parts.control_service import _session_background_roots
 from agent_py_agent.agent.tooling import process_session_store as sessions
-from agent_py_agent.agent.tooling.process_registry import ProcessRegistry, capture_process_birth_token
+from agent_py_agent.agent.tooling.process_registry import (
+    ProcessRegistry,
+    capture_process_birth_token,
+)
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime

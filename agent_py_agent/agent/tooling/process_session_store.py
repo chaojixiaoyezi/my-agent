@@ -251,7 +251,7 @@ def _prune_page(db, sweep, max_finished, max_age_seconds, now, consumed):
         if sweep.after and kind < sweep.after[0] or kind == "notice" and consumed is None:
             continue
         if kind == "activation":
-            if max_age_seconds is None or not 0 < max_age_seconds or not math.isfinite(now):
+            if max_age_seconds is None or max_age_seconds <= 0 or not math.isfinite(max_age_seconds) or not math.isfinite(now):
                 continue
             cutoff = now - max_age_seconds
         else:
@@ -288,6 +288,9 @@ def _read_prune_page(root, sweep, max_finished, max_age_seconds, now, consumed):
     # absent: 首次接管和老版本留下的目录可能只有尚未发布的构建库。
     except FileNotFoundError:
         pass
+    # keep: 已发布的派生库读不出时留痕，仍允许后台核验独立构建库并完成换代。
+    except sqlite3.Error as exc:
+        _LOGGER.warning("PROCESS_PRUNE_INDEX_UNREADABLE path=%s error=%s", _process_list_path(root), exc)
     try:
         path = _checked_list_build(root)
     # absent: 后台还没开始接管这个目录，前台不能接管完整扫描。
@@ -777,6 +780,7 @@ class ProcessSessionTransaction:
         self.active = True
         self.list_changes: dict[str, dict[str, object] | None] = {}
         self.list_directory_known = False
+        self.prune_sweep: ProcessPruneSweep | None = None
         # 只读投影专用：置 True 时 list_records 复用代次未变文件的已校验记录(与投影共享的只读对象)；
         # 改写、停止、裁剪等事务保持 False，逐条新读并独占返回值。
         self.reuse_listed_records = False
@@ -1087,25 +1091,34 @@ class ProcessSessionTransaction:
     # 函数用途: 候选仅供定位，原目录锁内按准确版本核验每条记录，过期或坏的索引不能授权删除。
     def prune_candidates(self, sweep, page, max_finished, max_age_seconds, now, consumed):
         self._require_active()
+        self.prune_sweep = sweep
         rows, last_page = page
-        records = []
+        records, removed = [], []
+        deadline = _PROCESS_COMPLETION_DEADLINE.get()
         for kind, finished, sid, digest, notice, destination in rows:
-            deadline = _PROCESS_COMPLETION_DEADLINE.get()
             if deadline is not None and time.monotonic() >= deadline:
                 break
             sweep.after = (kind, finished, sid)
-            if kind == "notice" and destination == str(sweep.local_store) and not consumed(notice):
-                continue
             try:
+                if kind == "notice" and destination == str(sweep.local_store) and not consumed(notice):
+                    continue
                 record = _read_completion_candidate(self.root, sid)
                 if record is None or _record_digest(record) != digest:
                     raise ProcessSessionRevisionConflict("待裁剪的后台命令已经换代")
-            except (OSError, TypeError, ValueError, RecursionError) as exc:
-                _LOGGER.warning("PROCESS_PRUNE_RECORD_DEFERRED session=%s error=%s", sid, type(exc).__name__)
+                if max_finished is None:
+                    removed.extend(self._prune_records([record], {sid: self.root}, None, max_age_seconds, now, consumed))
+                else:
+                    records.append(record)
+            except (BlockingIOError, TimeoutError):
+                raise
+            # keep: 单条损坏或消费状态不明时保留原件，继续核对后面的健康候选。
+            except (OSError, TypeError, ValueError, OverflowError, RecursionError, sqlite3.Error) as exc:
+                _LOGGER.warning("PROCESS_PRUNE_RECORD_DEFERRED root=%s session=%s error=%s", self.root, sid, type(exc).__name__)
                 continue
-            records.append(record)
         else:
             sweep.complete = last_page
+        if max_finished is None:
+            return removed
         locations = {record["session_id"]: self.root for record in records}
         return self._prune_records(records, locations, max_finished, max_age_seconds, now, consumed)
 
@@ -1140,6 +1153,7 @@ class ProcessSessionTransaction:
                 selected[record["session_id"]] = record
             # 尚需保留的普通历史立即离开活跃目录；共享激活的资源证据继续沿原清理/TTL 边界。
             if (record["session_id"] not in selected and record.get("activation_scope") is None
+                    and (max_finished is None or self.prune_sweep is None or self.prune_sweep.complete)
                     and locations[record["session_id"]] == self.root):
                 self.archive_session(record)
         removed = [session_id for session_id, record in selected.items()
@@ -1445,6 +1459,9 @@ class ProcessSessionStore:
                     changed = bool(transaction.list_changes)
             finally:
                 transaction.active = False
+        if transaction.prune_sweep is not None:
+            # 清理的接管有独立切片，不能在事务退出时顺带触发普通写入的同步建库。
+            return
         workspace_only = (changed and self.root.name == "process_sessions"
                           and self.root == process_session_store_root(self.root.parent.parent))
         if seed or (workspace_only and not self.list_projection_current()):
@@ -1574,7 +1591,10 @@ class ProcessSessionStore:
                         if exc.observed_bytes <= min(max_bytes, _PROCESS_SESSION_RECORD_MAX_BYTES):
                             break
                         valid = False
-                    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
+                    # keep: 单条不可读时只保留该文件名供下轮复核，余项继续建立索引。
+                    except (OSError, ValueError, TypeError, RecursionError, OverflowError) as exc:
+                        _LOGGER.warning("PROCESS_LIST_RECORD_DEFERRED root=%s name=%s error=%s",
+                                        self.root, name, type(exc).__name__)
                         valid = False
                     indexed.append((name, row, candidate, valid, signature))
                 if not indexed:
@@ -2165,7 +2185,17 @@ class ProcessSessionStore:
     def _prune_due(self, sweep, max_finished, max_age_seconds, now, consumed):
         deadline = _PROCESS_COMPLETION_DEADLINE.get()
         try:
-            page = _read_prune_page(self.root, sweep, max_finished, max_age_seconds, now, consumed)
+            try:
+                page = _read_prune_page(self.root, sweep, max_finished, max_age_seconds, now, consumed)
+            # keep: 沿原目录事务先安装已提交的正文，待下一片从恢复后的代次重新取候选。
+            except ProcessSessionRedoPending:
+                with self.transaction() as transaction:
+                    transaction.prune_sweep = sweep
+                return []
+            # keep: 派生构建库损坏交回原维护入口重建，绝不改为同步列出用户目录。
+            except sqlite3.DatabaseError as exc:
+                _LOGGER.warning("PROCESS_PRUNE_BUILD_UNREADABLE path=%s error=%s", _process_list_build_path(self.root), exc)
+                page = None
             if page is None and deadline is not None:
                 state, _, _ = self.maintain_list_projection(
                     max_entries=DEFAULT_RETENTION_SCAN_SLICE_ENTRIES, deadline=deadline,
