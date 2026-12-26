@@ -138,7 +138,10 @@ def source_descriptor(path: Path, *, writable: bool = False, create: bool = Fals
             parent = fast_parent
             _verify_parent_descriptor(parent, expected_parent)
             if not create:
-                descriptor = _openat_file(parent, path.name, _source_open_flags(writable, False), 0o600)
+                # 只读不创建：本次不跟随链接的预检已经确认缺失时，不再打开空名字。
+                # 存在时仍由同一父句柄打开，并与这次预检的文件身份比对。
+                observed = None if writable else os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                descriptor = _openat_file(parent, path.name, _source_open_flags(writable, False), 0o600, observed=observed)
                 chain = _ancestor_chain_identities(path, parent)
                 if chain is not None:
                     value = os.fstat(descriptor)

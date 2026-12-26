@@ -667,3 +667,31 @@ def test_host_source_calls(homes, monkeypatch):
             with pytest.raises(ValueError, match="HOST_EXCLUSIVE_SOURCE_INVALID"):
                 configured_host_source_paths(config)
     _bounded("配置来源", totals, 3)
+
+
+# 函数用途: 配置目录存在、来源声明尚未创建时，直接使用目录句柄的缺失结果，随后新建的坏记录必须被拒绝。
+def test_source_config_absence(homes, monkeypatch):
+    from agent_py_agent.agent.capability.agents_source_files import read_source_bytes
+
+    totals = []
+    for home in homes:
+        monkeypatch.setenv("HOME", str(home.root.parent))
+        source = _repository(home, DEFAULT_DANGEROUS_PATH_ROOTS).agents_source
+        path = source.config_path
+        path.parent.mkdir(exist_ok=True)
+        with step_looks.one_step():
+            with _count_calls(monkeypatch) as calls:
+                for _ in range(3):
+                    with pytest.raises(FileNotFoundError):
+                        read_source_bytes(path)
+                print(home.owner_id, "缺失声明", calls)
+                totals.append(calls["os.open"])
+            path.write_bytes(b"{")
+            try:
+                with pytest.raises(AgentsContractError) as denied:
+                    source.configuration()
+                assert denied.value.code == "AGENTS_SOURCE_CONFIG_INVALID"
+            finally:
+                path.unlink()
+            assert source.configuration().kind == "owner_default"
+    _bounded("缺失声明打开次数", totals, 3)
