@@ -265,9 +265,11 @@ def _scan_owner_retirement(supervisor, maintenance, seconds, started):
         if _owner_retirement_busy(supervisor, id(agent)):
             continue
         # 只用主拍已经拿到的活动与规划代次，不为决定是否复查再开库。
-        activity = getattr(getattr(supervisor, "_registry", None), "_activity_at", {}).get(owner)
-        plan = getattr(supervisor, "_owner_plan_signatures", {}).get(id(agent))
-        generation = (id(agent), used_at, activity, plan, getattr(plan, "database", None), cold)
+        registry = supervisor.__dict__.get("_registry")
+        activity = registry._activity_at.get(owner) if registry is not None else None
+        plans = supervisor.__dict__.get("_owner_plan_signatures")
+        plan = plans.get(id(agent)) if plans is not None else None
+        generation = (id(agent), used_at, activity, plan, plan.database if plan is not None else None, cold)
         pace = maintenance.reviews.get(owner)
         if pace is None or pace.generation != generation:
             pace = maintenance.reviews[owner] = _RetirementPace(generation)
