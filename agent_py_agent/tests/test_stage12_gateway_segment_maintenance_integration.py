@@ -481,6 +481,8 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     # 上轮已完成的 legacy_pack 游标会先恢复到 packed 阶段。只采用实际合包调用的策略。
     observed_graces = {(owner, grace) for owner, grace, timestamp in owner_graces if timestamp == now}
     assert observed_graces == {(owner, 30 * _DAY) for owner, *_ in owners}, owner_graces
+    # 机器快时，上一阶段已把每个人整理完、看过一遍；一小时内不再看他，换了配置也从下一次轮到时起用。
+    migration_elapsed += gateway_loops._OWNER_STORAGE_REVISIT_SECONDS
     periodic_until(
         lambda: all(migration_completed[kind, source, 30 * _DAY, now] for kind, source in expected),
     )
