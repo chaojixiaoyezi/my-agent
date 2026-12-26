@@ -1,0 +1,15 @@
+历史类别	1×	10×
+conversations	4500	45000
+task_records	17000	170000
+run_folders	4700	47000
+task_runs	6000	60000
+attempts	10500	105000
+tool_operations	25000	250000
+model_calls	50000	50000
+control_receipts	2600	26000
+finished_background_commands	100	1000
+memory_candidates	1900	19000
+stop_registrations	20	200
+finished_monitor_rounds	300	3000
+skills	30	300
+scripts	20	200
