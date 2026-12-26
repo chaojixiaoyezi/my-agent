@@ -19,6 +19,7 @@ import pytest
 
 from agent_py_agent.agent import owner_activity_index
 from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 from agent_py_agent.agent.gateway_parts import control_operation_service as ops
 from agent_py_agent.agent.gateway_parts import control_service, kept_archive
@@ -508,5 +509,58 @@ def test_scheduler_same_future_due(tmp_path, relative, finished, capsys):
         assert hints.index.row(owner)["next_job_due_at"] is None
         _record(capsys, "scheduler", finished, (relative, write.call_count))
         assert write.call_count == 0
+    finally:
+        hints.close()
+
+
+# 函数用途: 给实际飞书工作区写入同格式的历史会话，避免拿大量空目录充当冷户。
+def _past_threads(owner, count):
+    home = owner.owner_home_dir
+    root = runtime_paths_for_agent(None, home, owner)["conversation_workspace"]
+    store = ConversationStore(root)
+    directory = store.storage.threads_dir
+    kept_files.active_dir(directory)
+    target = kept_files.resolve_kept_dir_ref(directory)
+    owner_id = home.relative_to(owner.root / "owners").as_posix()
+    thread = ConversationThread(thread_id="thread", canonical_user_id=owner.identity.owner_id, owner_id=owner_id)
+    payload = thread.to_dict()
+    with kept_files.transaction(home, scope="user") as conn:
+        for number in range(count):
+            key = f"thread-{number}"
+            payload["thread_id"] = key
+            kept_files._save_user_row(conn, target.family, target.key_prefix + key + ".json",
+                                      json.dumps(payload).encode(), number + 1)
+    assert store.threads.require(f"thread-{count - 1}").owner_id == owner_id
+    kept_files.close_connections(home, scope="user")
+    retire_idle_runtime_connections(home / "runtime.db")
+
+
+# 函数用途: 一整轮 1144 人，每人有独立运行库，一人有长会话史。观察第二圈的全部文件调用。
+@pytest.mark.parametrize(("finished", "threads"), [(1000, 4500), (10000, 45000)])
+def test_runtime_projection_full_rotation(tmp_path, finished, threads, capsys):
+    context, _, _ = context_for(tmp_path)
+    people = tmp_path / "owners"
+    paths = [_history(people / "local/main", finished)]
+    retire_idle_runtime_connections(paths[0])
+    with closing(sqlite3.connect(paths[0])) as source:
+        for number in range(1143):
+            home = people / "providers/feishu/users" / f"person-{number}"
+            home.mkdir(parents=True)
+            path = home / "runtime.db"
+            with closing(sqlite3.connect(path)) as dest:
+                source.backup(dest)
+            paths.append(path)
+    identity = owner_identity_from_owner_id("providers/feishu/users/person-0")
+    _past_threads(resolve_owner_home_location(tmp_path, identity), threads)
+    hints = loops._OwnerWakeHints(context)
+    try:
+        with patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=True):
+            for path in paths:
+                _look(hints, path)
+            with receipts._fs_calls() as calls, patch.object(sqlite3, "connect", wraps=sqlite3.connect) as opens:
+                for path in paths:
+                    _look(hints, path)
+            _record(capsys, "rotation", finished, (threads, opens.call_count, calls.total()))
+            assert opens.call_count == 0 and calls.total() <= 2 * len(paths)
     finally:
         hints.close()
