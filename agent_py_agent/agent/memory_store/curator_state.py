@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import socket
+import sqlite3
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -600,7 +601,8 @@ def curator_source_revision(home, state=None):
     try:
         owner = _model_catalog_owner(home)
         return dispatch_stamp(Path(home), state, model_catalog_generation(owner) if owner is not None else "")
-    except (OSError, ValueError):
+    except (OSError, ValueError, sqlite3.Error):
+        # keep: 读不出来源版本时不延长退避，仍由原入口核实。
         return ""
 
 
