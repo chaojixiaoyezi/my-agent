@@ -3393,6 +3393,25 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 else:
                     raw = lane(request)
             receipt = validate_lane_receipt(raw)
+            if retention_safe and not projection_only and not pacing and not receipt['complete']:
+                # 空目录只推进阶段，不为每个空阶段重新排一整拍。重复阶段、延期、实际工作均交还调度器。
+                phases = set()
+                if not cursor.get('complete') and isinstance(cursor.get('phase'), str):
+                    phases.add(cursor['phase'])
+                while not receipt['complete'] and len(phases) < bounded.max_items:
+                    phase = receipt['cursor'].get('phase')
+                    if (not isinstance(phase, str) or not phase or phase in phases
+                            or any(value for key, value in receipt.items() if key not in ('cursor', 'bytes'))
+                            or bounded.exhausted(size=receipt['bytes'])):
+                        break
+                    phases.add(phase)
+                    require_maintenance_fence(read_fence(), expected)
+                    consumed = receipt['bytes']
+                    remaining = replace(bounded, max_bytes=bounded.max_bytes - consumed)
+                    if remaining.exhausted():
+                        break
+                    receipt = validate_lane_receipt(lane(replace(request, cursor=receipt['cursor'], budget=remaining)))
+                    receipt['bytes'] += consumed
             if probe is not None:
                 after = probe(home)
                 if receipt['complete'] and before == after:

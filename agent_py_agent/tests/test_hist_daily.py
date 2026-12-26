@@ -8,11 +8,15 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as discovery
+from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.common.cleanup_calendar import DAY_SECONDS
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.tests import test_hist_sweep as wakes
 from agent_py_agent.tests import test_hist_tidy as tidy
 from agent_py_agent.tests import test_hist_usage as usage
+from agent_py_agent.tests.support.slice_clock import module_clock
+from agent_py_agent.tests.support.slice_clock import product_clock  # noqa: F401
 
 # 用真实的盘上布局计数，旧任务目录不经过测试视图。
 KEPT_VIEW = False
@@ -232,3 +236,33 @@ def test_tree_age(tmp_path, monkeypatch, provider):
     print("任务树 调用/检查行/已完成", provider, costs, plan)
     assert all(complete and rows < 10 for _, rows, complete in costs)
     assert costs[1][0] <= costs[0][0] + 10
+
+
+# 函数用途: 计入同一天的首片和全部续片，直至原入口认为不再到期。
+def _daily(home, now):
+    reports = []
+    for _ in range(64):
+        result = maintenance.run_owner_retention_if_due(home, now=now, include_global_indexes=False)
+        if not result.ran:
+            return reports
+        reports.append(result)
+    pytest.fail("本轮维护未收敛")
+
+
+# 函数用途: 固定逻辑钟只计工作量，未遇任何遥测目录项时无需为下个目录重排整拍。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_empty_phases(tmp_path, monkeypatch, product_clock, provider):
+    costs = []
+    now = time.time()
+    for count in wakes._COUNTS:
+        home = usage._home(tmp_path / str(count), provider)
+        _recent(home, count, now)
+        with wakes._measure(monkeypatch, home.owner_home_dir) as (calls, _):
+            initial = maintenance.run_owner_retention_if_due(home, now=now, include_global_indexes=False)
+            assert initial.ran
+        state = maintenance._maintenance_marker(home.owner_home_dir / "data/maintenance.json", context="test")
+        storage = state["storage_maintenance"]
+        costs.append((calls["total"], storage["lane_reports"]["task_call_telemetry"]["complete"]))
+    print("空阶段 首片调用/遥测已完成", provider, costs)
+    assert all(complete for _, complete in costs)
+    assert costs[1][0] <= costs[0][0] + 30
