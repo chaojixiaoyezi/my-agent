@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import copy
 from pathlib import Path
 
@@ -283,25 +283,27 @@ class ThreadReadIndex(SessionListIndex):
     def _tool_snapshot(self):
         from ..user_space import kept_files
 
-        if self._rt_active():
-            target = self._rt_info
-            kept_files.active_dir(self.root)
-            with kept_files.readonly_snapshot(target.owner_root) as conn:
-                if (conn is not None and self._rt_meta(conn, "complete") == "1"
-                        and self._rt_meta(conn, "directory") == self._rt_kept_dir_stamp(conn)):
-                    yield conn, target.conv_scope
-                else:
-                    yield None
-            return
-        with self._connection(read_only=True) as conn:
-            if conn is not None:
-                ready, changed = self._readonly_index_ready(conn)
-                if changed:
-                    _record_probe_repair_hints(self.path, changed)
-                if ready:
-                    yield conn, None
+        target = self._rt_info
+        # 在检查任何标记前就进入只读域，连旧名单和原记录的读取也不能触发接管。
+        with ExitStack() as stack:
+            if target is not None:
+                conn = stack.enter_context(kept_files.readonly_snapshot(target.owner_root))
+                if conn is not None and kept_files._query_family_enabled_in_db(conn, target.marker_family, "user"):
+                    if (self._rt_meta(conn, "complete") == "1"
+                            and self._rt_meta(conn, "directory") == self._rt_kept_dir_stamp(conn)):
+                        yield conn, target.conv_scope
+                    else:
+                        yield None
                     return
-        yield None
+            with self._connection(read_only=True) as conn:
+                if conn is not None:
+                    ready, changed = self._readonly_index_ready(conn)
+                    if changed:
+                        _record_probe_repair_hints(self.path, changed)
+                    if ready:
+                        yield conn, None
+                        return
+            yield None
 
     # 函数用途: 按索引取候选，仍从规范记录核对归属、内部会话和继任发表，凑足可见条数即停。
     def visible_report(self, *, limit, include):
