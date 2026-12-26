@@ -206,7 +206,10 @@ def _runtime_db(path):
 
 # 函数用途: 轮次去重只读命中的最早一行，旧版补账不重复计数，不穿透其他根或会话。
 def test_token_lookup(tmp_path):
-    from agent_py_agent.agent.memory_archive.tokens import _first_runtime_token_total, _missing_runtime_token_turns
+    from agent_py_agent.agent.memory_archive.tokens import (
+        _first_runtime_token_total,
+        _missing_runtime_token_turns,
+    )
 
     counts = []
     for n in (5_000, 50_000):
@@ -233,9 +236,9 @@ def _finished_runs(conn, n):
         "SELECT 'task-'||i,'local/main','thread-'||i,i,i FROM ids", (n,),
     )
     conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at,closed_at) "
-                 "SELECT 'tr-'||rowid,task_id,'completed',created_at,updated_at,updated_at FROM tasks")
+                 "SELECT 'tr-'||rowid,task_id,'done',created_at,updated_at,updated_at FROM tasks")
     conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,run_id,role,status,current_attempt_id,created_at,updated_at) "
-                 "SELECT 'ar-'||rowid,task_run_id,'run-'||rowid,'main','completed','at-'||rowid,created_at,updated_at "
+                 "SELECT 'ar-'||rowid,task_run_id,'run-'||rowid,'main','done','at-'||rowid,created_at,updated_at "
                  "FROM task_runs")
     conn.execute("INSERT INTO agent_attempts(attempt_id,agent_run_id,attempt_generation,status,started_at,ended_at) "
                  "SELECT current_attempt_id,agent_run_id,1,status,created_at,updated_at FROM agent_runs")
@@ -270,3 +273,43 @@ def test_unknown_child(tmp_path):
                 ).fetchone()
             counts.append(work[0])
     _bounded("unresolved child", counts, 10)
+
+
+# 函数用途: 已交接的恢复事件留在各自任务内，查询一个任务或准确执行轮时不遍历它们。
+def test_foreground_recovery(tmp_path):
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    counts = []
+    pending = []
+    for n in (5_000, 50_000):
+        path = tmp_path / f"{n}.db"
+        with _runtime_db(path) as (_, conn):
+            conn.execute("DROP INDEX IF EXISTS idx_tasks_thread_task")
+            _finished_runs(conn, n)
+            conn.execute(
+                """INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,task_run_id,payload_json,created_at)
+                   SELECT 'e-'||rowid,'attempt_recovered',current_attempt_id,agent_run_id,task_run_id,
+                          '{"operator":"foreground-user-turn"}', created_at FROM agent_runs"""
+            )
+            conn.execute(
+                """INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,task_run_id,payload_json,created_at)
+                   SELECT 'd-'||rowid,'foreground_recovery_notice_delivered',current_attempt_id,agent_run_id,
+                          task_run_id,'{}',created_at FROM agent_runs WHERE rowid!=3"""
+            )
+            conn.commit()
+            repository = RuntimeRepository(path)
+            with _sql_work(conn) as work:
+                delivered = repository._recovery_eligibility_conn(conn, "task-2")
+                events = repository._foreground_recovery_events_conn(conn, attempt_ids=("at-2",))
+                assert delivered["eligible"] and delivered["handoff_ref"] is None
+                assert [event["delivered_event_id"] for event in events] == ["d-2"]
+            counts.append(work[0])
+            with _sql_work(conn) as work:
+                block = repository._recovery_eligibility_conn(conn, "task-3")
+                assert block["handoff_ref"]["event_ids"] == ["e-3"] and not block["eligible"]
+            pending.append(work[0])
+            conn.execute("UPDATE tasks SET thread_id='thread-3' WHERE task_id='task-4'")
+            assert repository._recovery_eligibility_conn(conn, "task-3")["eligible"]
+    print("pending handoff", pending)
+    _bounded("delivered handoff", counts, 10)
+    _bounded("pending handoff", pending, 10)

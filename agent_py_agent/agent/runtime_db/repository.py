@@ -972,6 +972,17 @@ class RuntimeRepository(
                     raise
                 self._init_runtime_schema()
 
+    # 函数用途: 在可写库安装时补齐同线程任务索引。只读旧库仍按原字段核对交接。
+    def _install_runtime_schema(self, conn) -> bool:
+        installed = super()._install_runtime_schema(conn)
+        if any(row[1] == "idx_tasks_thread_task" for row in conn.execute("PRAGMA index_list(tasks)")):
+            return installed
+        owns_transaction = not conn.in_transaction
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_thread_task ON tasks(thread_id, task_id)")
+        if owns_transaction:
+            conn.commit()
+        return True
+
     # ------------------------------------------------------------------ 事务
     @contextmanager
     def _transaction_connection(self, identity):
@@ -2325,7 +2336,7 @@ class RuntimeRepository(
         for event in raw_pending:
             ev_attempt_id = str(event["attempt_id"] or "")
             ev_thread_id = str(event["thread_id"] or facts.get("thread_id") or "")
-            # 从任务表往下找：只有它是小表，CROSS JOIN 不让规划器倒过来从全部执行记录里翻。
+            # 两个条件分别走任务主键和线程索引，再按运行号核对较新的终态。
             newer_terminal = conn.execute(
                 "SELECT at.attempt_id FROM tasks t "
                 "CROSS JOIN task_runs tr ON tr.task_id=t.task_id "
@@ -2375,8 +2386,20 @@ class RuntimeRepository(
     # 函数用途: 读取指定任务或执行轮的原恢复事件及准确确认引用。
     def _foreground_recovery_events_conn(self, conn, *, task_id=None, attempt_ids=()):
         if task_id is not None:
+            # 事件类型相同的历史可能很多。先按任务找到运行号，再用类型与运行号一起查。
+            source = (
+                "FROM task_runs tr CROSS JOIN tasks t ON t.task_id=tr.task_id "
+                "CROSS JOIN agent_runs ar ON ar.task_run_id=tr.task_run_id "
+                "CROSS JOIN runtime_events e ON e.agent_run_id=ar.agent_run_id "
+            )
             where, values = "tr.task_id=?", [task_id]
         elif attempt_ids:
+            source = (
+                "FROM runtime_events e INDEXED BY idx_runtime_events_attempt "
+                "CROSS JOIN agent_runs ar ON ar.agent_run_id=e.agent_run_id "
+                "CROSS JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+                "CROSS JOIN tasks t ON t.task_id=tr.task_id "
+            )
             where, values = "e.attempt_id IN (" + ",".join("?" for _ in attempt_ids) + ")", list(attempt_ids)
         else:
             return []
@@ -2386,9 +2409,7 @@ class RuntimeRepository(
             "AND d.event_type='foreground_recovery_notice_delivered' AND d.rowid>e.rowid "
             "AND (json_extract(d.payload_json,'$.recovery_event_id')=e.event_id "
             "OR json_type(d.payload_json,'$.handoff_ref') IS NULL) ORDER BY d.rowid DESC LIMIT 1) AS delivered_event_id "
-            "FROM runtime_events e JOIN agent_runs ar ON ar.agent_run_id=e.agent_run_id "
-            "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id "
-            f"WHERE e.event_type='attempt_recovered' AND {rare_event('e.')} "
+            + source + f"WHERE e.event_type='attempt_recovered' AND {rare_event('e.')} "
             "AND json_extract(e.payload_json,'$.operator')='foreground-user-turn' AND " + where + " ORDER BY e.rowid", values,
         ).fetchall()
 
