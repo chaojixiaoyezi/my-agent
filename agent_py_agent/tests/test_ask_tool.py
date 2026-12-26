@@ -510,3 +510,45 @@ def test_external_grant_calls(homes, monkeypatch):
             owner_alias.symlink_to(owner, target_is_directory=True)
             assert granted_external_work_roots({"allowed_write_roots": [owner_alias, saved]}, owner_alias) == (saved,)
     _bounded("墙外授权目录", totals, 40)
+
+
+# 函数用途: 真实加载后激活同一份文档，覆盖同一步原位等长改写和坏权限文件，不用时间作通过条件。
+def test_source_activation_calls(homes, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.common import cache_freshness
+
+    totals = []
+    for home in homes:
+        monkeypatch.setenv("HOME", str(home.root.parent))
+        source = _repository(home, DEFAULT_DANGEROUS_PATH_ROOTS).agents_source
+        path = home.owner_agents_md
+        path.write_bytes(b"first")
+        with step_looks.one_step():
+            with monkeypatch.context() as aged:
+                later = time.time() + 2 * cache_freshness.CACHE_TRUST_AGE_SECONDS
+                aged.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: later))
+                snapshot = source.load().snapshot
+                with _count_source_calls(monkeypatch) as calls:
+                    metadata = source.activation_metadata(snapshot)
+                    assert metadata["identity"]
+                    totals.append(calls.total())
+                    print(home.owner_id, "激活", calls)
+                    assert calls["read"] == 0
+            previous = path.stat()
+            path.write_bytes(b"other")
+            os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+            with pytest.raises(AgentsContractError) as denied:
+                source.activation_metadata(snapshot)
+            assert denied.value.code == "AGENTS_SOURCE_CONTENT_MISMATCH"
+            original = home.owner_permissions_json.read_bytes()
+            home.owner_permissions_json.write_bytes(b"{")
+            try:
+                with pytest.raises(AgentsContractError) as revoked:
+                    source.require_active_permission(metadata)
+                assert revoked.value.code == "AGENTS_SOURCE_PERMISSION_REVOKED"
+            finally:
+                home.owner_permissions_json.write_bytes(original)
+        with step_looks.one_step():
+            assert source.load().content == "other"
+    _bounded("默认来源激活", totals, 66)

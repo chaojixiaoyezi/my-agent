@@ -101,24 +101,29 @@ def _stable_source_stamp(path: Path):
     return None
 
 
-# 函数用途: 默认来源完成正文摘要、身份和权限复核后，只记本步成功读过的文件代次，不保存正文。
-def note_activated_source(path: Path, identity: str) -> None:
+# 函数用途: 默认来源完成正文读取后，每条路径只记本步最后一次读取的身份、摘要及文件代次，不保存正文。
+def note_default_source(path: Path, identity: str, digest: str) -> None:
     if os.name == "posix" and step_looks.looked_ago_ns():
-        step_looks.look_again(("activated source", str(path), identity), lambda: _stable_source_stamp(path))
+        step_looks.look_again(("default source", str(path)), lambda: (identity, digest, _stable_source_stamp(path)))
 
 
-# 函数用途: 当前权限已重核；只有原件及整条目录身份仍与本步激活一致时，省去再次打开、读完并丢弃正文。
-def activated_source_unchanged(path: Path, identity: str) -> bool:
+# 函数用途: 当前权限已重核；只有原件和完整目录身份仍与本步读取一致时才能复用原摘要。
+def checked_default_source(path: Path) -> tuple[str, str] | None:
     if os.name != "posix" or not step_looks.looked_ago_ns():
-        return False
-    stamp = step_looks.once(("activated source", str(path), identity), lambda: None)
+        return None
+    previous = step_looks.once(("default source", str(path)), lambda: None)
+    if previous is None:
+        return None
+    identity, digest, stamp = previous
     if stamp is None or _stable_source_stamp(path) != stamp:
-        return False
+        return None
     chain = _path_ancestor_identities(path)
     if chain is None or _identity_digest([*chain, stamp[:2]]) != identity:
-        return False
-    return (os.geteuid() == os.getuid() and os.getegid() == os.getgid()
-            and os.access(path.parent, os.R_OK | os.X_OK) and os.access(path, os.R_OK))
+        return None
+    if (os.geteuid() == os.getuid() and os.getegid() == os.getgid()
+            and os.access(path.parent, os.R_OK | os.X_OK) and os.access(path, os.R_OK)):
+        return identity, digest
+    return None
 
 
 # LLM: 从根逐段nofollow打开；create排他创建，expected_parent绑定预先冻结父FD，核验后仍以该同一目录FD开叶子。

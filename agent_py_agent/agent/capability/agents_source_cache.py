@@ -13,8 +13,7 @@ from .agents_source_contract import (
 )
 from .agents_source_files import (
     AGENTS_CONTROL_MAX_BYTES,
-    activated_source_unchanged,
-    note_activated_source,
+    checked_default_source,
     read_source_bytes,
     source_configuration_lock,
     write_control_json,
@@ -40,14 +39,18 @@ def _activation_metadata(repository, snapshot):
     repository.require_permission(current)
     metadata = {"snapshot": snapshot.to_dict(), "identity": "", "checked_urls": []}
     if snapshot.kind != "url":
-        raw, identity = _activation_local_bytes(repository, current, record)
-        if sha256(raw).hexdigest() != snapshot.content_sha256:
+        checked = (checked_default_source(Path(current.locator))
+                   if current.kind == "owner_default" and record is None else None)
+        if checked is None:
+            raw, identity = _activation_local_bytes(repository, current, record)
+            digest = sha256(raw).hexdigest()
+        else:
+            identity, digest = checked
+        if digest != snapshot.content_sha256:
             raise AgentsContractError("AGENTS_SOURCE_CONTENT_MISMATCH", "content_sha256")
         validate_source_snapshot(repository.configuration(), repository.owner, snapshot.configuration_cas)
         repository.require_permission(current)
         metadata["identity"] = identity
-        if identity and current.kind == "owner_default":
-            note_activated_source(Path(current.locator), identity)
         return metadata
     record, result = last_good_record(repository, snapshot)
     if result is None:
@@ -102,7 +105,8 @@ def _require_active_permission(repository, metadata):
     if identity:
         require_digest(identity, "identity")
         path = Path(snapshot.locator)
-        if snapshot.kind != "owner_default" or not activated_source_unchanged(path, identity):
+        checked = checked_default_source(path) if snapshot.kind == "owner_default" else None
+        if checked is None or checked[0] != identity:
             read_source_bytes(path, expected_identity=identity)
 
 
