@@ -115,7 +115,7 @@ class OlderDataPass:
                     if leaving() or stop.wait(min(time.monotonic() - started, _GIVE_WAY_SECONDS)):
                         return False
                     started = time.monotonic()
-        except kept_files.TakeOverStopped:
+        except kept_files.TakeOverStopped:  # keep: 要停机或他开口了，写到一半的已经整笔撤掉；没做完就照实交回
             return False
         while kept_files.originals_waiting() and not stop.wait(_LOOK_AGAIN_SECONDS):
             continue

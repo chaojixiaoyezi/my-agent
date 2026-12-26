@@ -259,6 +259,41 @@ def test_a_writer_waits_as_long_as_his_data_is_being_converted(tmp_path):
     assert asked == [True, True, True, False]
 
 
+@pytest.mark.parametrize("kind", ["user_ws_wake_handled", "model_usage"])
+def test_the_second_one_in_line_does_not_go_through_the_same_files_again(homes, monkeypatch, kind):
+    """两条线程同时要同一类：前一条刚提交、旧文件还没收走，后一条就拿到了写权；它看一眼就走，不再逐份重对。"""
+    _gateway, _owners, main, _others = homes
+    made = _old_home(main, 40)
+    usage, done, waiting, read = ConversationStore(main / _TALKS, initialize=False).model_usage, threading.Event(), threading.Event(), []
+    go_away = kept_files.OlderFiles.go_away
+
+    def slowly(older, root, scope, name, *args):  # 前一条的收尾停在半路：提交过了，还没记下“都看过了”
+        if threading.current_thread() is first and kind in name:
+            waiting.set()
+            assert done.wait(20)
+        return go_away(older, root, scope, name, *args)
+
+    def take_over():
+        if kind == "model_usage":
+            return usage.summary("thread-3")["event_count"] == 4
+        kept_files.take_over_family(main, FAMILIES[kind])
+        return kept_files.read(next(iter(made))) == made[next(iter(made))]
+
+    first = threading.Thread(target=take_over)
+    monkeypatch.setattr(kept_files.OlderFiles, "go_away", slowly)
+    first.start()
+    assert waiting.wait(20)
+    note = kept_files.OlderFiles.note_if_before
+    monkeypatch.setattr(kept_files.OlderFiles, "read", lambda _older, path: read.append(path))
+    monkeypatch.setattr(kept_files.OlderFiles, "note_if_before", lambda older, path, at: read.append(path) or note(older, path, at))
+    try:
+        assert take_over() and read == []
+    finally:
+        done.set()
+        first.join(20)
+    assert not first.is_alive()
+
+
 def test_a_folder_swapped_for_a_link_is_not_followed_from_the_folder_beside_it(tmp_path):
     """收拾一叠旧文件时只重新打开最后一层：那一层换成了链接，照样不跟过去。"""
     base, outside = tmp_path / "home/owners/local/main/conversations", tmp_path / "outside"

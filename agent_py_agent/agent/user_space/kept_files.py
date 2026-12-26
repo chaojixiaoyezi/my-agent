@@ -34,6 +34,7 @@ from functools import partial
 from itertools import batched, chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from weakref import WeakValueDictionary
 
 from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
@@ -1024,7 +1025,7 @@ def has_archive(root: Path) -> bool:
 class _LegacyLook:
     """一类旧文件已经在这个写事务里看过、接过。排在最外层提交之后才记到全进程，事务回滚就不算看过。"""
 
-    __slots__ = ("key", "finish")
+    __slots__ = ("key", "finish", "__weakref__")
     all_seen = True
 
     def __init__(self, key: str, finish: Callable[[], None]) -> None:
@@ -1032,6 +1033,18 @@ class _LegacyLook:
 
     def __call__(self) -> None:
         self.finish()
+
+
+# 本进程头一次接完、提交以后的收尾还没走完的那些类。收尾走完、或者那笔事务撤销了，对象一没，这里也就没有了。
+_JUST_TAKEN_OVER: WeakValueDictionary[str, _LegacyLook | _Adoption] = WeakValueDictionary()
+
+
+# LLM: 两条线程同时要同一类：前一条提交完，等写权的后一条马上就进来了，这时前一条还没来得及记下“都看过了”，旧文件也还在后台慢慢删。
+#   后一条要是当成“旧文件又冒出来了”，就会占着写权把几万份逐份重对一遍（12-26 真实主账号上量到 22 秒）。
+#   只在自己的写事务里、看到库里已经打了标记以后才问：先看还没走完收尾的，再看都看过了的，前一条正好相反，先记后者再离开前者。
+# 函数用途: 等写权的这会儿，本进程另一条线程是不是已经把这一类接完了。
+def _taken_over_meanwhile(key: str) -> bool:
+    return key in _JUST_TAKEN_OVER or key in _CHECKED_LEGACY_FAMILIES
 
 
 # 函数用途: 本线程正开着的写事务里是不是已经接过这一类旧文件，接过就等它提交，不再把整个旧目录读一遍。
@@ -3344,7 +3357,7 @@ def _lands_on_disk(conn: sqlite3.Connection) -> bool:
 class _Adoption:
     """一份旧存储搬完以后的收尾。排在最外层提交之后，事务回滚就不发生，旧文件还在。"""
 
-    __slots__ = ("key", "place", "older", "landed")
+    __slots__ = ("key", "place", "older", "landed", "__weakref__")
 
     def __init__(self, root: Path, scope: KeptScope, name: str, older: OlderFiles, landed: bool) -> None:
         self.key, self.place, self.older, self.landed = f"{scope}:{root}:{name}", (root, scope, name), older, landed
@@ -3399,6 +3412,8 @@ def adopt_tables(
         return True
     with transaction(root, scope=scope, durable=bool(has_older), wait_ms=wait_ms) as conn:
         first = not _query_family_enabled_in_db(conn, name, scope)
+        if not first and _taken_over_meanwhile(key):
+            return True
         for statement in tables:  # 和标记同一笔：库刚被换掉时，绝不留下“已接手”而没有表的新库
             conn.execute(statement)
         if readable:
@@ -3410,7 +3425,10 @@ def adopt_tables(
                ON CONFLICT(family) DO UPDATE SET enabled = 1, changes = kept_families.changes + 1""",
             (name, time.time_ns()),
         )
-        after_commit(root, _Adoption(root, scope, name, older, _lands_on_disk(conn)), scope=scope)
+        adoption = _Adoption(root, scope, name, older, _lands_on_disk(conn))
+        if first and adoption.all_seen:
+            _JUST_TAKEN_OVER[key] = adoption
+        after_commit(root, adoption, scope=scope)
     return True
 
 
@@ -3647,11 +3665,11 @@ def switch_family(
     fam_key = _family_cache_key(root, family)
     imported = 0
     removed_box = [0]
-    already_marked = False
+    already_marked = meanwhile = False
     try:
         with transaction(root, scope=family.scope, durable=True) as conn:
             if _query_family_enabled_in_db(conn, family.name, family.scope):
-                already_marked = True
+                already_marked, meanwhile = True, _taken_over_meanwhile(fam_key)
                 def _mark_already_committed() -> None:
                     _mark_family_cached(root, family)
                 after_commit(root, _mark_already_committed, scope=family.scope)
@@ -3681,12 +3699,13 @@ def switch_family(
                     if _crash_hook is not None:
                         _crash_hook("before_unlink")
                     removed_box[0] = older.go_away(root, family.scope, family.name, landed, fam_key)
-                after_commit(root, _LegacyLook(fam_key, _finish_switch), scope=family.scope)
+                look = _JUST_TAKEN_OVER[fam_key] = _LegacyLook(fam_key, _finish_switch)
+                after_commit(root, look, scope=family.scope)
     except (sqlite3.OperationalError, OSError) as exc:
         _raise_clear_switch_error(family, exc)
 
     if already_marked:
-        if fam_key not in _CHECKED_LEGACY_FAMILIES:
+        if not meanwhile:
             _reconcile_reappeared_legacy_files(root, family)
         return {"imported": 0, "removed": 0}
 
@@ -3737,6 +3756,8 @@ def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> in
         return 0
     updated = 0
     with transaction(root, scope=family.scope, durable=True) as conn:
+        if _taken_over_meanwhile(fam_key):
+            return 0
         # 在写事务里重新列、重新读：另一个线程刚切换完并删掉的记录，不会被先前读到的旧文件带回来。
         older = OlderFiles()
         updated = _merge_reappeared_rows_in_tx(conn, family, _scan_reappeared_legacy_files(root, family), older)
