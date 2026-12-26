@@ -1001,7 +1001,7 @@ class RuntimeRepository(
         conn = self._runtime_connect()
         original = None
         try:
-            yield RuntimeWriteFence(conn, self.db_path) if not self.read_only else conn
+            yield RuntimeWriteFence(conn, self.db_path, self._checkpoint_runtime) if not self.read_only else conn
         except BaseException as error:
             original = error
             raise

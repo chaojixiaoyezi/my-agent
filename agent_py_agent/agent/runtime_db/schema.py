@@ -37,7 +37,11 @@ from types import EllipsisType
 from ..common.strict_json import load_strict_json
 from ..contracts.optimization_contracts import require_schema_generation
 from ..io import sqlite_pool
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection, main_table_exists
+from ..io.sqlite_connection import (
+    SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
+    TrackedSQLiteConnection,
+    main_table_exists,
+)
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
 from ..io.sqlite_scope import (
     current_commit_durability,
@@ -1486,22 +1490,15 @@ def _verify_runtime_borrow(conn, identity, *, metadata_present=None) -> int | No
 _ROLLBACK_TO = re.compile(r'ROLLBACK\s+(?:TRANSACTION\s+)?TO\b', re.I)
 
 
-def _checkpoint_runtime(path: Path) -> None:
-    from .repository import RuntimeRepository
-
-    # 只开现存库，沿用代次门和零等待。不能持有问答的租约到后台。
-    with RuntimeRepository(path, existing_only=True)._runtime_connection() as conn:
-        sqlite_pool.checkpoint_wal(conn)
-
-
 # LLM: 只包一次领域借用，不改变物理连接类型/缓存所有权；写锁与header核验同事务，拒绝隐式提交脚本绕过栅栏。
 # 类用途: 让所有原Runtime写者在首写前原子核验代际，纯查询不占写锁。
 class RuntimeWriteFence:
     # 生命周期由原连接上下文负责，不在构造阶段抢写锁。
     # 函数用途: 为当前借用绑定原始连接与库路径。
-    def __init__(self, connection, db_path=None):
+    def __init__(self, connection, db_path: Path, checkpoint: Callable[[Path], None]):
         self._connection = connection
-        self._write_key = None if db_path is None else str(db_path)
+        self._db_path = db_path
+        self._checkpoint = checkpoint
         # 只在这次借用自己开启的读快照里有效。写事务和下次借用都不沿用。
         self.read_data_version: int | None = None
         # 等这笔事务提交后才做的事；回滚就不做了。
@@ -1544,8 +1541,8 @@ class RuntimeWriteFence:
     def commit(self):
         active = self._connection.in_transaction
         self._connection.commit()
-        if active and self._write_key is not None:
-            sqlite_pool.request_wal_checkpoint(Path(self._write_key), _checkpoint_runtime)
+        if active:
+            sqlite_pool.request_wal_checkpoint(self._db_path, self._checkpoint)
 
     # 函数用途: 还没有写事务时先拿写锁并在锁内重核代际；语句本身就是 BEGIN 时返回它的游标。
     def _begin_write(self, command):
@@ -1555,8 +1552,7 @@ class RuntimeWriteFence:
             try:
                 cursor = begin_immediate(self._connection)
             finally:
-                if self._write_key is not None:
-                    health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, self._write_key)
+                health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, str(self._db_path))
             try:
                 # 首写总在写锁内重读。DDL 不一定增加 total_changes，回滚也不沿用写前凭据。
                 physical = getattr(self._connection, "_target", self._connection)
@@ -1847,6 +1843,12 @@ def nobody_connection() -> Iterator[sqlite3.Connection]:
 
 class RuntimeSchemaMixin:
     """连接与建表。模式对齐 local_storage.schema（WAL+外键+busy_timeout）。"""
+
+    @classmethod
+    def _checkpoint_runtime(cls, path: Path) -> None:
+        # 只把打开方式和路径交给后台，不能带走问答的仓储实例、连接或租约。
+        with cls(path, existing_only=True)._runtime_connection() as conn:
+            sqlite_pool.checkpoint_wal(conn)
 
     def _heal_runtime_db_before_open(self) -> None:
         if self.read_only or self.existing_only or runtime_db_exclusive_owned(self.db_path):
@@ -2178,7 +2180,7 @@ class RuntimeSchemaMixin:
             try:
                 remaining = model_read_timeout_ms()
                 with sqlite_attempt_busy_timeout(conn, remaining) if remaining is not None else nullcontext():
-                    yield RuntimeWriteFence(conn, self.db_path)
+                    yield RuntimeWriteFence(conn, self.db_path, self._checkpoint_runtime)
             except BaseException as error:
                 original = error
                 raise
@@ -2203,7 +2205,7 @@ class RuntimeSchemaMixin:
                 # 外层已有事务时仍逐次核对代际，不把它的快照记成最新版本。
                 checked_identity = None if conn.in_transaction else identity
                 with read_scope(conn):
-                    borrow = RuntimeWriteFence(conn, self.db_path)
+                    borrow = RuntimeWriteFence(conn, self.db_path, self._checkpoint_runtime)
                     if not fresh:
                         version = _verify_runtime_borrow(conn, checked_identity)
                         if read_scope is one_read_snapshot:
