@@ -1305,6 +1305,10 @@ class ThreadStore:
     def work_page(self, *, owner_home, after, limit, item, include):
         return self._get_read_index().work_page(owner_home=owner_home, after=after, limit=limit, item=item, include=include)
 
+    # 函数用途: 按用量候选核对会话与排序，同时给出本户名单的损坏条数和是否存在会话。
+    def audit_candidates(self, candidates):
+        return self._get_read_index().audit_candidates(candidates)
+
     def page_report(self, *, cursor: dict | None = None, limit: int = 16, budget):
         """后台只分页发现规范ID；正文由同一Store的快照读口在剩余预算读取。"""
         state = dict(cursor or {})

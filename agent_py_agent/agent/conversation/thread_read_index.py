@@ -199,6 +199,33 @@ class ThreadReadIndex(SessionListIndex):
         self._rt_put_meta(conn, "work_after", after)
         return False
 
+    # 函数用途: 用量候选按原来全量名单的时间、文件名正序排，坏账数独立于窗口和观察记录。
+    def audit_candidates(self, candidates):
+        with self._tool_snapshot() as source:
+            if source is None:
+                rows, errors = self.threads.list_report(limit=0)
+                return [row.thread_id for row in rows if row.thread_id in candidates], len(errors), bool(rows)
+            conn, scope = source
+            selected = []
+            for name in candidates:
+                if is_opaque_id(name, kind="thread_id"):
+                    thread, error = self.threads.load_report(name)
+                    if thread is not None and not error:
+                        selected.append((thread.updated_at, name + ".json", name))
+            if scope is not None and self._rt_meta(conn, "work_ready") == "1":
+                unreadable = int(self._rt_meta(conn, "work_unreadable", "0"))
+                available = bool(selected) or int(self._rt_meta(conn, "work_visible", "0")) > 0
+            else:
+                # 未升级的索引把损坏记录放在时间零，合法的零时间会话要逐条排除。
+                paths = (conn.execute("SELECT path FROM entries WHERE sort_at=0") if scope is None else
+                         conn.execute("SELECT path FROM threadlist_entries WHERE conv_scope=? AND sort_at=0", (scope,)))
+                unreadable = sum(1 for (name,) in paths if name.endswith(".json")
+                                 and is_opaque_id(name[:-5], kind="thread_id") and self.threads.load_report(name[:-5])[1])
+                available = bool(selected)
+            if not available:
+                available = any(row is not None for row, error in _activity_rows(self.threads, conn, scope))
+            return [name for _, _, name in sorted(selected)], unreadable, available
+
     # 函数用途: 工作分块最终按公开编号而非文件名排序；用上页末编号定位，同一快照核对原会话。
     def work_page(self, *, owner_home, after, limit, item, include):
         with self._tool_snapshot() as source:

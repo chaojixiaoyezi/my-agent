@@ -847,6 +847,20 @@ def read_thread_total(owner, space, thread_id):
         return _load_state(state) if state is not None else {**_usage_summary_state(), "unknown": {}}
 
 
+# 函数用途: 按时间先取涉及的线程。待接管的旧账另列，坏行只影响所属的账，不否定整户的时间索引。
+def audit_window_sources(owner_root, space, since):
+    with kept_files.readonly_snapshot(owner_root) as conn:
+        threads = {row[0] for row in conn.execute(
+            "SELECT DISTINCT thread_id FROM model_usage_events INDEXED BY idx_model_usage_events_space_time "
+            "WHERE space=? AND row_kind=0 AND created_at>=?", (space, since),
+        )}
+        if table_exists(conn, "model_usage_source_issues"):
+            threads.update(row[0] for row in conn.execute(
+                "SELECT stem FROM model_usage_source_issues WHERE space=? AND stem<>''", (space,),
+            ))
+        return threads
+
+
 def query_thread_revision(owner_root: Path, space: str, thread_id: str) -> tuple[int, ...]:
     fam_key = _family_cache_key(owner_root, space)
     with kept_files._borrow_read_connection(owner_root, "user") as conn:

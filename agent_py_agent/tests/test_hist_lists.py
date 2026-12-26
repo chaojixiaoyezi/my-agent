@@ -140,3 +140,70 @@ def test_work_pages(tmp_path):
         counts.append((calls, calls2, exact))
     print("self_map", counts)
     assert counts[0] == counts[1] and max(counts[1]) <= 7
+
+
+# 函数用途: 旧版格式的用量事件，可同时表示未结调用、普通调用或没有用途分区的旧行。
+def _usage(thread_id, at, calls, finished):
+    return {"thread_id": thread_id, "event_id": f"ev-{at}", "request_id": f"req-{at}", "source": "test", "now": at,
+            "model_calls": {"schema": "model_call_summary.v1", "physical_model_attempt_count": calls,
+                            "purpose_breakdown": {"schema": "model_call_purpose_breakdown.v1",
+                                                  "decision": {"physical_model_attempt_count": calls,
+                                                              "status_counts": {"finished": finished}}}}}
+
+
+# 函数用途: 在真实用量表按存储格式铺满窗口前的结束事件，热记录仍通过正式入口写入。
+def _old_usage(agent, size):
+    from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
+    from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
+
+    usage = agent.conversation_store.model_usage
+    usage.append_once(_usage("here", 9000, 3, 1))
+    usage.append_once(_usage("old-00005", 5000, 3, 3))
+    owner, space = usage._resolved_space
+    with kept_files.transaction(owner, scope="user") as conn:
+        conn.executemany(
+            "INSERT INTO model_usage_events(space,thread_id,byte_offset,event_id,scope_key,created_at,row_kind,raw_line) "
+            "VALUES(?,?,0,?,'[]',?,0,?)",
+            ((space, event.thread_id, event.event_id, event.created_at, serialize_usage_event_line(event))
+             for i in range(size) if i != 5
+             for event in [_thread_model_usage_event(_usage(f"old-{i:05d}", i + 1, 1, 1))]),
+        )
+
+
+# 函数用途: 两户分别核验近期老会话、未结调用、坏会话和只有请求观察的会话，绝不从用途猜归属。
+@pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_lists")])
+def test_decision_window(tmp_path, identity):
+    from agent_py_agent.agent.tooling import audit_records_tool as audit
+    from agent_py_agent.tests.test_decision_audit_controls import _in_gateway_turn, _request_record
+
+    counts = []
+    for size in (200, 2000):
+        root = tmp_path / str(size)
+        agent = _home(root, size, identity)
+        store = agent.conversation_store
+        _old_usage(agent, size)
+        path = store.storage.thread_path("damaged")
+        kept_files.write(path, b'{"bad":')
+        publish_thread(store.threads, path)
+        queue = root / "gateway"
+        _request_record(queue, "only-observation", "also")
+        _request_record(queue, "foreign", "not-my-thread")
+        _in_gateway_turn(agent, queue, "here")
+        query = audit.AuditQuery("decision", "owner", "", 5000.0, 20)
+        with kept_files.readonly_snapshot(agent.home_paths.owner_home_dir):
+            threads, errors = store.threads.list_report(limit=0)
+            ids = [t.thread_id for t in threads]
+            expected = audit._decision_owner_report(agent.home_paths.owner_id, agent, ids, query)
+            observed = audit._observations(agent, dict.fromkeys(ids, agent.home_paths.owner_id), query)
+            with patch.object(store.model_usage, "revision", wraps=store.model_usage.revision) as revisions:
+                actual, calls = _measure(store.threads, lambda: audit._decision_topic(agent, query))
+                counts.append((calls, revisions.call_count))
+            assert actual["owners"] == [expected] and actual["unreadable_thread_records"] == len(errors) == 1
+            assert actual["observations"] == observed
+            assert {entry["thread_id"] for entry in observed["entries"]} == {"also"}
+            assert expected["usage"]["in_flight"] == 2
+            assert [t["thread_id"] for t in expected["usage"]["threads"]] == ["old-00005", "here"]
+            current = audit._decision_topic(agent, replace(query, scope="current_thread", thread_id="here"))
+            assert current["owners"][0]["usage"]["calls"] == 3 and not current["observations"]["entries"]
+    print("audit_records", counts)
+    assert counts[0] == counts[1] and max(counts[1]) <= 6

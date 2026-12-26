@@ -12,6 +12,7 @@ import time
 from dataclasses import KW_ONLY, dataclass
 from types import SimpleNamespace
 
+from ..common.opaque_id import is_opaque_id
 from ..runtime_context import current_subagent_run_id
 from .models import (
     BaseTool,
@@ -83,11 +84,41 @@ def _trusted_thread(agent: object) -> str:
     return _decision_thread_scope(agent)[0]
 
 
-# LLM: 读线程目录失败只计数，不补猜；返回全部线程编号（顺序不影响统计）。
-# 函数用途: 列出一个会话库里的全部会话编号。
-def _thread_ids(store: object) -> tuple[list[str], int]:
-    threads, errors = store.threads.list_report(limit=0)
-    return [thread.thread_id for thread in threads], len(errors)
+# 观察来自请求索引，可能根本没有模型用量。仅按该页实际遇到的编号查询，保留原先同名后户覆盖前户的顺序。
+class _ObservationOwners(dict):
+    # 函数用途: 只持有本次授权的会话读口和本页已核归属。
+    def __init__(self, stores):
+        super().__init__()
+        self.stores = stores
+        self.absent = set()
+
+    # 函数用途: 请求索引先用允许的户集合过滤显式归属，不展开会话编号。
+    def values(self):
+        return self.stores.keys()
+
+    # 函数用途: 老请求按认领的线程编号核对，缺失、未发表和坏记录都不授权。
+    def get(self, key, default=None):
+        if super().__contains__(key):
+            return super().__getitem__(key)
+        if key not in self.absent and is_opaque_id(key, kind="thread_id"):
+            for owner_id, threads in reversed(self.stores.items()):
+                thread, error = threads.load_report(key)
+                if thread is not None and not error:
+                    self[key] = owner_id
+                    return owner_id
+            self.absent.add(key)
+        return default
+
+    # 函数用途: 已有显式归属的请求也要按线程再核对一次。
+    def __contains__(self, key):
+        return self.get(key) is not None
+
+    # 函数用途: 复用本页已核对的归属，未获授权的编号保持映射缺项。
+    def __missing__(self, key):
+        owner = self.get(key)
+        if owner is None:
+            raise KeyError(key)
+        return owner
 
 
 # LLM: 其它 owner 的宿主只带 home/config/会话库与共享能力配置，不物化冷 Agent、不创建目录（initialize=False）。
@@ -176,12 +207,21 @@ def _decision_topic(agent: object, query: AuditQuery) -> dict:
         targets = [(owner_id, _owner_host(agent, owner_home)) for owner_id, owner_home in homes]
     else:
         truncated, targets = False, [(str(home.owner_id or "local/main"), agent)]
-    owners, thread_owners, unreadable_threads = [], {}, 0
+    owners, stores, unreadable_threads = [], {}, 0
     for owner_id, host in targets:
-        ids, errors = ([query.thread_id], 0) if query.scope == "current_thread" else _thread_ids(host.conversation_store)
-        unreadable_threads += errors
-        thread_owners.update(dict.fromkeys(ids, owner_id))
+        if query.scope == "current_thread":
+            ids = [query.thread_id]
+            thread_owners = {query.thread_id: owner_id}
+        else:
+            store = host.conversation_store
+            candidates = store.model_usage.audit_thread_ids(since=query.since)
+            ids, errors, available = store.threads.audit_candidates(candidates)
+            unreadable_threads += errors
+            if available:
+                stores[owner_id] = store.threads
         owners.append(_decision_owner_report(owner_id, host, ids, query))
+    if query.scope != "current_thread":
+        thread_owners = _ObservationOwners(stores)
     return {"field_glossary": dict(_DECISION_FIELD_GLOSSARY),
             "owners": owners, "owners_truncated": truncated, "unreadable_thread_records": unreadable_threads,
             "observations": _observations(agent, thread_owners, query),
