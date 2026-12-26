@@ -145,3 +145,64 @@ def test_generation_fence(person):
             kept_files.read(path)
         assert not physical.in_transaction
         assert not any("FROM kept_files" in s for s in sql)
+
+
+# 函数用途: 同一步多处展示只查一次，返回的嵌套对象互不影响，自己写后立即读到。
+def test_thread_looks(person):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation.store_threads import _clear_cached_threads
+
+    owner, store, path = person
+    counts = []
+    for start, end in ((0, 5_000), (5_000, 50_000)):
+        if start:
+            _history(path, start, end)
+            store.threads.require(path.stem)
+        else:
+            _clear_cached_threads()
+        with sqlite_connection_scope(True), _trace(owner) as (physical, sql):
+            for _ in range(20):
+                row = store.threads.require(path.stem)
+                assert "private" not in row.metadata
+                row.metadata["private"] = True
+            assert not physical.in_transaction
+            counts.append(_reads(sql))
+            store.threads.update_atomic(path.stem, lambda old: replace(old, title=str(end)))
+            assert store.threads.require(path.stem).title == str(end)
+    print("thread", counts)
+    assert counts == [1, 1]
+
+
+# 函数用途: 另一连接的改动在锁下和下一步可见，锁内按最新版本写回，坏行、删行及重建也能读准。
+def test_new_and_damaged_records(person):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+
+    from agent_py_agent.agent.gateway_parts.io import locked_file_transition
+    from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
+
+    owner, store, path = person
+    with ThreadPoolExecutor(1) as other, sqlite_connection_scope(True):
+        row = store.threads.require(path.stem)
+        other.submit(store.threads.write, replace(row, title="并发写")).result()
+        with locked_file_transition(path):
+            assert store.threads.require(path.stem).title == "并发写"
+        store.threads.update_atomic(path.stem, lambda latest: replace(latest, title=latest.title + "后续"))
+        assert store.threads.require(path.stem).title == "并发写后续"
+        other.submit(store.threads.write, replace(row, title="下一步")).result()
+    with sqlite_wakeup():
+        assert store.threads.require(path.stem).title == "下一步"
+        with sqlite_wakeup(False):
+            store.threads.write(replace(row, title="内层写"))
+        assert store.threads.require(path.stem).title == "内层写"
+    kept_files.close_connections(owner, scope="user")
+    reopened = ConversationStore(store.storage.root)
+    with sqlite_wakeup():
+        assert reopened.threads.require(path.stem).title == "内层写"
+        kept_files.write(path, b"{")
+        assert reopened.threads.load_report(path.stem)[1]
+        kept_files.remove(path)
+        assert reopened.threads.load_report(path.stem) == (None, None)
+        reopened.threads.write(row)
+        assert reopened.threads.require(path.stem).title == "起点"

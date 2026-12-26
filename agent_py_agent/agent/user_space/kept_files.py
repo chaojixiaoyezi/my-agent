@@ -38,6 +38,7 @@ from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, open_directory_beneath
 from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
+from ..concurrency.lock_order import held_locks
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite, sqlite_writer_turn
@@ -822,6 +823,7 @@ def _drain_pool(pool: collections.deque[sqlite3.Connection]) -> None:
 
 def close_connections(root: Path | None = None, *, scope: KeptScope | None = None) -> None:
     """关闭空闲池与当前线程持有的数据库连接；指定 root 时同时清理该根的内存启用缓存。"""
+    step_looks.forget_records()
     if root is None:
         for db_key in [key for key in _LOCAL.conns if key.endswith(db_filename_for_scope("gateway"))]:
             _LOCAL.conns.pop(db_key).close()
@@ -1319,6 +1321,7 @@ def after_commit(
 
 
 def _bump_family_changes_in_tx(conn: sqlite3.Connection, family_name: str, delta: int = 1) -> int:
+    step_looks.forget_records(family_name)
     row = conn.execute(
         """INSERT INTO kept_families(family, enabled, changes)
            VALUES (?, 1, ?)
@@ -1338,6 +1341,7 @@ def _bump_family_changes_in_tx(conn: sqlite3.Connection, family_name: str, delta
 def _note_row_change_in_tx(conn: sqlite3.Connection, family: KeptFileFamily, indexed: bool = False, rows: int = 1) -> int:
     if family.counted and not indexed:
         return _bump_family_changes_in_tx(conn, family.name, rows) - rows + 1
+    step_looks.forget_records(family.name)
     conn.execute("INSERT OR IGNORE INTO kept_families(family, enabled, changes) VALUES (?, 1, 0)", (family.name,))
     return time.time_ns()
 
@@ -1767,6 +1771,14 @@ def stat_file(
 
 
 stat = stat_file
+
+
+# 函数用途: 只复用普通查阅。锁下的改写、独立探针和已有事务都按自己的视图重新读。
+def record_look(ref: KeptFileRef, look: Callable[[], _Answer]) -> _Answer:
+    if _LOCAL.conns or _LOCAL.readonly_probes or _LOCAL.lock_scopes or held_locks():
+        step_looks.forget_records(ref.family.name)
+        return look()
+    return step_looks.record(ref.family.name, ref, look)
 
 
 # 函数用途: 供每次改写都会推进类变更号的查询缓存判新。锁内仍登记准确的单行版本，供后续条件写。

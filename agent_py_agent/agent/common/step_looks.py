@@ -32,6 +32,7 @@ _Answer = TypeVar("_Answer")
 class _Step(threading.local):
     looks: dict[Hashable, object] | None = None
     since_ns: int | None = None
+    suspended: tuple[dict[Hashable, object], ...] = ()
 
 
 _STEP = _Step()
@@ -39,12 +40,14 @@ _STEP = _Step()
 
 @contextmanager
 def one_step(enabled: bool = True):
-    previous = _STEP.looks, _STEP.since_ns
+    previous = _STEP.looks, _STEP.since_ns, _STEP.suspended
+    if _STEP.looks is not None:
+        _STEP.suspended += (_STEP.looks,)
     _STEP.looks, _STEP.since_ns = ({}, time.time_ns()) if enabled else (None, None)
     try:
         yield
     finally:
-        _STEP.looks, _STEP.since_ns = previous
+        _STEP.looks, _STEP.since_ns, _STEP.suspended = previous
 
 
 # LLM: 拿某一眼的戳判断“看的时候是不是已经放稳”（见 cache_freshness）要把这段时间算进去：步子再长，刚写完就看到的戳
@@ -61,6 +64,30 @@ def once(key: Hashable, look: Callable[[], _Answer]) -> _Answer:
     if key not in looks:
         looks[key] = look()
     return looks[key]
+
+
+# 函数用途: 每类只留最近一条，扫很多会话时不把它们都留到步末。
+def record(family: str, key: Hashable, look: Callable[[], _Answer]) -> _Answer:
+    looks = _STEP.looks
+    if looks is None:
+        return look()
+    records = looks.setdefault(record, {})
+    prior = records.get(family)
+    if prior is not None and prior[0] == key:
+        return prior[1]
+    answer = look()
+    records[family] = key, answer
+    return answer
+
+
+# 函数用途: 内层写入也会使外层那一眼失效；换库或关库时一起清掉。
+def forget_records(family: str | None = None) -> None:
+    for looks in (*_STEP.suspended, _STEP.looks):
+        if looks and record in looks:
+            if family is None:
+                del looks[record]
+            else:
+                looks[record].pop(family, None)
 
 
 # 函数用途: 现在重新看一眼，这一步里后面再问就用这一眼。

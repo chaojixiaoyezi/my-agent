@@ -555,40 +555,35 @@ def _read_thread_record_report(
     if kept_read_active(path):
         path_key = _thread_path_key(path)
         # 回滚后同一版号会再用。事务内的读不能发布快照或丢弃回合中已有的展示。
-        owner = extract_user_owner_root(path.parts)
-        writing = owner is not None and kept_files.open_transaction(
-            kept_files.db_path_for_root(owner[0], "user")) is not None
+        ref = kept_files.resolve_kept_path(path)
+        writing = kept_files.open_transaction(kept_files.db_path_for_root(ref.root, "user")) is not None
         use_cache = use_cache and not writing
         if use_cache:
-            try:
-                st = kept_files.stat(path)
-            except FileNotFoundError:  # absent: kept thread record does not exist
-                _drop_thread_overlay(path)
-                _drop_cached_thread(path)
-                return None, None
-            except (OSError, sqlite3.Error) as exc:
-                return None, _thread_storage_error(exc, actual_thread_id, key)
             overlay = _THREAD_OVERLAYS.get(path_key)
-            if overlay is not None and overlay.base_revision != st.revision:
-                _THREAD_OVERLAYS.pop(path_key, None)
-                overlay = None
-            if overlay is not None and overlay.thread_id == actual_thread_id:
-                return (_clone_cached_thread(overlay.thread) if clone else overlay.thread), None
-            if st.st_size <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
-                cache = _THREAD_RECORD_CACHE
-                hit: ConversationThread | None = None
-                if isinstance(cache, ShardedByteBudgetCache):
+            cache = _THREAD_RECORD_CACHE
+            if isinstance(cache, ShardedByteBudgetCache):
+                cached = cache.get(key)
+            else:
+                with _THREAD_RECORD_CACHE_LOCK:
                     cached = cache.get(key)
-                    if cached is not None and cached.fingerprint == st.revision and cached.thread.thread_id == actual_thread_id:
-                        hit = cached.thread
-                else:
-                    with _THREAD_RECORD_CACHE_LOCK:
-                        cached = cache.get(key)
-                        if cached is not None and cached.fingerprint == st.revision and cached.thread.thread_id == actual_thread_id:
-                            cache.move_to_end(key)
-                            hit = cached.thread
-                if hit is not None:
-                    return (_clone_cached_thread(hit) if clone else hit), None
+                    if cached is not None:
+                        cache.move_to_end(key)
+            # 没有可复用的正文时，直接连版本一起读。步内旧戳无权丢弃别人刚暂存的展示。
+            if overlay is not None or cached is not None:
+                try:
+                    st = kept_files.record_look(ref, lambda: kept_files.stat(path))
+                except FileNotFoundError:  # absent: kept thread record does not exist
+                    _drop_thread_overlay(path)
+                    _drop_cached_thread(path)
+                    return None, None
+                except (OSError, sqlite3.Error) as exc:
+                    return None, _thread_storage_error(exc, actual_thread_id, key)
+                if overlay is not None:
+                    if overlay.base_revision == st.revision and overlay.thread_id == actual_thread_id:
+                        return (_clone_cached_thread(overlay.thread) if clone else overlay.thread), None
+                elif (cached.fingerprint == st.revision and cached.thread.thread_id == actual_thread_id
+                      and st.st_size <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES):
+                    return (_clone_cached_thread(cached.thread) if clone else cached.thread), None
         try:
             found = kept_files.read_with_stat(path)
         except (OSError, sqlite3.Error) as exc:
@@ -599,6 +594,9 @@ def _read_thread_record_report(
             _drop_cached_thread(path)
             return None, None
         raw_bytes, found_st = found
+        if use_cache:
+            step_looks.forget_records(ref.family.name)
+            kept_files.record_look(ref, lambda: found_st)
         overlay = _THREAD_OVERLAYS.get(path_key)
         if overlay is not None and overlay.base_revision != found_st.revision:
             if not writing:
