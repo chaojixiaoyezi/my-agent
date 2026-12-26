@@ -1736,7 +1736,7 @@ def checkpoint_wal(conn: sqlite3.Connection) -> None:
 def _run_checkpoint(registry: _Registry, path: Path, maintain: Callable[[Path], None]) -> None:
     try:
         maintain(path)
-    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+    except (sqlite3.Error, OSError, RuntimeError, ValueError) as exc:  # keep: 保留已提交的日志，交回原维护路径。
         logging.getLogger(__name__).warning("SQLITE_WAL_CHECKPOINT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
     finally:
         with _EXTERNAL_POOL_LOCK:
@@ -1773,7 +1773,7 @@ def request_wal_checkpoint(path: Path, maintain: Callable[[Path], None]) -> None
             with _EXTERNAL_POOL_LOCK:
                 registry.checkpoints.discard(path)
             raise
-    except (OSError, RuntimeError) as exc:
+    except (OSError, RuntimeError) as exc:  # keep: 业务事务已提交，调度失败不能让调用方重做业务。
         logging.getLogger(__name__).warning("SQLITE_WAL_SUBMIT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
 
 

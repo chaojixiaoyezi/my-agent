@@ -44,9 +44,9 @@ from ..runtime_context import (
     run_scope_for_owner,
 )
 from ..runtime_db.current_obligations import foreground_event_candidates, pending_foreground_event
-from ..runtime_db.schema import one_read_snapshot
 from ..runtime_db.repository import AGENT_RUN_TERMINAL_STATUSES
 from ..runtime_db.run_takeover import TAKEOVER_RUNTIME_SOURCE
+from ..runtime_db.schema import one_read_snapshot
 from ..settings.live_switches import refresh_live_switches
 from ..settings.runtime_guard_config import RuntimeGuardPolicy
 from ._finalization_service import FinalizationService

@@ -10,7 +10,11 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
-from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath, stat_regular_file_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    open_directory_beneath,
+    stat_regular_file_beneath,
+)
 from ..io.sqlite_connection import TrackedSQLiteConnection
 from ..io.sqlite_scope import step_budgeted_read
 

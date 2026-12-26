@@ -1,3 +1,9 @@
+## 普通提问的文件调用与历史量回归
+
+- `agent_py_agent/agent/io/sqlite_pool.py` 处理运行库、网关库和托管检索库写前日志到限后的后台回填。`common/step_looks.py` 与 `io/sqlite_scope.py` 管理一步内只读连接的借用和释放。
+- `agent_py_agent/tests/test_question_wal.py`、`test_question_queries.py`、`test_question_task_reads.py`、`test_question_usage.py`、`test_question_blob_checks.py` 验证提交、恢复、任务登记、遥测及用量读取的工作量与新写入可见性。
+- `agent_py_agent/tests/test_question_memory.py`、`test_question_routes.py`、`test_question_process.py`、`test_question_workspace.py`、`test_question_path_lookups.py` 覆盖删除屏障、规则、进程与目录身份变更。
+
 ## 创建事务和工具索引的分层
 
 - `agent_py_agent/agent/concurrency/creation_scope.py` 保存原创建事务的线程内登记，供持锁方和投影写入方共享退出回调。

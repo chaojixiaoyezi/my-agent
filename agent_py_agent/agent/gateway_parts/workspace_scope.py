@@ -88,6 +88,7 @@ def _validate_owner_workspace(agent: object, roots: list[Path], *, managed_perso
     try:
         for root in dict.fromkeys(roots):
             checked = validate_workspace_directory(root, owner_home=Path(owner_text), is_admin=is_admin,
+                # absent: 只有 owner 目录的入口仍从该目录向上确定宿主数据根。
                 home_root=getattr(home, "root", None), personal_workspace_only=managed_personal,
                 allow_home_ancestor=root == startup)
             if checked != root:
