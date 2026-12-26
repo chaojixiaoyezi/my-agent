@@ -42,6 +42,15 @@ def _serve(fd: int) -> None:
     )
     from agent_py_agent.cli import gateway_process
 
+    if os.path.exists(os.path.join(os.environ["HOME"], "want-stacks")):
+        import faulthandler
+        stacks = open(os.path.join(os.environ["HOME"], "stacks.txt"), "w")
+
+        def look():
+            while True:
+                stacks.write(f"Timeout ({time.time():.2f})\n"); stacks.flush(); faulthandler.dump_traceback(file=stacks, all_threads=True); stacks.write("\n"); stacks.flush(); time.sleep(0.5)
+
+        threading.Thread(target=look, name="lab-stacks", daemon=True).start()
     pending = deque()
     original = gateway_process._run_gateway_service_loop
 
