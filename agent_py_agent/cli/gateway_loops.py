@@ -3270,7 +3270,7 @@ class _OwnerWakeHints:
                 curator_config_provider=getattr(getattr(self.base, "memory_curator", None), "_effective_config", None),
                 sweep_seconds=self.rescan, freshness_seconds=self.backstop, note_owner=self.note_owner, forget_owner=self.forget_owner,
                 on_sweep_complete=self._source_sweep_complete, shared_sweep=True,
-                prepare_page=self._prepare_discovery_schedule,
+                prepare_page=self._prepare_discovery_schedule, renew_maintenance=self._renew_quiet_maintenance,
                 # Windows 的 st_ctime 是创建时间，写时间也可能晚到句柄关闭才更新：文件签名证明不了没变，照旧逐户完整探测。
                 note_quiet=None if os.name == "nt" else self.note_quiet_owners)
             self._removers.append(self.due_index.bind_gateway_pickups(self._pickup_pressure))
@@ -3827,7 +3827,7 @@ class _OwnerWakeHints:
         # 读取与布防同在提示锁内：之后的提交通知只会排在本次布防后面，旧时刻盖不掉新时刻。
         with self._notice_lock:
             # 维护续片中的 owner 期限随时间和本进程预约移动，仍须逐轮重算；其余期限来自已签名的文件，
-            # 本进程的索引升级提示由定期完整重读补上。
+            # 本进程的索引升级提示仍在原半小时复核时补上。
             owners = [owner for owner in owners if owner not in self._continuation_seen]
             if self._closed or not owners:
                 return {}
@@ -3840,6 +3840,14 @@ class _OwnerWakeHints:
             for owner, due in dues.items():
                 self._publish(owner, "scheduler_due", due)
             return dues
+
+    # 函数用途: 文件和到期行已核对。已交给维护车道的到期项不能再提前，其余仍按原时刻检查进程内提示。
+    def _renew_quiet_maintenance(self, owner, home):
+        with self._notice_lock:
+            due = self._armed.get((owner, "maintenance"))
+            if self._closed or due is not None and due <= time.time():
+                return
+        self.note_maintenance(owner, home)
 
     # 函数用途: base 的维护没到期，看一眼期限依据的文件就能证明；只给到点的抽查用，到期、有提示、上一拍没做完的都不走这里。
     def base_untouched(self, now) -> bool:

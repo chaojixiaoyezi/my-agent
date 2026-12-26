@@ -437,6 +437,8 @@ def test_idle_round_at_gateway_scale(tmp_path, monkeypatch, count):
 
         for _ in range(3):
             lap()
+        # 半小时后的维护检查仍按原节拍，不能借此重写没有变化的唤醒事实。
+        shift += discovery._SETTLED_RECHECK_SECONDS
         paths, stat = Counter(), os.lstat
         with discovery._owner_home_snapshot(hints.home.owners_dir / "providers") as projection:
             changed_rows = projection.connection.total_changes

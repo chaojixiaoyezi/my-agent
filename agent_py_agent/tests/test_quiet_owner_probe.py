@@ -792,11 +792,26 @@ def test_signature_seen_only_once_is_not_trusted(rig, monkeypatch):
 
 
 @RIG
-def test_full_probe_still_runs_every_half_hour(rig):
+@pytest.mark.parametrize("covered", (True, False))
+def test_half_hour_check_keeps_maintenance_and_reopens_only_uncovered_sources(rig, monkeypatch, covered):
+    if not covered:
+        _as_a_link(rig, monkeypatch)
     rig.settle("soft")
+    probe = rig.hints.discovery
+    renewed = []
+    original = probe.renew_maintenance
+
+    # 函数用途: 轮到定期检查时，观察是否单独处理了维护期限。
+    def renew(key, home):
+        renewed.append(key)
+        original(key, home)
+
+    monkeypatch.setattr(probe, "renew_maintenance", renew)
     # The last full read was one lap before the third look of settle(), so its half hour ends one lap earlier from here.
     quiet = math.ceil(discovery._SETTLED_RECHECK_SECONDS / LAP) - 2
-    assert [rig.look() for _ in range(quiet + 1)] == [("soft", True)] * quiet + [("soft", False)]
+    assert [rig.look() for _ in range(quiet)] == [("soft", True)] * quiet and not renewed
+    assert rig.look() == ("soft", covered)
+    assert renewed == ([rig.key] if covered else [])
 
 
 def _neighbours(rig, count):
@@ -870,6 +885,8 @@ def test_full_table_keeps_the_proofs_it_has_and_reuses_a_released_place(tmp_path
 def test_periodic_full_reads_take_turns_and_nobody_waits_for_them(tmp_path, monkeypatch):
     """Four owners become due for the periodic read at once: each page reads one of them and still checks the others."""
     rig = _Rig(tmp_path, "user", monkeypatch)
+    # 路径不完全覆盖时仍需轮流完整核对，不能因其他户有可复用依据而被饿死。
+    monkeypatch.setattr(discovery, "_WATCHED_PATH_MAX_COUNT", 5)
     monkeypatch.setattr(discovery, "STORAGE_LANE_SLICE_MS", 60_000)  # one page per lap, however slow the machine is
     try:
         homes = set(_neighbours(rig, 3))

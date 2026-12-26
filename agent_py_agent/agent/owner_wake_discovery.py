@@ -161,7 +161,7 @@ _SNAPSHOT_LOCK = threading.Lock()
 # 600s 下稳态每 5 轮重扫现读一次,同时把未建模风险的最大陈旧窗口钉死在 10 分钟内。
 _FACT_TTL_SECONDS = 600.0
 # measured: 12-24 在 40 个安静的人身上量过，完整重看一户约 340 次文件调用；十分钟一轮要占每秒十几次，半小时一轮降到四次上下。
-# 签名一直没变的 owner 隔多久兜底完整重看一次；签名核对的是全部读源的代次，真有改动下一轮就看得到，不等它。
+# 半小时轮到一次维护期限复核。不能用逐路径代次覆盖全部读源的仍完整重看。
 _SETTLED_RECHECK_SECONDS = 1800.0
 # 条目上界按"一页 owner 数 × 若干页"取:太小时大 owners 目录会 LRU 抖动(实测 500 owner/页
 # 时 256 条会让后半页每轮重新现读)。条目本身只有摘要与时刻,1024 条约 200KB。
@@ -196,12 +196,13 @@ _ACTIVITY_BINDING_LOCK = threading.Lock()
 
 def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_seconds, note_owner=None, forget_owner=None,
                               on_sweep_complete=None, shared_sweep=False, curator_config_provider=None, note_quiet=None,
-                              prepare_page=None):
+                              prepare_page=None, renew_maintenance=None):
     """只在组合根登记投影，不改变原发现器的调用签名或owner权限。"""
     binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
                                  on_sweep_complete, shared_sweep=shared_sweep, note_quiet=note_quiet)
     binding.curator_config_provider = curator_config_provider
     binding.prepare_page = prepare_page
+    binding.renew_maintenance = renew_maintenance
     with _ACTIVITY_BINDING_LOCK:
         previous = _ACTIVITY_BINDINGS.get(binding.key)
         _ACTIVITY_BINDINGS[binding.key] = binding
@@ -229,7 +230,7 @@ class _SettledOwner:
     since: float  # 单调时钟：首次见到这份签名
     kind: str
     until: float  # 墙钟：结论可能随时间改变的最早时刻
-    expires: float  # 单调时钟：此后轮到时做一次兜底完整重读
+    expires: float  # 单调时钟：此后轮到时复核维护期限
     watched: _WatchedSources | None = None
 
 
@@ -511,8 +512,22 @@ class _ActivityDiscovery:
                 else:
                     sources = _ProofSources()
                     stamp = _owner_fact_signature_or_none(target.home_dir, partial(_owner_proof_digest, sources=sources))
-                if (stamp == old.stamp and time.time() < old.until
-                        and (key != looks.oldest or time.monotonic() < old.expires)):
+                current = time.monotonic()
+                due = key == looks.oldest and current >= old.expires
+                if (due and sources is None and self.renew_maintenance is not None
+                        and stamp == old.stamp and time.time() < old.until):
+                    # 定期复核仍每页一户。全部来源没变且事实还没到期，只剩进程内的维护提示要核对。
+                    try:
+                        self.renew_maintenance(key, target.home_dir)
+                    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                        self._sweep_failed = True
+                        self._settled.pop(key, None)
+                        _LOGGER.warning("OWNER_MAINTENANCE_RECHECK_FAILED home=%s reason=%r "
+                                        "本轮未签收，检查维护记录和库权限，下一轮重新登记", target.home_dir, exc)
+                    else:
+                        self._settled[key] = replace(old, expires=current + _SETTLED_RECHECK_SECONDS)
+                    due = False
+                if stamp == old.stamp and time.time() < old.until and not due:
                     if sources is not None:
                         old = self._settled[key] = replace(old, watched=_watch_sources(
                             target.home_dir, sources, started, soft=old.kind == "soft"))
@@ -1507,12 +1522,15 @@ def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) 
         _curator_settings_revision(),
         _entries_stamp(process_session_store_root(owner_home, owner_home), "bg-", deadline, sources),
         _pending_subagent_signature(owner_home, sources),
-        *(_dir_own_signature(see(owner_home / name)) for name in ("tasks", "runs")),
         _entries_stamp(owner_home / "audit", "", deadline, sources),
         _dir_own_signature(see(owner_home / "compact" / "archive")),
         *(_home_file_stamp(owner_home, name, see) for name in _PROOF_FILE_NAMES),
         *(_home_file_stamp(owner_home, f"{name}-wal", see) for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
     ]
+    # 两个入口都没有时，后来新建任意一个都会启用任务核对。已启用时看关联目录，
+    # 活关联未核销就不签收；任务日期分桶里的历史增删不影响已核销的结论。
+    if not _has_task_discovery_sources(owner_home):
+        parts.append(tuple(_dir_own_signature(see(owner_home / name)) for name in ("tasks", "runs")))
     for root in _store_roots(owner_home, probe_db=False):
         sources.roots.append(root)
         urgent, normal = (_disk_only_wake_dir_signature(see(root / "wake_queue" / name)) for name in ("urgent", "normal"))
