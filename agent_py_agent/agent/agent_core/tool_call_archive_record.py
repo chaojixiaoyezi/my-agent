@@ -745,17 +745,35 @@ def _register_tool_result_artifacts(
         except (InterruptedError, KeyboardInterrupt):
             raise
         except (OSError, TypeError, ValueError) as exc:
-            # keep: 文件操作已经完成。只报告登记阶段的首因，不能让上游重放追加或删除。
+            # keep: 只报告登记阶段的首因，不能让上游重放已经完成的追加或删除。
             number = exc.errno if isinstance(exc, OSError) else None
             failure = {
                 "error_code": "ARTIFACT_REGISTRATION_FAILED", "ref_index": index,
                 "error_type": type(exc).__name__, "errno": number,
                 "reason": errno.errorcode.get(number, type(exc).__name__),
-                "effect_outcome": "deleted" if status == "deleted" else "file_written",
+                "effect_outcome": _registration_effect(record.result, output_record, path, status),
                 "registration": "unconfirmed",
             }
             output_record.setdefault("artifact_registration_failures", []).append(failure)
             _LOGGER.warning("ARTIFACT_REGISTRATION_FAILED %s", failure)
+
+
+def _registration_effect(result, archive, path: Path, status: str) -> str:
+    # 同一回执可以既含来源又含写入目标。路径存在、引用类型和整次调用成功都不能证明写了它。
+    target = str(path)
+    if (archive.get("output_externalized") is True and archive.get("output_path") == target
+            or archive.get("source_output_archived") is True and archive.get("source_output_path") == target):
+        return "file_written"
+    if not result.handler_executed or result.effect_outcome == "not_started":
+        return "reference_only"
+    if status == "deleted":
+        return "deleted"
+    details = _result_details(result)
+    if details.get("target_path") == target:
+        written, replaced = details.get("bytes_written"), details.get("replacement_count")
+        if type(written) is int and written >= 0 or type(replaced) is int and replaced > 0:
+            return "file_written"
+    return "reference_only"
 
 
 # LLM: 删除记录只接受绝对路径且当前确实缺失；普通引用继续要求实际文件，不把失败正文当文件。

@@ -503,22 +503,31 @@ def _append_record(
         from .registry_locator import prepare_record
 
         prepare_record(workspace_root, record)
-    except (OSError, ValueError, sqlite3.Error) as error:
-        logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_PREPARE_FAILED error_type=%s next_action=bounded_locator_recovery', type(error).__name__)
+    except (OSError, ValueError, sqlite3.Error) as error:  # keep: ARTIFACT_LOCATOR_PREPARE_FAILED 仅提示失败，原登记照常写入
+        logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_PREPARE_FAILED error_type=%s next_action=check_original_run_registry', type(error).__name__)
+    # 正常行仍用 LF。只在补封旧尾时用 JSONL 已支持的 CRLF，让读者能区分原有 LF 坏行。
+    closed = None
     if publish_line is not None:
         publish_line(line.encode("utf-8"))
     elif atomic_publish:
         previous = read_bytes_beneath(anchor, parts) or b""
+        if previous and not previous.endswith(b"\n"):
+            closed = len(previous)
+            previous += b"\r\n"
         write_bytes_atomic_beneath(anchor, parts, previous + line.encode("utf-8"))
     else:
-        append_text_beneath(anchor, parts, line)
-    # 索引失败不把已成功原登记谎报成未执行；正式查询沿原run索引有界自愈，miss始终不作确定不存在。
+        closed = append_text_beneath(anchor, parts, line, close_line=b"\r\n")
+    if closed is not None:
+        logging.getLogger(__name__).warning(
+            "ARTIFACT_REGISTRY_INCOMPLETE_TAIL path=%s offset=%d action=closed_missing_lf",
+            registry_path(workspace_root), closed)
+    # 索引失败不把已成功原登记谎报成未执行；按任务根读取仍核对原登记。
     try:
         from .registry_locator import publish_record
 
         publish_record(workspace_root, record)
-    except (OSError, ValueError, sqlite3.Error) as error:
-        logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_UPDATE_FAILED canonical_registry_committed=true error_type=%s next_action=bounded_locator_recovery', type(error).__name__)
+    except (OSError, ValueError, sqlite3.Error) as error:  # keep: ARTIFACT_LOCATOR_UPDATE_FAILED 保留已同步的原登记供核对
+        logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_UPDATE_FAILED canonical_registry_committed=true error_type=%s next_action=check_original_run_registry', type(error).__name__)
 
 
 # LLM: The workspace path is host-owned but its leaf may be replaced by shell. Normalize only

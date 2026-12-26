@@ -27,8 +27,12 @@ pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX record lo
 def _artifact_locator(root: Path):
     from agent_py_agent.agent.artifacts import registry_locator
 
-    registry_locator.lookup(root, "first")
-    return root.joinpath(*registry_locator._PARTS), lambda: registry_locator.lookup(root, "second")
+    def check():
+        with registry_locator.connection(root) as db:
+            db.execute("SELECT 1 FROM refs LIMIT 1").fetchone()
+
+    check()
+    return root.joinpath(*registry_locator._PARTS), check
 
 
 def _token_turn(root: Path):

@@ -750,7 +750,7 @@ agent_py_agent/tests/
 
 ```text
 agent_py_agent/agent/
-|-- artifacts/registry_locator.py                 # 由原登记构建可重建的产物位置索引
+|-- artifacts/registry_locator.py                 # 保留旧版产物位置索引及待办的写入与交接
 `-- conversation/
     |-- artifact_access.py                        # 读取产物内容前核对本次观察和下载的授权
     |-- registered_artifact_observation.py        # 沿原执行和任务读取已登记的精确文件版本
@@ -764,7 +764,6 @@ agent_py_agent/tests/
 |-- test_managed_business_workspace_scope.py       # 默认订单写范围、委派继承和跨日恢复
 |-- test_business_public_display_messages.py       # 原公开过程消息的授权、分页与终端去重
 |-- test_workflow_dag_review_resume.py             # 并行步骤审核暂停、同尝试恢复和未知副作用对账
-|-- test_registered_run_artifact_routes.py         # 授权读取原运行产物、定位恢复与内容漂移
 `-- test_tui_background_execution_activity.py      # 业务空间挂载及选中后台代理的工具与孩子
 ```
 

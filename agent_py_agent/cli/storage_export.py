@@ -140,7 +140,7 @@ def _cause(code, release=None):
 
 def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
           pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0, domain=None,
-          release=None, relative=None):
+          release=None, relative=None, locator_cleanup=None):
     text = _MESSAGES.get(reason, "已完成。")
     if domain is not None and reason == "discover_failed":
         # 域预检也在停服前；没有得到进程检查失败的证据。
@@ -179,6 +179,14 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
         if code == "EXPORT_READBACK_SOURCE_MISSING" and release is not None:
             payload["release"] = release
         payload.update(message=text, code=code, gateway=gateway, pending=pending)
+    if locator_cleanup:
+        cleared, folders = locator_cleanup["empty_pointers"], locator_cleanup["empty_folders"]
+        payload["locator_cleanup"] = {"empty_pointers": cleared, "empty_folders": folders}
+        note = f"本次清理了 {cleared} 个空产物定位提示和 {folders} 个空目录。"
+        if receipt is not None:
+            note += "以下为上次交接记录。"
+        text += note
+        payload["message"] += note
     if receipt is not None:
         payload.update(receipt)
         text += f" 户数={receipt['owners']} 交接时间={receipt['at']} 批次摘要={receipt['batch']}"
@@ -815,6 +823,7 @@ def rollback(args, *, prefix=None, expected=None):
         return 1
     gateway = "unchanged"
     capacity_refusal = ""
+    locator_cleanup = Counter()
     step, reason = "fast_stop", "install_unverified"
     try:
         marker = installation_maintenance._private_release_marker()
@@ -936,10 +945,7 @@ def rollback(args, *, prefix=None, expected=None):
             fence.check()
 
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
-        from ..agent.artifacts.registry_locator import (
-            restore_refs_for_handoff,
-            settle_pending_for_handoff,
-        )
+        from ..agent.artifacts.registry_locator import settle_pending_for_handoff
         from ..agent.runtime_db.offline_generation_adoption import discover_runtime_db_targets
         from .kept_export import count_gateway, count_person, export_gateway, export_person
 
@@ -961,10 +967,9 @@ def rollback(args, *, prefix=None, expected=None):
                 seen_owners.add(owner_key)
                 check_backup_handoff()
                 try:
-                    settle_pending_for_handoff(db_target.owner_home, check_backup_handoff)
+                    settle_pending_for_handoff(db_target.owner_home, check_backup_handoff, locator_cleanup)
                 except (ValueError, RecursionError) as exc:
                     raise _ServiceRefusal("ARTIFACT_LOCATOR_PENDING_INVALID") from exc
-                restore_refs_for_handoff(db_target.owner_home, check_backup_handoff)
                 if count_person(db_target.owner_home) != (0, 0):
                     export_person(db_target.owner_home)
                     kept_exported = True
@@ -980,10 +985,11 @@ def rollback(args, *, prefix=None, expected=None):
         if isinstance(frozen, batch.NoExport):
             confirm_scope()
             fence.check()
-            if kept_exported:
+            if kept_exported or locator_cleanup:
                 _emit(args, "export")
                 _emit(args, "restore")
-                _emit(args, "handoff", "handed_off", receipt=frozen.receipt, next_step=_next_step(services))
+                _emit(args, "handoff", "ok" if locator_cleanup else "handed_off", receipt=frozen.receipt,
+                      next_step=_next_step(services), locator_cleanup=locator_cleanup)
                 return 0
             _emit(args, "export", "nothing_to_export")
             _emit(args, "restore", "nothing_to_export")
@@ -1009,7 +1015,7 @@ def rollback(args, *, prefix=None, expected=None):
         step, reason = "handoff", "handoff_failed"
         confirm_scope()
         batch.handoff(roots, saved, fence)
-        _emit(args, step, next_step=_next_step(services), kept_temps=summary.kept_temps)
+        _emit(args, step, next_step=_next_step(services), kept_temps=summary.kept_temps, locator_cleanup=locator_cleanup)
         return 0
     except Exception as exc:
         code = _failure_code(exc)
@@ -1034,6 +1040,7 @@ def rollback(args, *, prefix=None, expected=None):
 
                 gateway, note = services.restore(args, prefix, gateway, confirm_services, before_start)
         _emit(args, step, reason, code=code, gateway=gateway, pending=pending, note=note, capacity=capacity_refusal,
+              locator_cleanup=locator_cleanup,
               retire=exc if isinstance(exc, export.RetireBlocked) else None,
               domain=exc.domain if isinstance(exc, Refusal) else None,
               release=exc.release if isinstance(exc, Refusal) else None,
