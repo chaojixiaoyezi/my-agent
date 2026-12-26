@@ -658,6 +658,7 @@ def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: 
         return None
     card = RunFileSource(work / "task.yaml")
     workspace = RunFileSource(work / "run_workspace.json")
+    damaged = False
     try:
         raw = card.read_bytes(owner_root=owner)
         meta = {}
@@ -669,16 +670,36 @@ def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: 
                 meta[key.strip()] = json.loads(value)
             except json.JSONDecodeError:  # keep: 旧任务卡允许不带引号的纯文本字段
                 meta[key.strip()] = value.strip()
-        if expected and meta.get("task_id") and meta["task_id"] != expected:
+        key = meta.get("task_id")
+        if expected and isinstance(key, str) and key.strip() and key != expected:
             return None
+    except FileNotFoundError:  # absent: 只剩工作区时仍可用其身份判定归属
+        meta = {}
+    except (OSError, ValueError, RecursionError):  # keep: 卡片损坏不应阻止核实另一份原件
+        meta = {}
+        damaged = True
+    try:
         ws = json.loads(workspace.read_bytes(owner_root=owner))
         if not isinstance(ws, dict):
-            search.unreadable = True
+            ws = {}
+            damaged = True
+    except FileNotFoundError:  # absent: 两份均不存在的位置不构成损坏证据
+        if not card.read_found and not damaged:
             return None
-    except FileNotFoundError:  # absent: 散件和整目录包都缺失时，区分缺一份与整个位置已不存在
-        search.unreadable |= card.read_found or workspace.exists()
-        return None
-    except (OSError, ValueError, RecursionError):  # keep: 拒绝损坏或越界的候选，保留原目录
+        ws = {}
+    except (OSError, ValueError, RecursionError):  # keep: 仅把工作区损坏归给已知的目标
+        ws = {}
+        damaged = True
+
+    if expected:
+        keys = (meta.get("task_id"), ws.get("task_id"), meta.get("request_id"), ws.get("request_id"))
+        identity = next((key for key in keys if isinstance(key, str) and key.strip()), "")
+        if not identity:
+            search.incomplete = True
+            return None
+        if identity != expected:
+            return None
+    if damaged or not (card.read_found and workspace.read_found):
         search.unreadable = True
         return None
 
@@ -701,10 +722,8 @@ def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: 
             search.unreadable = True
             return None
     task_id = meta["task_id"] or meta["request_id"]
-    if not task_id:
+    if not task_id or (expected and task_id != expected):
         search.unreadable = True
-        return None
-    if expected and task_id != expected:
         return None
     return {
         "task_id": task_id,
