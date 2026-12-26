@@ -350,9 +350,9 @@ def _schema_decision(call: ToolCall, runtime: ToolRuntime, snapshot: ToolRuntime
         # 校验先于工具执行，工具自身的拒绝提示到不了这里。只补下一步，不改变裁决。
         evidence["next_action"] = runtime.model_spec.hints.schema_error_hint
     # 不把原参数里的凭据、命令或写入正文拼回提示，只引导读取同一快照上的公开声明。
-    from .schema_detail import schema_detail_can_read, schema_detail_hint
+    from .schema_detail import can_suggest_schema_detail, schema_detail_hint
 
-    if runtime.exposure.model_visible and schema_detail_can_read(snapshot):
+    if runtime.exposure.model_visible and can_suggest_schema_detail(snapshot, runtime.model_spec.name):
         advice = evidence.get("next_action") or "本次未执行。按报错字段修正参数，勿原样重试。"
         evidence["next_action"] = advice + schema_detail_hint(runtime.model_spec.name)
     conflict = next(

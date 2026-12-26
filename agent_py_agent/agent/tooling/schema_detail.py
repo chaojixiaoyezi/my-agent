@@ -80,6 +80,22 @@ def scoped_schema_presentation(snapshot: ToolRuntimeSnapshot) -> NativeSchemaPre
     return active[1] if active is not None and active[0] is snapshot else None
 
 
+def current_schema_page_bytes(snapshot: ToolRuntimeSnapshot) -> int:
+    """建议和实际查询共享发送时的预算。非模型入口使用发现工具所属宿主的当前预算。"""
+    presentation = scoped_schema_presentation(snapshot)
+    if presentation is not None:
+        return presentation.page_bytes
+    search = snapshot.runtime("tool_search")
+    return getattr(search.handler, "schema_page_bytes", 0) if search is not None else 0
+
+
+def can_suggest_schema_detail(snapshot: ToolRuntimeSnapshot, name: str) -> bool:
+    if not schema_detail_can_read(snapshot):
+        return False
+    page_bytes = current_schema_page_bytes(snapshot)
+    return page_bytes >= _DETAIL_MIN_PAGE_BYTES and schema_detail_source_available(snapshot, name, page_bytes=page_bytes)
+
+
 def _pointer_parts(pointer: str) -> tuple[str, ...]:
     if not pointer:
         return ()

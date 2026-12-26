@@ -43,3 +43,62 @@ def test_invalid_calls_offer_authorized_schema_lookup(tmp_path, owner):
             assert not denied.ok and "schema_request" not in denied.render_for_prompt()
     finally:
         agent.tools.close_mcp_clients()
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_small_preview_keeps_only_the_field_error(tmp_path, scoped):
+    from contextlib import nullcontext
+
+    from agent_py_agent.agent.backends.native_schema_presentation import NativeSchemaPresentation
+    from agent_py_agent.agent.tooling.schema_detail import schema_presentation_scope
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", execution_mode="local_unmanaged",
+                                    my_agent_home=str(tmp_path / "home"),
+                                    tool_output_preview_chars=4000 if scoped else 800), tmp_path / "ws")
+    try:
+        snapshot = agent.tools.runtime_snapshot(run_id="small")
+        scope = schema_presentation_scope(snapshot, NativeSchemaPresentation(page_bytes=0)) if scoped else nullcontext()
+        with scope:
+            refused = _invoke(agent, snapshot, "read_file", {})
+            page = _invoke(agent, snapshot, "tool_search", {"schema_request": {"name": "read_file", "pointer": ""}},
+                           call_id="page")
+        assert not page.ok and "预算不足" in page.output
+        assert not refused.ok and not refused.handler_executed and "path" in refused.render_for_prompt()
+        assert "schema_request" not in refused.render_for_prompt()
+        assert "tool_search(" not in refused.metadata.get("next_action", "")
+    finally:
+        agent.tools.close_mcp_clients()
+
+
+def test_discovery_correction_uses_the_same_small_preview(tmp_path):
+    agent = SimpleAgent(AgentConfig(model_backend="echo", execution_mode="local_unmanaged",
+                                    my_agent_home=str(tmp_path / "home"), tool_output_externalize_min_chars=1024),
+                        tmp_path / "ws")
+    try:
+        snapshot = agent.tools.runtime_snapshot(run_id="externalize")
+        result = _invoke(agent, snapshot, "tool_search", {})
+        assert not result.ok and "query" in result.output
+        assert "schema_request" not in result.render_for_prompt()
+        assert not result.metadata.get("next_action")
+    finally:
+        agent.tools.close_mcp_clients()
+
+
+def test_frozen_readable_page_takes_precedence_over_smaller_live_budget(tmp_path):
+    from agent_py_agent.agent.backends.native_schema_presentation import NativeSchemaPresentation
+    from agent_py_agent.agent.tooling.schema_detail import schema_presentation_scope
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", execution_mode="local_unmanaged",
+                                    my_agent_home=str(tmp_path / "home"), tool_output_preview_chars=800), tmp_path / "ws")
+    try:
+        snapshot = agent.tools.runtime_snapshot(run_id="frozen")
+        with schema_presentation_scope(snapshot, NativeSchemaPresentation(page_bytes=1024)):
+            result = _invoke(agent, snapshot, "read_file", {})
+            hint = result.metadata["next_action"]
+            params, _ = json.JSONDecoder().raw_decode(hint.split("tool_search(", 1)[1])
+            page = _invoke(agent, snapshot, "tool_search", params, call_id="page")
+            assert page.ok and len(page.output.encode()) <= 1024
+        after = _invoke(agent, snapshot, "read_file", {}, call_id="outside")
+        assert "schema_request" not in after.render_for_prompt()
+    finally:
+        agent.tools.close_mcp_clients()
