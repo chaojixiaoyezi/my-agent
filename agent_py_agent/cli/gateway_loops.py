@@ -3003,7 +3003,9 @@ class _RequestDispatcher:
     #   prune 抛错时 retire 仍在 finally 里照跑；异常交给段守卫记账、限流打印并按本段退避推迟（两步都失败时以 retire 的为准，prune 的挂在 __context__）。
     # 函数用途: 按配置预算退役一片超龄终态控制回执，并回收空闲 SQLite 连接；返回本片退役结果（车道据此判断空载）。
     def _retain_control_operations_once(self) -> dict:
-        from ..agent.gateway_parts.control_operation_service import prune_terminal_control_operations
+        from ..agent.gateway_parts.control_operation_service import (
+            prune_terminal_control_operations,
+        )
         from ..agent.io.sqlite_pool import schedule_idle_retirement
 
         config = getattr(self.bootstrap_agent, "config", None)
@@ -4748,7 +4750,14 @@ class _GatewayStorageMigrationController:
         return time.monotonic() >= self._host_next_at or (self._host_pending and not self._host_started_in_pass)
 
     def _host_pack_turn(self) -> bool:
+        from ..agent.gateway_parts.kept_archive import kept_round_due
+        from ..agent.user_space import kept_files
+
         paths = self._pack_paths
+        # 已入库的网关由归档器在完整轮末定下次时刻。没到点就不用先查目录、解析授权根和读策略。
+        if not kept_round_due(paths, time.time()) and kept_files.is_enabled(paths.root, scope="gateway"):
+            self._finish_host_turn(pending=False)
+            return False
         if not any(self._pack_source_present(directory) for directory in
                    (paths.terminal, paths.root / "input_receipts", paths.receipt_archive)):
             self._finish_host_turn(pending=False)

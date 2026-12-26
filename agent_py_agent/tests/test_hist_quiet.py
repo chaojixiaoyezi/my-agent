@@ -21,7 +21,7 @@ from agent_py_agent.agent import owner_activity_index
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 from agent_py_agent.agent.gateway_parts import control_operation_service as ops
-from agent_py_agent.agent.gateway_parts import control_service
+from agent_py_agent.agent.gateway_parts import control_service, kept_archive
 from agent_py_agent.agent.gateway_parts import stop_convergence as stops
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import sqlite_pool
@@ -34,7 +34,10 @@ from agent_py_agent.agent.subagents import cancellation
 from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
 from agent_py_agent.agent.user_space import automatic_storage_upgrade as upgrade
 from agent_py_agent.agent.user_space import kept_files, storage_migration
-from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id, resolve_owner_home_location
+from agent_py_agent.agent.user_space.owner_resolver import (
+    owner_identity_from_owner_id,
+    resolve_owner_home_location,
+)
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
 from agent_py_agent.cli import gateway_loops as loops
@@ -391,3 +394,38 @@ def test_control_proof_checks_each_source_once(tmp_path, finished, registered, m
             assert not changed.exists()
     receipts._cold(paths)
     assert counts.total() == 2, counts
+
+
+# 函数用途: 验证网关本身的归档在两轮之间不走目录和策略，到了原来的时刻照常进入。
+@HISTORY
+def test_host_pack_keeps_the_original_due_time(tmp_path, finished, monkeypatch):
+    context, _, _ = context_for(tmp_path)
+    context.agent.config = AgentConfig(storage_migration_cpu_budget_percent=100)
+    paths = gateway_paths_from_root(context.agent.home_paths.owner_home_dir / "workspace/runtime/services/gateway")
+    paths.terminal.mkdir(parents=True)
+    monkeypatch.setattr(kept_archive, "_ROUNDS", {})
+    kept_files.enable_gateway_on_startup(paths.root)
+    try:
+        with kept_files.transaction(paths.root) as conn:
+            conn.execute(
+                "INSERT INTO kept_files(family,key,body,mtime_ns,revision) "
+                "WITH RECURSIVE past(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM past WHERE n<?) "
+                "SELECT 'gateway_request_terminal','r-'||n||'.json',"
+                "cast(json_object('request_id','r-'||n,'state','completed') as blob),?,1 FROM past",
+                (finished, time.time_ns()))
+        controller = loops._GatewayStorageMigrationController(context)
+        controller._pack_paths = paths
+        now = time.time()
+        assert kept_archive.kept_round_due(paths, now)
+        kept_archive.finish_kept_round(paths, now)
+        with receipts._fs_calls() as calls, patch.object(controller, "_pack_slice", wraps=controller._pack_slice) as pack:
+            controller._host_pack_turn()
+        due = now + kept_archive._ROUND_INTERVAL_SECONDS
+        clock = SimpleNamespace(time=lambda: due, monotonic=time.monotonic)
+        with patch.object(loops, "time", clock), patch.object(controller, "_pack_slice", return_value=True) as expired:
+            assert controller._host_pack_turn()
+            expired.assert_called_once_with("gateway_terminal", paths)
+            assert controller._host_pending
+        assert (calls.total(), pack.call_count) == (0, 0)
+    finally:
+        kept_files.close_connections(paths.root, scope="gateway")
