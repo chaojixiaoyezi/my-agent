@@ -35,11 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from ..common import step_looks
-from ..common.cache_freshness import (
-    CACHE_TRUST_AGE_SECONDS,
-    cache_entry_trustworthy,
-    cache_stat_signature,
-)
+from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, open_directory_beneath
 from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
 from ..io.projection_read_error import ProjectionReadUnavailableError
@@ -2578,152 +2574,64 @@ def stat_is_regular(info: os.stat_result) -> bool:
     return _stat_mod.S_ISREG(info.st_mode)
 
 
-# 函数用途: 逐层拒绝链接和重解析点，留下这次核验所看到的目录身份。
-def _legacy_directory_info(path: Path) -> os.stat_result | None:
+def _is_real_dir_nofollow(path: Path) -> bool:
     try:
         info = path.lstat()
-    # absent: 旧目录尚未创建或已被移走，没有可检查的目录。
-    except (FileNotFoundError, NotADirectoryError):
-        return None
-    except OSError as exc:
-        hold_older(path, exc)
-        return None
+    except OSError:  # absent: missing or inaccessible legacy directory segment is skipped
+        return False
     reparse_flag = _stat_mod.FILE_ATTRIBUTE_REPARSE_POINT
-    # absent: 非 Windows 的目录没有重解析点属性。
-    if _stat_mod.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & reparse_flag:
-        return info
-    return None
+    # absent: POSIX stat_result does not define Windows st_file_attributes
+    return _stat_mod.S_ISDIR(info.st_mode) and not bool(getattr(info, "st_file_attributes", 0) & reparse_flag)
 
 
-class _LegacyFolderChecks:
-    """通配层只记子目录名，叶目录只记没有旧件。每次仍逐层查身份，目录戳证明不了文件没有原地改写。"""
-
-    # 函数用途: 只在遇到可核验的旧目录时才向本人的库借一次连接。
-    def __init__(self, root: Path, family: KeptFileFamily) -> None:
-        self.root, self.family = root, family
-        self.started_ns = time.time_ns()
-        self.before: dict[str, tuple[str, str]] | None = None
-        self.after: dict[str, tuple[str, str]] = {}
-        self.pending: dict[str, tuple[str, str]] = {}
-
-    # 函数用途: 旧库没有目录记录时逐个实查，只有已启用的类才用这些记录。
-    def load(self) -> dict[str, tuple[str, str]]:
-        with read_connection(self.root, scope=self.family.scope) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_legacy_folders'").fetchone():
-                return {}
-            return {key: (stamp, names) for key, stamp, names in conn.execute(
-                "SELECT directory, stamp, children FROM kept_legacy_folders WHERE family=?", (self.family.name,))}
-
-    # 函数用途: 规则、相对位置、目录代次和子目录名单一起核对，残缺或串行的名单不能证明没有新文件。
-    def proof(self, key: str, info: os.stat_result, children: str) -> str:
-        data = (self.family.relative_dir, self.family.filename_suffix, key, cache_stat_signature(info), children)
-        return hashlib.sha256(json.dumps(data).encode()).hexdigest()
-
-    # 函数用途: 父目录没变才沿用原名单，名单中的每个子目录仍会单独查；刚动过的目录不记。
-    def names(self, directory: Path, info: os.stat_result, files: KeptFileFamily | None) -> list[str] | None:
-        age_adjustment = time.time_ns() - self.started_ns
-        if not cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns) + age_adjustment):
-            return _list_legacy_names(directory, files)
-        if self.before is None:
-            self.before = self.load()
-        key = directory.relative_to(self.root).as_posix()
-        saved = self.before.get(key)
-        if saved is not None and isinstance(saved[1], str) and self.proof(key, info, saved[1]) == saved[0]:
-            children = json.loads(saved[1])
-            if all(name and not name.startswith(".") and Path(name).name == name for name in children):
-                self.after[key] = saved
-                return children
-        names = _list_legacy_names(directory, files)
-        if names is not None and (files is None or not names):
-            now = _legacy_directory_info(directory)
-            if now is None or cache_stat_signature(now) != cache_stat_signature(info):
-                return names
-            children = json.dumps(names)
-            self.pending[key] = self.after[key] = self.proof(key, info, children), children
-            if len(self.pending) >= _OLDER_PILE_FILES_COUNT:
-                with transaction(self.root, scope=self.family.scope) as conn:
-                    self.record(conn)
-        return names
-
-    # 函数用途: 每核对完一批就记下，首次接管中途停机后，已经确认的空目录也不用重列。
-    def record(self, conn: sqlite3.Connection) -> None:
-        if not self.pending or self.before is None:
-            return
-        conn.execute("""CREATE TABLE IF NOT EXISTS kept_legacy_folders (
-            family TEXT NOT NULL, directory TEXT NOT NULL, stamp TEXT NOT NULL, children TEXT NOT NULL,
-            PRIMARY KEY (family, directory)) WITHOUT ROWID""")
-        conn.executemany(
-            """INSERT OR REPLACE INTO kept_legacy_folders(family, directory, stamp, children) VALUES (?,?,?,?)""",
-            ((self.family.name, key, *record) for key, record in self.pending.items()),
-        )
-        self.before.update(self.pending)
-        self.pending.clear()
-
-    # 函数用途: 扫完才去掉已消失、未查清或仍有旧文件的目录证明。
-    def save(self, conn: sqlite3.Connection) -> None:
-        self.record(conn)
-        if self.before:
-            conn.executemany("DELETE FROM kept_legacy_folders WHERE family=? AND directory=?",
-                             ((self.family.name, key) for key in self.before.keys() - self.after.keys()))
-
-
-# 函数用途: 通配层按真实子目录往下走，到叶目录只收属于这一类的普通文件。
-def _list_legacy_names(directory: Path, files: KeptFileFamily | None) -> list[str] | None:
-    try:
-        with os.scandir(directory) as entries:
-            if files is None:
-                return sorted(entry.name for entry in entries
-                              if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False))
-            return sorted(entry.name for entry in entries
-                          if files.matches_name(entry.name) and entry.is_file(follow_symlinks=False))
-    # absent: 目录在核验后被移走，不能记成空目录。
-    except FileNotFoundError:
-        return None
-    except (PermissionError, NotADirectoryError) as exc:
-        hold_older(directory, exc)
-        return None
-
-
-# 函数用途: 逐段核对旧目录，最后一段的身份直接交给列文件的代码。
-def _iter_family_legacy_dirs(
-    root: Path, relative_dir: tuple[str, ...], checks: _LegacyFolderChecks | None,
-) -> list[tuple[tuple[str, ...], Path, os.stat_result]]:
-    root_info = _legacy_directory_info(root)
-    if root_info is None:
+def _iter_family_legacy_dirs(root: Path, relative_dir: tuple[str, ...]) -> list[tuple[tuple[str, ...], Path]]:
+    root_path = Path(root)
+    if not _is_real_dir_nofollow(root_path):
         return []
-    candidates: list[tuple[tuple[str, ...], Path, os.stat_result]] = [((), root, root_info)]
+    candidates: list[tuple[tuple[str, ...], Path]] = [((), root_path)]
     for segment in relative_dir:
-        next_candidates = []
+        next_candidates: list[tuple[tuple[str, ...], Path]] = []
         if segment == "*":
-            for wilds, cur_dir, _ in candidates:
-                info = _legacy_directory_info(cur_dir)
-                if info is None:
+            for wilds, cur_dir in candidates:
+                if not _is_real_dir_nofollow(cur_dir):
                     continue
-                subdirs = checks.names(cur_dir, info, None) if checks else _list_legacy_names(cur_dir, None)
-                if subdirs is None:
+                try:
+                    with os.scandir(cur_dir) as entries:
+                        subdirs = sorted(
+                            (entry.name, cur_dir / entry.name)
+                            for entry in entries
+                            if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False)
+                        )
+                except FileNotFoundError:  # absent: legacy wildcard parent directory removed concurrently
                     continue
-                for seg_name in subdirs:
-                    seg_path = cur_dir / seg_name
-                    if (child := _legacy_directory_info(seg_path)) is not None:
-                        next_candidates.append(((*wilds, seg_name), seg_path, child))
+                for seg_name, seg_path in subdirs:
+                    if _is_real_dir_nofollow(seg_path):
+                        next_candidates.append(((*wilds, seg_name), seg_path))
         else:
-            for wilds, cur_dir, _ in candidates:
+            for wilds, cur_dir in candidates:
                 sub = cur_dir / segment
-                if (child := _legacy_directory_info(sub)) is not None:
-                    next_candidates.append((wilds, sub, child))
+                if _is_real_dir_nofollow(sub):
+                    next_candidates.append((wilds, sub))
         candidates = next_candidates
         if not candidates:
             break
     return candidates
 
 
-def _scan_family_legacy_files(
-    root: Path, family: KeptFileFamily, checks: _LegacyFolderChecks | None = None,
-) -> list[tuple[str, Path]]:
+def _scan_family_legacy_files(root: Path, family: KeptFileFamily) -> list[tuple[str, Path]]:
     found: list[tuple[str, Path]] = []
-    for wilds, directory, info in _iter_family_legacy_dirs(root, family.relative_dir, checks):
-        names = checks.names(directory, info, family) if checks else _list_legacy_names(directory, family)
-        if names is None:
+    for wilds, directory in _iter_family_legacy_dirs(root, family.relative_dir):
+        try:
+            with os.scandir(directory) as entries:
+                names = sorted(
+                    entry.name
+                    for entry in entries
+                    if family.matches_name(entry.name) and entry.is_file(follow_symlinks=False)
+                )
+        except FileNotFoundError:  # absent: legacy family directory removed concurrently
+            continue
+        except (PermissionError, NotADirectoryError) as exc:  # keep: 读不了的旧目录只影响它自己，别的照常接
+            hold_older(directory, exc)
             continue
         for name in names:
             key = "/".join((*wilds, name)) if wilds else name
@@ -3419,22 +3327,14 @@ def _untouched_since(path: Path, moment_ns: int) -> bool:
 def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> int:
     """标记已存在时每进程每类检查一次旧目录：早于切换时刻的残文件只删不导入，晚于切换时刻且比行新则覆盖导入。"""
     fam_key = _family_cache_key(root, family)
-    checks = _LegacyFolderChecks(root, family)
-    if not _scan_family_legacy_files(root, family, checks):
-        if checks.before is not None and checks.before != checks.after:
-            with transaction(root, scope=family.scope, durable=True) as conn:
-                checks.save(conn)
+    if not _scan_family_legacy_files(root, family):
         after_commit(root, _LegacyLook(fam_key, lambda: _CHECKED_LEGACY_FAMILIES.add(fam_key)), scope=family.scope)
         return 0
     updated = 0
     with transaction(root, scope=family.scope, durable=True) as conn:
         # 在写事务里重新列、重新读：另一个线程刚切换完并删掉的记录，不会被先前读到的旧文件带回来。
         older = OlderFiles()
-        checks.record(conn)
-        checks.after.clear()
-        items = _scan_family_legacy_files(root, family, checks)
-        updated = _merge_reappeared_rows_in_tx(conn, family, items, older)
-        checks.save(conn)
+        updated = _merge_reappeared_rows_in_tx(conn, family, _scan_family_legacy_files(root, family), older)
         landed = _lands_on_disk(conn)
         after_commit(root, _LegacyLook(fam_key, partial(
             older.go_away, root, family.scope, family.name, landed, fam_key)), scope=family.scope)
@@ -3558,10 +3458,6 @@ def export_all(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_families' LIMIT 1"
             ).fetchone() is not None:
                 conn.execute("DELETE FROM kept_families")
-            if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_legacy_folders'"
-            ).fetchone():
-                conn.execute("DELETE FROM kept_legacy_folders")
             if scope == "gateway":
                 for aux_table in (
                     "kept_files_meta",
