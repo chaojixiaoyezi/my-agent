@@ -280,7 +280,7 @@ def test_two_first_messages_do_not_both_claim_the_seed(tmp_path):
 # LLM: 使用生产 ingress 还原所需的准确字段，不改变身份、请求或媒体下载器。
 # 函数用途: 将合成 IncomingMessage 作为可重放的持久入站资料。
 def _record(msg):
-    return SimpleNamespace(kind='message', content=msg.content, channel=msg.channel, user_id=msg.user_id,
+    return SimpleNamespace(kind='message', state='prepared', content=msg.content, channel=msg.channel, user_id=msg.user_id,
         provider_message_id=msg.message_id, conversation_id=msg.conversation_id,
         timestamp=msg.timestamp, metadata=dict(msg.metadata))
 
