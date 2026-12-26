@@ -2188,7 +2188,11 @@ def _runtime_retirement_present(home, read):
     if len(present) > 1:
         raise BlockingIOError("owner retirement runtime authority is ambiguous")
 
-    with _quiescent_probe_connection(home, deadline=read.deadline) as conn:
+    from .io.sqlite_pool import sqlite_fd_sampling_slice
+
+    # FD 采样仍须让出拥挤的工位。只给校准本身计时，不扣掉先前读目录花的时间。
+    with (sqlite_fd_sampling_slice(time.monotonic() + STORAGE_LANE_SLICE_MS / 1000),
+          _quiescent_probe_connection(home, deadline=read.deadline) as conn):
         if conn is None:
             raise BlockingIOError("owner retirement runtime authority unavailable")
         conn.execute("BEGIN")
@@ -2550,18 +2554,18 @@ def _finish_retirement_receipt(home, parts, old, read, now, *, partial=False):
     _publish_scan_receipt(home, parts, old, updated, deadline=read.deadline)
 
 
-def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None, recheck=None) -> OwnerRetirementState:
-    """只读活跃权威及有界旧格式；跨片证据完整且同代才允许退役。"""
+def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None, recheck=None, on_page=None) -> OwnerRetirementState:
+    """批次期限只控制入场。进来后读完一页，条数和字节用完仍按原游标续办。"""
     home = Path(home)
-    if deadline is None:
-        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
-    with kept_files.readonly_probe_scope(home, scope="user", deadline=deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        return OwnerRetirementState.UNKNOWN
+    with kept_files.readonly_probe_scope(home, scope="user"):
         return _owner_retirement_readiness_in_scope(
-            home, current_store=current_store, deadline=deadline, recheck=recheck,
+            home, current_store=current_store, deadline=math.inf, recheck=recheck, on_page=on_page,
         )
 
 
-def _owner_retirement_readiness_in_scope(home: Path, *, current_store=None, deadline: float, recheck=None) -> OwnerRetirementState:
+def _owner_retirement_readiness_in_scope(home: Path, *, current_store=None, deadline: float, recheck=None, on_page=None) -> OwnerRetirementState:
     read = _RetirementRead(deadline, home=home, current_store=Path(current_store) if current_store is not None else None)
     now = time.time()
     parts = _retirement_receipt_parts(current_store)
@@ -2604,10 +2608,14 @@ def _owner_retirement_readiness_in_scope(home: Path, *, current_store=None, dead
             else:
                 result = OwnerRetirementState.SETTLED
         _finish_retirement_receipt(home, parts, old, read, now)
+        if on_page is not None and read.entries <= 0:
+            on_page()
         return result
     except _RetirementSlice:
         try:
             _finish_retirement_receipt(home, parts, old, read, now, partial=True)
+            if on_page is not None:
+                on_page()
         except (OSError, ValueError, TypeError, RuntimeError):
             pass
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError, sqlite3.Error):
@@ -3613,11 +3621,38 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
     return (True, *_schedule_view(pending, due, backoff, time.time())) if source == len(parts) else (False, False, None)
 
 
+# 函数用途: 快速复核和完整分页共用同一组日程来源。
+def _schedule_sources():
+    return (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",))
+
+
+# 函数用途: 库和进程内代次未动时，只核对上次空日程覆盖的旧目录，保留原重验期限。
+def owner_schedule_still_empty(home, owner_id, root, log):
+    key = (home.absolute(), owner_id, root.absolute())
+    with _OWNER_FACT_LOCK:
+        known = _PLANNER_SCHEDULES.get(key)
+    sources = _schedule_sources()
+    if (known is None or log is None or log != known.log or known.source != len(sources)
+            or known.pending or known.backoff is not None or known.due is not None
+            or time.monotonic() >= known.expires or known.stamp[1] != pending_schedule_stamp(root)):
+        return False
+    paths = (root.joinpath(*part) for part in (*sources, (*sources[0][:-1], "attempts")))
+    for path, saved in zip(paths, known.stamp[0], strict=True):
+        disk = saved[4:] if saved is not None and len(saved) == 10 else saved
+        info = step_looks.entry_if_there(path)
+        if info is None:
+            if disk is not None and disk[0] != -1:
+                return False
+        elif not S_ISDIR(info.st_mode) or disk != _directory_metadata(info) or not _directory_stamp_trusted(disk):
+            return False
+    return True
+
+
 def owner_wake_schedule(owner_home, owner_id, store_root, *, planner_deadline=None, advance=True):
     """仅以覆盖完整的会话队列缩短规划；原消费入口继续验证信号资格。"""
     owner_home, store_root = Path(owner_home), Path(store_root)
     key = (owner_home.absolute(), owner_id, store_root.absolute())
-    sources = (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",))
+    sources = _schedule_sources()
     try:
         relative = store_root.relative_to(owner_home)
         if ".." in relative.parts:

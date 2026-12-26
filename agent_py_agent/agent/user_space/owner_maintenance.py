@@ -3283,7 +3283,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     from types import SimpleNamespace
 
     from .home_retention import maintenance_fence, require_maintenance_fence
-    from .owner_quota import refresh_owner_quota_host_rows
+    from .owner_quota import owner_quota_reconcile_pending, refresh_owner_quota_host_rows
 
     raw_entries, raw_ms = quota_max_entries, quota_max_ms
     storage = deepcopy(previous.get('storage_maintenance', {}))
@@ -3292,12 +3292,16 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     expected = maintenance_fence(previous)
     require_maintenance_fence(storage, expected)
     pin_pending = previous.get('retention_scan_partial') is True
+    # 未在本车道启用的共享索引要保留续点，但它不能让已经完成的整轮重新入队。
+    pending_here = set(storage.get('pending_kinds') or ())
+    if not include_global_indexes:
+        pending_here.discard('global_indexes')
     quota_only = (
         previous.get('maintenance_partial') is not True
         or storage.get('deferred_reason') in ('retention_not_safe', 'coordinator_adapter_protocol_required')
         or (not storage.get('errors')
             and set(storage.get('unbound_kinds') or ()) <= {'global_indexes'}
-            and set(storage.get('pending_kinds') or ()) <= {'cache_tmp_trash'})
+            and pending_here <= {'cache_tmp_trash'})
     )
     # 旧维护回执的投影欠账也由本地续作继承。
     lanes = storage.get('preservation_lanes', storage.get('coordinator_lanes'))
@@ -3334,7 +3338,14 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     if local_cursor is not None and (applied or _own_store_deletion_safe(own_store, home)):
         auxiliary['local_store_events_maintenance'] = _run_owner_event_slice(
             home, now=current, config=config, cursor=local_cursor)
-    if not quota_only:
+
+    # 归档、派生记录等单独续页时不重开一轮配额。新产生的脏账、原有欠账仍当场处理。
+    if (quota_only and previous.get('maintenance_partial') is True and not pending_here
+            and storage.get('continuation_pending') is False
+            and not owner_quota_reconcile_pending(home.owner_home_dir, require_ledger=True)):
+        storage['maintenance_epoch'] = expected[1] + 1
+        continuation = False
+    elif not quota_only:
         retention_stub = SimpleNamespace(
             load_errors=tuple(previous.get('load_errors') or ()),
             legal_hold=bool(previous.get('legal_hold', False)),
@@ -3537,6 +3548,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     )
     from .owner_quota import (
         OwnerQuotaLockContention,
+        owner_quota_reconcile_pending,
         reconcile_owner_quota_slice,
     )
     from .runtime_paths import runtime_paths_for_agent
@@ -3893,12 +3905,40 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     def deletion_allowed(name):
         return retention_safe or (own_store_safe and name in LANE_OWN_STORE_PROOF_KINDS)
 
+    # 保留服务有自己的分页。它尚未取证完毕时，空的待办集也代表本轮已经清完。
+    expired, pass_started_at = _storage_lane_pass_anchor(original, float(now))
+    same_pass = (not expired and previous.get('maintenance_partial') is True
+                 and original.get('retention_deletion_safe') is retention_safe
+                 and previous.get('legal_hold') == retention.legal_hold
+                 and not _daily_cleanup_due(home.owner_home_dir, previous, now)
+                 and not _maintenance_pressure_due(home.owner_home_dir, previous, now,
+                                                   _timestamp(previous.get('last_attempt_at')))
+                 and _retention_policy_matches(home.owner_home_dir, previous))
+
+    # 函数用途: 同轮续页只排仍欠账的附属步骤。跨日、换策略或资格改变会重新核验。
+    def advance_pending(state):
+        creation = original.get('creation_root_retirement')
+        if (not same_pass or not isinstance(creation, dict) or original.get('capacity_maintenance_deferred')
+                or original.get('capacity_source_cursor')
+                or creation.get('registration_unavailable') or creation.get('after_project')):
+            advance_creation_root_retirement(state)
+        for name, advance in (('candidate_read_index', advance_candidate_read_index),
+                              ('turn_file_pack', advance_turn_file_pack),
+                              ('wake_ledger_pack', advance_wake_ledger_pack),
+                              ('task_record_pack', advance_task_record_pack)):
+            prior = original.get(name)
+            if not same_pass or not isinstance(prior, dict) or prior.get('pending') is not False:
+                advance(state)
+
     if not retention_safe:
         state = run_storage_maintenance_slice(original, {})
-        reconciliation = _deferred_quota_reconciliation(
-            home, now=now,
-            state_locked=state_locked, max_entries=quota_max_entries, max_ms=quota_max_ms,
-            previous=_active_quota_observation(original) if original.get('continuation_pending') else None)
+        reconciliation = original.get('quota_reconciliation')
+        if (not same_pass or not isinstance(reconciliation, dict) or reconciliation.get('complete') is not True
+                or owner_quota_reconcile_pending(home.owner_home_dir, require_ledger=True)):
+            reconciliation = _deferred_quota_reconciliation(
+                home, now=now,
+                state_locked=state_locked, max_entries=quota_max_entries, max_ms=quota_max_ms,
+                previous=_active_quota_observation(original) if original.get('continuation_pending') else None)
         state.update(continuation_pending=reconciliation['complete'] is False and reconciliation.get(
                          'deferred_reason') != 'retention_not_safe',
                      deletion_enabled=False, quota_reconciliation=reconciliation,
@@ -3913,9 +3953,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                              and (kind.kind != 'global_indexes' or global_allowed)}
             # 同资格续片只恢复原待续集合（空集合也有意义）；删除证明首次完成才纳入尚未合格的领域。
             #   本轮到最长时长时改开新一轮（见 _storage_lane_pass_anchor）。
-            expired, pass_started_at = _storage_lane_pass_anchor(original, float(now))
             previous_lanes = original.get('preservation_lanes', original.get('coordinator_lanes'))
-            if (original.get('continuation_pending') and original.get('retention_deletion_safe') is not True
+            if ((original.get('continuation_pending') or same_pass) and original.get('retention_deletion_safe') is not True
                     and isinstance(previous_lanes, dict) and not expired):
                 pending = set(original.get('pending_kinds') or ()) & lane_adapters.keys()
                 state['pending_kinds'] = schedule_projection_checks(pending, lane_adapters)
@@ -3938,11 +3977,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         state['pressure'] = pressure
         state['projection_source_revisions'] = source_revisions
         state['projection_check_pending'] = sorted(projection_check_only & set(state['pending_kinds']))
-        advance_creation_root_retirement(state)
-        advance_candidate_read_index(state)
-        advance_turn_file_pack(state)
-        advance_wake_ledger_pack(state)
-        advance_task_record_pack(state)
+        advance_pending(state)
         return state
     if not state_locked:
         with CoreStateIO.maintenance.writer(_maintenance_state_path(home.owner_home_dir), lock=locked_json_path):
@@ -4167,7 +4202,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 if kind.kind not in {'cache_tmp_trash', 'gateway_terminal', 'session_pair_rate'}}
     adapters.update(cache_tmp_trash=quota_step, gateway_terminal=receipt_step, session_pair_rate=session_pair_step)
     original = {**original, 'schema_generation': expected[0], 'maintenance_epoch': expected[1]}
-    expired, pass_started_at = _storage_lane_pass_anchor(original, float(now))
     if (not original.get('continuation_pending', False)
             or original.get('retention_deletion_safe') is False or expired):
         # 新一轮：全部通道重新排入；本轮到最长时长时也在这里开新一轮（见 _storage_lane_pass_anchor）。
@@ -4196,11 +4230,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         (key != 'global_indexes' or global_allowed)
         for key in state['pending_kinds'])
     state['deletion_enabled'] = False
-    advance_creation_root_retirement(state)
-    advance_candidate_read_index(state)
-    advance_turn_file_pack(state)
-    advance_wake_ledger_pack(state)
-    advance_task_record_pack(state)
+    advance_pending(state)
     return state
 
 

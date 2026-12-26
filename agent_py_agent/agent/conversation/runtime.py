@@ -5502,6 +5502,62 @@ class _BackgroundSchedulerThreadLaneMixin:
         current = now if now is not None else __import__("time").time()
         return _ready_background_thread_ids(self, current=current, limit=max(0, int(limit)), deadline=deadline)
 
+    # 函数用途: 只有各步骤上次都已收尾且本次仍未到期，才允许网关略过整轮空规划。
+    def gateway_step_idle(self, now: float) -> bool:
+        from ..collaboration.coordinator import CollaborationCoordinatorPolicy
+        from .session_tasks import completed_learning_repair_due
+
+        state = self.__dict__
+        if (self.gateway_ready_planning_incomplete()
+                or state.get("_orphan_reclaim_future") is not None or state.get("_orphan_reclaim_sweep") is not None
+                or state.get("_wake_reconcile_job") is not None
+                or "_orphan_reclaim_last_at" not in state or "_wake_reconcile_last_at" not in state
+                or now - self._orphan_reclaim_last_at >= _ORPHAN_RECLAIM_INTERVAL_SECONDS
+                or now - self._wake_reconcile_last_at >= _WAKE_RECONCILE_INTERVAL_SECONDS):
+            return False
+        queue = self._runtime_wake_idle_state
+        if (queue is None or now >= queue[2] or not self._process_completions_checked
+                or self._process_completions_idle_stamp is None or not self._learning_repair_checked
+                or state.get("_gateway_ready_observation_cursor") is not None
+                or "_gateway_progress_empty_state" not in state):
+            return False
+        agent = self.runtime.agent
+        if (vars(agent).get("_process_completion_sweep") is not None or vars(agent).get("_completion_repair_pending")
+                or vars(agent).get("_completion_bounded_repair_cursor") is not None):
+            return False
+        tick = _owner_runtime_db_tick_stamp(self.store)
+        if (not tick.db_present_and_trustworthy or not tick.wakes_in_db or not tick.obs_in_db
+                or queue != (tick.db_path, tick.runtime_mem_rev, queue[2], tick.db_stamp)
+                or agent.subagents.runtime_db.db_path != tick.db_path):
+            return False
+        for source, clean in ((self.store.wakes, state.get("_gateway_wakes_clean_state")),
+                              (self.store.observations, self._gateway_obs_clean_state)):
+            if clean != ("db", source.planning_revision(db_stamp=tick.db_stamp), tick.runtime_mem_rev, tick.db_stamp):
+                return False
+        policies = self.store.progress.storage.policies_dir
+        progress = (planning_dir_revision(policies), _planner_dir_stat_stamp(policies))
+        if progress != self._gateway_progress_empty_state:
+            return False
+        process = self._resolve_cached_process_root(agent)
+        tasks = self._learning_tasks_dir()
+        if process is None or tasks is None:
+            return False
+        process_stamp = _planner_dir_stat_stamp(process)
+        if (process_stamp != self._process_completions_idle_stamp[1]
+                or not _planner_stamps_trustworthy((process_stamp, progress[1]))):
+            return False
+        if _planner_dir_stat_stamp(tasks) is None:
+            if self._learning_repair_idle_stamp is not None:
+                return False
+        elif completed_learning_repair_due(agent):
+            return False
+        if self.collaboration_store is not None and self.collaboration_store.has_collaborated():
+            policy = CollaborationCoordinatorPolicy()
+            limits = policy.urgent_min_evidence_packets, policy.normal_min_evidence_packets
+            if not self.collaboration_store.history_index.coordinator_can_skip_tick(now=now, limits=limits):
+                return False
+        return self.scheduler_service is None or self.scheduler_service.tick_slice_idle(now=now)
+
     def gateway_ready_planning_incomplete(self) -> bool:
         cursor = self.__dict__.get("_gateway_ready_wake_cursor")
         reconcile = self.__dict__.get("_wake_reconcile_job")
