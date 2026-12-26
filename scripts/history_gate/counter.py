@@ -51,7 +51,7 @@ class CounterFile:
     def __enter__(self):
         with self.path.open("x+b") as file:
             os.fchmod(file.fileno(), 0o600)
-            file.truncate(_HEADER.size + 131072 * _SLOT.size)
+            file.truncate(_HEADER.size + 262144 * _SLOT.size)
             self.mapping = mmap.mmap(file.fileno(), 0)
         return self
 

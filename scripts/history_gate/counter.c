@@ -14,7 +14,9 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 // 与 counter.py 共用的原生端序格式，文件大小决定槽数。
@@ -165,7 +167,7 @@ static void frames(char *out, size_t room) {
 __attribute__((noinline)) static void record_call(const char *op, int fd, const char *path) {
     if (!counts || busy) return;
     uint64_t phase = atomic_load(&counts->phase);
-    if (!phase || atomic_load(&counts->pid) != (uint64_t)getpid()) return;
+    if (!phase || atomic_load(&counts->lost) || atomic_load(&counts->pid) != (uint64_t)getpid()) return;
     busy = 1;
     int saved = errno;
     Place item = {.phase = phase};
@@ -269,6 +271,19 @@ WRAP(int, dup, (int d), (d), d,NULL)
 WRAP(int, dup2, (int d, int e), (d,e), d,NULL)
 WRAP(int, ftruncate, (int d, off_t o), (d,o), d,NULL)
 WRAP(int, truncate, (const char *p, off_t o), (p,o), -1,p)
+WRAP(char *, getcwd, (char *p, size_t n), (p,n), -1,NULL)
+WRAP(int, chdir, (const char *p), (p), -1,p)
+WRAP(int, fchdir, (int d), (d), d,NULL)
+WRAP(int, statvfs, (const char *p, struct statvfs *s), (p,s), -1,p)
+WRAP(int, fstatvfs, (int d, struct statvfs *s), (d,s), d,NULL)
+WRAP(int, chown, (const char *p, uid_t u, gid_t g), (p,u,g), -1,p)
+WRAP(int, fchown, (int d, uid_t u, gid_t g), (d,u,g), d,NULL)
+WRAP(int, lchown, (const char *p, uid_t u, gid_t g), (p,u,g), -1,p)
+WRAP(int, fchownat, (int d, const char *p, uid_t u, gid_t g, int f), (d,p,u,g,f), d,p)
+WRAP(int, utimes, (const char *p, const struct timeval t[2]), (p,t), -1,p)
+WRAP(int, futimes, (int d, const struct timeval t[2]), (d,t), d,NULL)
+WRAP(int, utimensat, (int d, const char *p, const struct timespec t[2], int f), (d,p,t,f), d,p)
+WRAP(int, futimens, (int d, const struct timespec t[2]), (d,t), d,NULL)
 WRAP(int, chmod, (const char *p, mode_t m), (p,m), -1,p)
 WRAP(int, fchmod, (int d, mode_t m), (d,m), d,NULL)
 WRAP(int, fchmodat, (int d, const char *p, mode_t m, int f), (d,p,m,f), d,p)
@@ -280,6 +295,8 @@ WRAP(int, unlinkat, (int d, const char *p, int f), (d,p,f), d,p)
 WRAP(int, rename, (const char *p, const char *q), (p,q), -1,p)
 WRAP(int, renameat, (int d, const char *p, int e, const char *q), (d,p,e,q), d,p)
 WRAP(int, link, (const char *p, const char *q), (p,q), -1,p)
+WRAP(int, linkat, (int d, const char *p, int e, const char *q, int f), (d,p,e,q,f), d,p)
+WRAP(int, symlinkat, (const char *p, int d, const char *q), (p,d,q), d,q)
 WRAP(int, symlink, (const char *p, const char *q), (p,q), -1,q)
 WRAP(ssize_t, readlink, (const char *p, char *b, size_t n), (p,b,n), -1,p)
 WRAP(ssize_t, readlinkat, (int d, const char *p, char *b, size_t n), (d,p,b,n), d,p)
@@ -300,6 +317,13 @@ WRAP(ssize_t, pread64, (int d, void *b, size_t n, off64_t o), (d,b,n,o), d,NULL)
 WRAP(ssize_t, pwrite64, (int d, const void *b, size_t n, off64_t o), (d,b,n,o), d,NULL)
 WRAP(struct dirent64 *, readdir64, (DIR *dir), (dir), dirfd(dir),NULL)
 WRAP(ssize_t, getdents64, (int d, void *b, size_t n), (d,b,n), d,NULL)
+WRAP(ssize_t, preadv64, (int d, const struct iovec *v, int n, off64_t o), (d,v,n,o), d,NULL)
+WRAP(ssize_t, pwritev64, (int d, const struct iovec *v, int n, off64_t o), (d,v,n,o), d,NULL)
+WRAP(int, truncate64, (const char *p, off64_t o), (p,o), -1,p)
+WRAP(int, statvfs64, (const char *p, struct statvfs64 *s), (p,s), -1,p)
+WRAP(int, fstatvfs64, (int d, struct statvfs64 *s), (d,s), d,NULL)
+WRAP(int, dup3, (int d, int e, int f), (d,e,f), d,NULL)
+WRAP(int, renameat2, (int d, const char *p, int e, const char *q, unsigned f), (d,p,e,q,f), d,p)
 WRAP(int, fdatasync, (int d), (d), d,NULL)
 WRAP(off64_t, lseek64, (int d, off64_t o, int w), (d,o,w), d,NULL)
 WRAP(int, ftruncate64, (int d, off64_t o), (d,o), d,NULL)
