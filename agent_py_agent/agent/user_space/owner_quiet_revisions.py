@@ -291,20 +291,27 @@ class QuietOwnerRevisions:
                     or (self.deadlines and self.deadlines.first()[0] <= wall))
 
     def take(self, now, limit, wall):
-        while self.deadlines and len(self.dirty) < limit:
+        # 先给已到期的复查留位置，不能让持续到来的文件通知占满每一页。
+        page = {}
+        while self.deadlines and len(page) < limit:
             at, key = self.deadlines.first()
             if at > wall:
                 break
             self.deadlines.discard(key)
-            self.dirty[key] = None
+            page[key] = None
         # 未证明的条目以相同的原退避时间入队；探测完成才重新排在队尾。
-        while self.retry and len(self.dirty) < limit:
+        while self.retry and len(page) < limit:
             key, at = next(iter(self.retry.items()))
             if at > now:
                 break
             self.retry.pop(key)
-            self.dirty[key] = None
-        if not self.dirty and self.watched and now >= self.audit_at:
+            page[key] = None
+        for key in page:
+            self.dirty.pop(key, None)
+        if not page and not self.dirty and self.watched and now >= self.audit_at:
             self.audit_at = now + 60  # 200 个安静 owner 至少 200 分钟；不刷新整批。
             self.dirty[next(iter(self.watched))] = None
-        return [self.dirty.popitem(last=False)[0] for _ in range(min(len(self.dirty), limit))]
+        while self.dirty and len(page) < limit:
+            key, _ = self.dirty.popitem(last=False)
+            page[key] = None
+        return list(page)

@@ -312,3 +312,32 @@ def test_wake_subscriptions_reclaim_optional_handles(tmp_path, monkeypatch, kind
     finally:
         rig.hints.close()
     assert feed.queue.closed and not feed.handles
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
+@pytest.mark.parametrize("history", (45_000, 450_000))
+def test_due_rechecks_precede_full_page_of_file_notices(tmp_path, monkeypatch, history):
+    with _subscribed_page(tmp_path, monkeypatch, True, history) as (_, feed, stores, _):
+        now, wall = discovery.time.monotonic(), discovery.time.time()
+        # 两个可选订阅户先完成上一轮复查。另一户的原定复查和调度即将同时到期。
+        assert set(feed.take(now, 2, wall)) == stores.keys()
+        watched = iter(feed.watched)
+        timer, review = next(watched), next(watched)
+        assert feed.remember_due(timer, "epoch", wall + 1)
+        feed.finish(review, False, now + 1)
+        for key, store in stores.items():
+            feed.finish(key, False, now + (60 if key == next(iter(stores)) else 120))
+            store.write_text('{"jobs":{},"runs":{"late":{"status":"queued"}}}')
+        feed.poll()
+        notices = list(feed.dirty)
+        assert set(notices) == stores.keys()
+        assert feed.take(now + 1, 2, wall + 1) == [timer, review]
+        assert feed.take(now + 1, 1, wall + 1) == notices[:1]
+        assert feed.take(now + 1, 1, wall + 1) == notices[1:]
+        assert not feed.pending(now + 1, wall + 1)
+        # 同一户的复查和文件通知只占一个名额，另一户的通知可以填满余位。
+        for store in stores.values():
+            store.write_text('{"jobs":{},"runs":{}}')
+        feed.poll()
+        assert set(feed.take(now + 60, 2, wall + 60)) == stores.keys()
+        assert not feed.pending(now + 60, wall + 60)
