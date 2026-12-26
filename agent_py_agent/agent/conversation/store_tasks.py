@@ -1160,14 +1160,22 @@ class TaskStore:
             return (latest.thread_id == thread.thread_id and latest.owner_id == thread.owner_id
                     and latest.owner_home == thread.owner_home and proof.task_id in latest.active_task_ids)
 
-        if proof.status == "active":
-            latest, error = self._load_thread_report(thread.thread_id)
-            if error or latest is None or not same_member(latest):
+        latest, error = self._load_thread_report(thread.thread_id)
+        if error or latest is None or not same_member(latest):
+            return "unresolved_task_links"
+        # 先留下可读的历史原件。运行账没有证明的绑定信息一律不补。
+        record = {"thread_id": proof.thread_id, "task_id": proof.task_id, "status": proof.status}
+        if proof.goal:
+            record["goal"] = proof.goal
+        if proof.created_at:
+            record["created_at"] = proof.created_at
+        if proof.task_path:
+            record["task_path"] = proof.task_path
+        with locked_json_path(path, blocking=False):
+            if path.is_symlink() or not _no_task_link(_read_task_link(path, proof.task_id)):
                 return "unresolved_task_links"
-            with locked_json_path(path, blocking=False):
-                if path.is_symlink() or not _no_task_link(_read_task_link(path, proof.task_id)):
-                    return "unresolved_task_links"
-                write_private_json_file_atomic_no_newline_unlocked(path, proof.to_dict(), durable=True)
+            write_private_json_file_atomic_no_newline_unlocked(path, record, durable=True)
+        if proof.status not in THREAD_TASK_LINK_INACTIVE_STATUSES:
             return "rebuilt_task_links"
 
         removed = False
@@ -1175,7 +1183,7 @@ class TaskStore:
         def retire(data):
             nonlocal removed
             latest = ConversationThread.from_dict(data)
-            if not same_member(latest) or path.is_symlink() or not _no_task_link(_read_task_link(path, proof.task_id)):
+            if not same_member(latest) or path.is_symlink() or _read_task_link(path, proof.task_id) != (proof, None):
                 return data
             removed = True
             return replace(latest,
