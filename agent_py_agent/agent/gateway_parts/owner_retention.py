@@ -40,6 +40,7 @@ from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.daemon_executor import job_result
 from ..contracts.optimization_contracts import StoreSchemaNewerError, require_schema_generation
 from ..io.bounded_directory import directory_generation, directory_page
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_pool import sqlite_fd_sampling_slice
 from ..owner_scoped_pool import DetachedSettlement, OwnerScopedAgentPool
 from ..runtime_errors import DataCorruptionError
@@ -334,10 +335,16 @@ def _verify_owner_retirement(observations, kept_until):
         current_store = getattr(getattr(store, "storage", None), "root", None)
         hint = candidate.recheck
         options = {"recheck": hint} if hint else {}
-        with sqlite_fd_sampling_slice(deadline):
-            state = owner_retirement_readiness(
-                Path(home), current_store=current_store, deadline=deadline, **options,
-            ) if home else None
+        try:
+            with sqlite_fd_sampling_slice(deadline):
+                state = owner_retirement_readiness(
+                    Path(home), current_store=current_store, deadline=deadline, **options,
+                ) if home else None
+        # keep: 只有这个人的投影此刻读不准。留他到下一轮，同批其他人照常取证。
+        except ProjectionReadUnavailableError as exc:
+            _LOG.warning("GATEWAY_OWNER_RETIRE_UNREAD owner=%s reason=%s operation=%s",
+                         candidate.owner, exc.reason, exc.operation)
+            state = OwnerRetirementState.UNKNOWN
         if state is OwnerRetirementState.RECHECK:
             if hint and _matching_recheck(candidate, hint) and time.monotonic() < deadline:
                 releasable.append(candidate)

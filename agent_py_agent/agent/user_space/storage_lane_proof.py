@@ -10,7 +10,8 @@ from collections import OrderedDict
 from pathlib import Path
 
 from ..common.keyed_heap import KeyedHeap
-from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
+from ..common.nofollow_fs import append_text_beneath, read_bytes_beneath, write_bytes_atomic_beneath
+from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
 from ..local_storage.cold_segment_engine import source_stamp
 
 # 完结时间不随命中续期。外部改写即使没有活动提示且元数据碰撞，也由每日限页复核接手。
@@ -30,7 +31,65 @@ def _digest(value):
                                      allow_nan=False).encode()).hexdigest()
 
 
-def _stamp(root, relative, parents):
+class EmptyWakeProofs:
+    """单个网关的一份可丢提示。只存空库代次的摘要，不落路径、用户资料或到期时间。"""
+
+    parts = ("projection_state", "runtime_wake_empty.bin")
+
+    # 函数用途: 复用车道的冷户容量，只由唤醒投影工位使用，收尾在工位退出后。
+    def __init__(self, root, capacity):
+        self.root = root
+        self.capacity = capacity
+        self.known = OrderedDict()
+        self.pending = []
+        self.saved = 0
+        self.loaded = False
+        self.replace = False
+
+    # 函数用途: 首次冷访才取旧页，损坏或过大的提示不参与判断，由下一页覆盖重建。
+    def load(self):
+        self.loaded = True
+        self.replace = True
+        size = hashlib.sha256().digest_size
+        raw = read_bytes_beneath(self.root, self.parts, max_bytes=2 * self.capacity * size)
+        if raw:
+            if len(raw) % size:
+                raise ValueError(f"空唤醒代次文件尾部不完整，实有 {len(raw)} 字节，每条应为 {size} 字节")
+            self.saved = len(raw) // size
+            self.known = OrderedDict.fromkeys(raw[pos:pos + size] for pos in range(max(0, len(raw) - self.capacity * size), len(raw), size))
+        self.replace = False
+
+    # 函数用途: 绑定来源、用户和此版读取语义，旧版进程在库内或日志中写入都使原值失配。
+    @staticmethod
+    def token(owner, path, version):
+        from ..runtime_db.schema import RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION
+
+        return bytes.fromhex(_digest(("empty-wake.v1", RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION, owner, str(path), version)))
+
+    # 函数用途: 只记真正读完的空库，缓存有界，冷热替换时仍由原查询保证覆盖。
+    def note(self, token):
+        if token not in self.known:
+            self.known[token] = None
+            self.pending.append(token)
+            if len(self.known) > self.capacity:
+                self.known.popitem(last=False)
+        return len(self.pending) >= STORAGE_LANE_SLICE_ENTRIES
+
+    # 函数用途: 满一页才合写。文件满两代时原子保留最近一代，落盘失败不影响内存和实际唤醒。
+    def flush(self):
+        page, self.pending = self.pending, []
+        if self.replace or self.saved + len(page) > 2 * self.capacity:
+            write_bytes_atomic_beneath(self.root, self.parts, b"".join(self.known))
+            self.saved = len(self.known)
+            self.replace = False
+        else:
+            self.replace = True
+            append_text_beneath(self.root, self.parts, b"".join(page))
+            self.saved += len(page)
+            self.replace = False
+
+
+def _stamp(root, relative, parents, sources):
     # 票据会跨进程读取；目录名来自上次观察，不把它当成任意路径的读取许可。
     parts = relative.split("/")
     if len(parts) > 16 or any(p in ("", ".", "..") or "\\" in p or "\0" in p for p in parts):
@@ -48,6 +107,10 @@ def _stamp(root, relative, parents):
         return None
     if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
         raise ValueError("unverified storage source")
+    # 只读连接也会建空日志，末连接会删掉它。主库同轮受检时两者等价，孤立或多链接日志仍保留原戳。
+    if (relative.endswith("-wal") and sources.get(relative[:-4]) is not None
+            and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0):
+        return None
     return list(source_stamp(relative, info))
 
 
@@ -96,7 +159,7 @@ class StorageObservation:
                 if len(self.sources) >= _STORAGE_PROOF_MAX_SOURCES:
                     self.valid = False
                     return
-                self.sources[name] = _stamp(self.owner, name, self._parents)
+                self.sources[name] = _stamp(self.owner, name, self._parents, self.sources)
         except (OSError, ValueError):
             self.valid = False
 
@@ -148,7 +211,7 @@ class StorageLaneProofs:
             self._deadlines.put(owner, record["due"])
 
     def _read(self, owner):
-        if _stamp(owner, "/".join(self.parts), set()) is None:
+        if _stamp(owner, "/".join(self.parts), set(), {}) is None:
             return None
         data = read_bytes_beneath(owner, self.parts, max_bytes=_STORAGE_PROOF_MAX_BYTES)
         if not data:
@@ -171,7 +234,7 @@ class StorageLaneProofs:
                 and record["version"] == version and record["identity"] == _owner_identity(owner)):
             return False
         parents = set()
-        return all(stamp == _stamp(owner, name, parents) for name, stamp in sources.items())
+        return all(stamp == _stamp(owner, name, parents, sources) for name, stamp in sources.items())
 
     # LLM: 只认查完、当时没事可做的那一次；没查完的没有记录。换了策略、到了它自己的期限就不算。
     # 函数用途: 这个人是不是一小时内刚查完，这期间他的库再怎么变都不必重查。

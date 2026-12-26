@@ -24,7 +24,7 @@ def read_current(folder: Path) -> None:
 
 # 函数用途: 在两个新进程中只打开指定的本地合成文件。
 def measure_sample(folder: Path) -> None:
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="history-worker") as pool:
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hist-io") as pool:
         pool.submit(scan_finished, folder).result()
         pool.submit(read_current, folder).result()
 
@@ -37,6 +37,7 @@ def test_native_history_gate(tmp_path):
         pytest.skip("原生计数支持 macOS 和 Linux")
     from scripts.history_gate.compare import write_comparison
     from scripts.history_gate.counter import CounterFile, compile_counter
+    from scripts.history_gate.seed import check_log
 
     library = compile_counter(tmp_path)
     profiles = []
@@ -55,8 +56,15 @@ def test_native_history_gate(tmp_path):
             assert any(op in ("pread", "pread64") and count == 1 and "test_hist_gate.py:read_current" in frames
                        for _, _, _, op, _, frames, count in counter.detail)
         profiles.append(rows)
-        calls = sum(n for thread, place, n in rows if thread == "history-worker" and place.endswith(":scan_finished"))
+        calls = sum(n for thread, place, n in rows if thread == "hist-io" and place.endswith(":scan_finished"))
         assert calls >= size + 1
+        log = folder / "gateway.log"
+        stopped = '[gateway-owner-maintenance] {"failed": 0}\n[gateway-run] status=stopped drain_complete=true\n'
+        log.write_text(stopped, encoding="utf-8")
+        check_log(log)
+        log.write_text('[gateway-owner-maintenance] {"failed": 1}\n' + stopped, encoding="utf-8")
+        with pytest.raises(RuntimeError, match='"failed": 1'):
+            check_log(log)
     small, large = profiles
     fixed = [[row for row in rows if row[1].endswith(":read_current")] for rows in profiles]
     assert fixed[0] and sum(row[2] for row in fixed[0]) > 0

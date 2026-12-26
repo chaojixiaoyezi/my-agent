@@ -542,17 +542,71 @@ class LocalStoreMaintenanceMixin:
             ).fetchall()
         return {str(row["source_type"]): int(row["count"]) for row in rows}
 
+    # 函数用途: 读本库日记核对进度。由原记录事务标记变动，旧版改写和删除也会使完成证明失效。
+    def daily_index_progress(self):
+        # 函数用途: 并发首次接管时，拿到写权后再核一次，不能抹掉别人已经提交的进度。
+        def installed(conn):
+            state = dict(conn.execute(
+                "SELECT key,value FROM metadata WHERE key IN ('daily_index_epoch','daily_index_progress')"
+            ))
+            epoch = state.get("daily_index_epoch")
+            if (isinstance(epoch, str) and epoch.isdecimal() and len(epoch) <= 19
+                    and conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN "
+                                     "('daily_index_add','daily_index_change','daily_index_remove')").fetchone()[0] == 3):
+                return state.get("daily_index_progress"), int(epoch)
+            return None
+
+        with self._connection() as conn:
+            current = installed(conn)
+            if current is not None:
+                return current
+            # 缺失任一触发器就重核本库，不把安装前的进度当成已覆盖。
+            conn.execute("BEGIN IMMEDIATE")
+            current = installed(conn)
+            if current is not None:
+                conn.rollback()
+                return current
+            for statement in (
+                "CREATE TRIGGER IF NOT EXISTS daily_index_add AFTER INSERT ON records WHEN NEW.source_type='daily_event'",
+                "CREATE TRIGGER IF NOT EXISTS daily_index_change AFTER UPDATE ON records "
+                "WHEN NEW.source_type='daily_event' OR OLD.source_type='daily_event'",
+                "CREATE TRIGGER IF NOT EXISTS daily_index_remove AFTER DELETE ON records WHEN OLD.source_type='daily_event'",
+            ):
+                conn.execute(statement + " BEGIN UPDATE metadata SET value=CAST(value AS INTEGER)+1 "
+                             "WHERE key='daily_index_epoch'; END")
+            conn.execute("DELETE FROM metadata WHERE key='daily_index_progress'")
+            conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('daily_index_epoch','0')")
+            conn.commit()
+            return None, 0
+
+    # 函数用途: 先提交投影变更，再有条件地提交两条续点，迟到的旧片不能覆盖新进度。
+    def save_daily_index_progress(self, previous, value):
+        with self._connection() as conn:
+            if previous is None:
+                conn.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES('daily_index_progress',?)", (value,))
+            else:
+                conn.execute("UPDATE metadata SET value=? WHERE key='daily_index_progress' AND value=?", (value, previous))
+            conn.commit()
+
     # LLM: 只读一页同来源类型的记录身份、标题、元数据和内容哈希，按 source_id 续页并走 (source_type, source_id) 索引；
     #   不读正文文件、不写库，供派生投影（如 Daily 经历）做有界对账，删除仍走 records.delete_record 原入口。
     #   单行元数据坏了只给空字典，不让一行坏账卡住整页对账。
     # 函数用途: 分页列出某一来源类型的记录摘要。
-    def record_page(self, source_type: str, *, after_source_id: str = "", limit: int = 64) -> list[dict[str, Any]]:
+    def record_page(self, source_type: str, *, after_source_id: str = "", limit: int = 64,
+                    source_ids: list[str] | None = None) -> list[dict[str, Any]]:
         with self._connection() as conn:
-            rows = conn.execute(
-                "SELECT id, source_id, title, metadata_json, content_hash FROM records "
-                "WHERE source_type = ? AND source_id > ? ORDER BY source_id LIMIT ?",
-                (str(source_type), str(after_source_id or ""), max(1, int(limit))),
-            ).fetchall()
+            if source_ids is None:
+                rows = conn.execute(
+                    "SELECT id, source_id, title, metadata_json, content_hash FROM records "
+                    "WHERE source_type = ? AND source_id > ? ORDER BY source_id LIMIT ?",
+                    (str(source_type), str(after_source_id or ""), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, source_id, title, metadata_json, content_hash FROM records "
+                    "WHERE source_type=? AND source_id IN (SELECT value FROM json_each(?)) LIMIT ?",
+                    (source_type, json.dumps(source_ids), max(1, int(limit))),
+                ).fetchall()
         page = []
         for row in rows:
             try:

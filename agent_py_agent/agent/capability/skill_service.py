@@ -137,6 +137,7 @@ class _SkillTreeState:
     digest: str
     settled: bool = False
     validated_at: float = 0.0
+    revision: tuple | None = None
 
 
 # LLM: part 是该根在根集合签名里的完整分量(路径/来源 + 全部后代 stat 摘要或不可变代次)，一致才可复用。
@@ -343,6 +344,8 @@ class SkillsService:
         )
         if force_reload:
             invalidate_learning_state_cache(self.home_paths)
+        elif validate_roots:
+            skill_learning_versions.forget_learning_step(self.home_paths)
         limit = int(self.learning_recommended_limit_provider())
         explore = max(0, min(100, int(self.learning_explore_percent_provider())))
         default_learning_hooks = (
@@ -577,6 +580,10 @@ class SkillsService:
                     or (validate_private_roots and root.source in {"workspace", "owner"})
                 ),
                 **({"verified_stats": verified_stats} if verified_stats and root.source == "owner" else {}),
+                **({"owner_home": Path(self.home_paths.owner_home_dir)} if (
+                    root.source in {"owner", "workspace"} and not validate_roots and not custom_guard
+                    and not legacy_plugin_host and _root_signature_part is _DEFAULT_ROOT_SIGNATURE_PART
+                ) else {}),
             )
         signature = hashlib.sha256(b"".join(parts.values())).hexdigest()
         with self._lock:
@@ -810,7 +817,8 @@ class SkillsService:
 # 来源和真实存在的路径参与身份；缺失根为空分量，不能让工作区名称挤占内容缓存。
 # 函数用途: 计算单个根在根集合签名里的分量，供整组签名与按根复用共用。
 def _root_signature_part(root: SkillRoot, generations: dict, tree_cache: dict | None, *, validate: bool = False,
-                         verified_stats: dict[str, tuple] | None = None) -> bytes:
+                         verified_stats: dict[str, tuple] | None = None,
+                         owner_home: Path | None = None) -> bytes:
     head = repr((str(root.path), root.source)).encode()
     generation = generations.get(str(root.path)) if root.source in {'builtin', 'shared'} else None
     if isinstance(generation, str) and generation:
@@ -819,7 +827,7 @@ def _root_signature_part(root: SkillRoot, generations: dict, tree_cache: dict | 
     private = tree_cache if root.source != "builtin" else None
     path_limit = _PROCESS_ROOT_CACHE_MAX_PATHS if root.source in _PUBLIC_SKILL_SOURCES else None
     state = _skill_tree_state(root.path, builtin=root.source == "builtin", cache=private, validate=validate,
-                              path_limit=path_limit, verified_stats=verified_stats)
+                              path_limit=path_limit, verified_stats=verified_stats, owner_home=owner_home)
     return head + state.digest.encode() if state.digest else b""
 
 
@@ -849,7 +857,7 @@ def _path_stat_signature(path: Path) -> tuple:
 # 在 Skill 目录之外均按发现同一深度与隐藏目录边界遍历；公开根传 path_limit 与受管遍历对齐，私有根不做路径截断；Skill 目录内均完整列名。
 def _skill_tree_state(
     path: Path, *, builtin: bool = False, cache: dict | None = None, validate: bool = False, path_limit: int | None = None,
-    verified_stats: dict[str, tuple] | None = None,
+    verified_stats: dict[str, tuple] | None = None, owner_home: Path | None = None,
 ) -> _SkillTreeState:
     first = _path_stat_signature(path)
     now = time.monotonic()
@@ -865,13 +873,20 @@ def _skill_tree_state(
                 cache.move_to_end(str(path))
         else:
             cached = _PROCESS_BUILTIN_ROOT_CACHE.get(key) if builtin and key is not None else None
-    if cached is not None and not validate and (builtin or 0 <= now - cached.validated_at < CACHE_TRUST_AGE_SECONDS):
+    revision = None
+    if owner_home is not None and stat.S_ISDIR(first[-1]):
+        from .skill_learning_versions import managed_tree_revision
+
+        revision = managed_tree_revision(owner_home, path, register=cached is None)
+        if cached is not None and cached.settled and revision is not None and revision == cached.revision:
+            return cached
+    if cached is not None and revision is None and not validate and (builtin or 0 <= now - cached.validated_at < CACHE_TRUST_AGE_SECONDS):
         return cached
     # 只复用当前快照已核准的常规文件。重列目录时仍按原口径前后复核。
     if (cached is not None and (builtin or cached.settled)
             and all((verified_stats[row[0]] if verified_stats and row[0] in verified_stats
                      else _path_stat_signature(Path(row[0]))) == row for row in cached.stats[1:])):
-        state = replace(cached, validated_at=now)
+        state = replace(cached, validated_at=now, revision=None)
     else:
         scanned = None
         for attempt in range(5):
@@ -891,6 +906,16 @@ def _skill_tree_state(
         digest = "" if len(stats[0]) < 7 and stats[0][2] == errno.ENOENT else hashlib.sha256(repr(stats).encode()).hexdigest()
         state = _SkillTreeState(stats, digest, settled, now)
         key = stats[0] if stats and len(stats[0]) >= 7 else None
+    if (revision is not None and state.settled
+            and all(len(row) >= 7 and not stat.S_ISLNK(row[-1]) for row in state.stats)
+            and revision == managed_tree_revision(owner_home, path, register=False)):
+        state = replace(state, revision=revision)
+    # owner 根与它的子根重叠。仅借用本步已逐项核过且离开粗时间片的真实目录。
+    if verified_stats is not None and state.settled:
+        for row in state.stats[1:]:
+            if (len(row) >= 7 and stat.S_ISDIR(row[-1])
+                    and cache_entry_trustworthy(row[1] + step_looks.looked_ago_ns())):
+                verified_stats[row[0]] = row
     with _PROCESS_SKILL_CACHE_LOCK:
         if cache is not None and key is not None:
             cache[str(path)] = (key, state)

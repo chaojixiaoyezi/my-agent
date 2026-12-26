@@ -19,7 +19,7 @@ import time
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
-from itertools import combinations, islice
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -218,34 +218,31 @@ _indexes = (
     'CREATE INDEX IF NOT EXISTS idx_llm_records_owner_created ON llm_call_records(owner_id, created_at DESC, record_id DESC)',
     'CREATE INDEX IF NOT EXISTS idx_llm_records_owner_task ON llm_call_records(owner_id, task_id, created_at DESC)',
     'CREATE INDEX IF NOT EXISTS idx_llm_records_owner_model ON llm_call_records(owner_id, model, created_at DESC)',
-    # 相同时间戳的稳定分页需要最后一个排序键，不能依赖 rowid 的隐式顺序。
-    'CREATE INDEX IF NOT EXISTS idx_llm_records_task_keyset ON llm_call_records(owner_id, task_id, created_at DESC, record_id DESC)',
-    'CREATE INDEX IF NOT EXISTS idx_llm_records_model_keyset ON llm_call_records(owner_id, model, created_at DESC, record_id DESC)',
-)
-# 所有可组合的等值筛选都需要紧接排序键；只加单列索引仍会在稀疏组合上扫完整个 owner。
-_filter_fields = ('task_id', 'role', 'model', 'status')
-_indexes += tuple(
-    'CREATE INDEX IF NOT EXISTS idx_llm_records_filter_' + '_'.join(fields) +
-    ' ON llm_call_records(owner_id, ' + ', '.join(fields) + ', created_at DESC, record_id DESC)'
-    for width in range(1, len(_filter_fields) + 1)
-    for fields in combinations(_filter_fields, width)
-    if fields not in {('task_id',), ('model',)}
 )
 
 
 @contextmanager
 def _record_database(owner_home):
-    """只补本扩展表，不实例化重型 Agent 或另建业务库。"""
+    """活跃用户沿运行库事务记账。独立调用仍只补记账表及运行库的三个索引。"""
     from ...io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
-    path = runtime_db_path(Path(owner_home))
+    from ...runtime_db.recovery_guard import sqlite_attempt_busy_timeout
+    from ...user_space import kept_files
+
+    path = runtime_db_path(Path(owner_home)).absolute()
+    repo = kept_files._USER_REPOS.get(str(path))
+    if repo is not None:
+        with repo.transaction() as conn, sqlite_attempt_busy_timeout(conn, 5000):
+            yield conn
+        return
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    with close_sqlite_on_error(open_budgeted_sqlite(path, timeout=5)) as conn:
+    with close_sqlite_on_error(open_budgeted_sqlite(path, timeout=5)) as conn, conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(_table_ddl)
         for statement in _indexes:
             conn.execute(statement)
-        with conn:
-            yield conn
+        yield conn
     conn.close()
 
 

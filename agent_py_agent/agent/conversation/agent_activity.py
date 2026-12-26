@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import threading
@@ -1317,12 +1318,23 @@ def _projection_transient_warning(exc: BaseException) -> list[str]:
     return []
 
 
-# LLM: This helper reads each requested root through the bounded SQLite projection and delegates
-# per-record structural filtering. It returns stable unique ids only; canonical task reads happen
-# afterward and remain authoritative.
-#   S4-5n：读口是原生 LocalStore.list_agent_tree 时，按根经 read_verified_projection_keys 复用已核读结果（同一库一次
-#   O(1) 观测戳覆盖全部根；戳或可信窗口不满足即走原只读完整核验）；缓存值只是不可变的 (root, parent, depth, run)
-#   行，作用域带存储根。替身、子类覆写或实例替换的读口一律按原逻辑逐根直读。
+# 函数用途: 用父运行索引只读直属关系，所有根共用一次原生只读核验，不读孙辈正文或汇总。
+def _direct_tree_rows(store, roots, parents, depth):
+    from ..local_storage.control_plane_models import AgentRunRecord, AgentTreeReport
+
+    with store._passive_connection() as conn:
+        rows = conn.execute(
+            "SELECT root_task_id,parent_run_id,depth,run_id FROM legacy_agent_runs "
+            "WHERE parent_run_id IN (SELECT value FROM json_each(?)) AND depth=? "
+            "AND +root_task_id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY root_task_id,created_at,run_id", (json.dumps(parents), depth, json.dumps(roots)),
+        ).fetchall()
+    grouped = {root: [] for root in roots}
+    for root, parent, level, run in rows:
+        grouped[root].append(AgentRunRecord(run_id=run, root_task_id=root, parent_run_id=parent, depth=level))
+    return tuple((root, _tree_run_rows(AgentTreeReport(root, runs))) for root, runs in grouped.items())
+
+
 # 函数用途: 从一个或多个根任务索引中收集符合父级和层级条件的唯一子代理 id。
 def _indexed_related_run_ids(
     tree_reader: object,
@@ -1340,12 +1352,13 @@ def _indexed_related_run_ids(
         from ..io.verified_read_cache import read_verified_projection_keys
 
         db_path, store_root = projection
-        rows_by_root = read_verified_projection_keys(
-            db_path,
-            roots,
-            lambda root_id: _tree_run_rows(tree_reader(root_id)),
-            scope=("legacy_agent_tree", str(store_root)),
-        )
+        group = tuple(roots)
+        parents = tuple(sorted(parent_run_ids))
+        rows_by_root = dict(read_verified_projection_keys(
+            db_path, (group,),
+            lambda keys: _direct_tree_rows(projection_store, keys, parents, depth),
+            scope=("legacy_agent_tree", str(store_root), parents, depth),
+        )[group])
     selected: list[str] = []
     for root_id in roots:
         selected.extend(

@@ -15,8 +15,12 @@ def people():
 # 函数用途: 若失败，指向保留的运行日志，不把未就绪或提前退出当作零次调用。
 def check_log(path: Path):
     content = path.read_text(encoding="utf-8")
-    errors = re.findall(r"^.*(?:Traceback|Exception in thread|\bERROR\b|_FAILED\b|status=failed).*$",
-                        content, re.MULTILINE)
+    # 维护摘要可能只给出非零失败数，不另打一行 ERROR。后续成功也不能覆盖这次失败。
+    errors = re.findall(
+        r'^.*(?:Traceback|Exception in thread|\bERROR\b|_FAILED\b|status=failed|'
+        r'"(?:failed|errors|isolated|refused)"\s*:\s*[1-9]\d*\b).*$',
+        content, re.MULTILINE,
+    )
     if errors or "status=stopped" not in content or "drain_complete=true" not in content:
         raise RuntimeError(f"网关日志异常，见 {path}，错误行 {errors[:3]}")
 
