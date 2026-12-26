@@ -1478,9 +1478,10 @@ def _verify_runtime_borrow(conn, identity, *, metadata_present=None) -> int | No
         require_runtime_schema_generation(conn, metadata_present=metadata_present)
         return None
     stamp = identity, conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0]
-    if getattr(physical, "_verified_runtime_schema", None) != stamp:
-        present, _, _ = require_runtime_schema_generation(conn, metadata_present=metadata_present)
-        physical._verified_runtime_schema = stamp if present else None
+    if getattr(physical, "_verified_runtime_schema", None) == stamp:
+        return stamp[2]
+    present, _, _ = require_runtime_schema_generation(conn, metadata_present=metadata_present)
+    physical._verified_runtime_schema = stamp if present else None
     return stamp[2]
 
 
