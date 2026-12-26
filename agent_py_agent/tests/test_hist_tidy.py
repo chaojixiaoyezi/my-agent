@@ -330,3 +330,86 @@ def test_runtime_cleanup(tmp_path, monkeypatch):
         print("清理查询计划", plans)
         assert any("idx_agent_runs_created_time" in plan for plan in plans)
         assert any("idx_agent_attempts_open_time" in plan for plan in plans)
+
+
+# 函数用途: 强制第一片只看一户，重建控制器后检查两本库、坏投影、跨进程变动和每日自愈。
+@pytest.mark.parametrize("gateway", [True, False])
+def test_cold_orphan_checkpoint(tmp_path, monkeypatch, gateway):
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.support.slice_clock import module_clock
+    from agent_py_agent.tests.test_gateway_cold_wake_slices import _context
+
+    loops = wakes.loops
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    original = loops.owner_needs_orphan_probe
+    current = [time.time_ns()]
+    monkeypatch.setattr(loops, "_calendar_time_ns", lambda: current[0])
+    owners = ("local/other", wakes._OWNERS[1])
+    costs = []
+    for count in (200, 2000):
+        root = tmp_path / str(count)
+        context = _context(root)
+        if gateway:
+            context.paths = gateway_paths_from_root(root / "owners/local/main/workspace/runtime/services/gateway")
+            context.paths.processing.mkdir(parents=True)
+            with kept_files.transaction(context.paths.root, scope="gateway"):
+                pass
+        for owner in owners:
+            _finished_runs(root / "owners" / owner, owner, count)
+        seen = []
+
+        # 函数用途: 同一工作量只数真实冷库核验，限制第一拍在第一户让出。
+        def probe(home, *, deadline):
+            seen.append(home)
+            return original(home, deadline=time.monotonic() + 30)
+
+        monkeypatch.setattr(loops, "owner_needs_orphan_probe", probe)
+
+        # 函数用途: 用新控制对象翻完启动发现页，留下本次进入监督的身份。
+        def scan(one):
+            controller = loops._GatewayOrphanReconciler(context)
+            try:
+                controller._journal.last_seq()
+                if one:
+                    controller._watch_limit = 1
+                for tick in range(20):
+                    controller._scan_owner_page(float(tick))
+                    if one or not controller._backfill:
+                        return set(controller._watched)
+                pytest.fail("孤儿发现没有到达末页")
+            finally:
+                controller._shutdown_executors()
+
+        assert not scan(True)
+        assert len(seen) == 1
+        seen.clear()
+        assert not scan(False)
+        partial = len(seen)
+        seen.clear()
+        with monkeypatch.context() as patch, wakes._measure(monkeypatch, root / "owners") as (repeat, _):
+            metadata = _watch_metadata(patch, root / "owners")
+            assert not scan(False)
+        costs.append((partial, len(seen), repeat["total"], len(metadata)))
+        current[0] += discovery.DAY_SECONDS * 10**9
+        seen.clear()
+        assert not scan(False)
+        assert len(seen) == 2
+        remote = root / "owners" / owners[1]
+        projection = remote / "agents/sub/state.json"
+        projection.parent.mkdir(parents=True)
+        projection.write_text('{"status":"DONE"}', encoding="utf-8")
+        assert not scan(False)
+        projection.write_text("{", encoding="utf-8")
+        assert scan(False) == {("feishu", "user", "ou_sweep")}
+        projection.write_text('{"status":"DONE"}', encoding="utf-8")
+        _old_main_run(root / "owners" / owners[0], owners[0])
+        wakes._other_writer(remote / "data", owners[1])
+        assert scan(False) == {("local", "user", "other"), ("feishu", "user", "ou_sweep")}
+        if gateway:
+            kept_files.close_connections(context.paths.root)
+    print("孤儿 续段探测/重启探测/审计与Path/系统lstat", gateway, costs)
+    assert all(row[:2] == (1, 0) for row in costs)
+    assert costs[1][2] <= costs[0][2] + 8
+    assert costs[1][3] <= costs[0][3] + 8
