@@ -146,8 +146,8 @@ def test_no_scheduler_history_creates_nothing(tmp_path):
     assert asset_usage.round_invocations(home.owner_home_dir, "srun_x") == []
 
 
-def test_fingerprint_hits_runner_mirror_and_query_shapes(tmp_path, monkeypatch):
-    from agent_py_agent.agent.assets.descriptor import RuntimeSummary
+def test_fingerprint_hits_runner_mirror_and_query_shapes(tmp_path):
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor, RuntimeSummary
     from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.agent.workflows.run_summary_index import RunSummaryIndex
 
@@ -156,7 +156,7 @@ def test_fingerprint_hits_runner_mirror_and_query_shapes(tmp_path, monkeypatch):
     (workspace / "monitor").mkdir(parents=True)
     code = "#!/bin/sh\nexit 10\n"
     (workspace / "monitor" / "run_round.sh").write_text(code, encoding="utf-8")
-    monkeypatch.setattr(ScriptStore, "list_scripts", lambda self: [{"id": "run_round", "code": code}])
+    ScriptStore(home.owner_home_dir).save_script(AssetDescriptor("run_round", "script", "run_round"), code)
     repo = _repository(home)
     job_id = _job(repo)
     calls = [(f"cd {workspace}/monitor && bash run_round.sh", 10), (f"bash {workspace}/monitor/run_round.sh", 10)]

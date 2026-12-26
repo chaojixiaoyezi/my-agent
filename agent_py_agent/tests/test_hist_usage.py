@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from collections import Counter
 from unittest.mock import patch
 
 import pytest
@@ -14,6 +15,7 @@ from agent_py_agent.agent.assets import monitor_adapter
 from agent_py_agent.agent.assets import usage_store as usage
 from agent_py_agent.agent.assets import workspace_assets as catalog
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.common.home_paths import home_paths
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionReport
@@ -332,3 +334,178 @@ def _check_damaged_asset(root, directory):
     # 刚读时戳还没放稳，即使这次已经放稳也不能把旧戳直接当证据。
     assert _measure_catalog(root, "script")[1]
     assert not _measure_catalog(root, "script")[1]
+
+
+# 函数用途: 写一轮实际维护会消费的待办和工具索引，工具调用用任务编号归属。
+def _pending(root, number, now, command):
+    run_id = f"srun_{number:032x}"
+    facts = usage.round_facts({"run_id": run_id, "job_id": "watch", "status": "done",
+                               "started_at": now - 3, "ended_at": now - 1})
+    with usage.usage_connection(root) as db:
+        usage._insert_pending(db, facts, now=now)
+    path = root / "blobs" / "tool_outputs" / "index.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"kind": "tool_call", "task_id": run_id, "tool": "run_command",
+                                 "call_id": run_id, "parameters": {"command": command},
+                                 "tool_process": {"exit_code": 0}, "created_at": now - 2}) + "\n")
+    return facts
+
+
+# 函数用途: 统计脚本读取入口，区分元数据、代码和摘要投影。
+def _count_script_reads(monkeypatch):
+    seen = Counter()
+    original = ScriptStore._text
+    summary = ScriptStore._summary_projection
+
+    # 函数用途: 一次受管读取记到对应的叶文件。
+    def read(store, asset_id, filename):
+        seen[asset_id, filename] += 1
+        return original(store, asset_id, filename)
+
+    # 函数用途: 同时记录摘要库投影次数。
+    def project(store, record):
+        seen[record["id"], "summary"] += 1
+        return summary(store, record)
+
+    monkeypatch.setattr(ScriptStore, "_text", read)
+    monkeypatch.setattr(ScriptStore, "_summary_projection", project)
+    return seen
+
+
+# 函数用途: 普通命令没有可比对的脚本指纹，已完结的历史和脚本都不应引发登记表读取。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_unrelated_round_never_opens_scripts(tmp_path, provider, monkeypatch):
+    now = time.time()
+    seen = _count_script_reads(monkeypatch)
+    counts = []
+    for size in (200, 2000):
+        home = _home(tmp_path / str(size), provider)
+        root = home.owner_home_dir
+        _seed_usage(home, size, now)
+        _assets(root, "script", size)
+        facts = _pending(root, 50001, now, "git status")
+        seen.clear()
+        result = usage.run_owner_usage_maintenance(home, now=now)
+        counts.append(seen.total())
+        assert result["rounds"] == result["calls"] == 1
+        with usage.usage_connection(root) as db:
+            assert db.execute("SELECT coverage FROM usage_rounds WHERE run_id=?", (facts["run_id"],)).fetchone()[0] == "complete"
+    print(provider, "non-script round lookups", counts)
+    assert counts == [0, 0]
+
+
+# 函数用途: 一拍跨三批命中同内容脚本，隔离坏元数据，下一拍发现外部改写。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_script_fingerprints_once_across_batches(tmp_path, provider, monkeypatch):
+    now = time.time()
+    seen = _count_script_reads(monkeypatch)
+    counts = []
+    for size in (200, 2000):
+        home = _home(tmp_path / str(size), provider)
+        root = home.owner_home_dir
+        _seed_usage(home, size, now)
+        scripts = _assets(root, "script", size)
+        (scripts / "item00000" / "script.json").write_text("{", encoding="utf-8")
+        code = scripts / "item00001" / "main.py"
+        (scripts / "item00003" / "main.py").write_bytes(code.read_bytes())
+        path = root / "watch.py"
+        path.write_bytes(code.read_bytes())
+        command = f"python3 {path}"
+        for index in range(3):
+            _pending(root, 50010 + index, now, command)
+        seen.clear()
+        result = usage.run_owner_usage_maintenance(home, now=now, max_rounds=1)
+        counts.append(seen.total())
+        assert result["rounds"] == result["calls"] == 3
+        assert seen["item00001", "main.py"] == max(seen.values()) == 1
+        assert not any(name == "summary" for _key, name in seen)
+        with usage.usage_connection(root) as db:
+            assert [row[0] for row in db.execute("SELECT asset_id FROM usage_invocations")] == ["item00001"] * 3
+        subprocess.run([sys.executable, "-I", "-c",
+                        "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text('pass')", str(code)], check=True)
+        later = _pending(root, 50013, now, command)
+        assert usage.run_owner_usage_maintenance(home, now=now + 1)["calls"] == 1
+        with usage.usage_connection(root) as db:
+            assert db.execute("SELECT asset_id FROM usage_invocations WHERE run_id=?",
+                              (later["run_id"],)).fetchone()[0] == "item00003"
+        seen.clear()
+        delayed = _pending(root, 50014, now, command)
+        assert usage.extract_rounds(root, [delayed], now=now, deadline=0)["deferred"] == [delayed["run_id"]]
+        assert not seen
+    print(provider, "three batches, script reads", counts)
+    assert counts[0] == counts[1] and max(counts) <= 3 * catalog._ASSET_LIST_CHUNK_ROWS
+
+
+# 函数用途: 另一拍在索引采集时抢先结算，当前拍无需查脚本；落账前还要复核一次。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_competing_writer_and_skill_events(tmp_path, provider, monkeypatch):
+    now = time.time()
+    seen = _count_script_reads(monkeypatch)
+    original = usage._call_from_index_row
+    counts, homes = [], []
+
+    # 函数用途: 在采集结束前让另一写者提交终态。
+    def collect(row, wanted):
+        result = original(row, wanted)
+        if result is not None:
+            with usage.usage_connection(root) as db:
+                db.execute("UPDATE usage_rounds SET coverage='complete',tool_calls=2 WHERE run_id=?", (result[0],))
+        return result
+
+    for size in (200, 2000):
+        home = _home(tmp_path / str(size), provider)
+        homes.append(home)
+        root = home.owner_home_dir
+        _seed_usage(home, size, now)
+        directory = _assets(root, "script", size)
+        facts = _pending(root, 50020, now, f"python3 {directory / 'item00000' / 'main.py'}")
+        seen.clear()
+        with patch.object(usage, "_call_from_index_row", collect):
+            assert usage.run_owner_usage_maintenance(home, now=now)["rounds"] == 0
+        counts.append(seen.total())
+        with usage.usage_connection(root) as db:
+            assert db.execute("SELECT tool_calls FROM usage_rounds WHERE run_id=?", (facts["run_id"],)).fetchone()[0] == 2
+    print(provider, "already processed lookups", counts)
+    assert counts == [0, 0]
+    for home in homes:
+        _check_late_events(home, now)
+    with pytest.raises(ValueError, match="其他用户"):
+        usage.extract_rounds(homes[0].owner_home_dir, [facts], scripts=usage._PassScripts(homes[1].owner_home_dir))
+
+
+# 函数用途: 在计算指纹时写入技能事件并结算另一条记录，检查最终事务只更新仍待办的记录。
+def _check_late_events(home, now):
+    root = home.owner_home_dir
+    done = _pending(root, 50021, now, "git status")["run_id"]
+    first = root / "scripts/item00001/main.py"
+    second = root / "scripts/item00010/main.py"
+    active = _pending(root, 50022, now, f"python3 {first} && python3 {second}")["run_id"]
+    original = usage.classify_shell_call
+
+    # 函数用途: 让两个提交落在首次复核之后、最终写入之前。
+    def classify(command, *, cwd, workspace_root, hash_file):
+        records = original(command, cwd=cwd, workspace_root=workspace_root, hash_file=hash_file)
+        if command == "git status":
+            with usage.usage_connection(root) as db:
+                db.execute("UPDATE usage_rounds SET coverage='complete',tool_calls=7 WHERE run_id=?", (done,))
+                db.executemany("INSERT INTO usage_skill_events VALUES(?,?,'follow',?,?,?,'')",
+                               [(-i, now, event, active, active) for i, event in
+                                enumerate(("executed", "manual_get", "host_injected"), 1)])
+        return records
+
+    with (patch.object(usage, "classify_shell_call", classify),
+          patch.object(os, "open", wraps=os.open) as opens):
+        assert usage.run_owner_usage_maintenance(home, now=now)["rounds"] == 1
+    entries = [str(call.args[0]) for call in opens.call_args_list if str(call.args[0]).endswith("main.py")]
+    assert len(entries) <= catalog._ASSET_LIST_CHUNK_ROWS
+    assert entries.count(str(first)) <= 1 and entries.count(str(second)) <= 1
+    with usage.usage_connection(root) as db:
+        assert db.execute("SELECT tool_calls FROM usage_rounds WHERE run_id=?", (done,)).fetchone()[0] == 7
+        invocations = db.execute("SELECT run_id,asset_id FROM usage_invocations ORDER BY seq")
+        assert [tuple(row) for row in invocations] == [(active, "item00001"), (active, "item00010")]
+        skills = db.execute("SELECT source,count FROM run_asset_usage WHERE run_id=? AND kind='skill' ORDER BY source",
+                            (active,))
+        assert [tuple(row) for row in skills] == [("active", 2), ("carried", 1)]
+        outcomes = db.execute("SELECT skill_id,outcome FROM usage_skill_outcomes WHERE task_key=?", (active,))
+        assert [tuple(row) for row in outcomes] == [("follow", "helped")]

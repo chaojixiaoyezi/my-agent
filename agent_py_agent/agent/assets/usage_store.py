@@ -238,7 +238,11 @@ def _sealed_before(name: str, floor: float) -> bool:
 #   日期目录取轮次起止日，前后各宽一天：开工前后跨零点、改时区都落在里面。
 # 函数用途: 列出一批轮次的工具行可能在的索引文件，总索引在前。
 def _round_index_paths(owner_home: Path, rounds) -> tuple[Path, ...]:
-    from ..common.tool_output_paths import check_tool_output_index_deadline, tool_output_index_paths_for_lookup, tool_output_root
+    from ..common.tool_output_paths import (
+        check_tool_output_index_deadline,
+        tool_output_index_paths_for_lookup,
+        tool_output_root,
+    )
 
     check_tool_output_index_deadline()
     runs, own = owner_home / "runs", []
@@ -431,12 +435,17 @@ def file_hasher(*, max_bytes: int = 4 * 1024 * 1024):
 
     # LLM: 先查缓存；只打开常规文件，读满上限即放弃。
     # 函数用途: 返回单个路径的内容 sha256，失败为空串。
-    def digest(path: str) -> str:
+    def digest(path: str, *, registered=None) -> str:
         if path in cache:
             return cache[path]
         value = ""
         if path and not _SECRET_PATH.search(path):
             try:
+                if registered is not None:
+                    known = registered(path, max_bytes)
+                    if known is not None:
+                        cache[path] = known
+                        return known
                 descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
                 try:
                     info = os.fstat(descriptor)
@@ -455,36 +464,74 @@ def file_hasher(*, max_bytes: int = 4 * 1024 * 1024):
     return digest
 
 
-# LLM: 已登记固定脚本按代码内容 sha256 建表；只用公开 list_scripts 读口（原 Store 锁），读失败按无登记处理。
-# 函数用途: 返回本 owner 固定脚本的 {内容sha256: 资产ID}。
-def registered_script_hashes(owner_home) -> dict[str, str]:
-    try:
-        from .script_store import ScriptStore
+# 函数用途: 只在确有脚本内容可比时才枚举登记项，目录读失败不影响原始指纹。
+def _script_hashes(owner_home):
+    from .script_store import ScriptStore
 
-        store = ScriptStore(Path(owner_home))
-        records = store.list_scripts()
-    except Exception:  # noqa: BLE001 - 登记表读不到只影响归属，不影响指纹本身。
-        _LOGGER.debug("ASSET_USAGE_SCRIPT_REGISTRY_UNAVAILABLE", exc_info=True)
-        return {}
+    try:
+        yield from ScriptStore(owner_home).iter_code_hashes()
+    # keep: 仅登记归属不可用，保留本轮工具调用、内容指纹和此前已核验的条目
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        _LOGGER.warning("ASSET_USAGE_SCRIPT_REGISTRY_UNAVAILABLE error=%s", type(exc).__name__)
+
+
+# 函数用途: 给固化候选查重，同内容保留原 ID 排序中的首项。
+def registered_script_hashes(owner_home) -> dict[str, str]:
     mapping = {}
-    for record in records:
-        code, asset_id = record.get("code"), record.get("id") or record.get("asset_id")
-        if not isinstance(code, str) and isinstance(asset_id, str) and asset_id:
-            # list_scripts 只返回元数据投影（不含正文）；正文按 ID 单独读，读不到只影响这一条的归属。
-            try:
-                code = (store.get_script(asset_id) or {}).get("code")
-            except Exception:  # noqa: BLE001 - 单条读失败不影响其它脚本的归属。
-                code = None
-        if isinstance(code, str) and isinstance(asset_id, str) and asset_id:
-            mapping.setdefault(hashlib.sha256(code.encode("utf-8")).hexdigest(), asset_id)
+    for digest, asset_id, _path, _size in _script_hashes(owner_home):
+        mapping.setdefault(digest, asset_id)
     return mapping
 
 
-# LLM: 纯计算：调用按时间排序后逐个分类；主记录决定命令构成，脚本指纹重复次数-1 计为同轮重试；
-#   第一条带退出码的固定脚本主记录给出 first_exit；workflows/scripts 工具的 run 动作记为对应资产使用。
-#   coverage 只在单轮数据异常时由调用方指定为 error。
-# 函数用途: 由一轮的基础事实、工具调用和 skill 事件生成要写入的四类行。
-def build_round_rows(facts, calls, skill_events, scripts, hash_file, *, now, coverage=None) -> dict:
+class _PassScripts:
+    # 函数用途: 一次维护内各批共享同一个惰性迭代器，下一拍从新文件重新取证。
+    def __init__(self, owner_home):
+        self.owner = Path(owner_home).absolute()
+        self.seen, self.files = {}, {}
+        self.entries = _script_hashes(self.owner)
+        self._hash_file = file_hasher()
+
+    # 函数用途: 查单个命令文件时才绑定本轮登记表，维护结束不循环引用整张表。
+    def hash_file(self, path):
+        return self._hash_file(path, registered=self._registered_file)
+
+    # 函数用途: 命令直接指向登记入口时，按完整路径共用同一份已核验指纹。
+    def _advance(self):
+        for digest, asset_id, path, size in self.entries:
+            self.seen.setdefault(digest, asset_id)
+            if path is not None:
+                self.files[path] = digest, size
+            yield digest, asset_id
+
+    # 函数用途: 路径形状只用于提前查找，只有原存储安全读出的确切入口才能省去一次打开。
+    def _registered_file(self, path, max_bytes):
+        directory = Path(path).parent
+        if directory.parent.name != "scripts":
+            return None
+        info = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            return ""
+        if path not in self.files:
+            for _digest, asset_id in self._advance():
+                if asset_id >= directory.name:
+                    break
+        known = self.files.get(path)
+        if known is None:
+            return None
+        digest, size = known
+        return digest if size <= max_bytes else ""
+
+    # 函数用途: 命中即停，另一轮需要新指纹时从停下的地方继续。
+    def lookup(self, digest):
+        if digest not in self.seen:
+            for code_hash, _asset_id in self._advance():
+                if code_hash == digest:
+                    break
+        return self.seen.get(digest, "")
+
+
+# 函数用途: 在使用账事务外完成命令分类与脚本归属，事务内再补同一快照的技能事件。
+def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
     invocations, usage, mix = [], {}, {"fixed_script": 0, "adhoc_inline": 0, "template": 0, "doc_read": 0}
     script_seen: dict[str, int] = {}
     first_exit, first_script_seen, shell_calls = None, False, 0
@@ -507,9 +554,11 @@ def build_round_rows(facts, calls, skill_events, scripts, hash_file, *, now, cov
         if tool not in SHELL_TOOL_NAMES or not call["command"]:
             continue
         shell_calls += 1
-        records = classify_shell_call(call["command"], cwd=call["cwd"], workspace_root=call["cwd"], hash_file=hash_file)
+        records = classify_shell_call(call["command"], cwd=call["cwd"], workspace_root=call["cwd"],
+                                      hash_file=scripts.hash_file)
         for index, record in enumerate(records):
-            asset_id = scripts.get(record["content_sha256"], "") if record["kind"] == "script" and record["content_sha256"] else ""
+            asset_id = (scripts.lookup(record["content_sha256"])
+                        if record["kind"] == "script" and record["content_sha256"] else "")
             failed = call["exit_code"] not in (None, 0)
             if index == 0:
                 bucket = command_mix_bucket(record["kind"])
@@ -526,19 +575,9 @@ def build_round_rows(facts, calls, skill_events, scripts, hash_file, *, now, cov
                                 record["content_sha256"], record["args"], call["exit_code"],
                                 call["at"] or facts["ended_at"], facts["ended_at"], asset_id, record["label"],
                                 int(index == 0), call["cwd"]))
-    for event in skill_events:
-        if event["event"] in _ACTIVE_SKILL_EVENTS:
-            add_usage("skill", event["skill_id"], "active", event["skill_id"])
-        elif event["event"] in _CARRIED_SKILL_EVENTS:
-            add_usage("skill", event["skill_id"], "carried", event["skill_id"])
     target = facts.get("target")
     if target and target["kind"] in {"script", "workflow"} and target["asset_id"]:
         add_usage(target["kind"], target["asset_id"], "scheduled_target", failed=facts["status"] != "done")
-    outcomes = []
-    if facts["status"] in {"done", "failed"}:
-        outcome = "helped" if facts["status"] == "done" else "hurt"
-        for skill_id in sorted({key[1] for key in usage if key[0] == "skill" and key[2] == "active"}):
-            outcomes.append((skill_id, facts["run_id"], outcome, facts["ended_at"]))
     coverage = coverage or ("complete" if calls else ("target" if target else "no_calls"))
     round_row = (facts["run_id"], facts["job_id"], facts["rule_id"], facts["status"], first_exit, facts["started_at"],
                  facts["ended_at"], facts["seconds"], len(calls), shell_calls, mix["fixed_script"], mix["adhoc_inline"],
@@ -547,7 +586,28 @@ def build_round_rows(facts, calls, skill_events, scripts, hash_file, *, now, cov
     usage_rows = [(facts["run_id"], kind, ref, source, facts["job_id"], facts["rule_id"], value["count"],
                    value["failures"], facts["status"], facts["ended_at"], value["label"][:64])
                   for (kind, ref, source), value in usage.items()]
-    return {"round": round_row, "invocations": invocations, "usage": usage_rows, "outcomes": outcomes}
+    return {"round": round_row, "invocations": invocations, "usage": usage_rows, "outcomes": []}
+
+
+# 函数用途: 在最终写入事务内聚合技能使用，主动使用按每个技能和任务只记一次效果。
+def _append_round_skills(built, facts, events):
+    counts = {}
+    for event in events:
+        if event["event"] in _ACTIVE_SKILL_EVENTS:
+            source = "active"
+        elif event["event"] in _CARRIED_SKILL_EVENTS:
+            source = "carried"
+        else:
+            continue
+        key = event["skill_id"], source
+        counts[key] = counts.get(key, 0) + 1
+    for (skill_id, source), count in counts.items():
+        built["usage"].append((facts["run_id"], "skill", skill_id, source, facts["job_id"], facts["rule_id"],
+                               count, 0, facts["status"], facts["ended_at"], skill_id[:64]))
+    if facts["status"] in {"done", "failed"}:
+        outcome = "helped" if facts["status"] == "done" else "hurt"
+        for skill_id in sorted(skill_id for skill_id, source in counts if source == "active"):
+            built["outcomes"].append((skill_id, facts["run_id"], outcome, facts["ended_at"]))
 
 
 # LLM: 同一事务内先删本批轮次的旧派生行再写新行，轮次行整行覆盖；skill 效果按(skill,任务)只记首个结论，重抽不翻转。
@@ -620,13 +680,18 @@ def _defer_lookup(conn, run_id, now):
 #   扫描标记与轮次行同一事务提交（标记只是加速提示，并发写者后写覆盖也只会多读一些字节）；deferred 的轮次不写抽取结果，
 #   只保留/补登 pending，留给维护拍。allow_full_scan / deadline 原样交给 collect_round_calls。
 # 函数用途: 抽取并写入一批轮次，返回本批统计。
-def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadline=None, pending_only=False) -> dict:
+def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadline=None, pending_only=False,
+                   scripts=None) -> dict:
     from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
 
     current = time.time() if now is None else float(now)
     rounds = [item for item in rounds if item is not None]
     if not rounds:
         return {"rounds": 0, "calls": 0, "unreadable": [], "deferred": []}
+    if scripts is None:
+        scripts = _PassScripts(owner_home)
+    elif scripts.owner != Path(owner_home).absolute():
+        raise ValueError("脚本指纹属于其他用户，未开始抽取，请按本轮用户重新建立指纹表")
     with usage_connection(owner_home) as conn:
         marks = _state(conn, "index_marks", {})
     timed_out = set()
@@ -634,29 +699,36 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
         owner_home, rounds, marks, allow_full_scan=allow_full_scan, deadline=deadline,
         timed_out=timed_out if pending_only else None)
     timeouts = errors = 0
-    scripts = registered_script_hashes(owner_home)
-    hash_file = file_hasher()
+    if pending_only and any(calls.values()):
+        # 工具索引读取期间另一拍可能已结算。先排除失效轮，再在落账时复核一次。
+        with usage_connection(owner_home) as conn:
+            rounds = _still_pending(conn, rounds)
+    prepared, failed = {}, set()
+    for item in rounds:
+        run_id = item["run_id"]
+        if run_id in deferred or run_id in timed_out:
+            continue
+        try:
+            prepared[run_id] = build_round_rows(item, calls.get(run_id, []), scripts, now=current)
+        except ToolOutputIndexLookupTimeout:
+            if not pending_only:
+                raise
+            timed_out.add(run_id)
+        except (OSError, ValueError, TypeError, LookupError, RuntimeError, ArithmeticError) as exc:
+            _LOGGER.debug("ASSET_USAGE_ROUND_UNPARSEABLE error=%s", type(exc).__name__)
+            failed.add(run_id)
+            prepared[run_id] = build_round_rows(item, [], scripts, now=current, coverage="error")
     with usage_connection(owner_home) as conn:
         if pending_only:
             rounds = _still_pending(conn, rounds)
-        skill_events = _round_skill_events(conn, [item["run_id"] for item in rounds])
+        skill_events = _round_skill_events(conn, [item["run_id"] for item in rounds
+                                                 if item["run_id"] in prepared and item["run_id"] not in failed])
         built = []
         for item in rounds:
             run_id = item["run_id"]
             if run_id in deferred and run_id not in timed_out:
                 _insert_pending(conn, item, now=current)
                 continue
-            if run_id not in timed_out:
-                try:
-                    built.append(build_round_rows(item, calls.get(run_id, []), skill_events[run_id],
-                                                  scripts, hash_file, now=current))
-                except ToolOutputIndexLookupTimeout:
-                    if not pending_only:
-                        raise
-                    timed_out.add(run_id)
-                except Exception:  # noqa: BLE001 - 其它单轮异常数据沿用原 error 语义。
-                    _LOGGER.debug("ASSET_USAGE_ROUND_UNPARSEABLE", exc_info=True)
-                    built.append(build_round_rows(item, [], [], {}, hash_file, now=current, coverage="error"))
             if run_id in timed_out:
                 timeouts += 1
                 if _defer_lookup(conn, run_id, current):
@@ -664,7 +736,11 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
                     deferred.discard(run_id)
                 else:
                     deferred.add(run_id)
-            elif pending_only and item["snapshot"][1] is not None:
+                continue
+            if run_id not in failed:
+                _append_round_skills(prepared[run_id], item, skill_events[run_id])
+            built.append(prepared[run_id])
+            if pending_only and item["snapshot"][1] is not None:
                 conn.execute("DELETE FROM usage_state WHERE key=?", ("lookup_retry:" + run_id,))
         write_round_rows(conn, built)
         if observed:
@@ -904,6 +980,7 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
     progress.phase = "pending_extraction"
     # 按原 coverage/ended_at 索引（含 rowid）翻页，不重复扫描本拍已延期的队头。
     after = (0.0, 0)
+    scripts = _PassScripts(owner_home)
     while time.monotonic() < deadline:
         if _lookup_delayed(failure, current):
             break
@@ -922,7 +999,8 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
             continue
         progress.batch_size = len(batch)
         try:
-            stats = extract_rounds(owner_home, batch, now=current, allow_full_scan=True, pending_only=True)
+            stats = extract_rounds(owner_home, batch, now=current, allow_full_scan=True, pending_only=True,
+                                   scripts=scripts)
         except ToolOutputIndexLookupTimeout:
             # 枚举的是全批共享路径。不能拆批反复扫同一目录，也不能虚构逐轮失败或 no_calls。
             outer = TOOL_OUTPUT_INDEX_DEADLINE.get()

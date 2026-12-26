@@ -117,7 +117,14 @@ def test_shared_group_generation_change_is_not_a_bad_round(home, monkeypatch, ca
     group = home.owner_home_dir / "runs" / "fixture"
     group.mkdir(parents=True)
     original = paths._historical_group_roots
+    lookup = paths.tool_output_index_paths_for_lookup
     reads = []
+
+    # 函数用途: 维护已按轮次定位。只在本例的共享查找入口交错一次真实的目录换代。
+    def discover(root, *, include_history):
+        assert include_history is False
+        paths.historical_tool_output_index_paths(root)
+        return lookup(root, include_history=include_history)
 
     def changing(directory):
         yield from original(directory)
@@ -130,6 +137,7 @@ def test_shared_group_generation_change_is_not_a_bad_round(home, monkeypatch, ca
     assert paths.TOOL_OUTPUT_INDEX_DEADLINE.get() is None
     with monkeypatch.context() as scoped:
         scoped.setattr(paths, "_historical_group_roots", changing)
+        scoped.setattr(paths, "tool_output_index_paths_for_lookup", discover)
         for turn in range(4):
             result = store.run_owner_usage_maintenance_isolated(home, now=NOW + 900 * turn)
             assert result["executed"] and result["partial"] and result["lookup_errors"] == 0
@@ -159,19 +167,21 @@ def test_outer_deadline_is_not_extended_or_used_as_a_round_strike(home, caplog):
 
 def test_busy_shared_discovery_is_not_deadline_expiry(home, caplog, monkeypatch):
     _prepare(home)
-    original = paths._finish_historical_discovery
+    directory = paths.tool_output_root(home.owner_home_dir)
+    (directory / paths.TOOL_OUTPUT_SEALED_MANIFEST_NAME).write_text('{"version":1,"segments":[]}', encoding="utf-8")
+    original = paths._ManifestRead.read
     nested = []
 
-    def overlap(root, state, **options):
-        # 让现有发现器持锁时同步进入同一 owner 的维护，复现非阻塞争用，不造睡眠与新锁。
+    # 函数用途: 共享封存清单读取器持锁时进入同一用户的维护，复现非阻塞争用。
+    def overlap(state, handle):
         nested.append(store.run_owner_usage_maintenance_isolated(home, now=NOW))
-        return original(root, state, **options)
+        return original(state, handle)
 
     token = paths.TOOL_OUTPUT_INDEX_DEADLINE.set(time.monotonic() + 300)
     try:
         with monkeypatch.context() as scoped:
-            scoped.setattr(paths, "_finish_historical_discovery", overlap)
-            paths.historical_tool_output_index_paths(home.owner_home_dir)
+            scoped.setattr(paths._ManifestRead, "read", overlap)
+            paths.sealed_tool_output_index_paths_in(directory)
         result, = nested
         assert result["executed"] and result["partial"] and result["pruned"] == 1
         assert "cause=context_discovery" in _warnings(caplog)[0]
