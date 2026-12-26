@@ -1074,7 +1074,7 @@ def _run_gateway_turn_with_conversation_compact_steps(
     if check_receipt:
         result = yield from _explain_missing_receipt_steps(context, conversation, prompt, park=park)
         return result, conversation
-    carried_active_turn_user_inputs: list[dict[str, object]] = []
+    carried_active_turn_user_inputs = _gateway_recovered_active_turn_user_inputs(context)
     native_compact_carry = None
     runtime_rejected_actions: list[dict[str, str]] = []
     capability_presentation = None
@@ -1331,6 +1331,20 @@ def _gateway_recovered_active_turn_tool_calls(
         raise ConversationPersistenceError(
             "当前回合的工具历史无法可靠恢复，已停止自动重放，请稍后重试"
         ) from exc
+
+
+# LLM: 只给同一回合的重跑用。模型看过的补充消息已经记成消费，不会再被认领；它的回答却随上一次执行一起没了，
+#   不带回来，重跑就只答第一句。和压缩续跑用同一种携带包，编号、来源标记和图片引用不变。
+# 函数用途: 取回上一次执行时已经并进这一轮的补充消息。
+def _gateway_recovered_active_turn_user_inputs(
+    context: request_context.GatewayAskRunContext,
+) -> list[dict[str, object]]:
+    if not request_binding.gateway_request_is_active_turn_recovery(context.request, context.request_id):
+        return []
+    from ..conversation.active_turn_input import consumed_guidance_packets
+
+    return consumed_guidance_packets(
+        context.agent.conversation_store.guidance.recovery.consumed_in_turn(context.request_id))
 
 
 def verify_interrupted_writes(context, conversation, repo, binding, facts) -> list[str]:

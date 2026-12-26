@@ -3574,7 +3574,7 @@ def _gateway_processing_failure_count(payload: dict) -> int:
 
 
 # LLM: 插话持久操作经 guidance 领域组件； Recovery calls this only after the request lease proves the owning process/attempt dead.
-# Reserved input is then safe to release; submitted input remains unknown inside ConversationStore.
+# Reserved input is then safe to release; submitted input stays as it is. At startup release_dead_turn frees both.
 # 函数用途: 在过期请求重排或失败前释放尚未开始模型提交的补充消息。
 def _release_dead_attempt_guidance(
     conversation_store: object | None,
@@ -5146,7 +5146,10 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
         conversation_store = managed_store if _same_managed_recovery_scope(fresh, payload) else None
     else:
         conversation_store = _recovery_conversation_store(context.agent, fresh, paths, leases)
-    _release_dead_attempt_guidance(conversation_store, request_id, dead_attempt_id=dead_attempt_id)
+    if context.startup and conversation_store is not None:
+        conversation_store.guidance.recovery.release_dead_turn(request_id)
+    else:
+        _release_dead_attempt_guidance(conversation_store, request_id, dead_attempt_id=dead_attempt_id)
     requeued = dict(fresh)
     had_wait = requeued.pop("model_wait_closeout", None) is not None
     # 恢复标志只证明同一请求的交接；原有委托、工作区和插件授权另走正常核验。

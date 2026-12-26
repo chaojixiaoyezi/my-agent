@@ -195,6 +195,17 @@ class GuidanceSubmissions:
                     restored.append(entry.guidance_id)
         return tuple(restored)
 
+    # LLM: 调用方持回合锁，已证明提交它的进程死亡、并先补完确认批次。没有批次可核对的旧版提交（legacy-unknown）原样保留。
+    # 函数用途: 把一批发出去却没有得到答复的提交记为没被采纳，回执退回原尝试的预留。
+    def reject_dead_locked(self, turn_id: str, provider_call_id: str) -> None:
+        batch_path = self.storage.guidance_submission_batch_path(turn_id, provider_call_id)
+        report = read_json_file_report(batch_path, context="conversation.guidance_submission_batch.dead")
+        if report.load_error is not None or not report.payload:
+            return
+        batch = dict(report.payload)
+        with self.ledger.batch_receipt_guard(batch["items"]):
+            self._reject_locked(batch_path, batch)
+
     def _reject_locked(self, batch_path: Path, batch: dict[str, Any]) -> None:
         if str(batch.get("status") or "") == "submitted":
             batch["status"] = "rejected"

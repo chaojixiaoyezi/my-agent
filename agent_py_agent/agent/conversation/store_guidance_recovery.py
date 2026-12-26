@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -37,6 +38,8 @@ from .store_guidance_records import (
 )
 from .store_guidance_submission import GuidanceSubmissions
 from .wake_poison import WAKE_VERDICT_FAILURE, verdict_for_error
+
+logger = logging.getLogger(__name__)
 
 
 # LLM: 只改绑已确认失效且尚未提交模型的消息；修改须核对回执指纹、索引修复和跨尝试隔离。
@@ -245,6 +248,51 @@ class GuidanceRecovery:
                     index_path, turn_id=turn_id, expected_attempt=expected_attempt, summary=summary,
                 )
         return summary
+
+    # LLM: 只在 Gateway 启动恢复、同一回合要重跑时调用：提交这些消息的进程已经不在。工具只在确认批次写下之后才执行，
+    #   所以没有确认批次的提交没有产生任何效果；第一句会重新交给模型，跟着它的补充消息也重新交。先补确认批次，
+    #   模型已经采纳的收成已消费，不会退回。坏批次、坏回执各自跳过，不挡住这一轮。
+    # 函数用途: 进程死后重跑同一回合前，把发出去没得到答复、以及只预留过的补充消息退回待认领。
+    def release_dead_turn(self, turn_id: str) -> dict[str, int]:
+        summary: dict[str, Any] = {"released": 0, "released_guidance_ids": [], "submitted": 0, "errors": 0}
+        with self.ledger.turn_guard(turn_id):
+            summary["errors"] += self.submissions.repair_locked(turn_id)
+            summary["errors"] += self.acknowledgements.repair_locked(turn_id)
+            for index_path, receipt in self._turn_receipts_locked(turn_id):
+                if receipt.status == "submitted":
+                    self.submissions.reject_dead_locked(turn_id, receipt.submission_id)
+                self._release_reserved_index_locked(index_path, turn_id=turn_id, expected_attempt="", summary=summary)
+        return summary
+
+    # LLM: 只读，不改账；确认批次已由恢复或原执行补进回执。按提交先后排，重跑时模型看到的次序和上次一样。
+    # 函数用途: 列出已经并进这一回合、模型看过的补充消息。
+    def consumed_in_turn(self, turn_id: str) -> list[GuidanceEntry]:
+        with self.ledger.turn_guard(turn_id):
+            receipts = [receipt for _, receipt in self._turn_receipts_locked(turn_id) if receipt.status == "consumed"]
+        receipts.sort(key=lambda receipt: (receipt.submitted_at, receipt.entry.created_at))
+        return [receipt.entry for receipt in receipts]
+
+    # LLM: 调用方持回合锁；只认回执里记的回合，索引指到别处的跳过。
+    # 函数用途: 读出本回合索引里的全部回执，坏的记日志后跳过。
+    def _turn_receipts_locked(self, turn_id: str) -> list[tuple[Path, GuidanceOnceReceipt]]:
+        if not storage_has_turn_or_batch_rows(self.storage):
+            return []
+        rows = []
+        for index_path in list_kept_or_dir_json_paths(
+            self.storage.guidance_turn_index_dir / hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
+        ):
+            report = read_json_file_report(index_path, context="conversation.guidance_turn_index.read")
+            receipt_path = self.storage.guidance_dedupe_path(str(report.payload.get("dedupe_key") or ""))
+            try:
+                with self.ledger.receipt_guard(receipt_path):
+                    receipt = self.ledger.read_receipt(receipt_path)
+            # keep: 一条坏回执不能挡住整个回合重跑，原件留着，日志写明是哪一条。
+            except DataCorruptionError as error:
+                logger.warning("GUIDANCE_RECEIPT_SKIPPED turn_id=%s index=%s error=%s", turn_id, index_path.name, error)
+                continue
+            if receipt is not None and receipt.entry.metadata.get("expected_turn_id") == turn_id:
+                rows.append((index_path, receipt))
+        return rows
 
     # LLM: 候选新轮尚未落盘；按排序取得旧/新 turn，修原提交/确认，再持 receipt 复读。reserve_turn 只准预留准确身份，不得启动 runner。
     # 函数用途: 网络重试仅为仍待处理的同一消息准备接续，避免旧 pending 快照在消费后多排执行轮。
