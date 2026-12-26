@@ -306,9 +306,11 @@ def locked_path_scope(path: Path) -> Iterator[None]:
     path_key = os.path.abspath(os.fspath(path))
     depth = _LOCAL.lock_scopes.get(path_key, 0)
     _LOCAL.lock_scopes[path_key] = depth + 1
+    step_looks.forget(locked_path_scope)
     try:
         yield
     finally:
+        step_looks.forget(locked_path_scope)
         if depth <= 0:
             _LOCAL.lock_scopes.pop(path_key, None)
             _LOCAL.observed_revisions.pop(path_key, None)
@@ -1484,29 +1486,34 @@ class _GatewayRow(NamedTuple):
 
 
 # 函数用途: 沿同组各类的主键一次点查，小记录顺带取回原始字节。大记录和压缩正文都不在查存在性时展开。
-def _gateway_exists(ref: KeptFileRef, families: Mapping[str, KeptFileFamily]) -> bool:
-    if step_looks.known_record(ref.family.name, ref) is not None:
+def _gateway_exists(ref: KeptFileRef, families: Mapping[str, KeptFileFamily], group_id: object | None) -> bool:
+    if group_id is None and step_looks.known_record(ref.family.name, ref) is not None:
         return True
     # 旁边位置的预取行只能回答“在不在”，不能直接拿去回答取消等实时正文查询。
-    answer = step_looks.known_record(ref.family.name, ("location", ref))
+    answer = step_looks.known_record(ref.family.name, (group_id, ref))
     if answer is None:
         group = [f for f in families_for_scope("gateway", families) if f.move_group == ref.family.move_group]
         names = [family.name for family in group]
+        where = f" FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?"
         with read_leaf(ref.root, "gateway") as conn:
-            rows = conn.execute(
-                "SELECT family, CASE WHEN typeof(body)='blob' AND length(body)<=? THEN body END, mtime_ns, revision "
-                f"FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?",
-                (_GATEWAY_PAGE_BYTES, *names, ref.key),
-            ).fetchall()
-        found = {name: _GatewayRow(body, mtime, rev) for name, body, mtime, rev in rows}
+            if group_id is not None:
+                # 同一把入口锁内一次查齐去向。只看覆盖索引，不预读要改回去的正文或版本。
+                rows = conn.execute("SELECT family" + where, (*names, ref.key)).fetchall()
+                found = {row[0]: True for row in rows}
+            else:
+                rows = conn.execute(
+                    "SELECT family, CASE WHEN typeof(body)='blob' AND length(body)<=? THEN body END, mtime_ns, revision"
+                    + where, (_GATEWAY_PAGE_BYTES, *names, ref.key),
+                ).fetchall()
+                found = {name: _GatewayRow(body, mtime, rev) for name, body, mtime, rev in rows}
         for family in group:
             key = KeptFileRef(ref.root, family, ref.key)
-            step_looks.remember_record(family.name, ("location", key), found.get(family.name, ()))
-        answer = found.get(ref.family.name, ())
-    if not answer:
-        # 归档查询后会复核热队列，不能拿同一份“没有”回答第二次。
+            step_looks.remember_record(family.name, (group_id, key), found.get(family.name, False))
+        answer = found.get(ref.family.name, False)
+    if group_id is not None or not answer:
+        # 每个位置只回答一次；归档查询后的复核或另一次加锁必须重新查。
         step_looks.forget_records(ref.family.name)
-        return False
+        return bool(answer)
     step_looks.remember_record(ref.family.name, ref, answer)
     return True
 
@@ -1781,8 +1788,12 @@ def exists(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
+    if (ref.family.scope == "gateway" and ref.family.move_group and step_looks.in_step()
+            and _LOCAL.lock_scopes and not _LOCAL.conns and not _LOCAL.readonly_probes
+            and os.path.abspath(path) not in _LOCAL.lock_scopes and len(held_locks()) == 1):
+        return _gateway_exists(ref, families, step_looks.once(locked_path_scope, object))
     if _gateway_look(ref):
-        return _gateway_exists(ref, families)
+        return _gateway_exists(ref, families, None)
     with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             "SELECT revision FROM kept_files WHERE family=? AND key=?",

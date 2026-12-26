@@ -317,3 +317,46 @@ def test_unmarked_observations(person):
         assert not obs.query_conv_turn_flags(owner, scope, storage=store.storage).has_unhandled_observations
         assert not physical.in_transaction
         assert count == 1
+
+# 函数用途: 同一临界区的去向核对只批查一次，新的一次加锁、正文和复核从库中重读。
+def test_locked_locations(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.gateway_parts import io
+    from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
+
+    root = tmp_path / "gateway"
+    pending = root / "requests/pending/input.json"
+    pending.parent.mkdir(parents=True)
+    kept_files.enable_gateway_on_startup(root)
+    processing = root / "requests/processing/input.json"
+    done = root / "requests/done/input.json"
+    lock = root / "input_receipts/input.json"
+    kept_files.write(pending, b'{"id":"one"}')
+    counts = []
+    with ThreadPoolExecutor(1) as other:
+        for start, end in ((0, 5_000), (5_000, 50_000)):
+            _history(done, start, end)
+            with sqlite_wakeup():
+                assert kept_files.exists(pending)
+                other.submit(kept_files.move, pending, processing).result()
+                with io.locked_file_transition(lock):
+                    sql = []
+                    with kept_files.read_connection(root) as physical:
+                        physical.set_trace_callback(sql.append)
+                    try:
+                        assert not kept_files.exists(pending)
+                        assert not kept_files.exists(done)
+                        assert kept_files.exists(processing)
+                        counts.append(_reads(sql))
+                    finally:
+                        physical.set_trace_callback(None)
+                    other.submit(kept_files.write, processing, b'{"id":"changed"}').result()
+                    assert io.read_json_file(processing)["id"] == "changed"
+                    other.submit(kept_files.move, processing, pending).result()
+                    assert kept_files.exists(pending)
+                with io.locked_file_transition(lock):
+                    assert not kept_files.exists(processing)
+                    assert kept_files.exists(pending)
+    print("locked locations", counts)
+    assert counts == [1, 1]
