@@ -45,6 +45,7 @@ from ..common.nofollow_fs import (
 from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
 from ..concurrency.lock_order import held_locks
 from ..io import sqlite_pool
+from ..io.history_maintenance import HISTORY_REPAIR_LOCK
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite, sqlite_writer_turn
@@ -265,7 +266,14 @@ class _ThreadTxnState(threading.local):
 
 
 _LOCAL = _ThreadTxnState()
-_IDLE_POOLS: dict[str, collections.deque[sqlite3.Connection]] = {}
+
+
+class _GatewayPool(collections.deque[sqlite3.Connection]):
+    # 随原连接池一起退役。日志原地回绕时 inode 不变，必须连同本代盐值一起核对。
+    confirmed: tuple[tuple[int, int, bytes], int] | None = None
+
+
+_IDLE_POOLS: dict[str, _GatewayPool] = {}
 _GATEWAY_DB_IDENTITIES: dict[str, tuple[int, int]] = {}
 # 每个网关库最近一次核对无误的时刻，只读的共用
 _GATEWAY_DB_SEEN_AT: dict[str, float] = {}
@@ -365,33 +373,93 @@ def _configure_gateway_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
     conn.execute("PRAGMA wal_autocheckpoint=0")
+    conn._gateway_page_size = 0
 
 
-def _sync_gateway_wal(path: Path, page_size: int) -> None:
-    """NORMAL 交还写权后，只等日志落盘。主库和共享内存的锁仍完全交给 SQLite。"""
+def _gateway_page_size(conn) -> int:
+    if not conn._gateway_page_size:
+        conn._gateway_page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    return conn._gateway_page_size
+
+
+def _gateway_log_end(conn, fd: int, size: int) -> tuple[bytes, int, bool]:
+    # 3.51 起 NOOP 只读已提交帧数，不在问答线程复制任何页。旧 SQLite 会把未知参数当 PASSIVE。
+    header = os.read(fd, 32)
+    if len(header) < 32:
+        return b"", 0, False
+    salt = header[16:24]
+    if sqlite3.sqlite_version_info >= (3, 51, 0):
+        busy, frames, _ = conn.execute("PRAGMA main.wal_checkpoint(NOOP)").fetchone()
+        if not busy and frames >= 0:
+            return salt, frames, True
+    # 检查点正忙或旧版没有 NOOP 时，按盐值二分隔开上代尾巴。帧号是 32 位，至多 32 次定位。
+    # 大事务撤销后可能留有溢写帧。末帧没有提交标记时仍等磁盘，但不认领这段尾巴。
+    stride = _gateway_page_size(conn) + 24
+    low, high = 0, min((size - 32) // stride, 0xFFFFFFFF)
+    committed = False
+    while low < high:
+        mid = (low + high + 1) // 2
+        os.lseek(fd, 32 + (mid - 1) * stride, os.SEEK_SET)
+        frame = os.read(fd, 16)
+        if frame[8:] == salt:
+            low = mid
+            committed = frame[4:8] != b"\x00" * 4
+        else:
+            high = mid - 1
+    return salt, low, committed
+
+
+def _sync_gateway_wal(
+    path: Path, conn, pool: _GatewayPool, full: tuple[int, _FileStamp | None] | None,
+) -> bool:
+    """已交还写权，仍独占本连接。返回是否要在归还连接后交后台回填。"""
     wal = Path(f"{path}-wal")
     try:
         try:
             info = os.stat(wal, follow_symlinks=False)
-        except FileNotFoundError:  # absent: 最后一条连接关闭，SQLite 已收完并移除日志。
-            return
-        # 沿用旧自动检查点的千帧边界。WAL 头 32 字节，每帧有 24 字节帧头。
-        # 读者占用或循环复用时物理长度可能偏大，此时宁可多同步，不能推迟。
-        if info.st_size < 32 + 1000 * (page_size + 24):
-            return
+        except FileNotFoundError:  # absent: 关库时 SQLite 已收完并移除日志。
+            return False
+        due = info.st_size >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+        if full is not None:
+            # 同值 UPDATE 也会增加 total_changes。看不到本次提交的写入证据，不能替旧帧确认。
+            if full[1] is None or _stamp_of(info) == full[1]:
+                return due
+        elif info.st_size < 32 + 1000 * (_gateway_page_size(conn) + 24):
+            return False
         if not _stat_mod.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise NoFollowPathError(f"网关日志不是普通单链接文件：{wal}")
         fd = (open_readonly_file_beneath(wal.parent, (wal.name,)) if _OPEN_BY_DIR_FD
-              else os.open(wal, os.O_WRONLY | os.__dict__.get("O_NOFOLLOW", 0)))
+              else os.open(wal, os.O_RDWR | os.__dict__.get("O_NOFOLLOW", 0)))
         try:
             if not os.path.samestat(info, os.fstat(fd)):
                 raise NoFollowPathError(f"网关日志在同步前被替换：{wal}")
-            os.fsync(fd)
+            salt, frames, committed = _gateway_log_end(conn, fd, info.st_size)
+            generation = (info.st_dev, info.st_ino, salt)
+            previous = pool.confirmed
+            if full is not None:
+                # SQLite 已等过 FULL。取样前若另有连接提交，不能替后来者确认。
+                if conn.execute("PRAGMA data_version").fetchone()[0] != full[0]:
+                    return due
+            else:
+                confirmed = previous[1] if previous and previous[0] == generation else 0
+                if frames - confirmed < 1000:
+                    return due
+                os.fsync(fd)
+            # 同步期间别的连接可能已经确认了更多帧，迟到的结果不能覆盖它。
+            if committed:
+                with HISTORY_REPAIR_LOCK:
+                    latest = pool.confirmed
+                    if latest and latest[0] == generation:
+                        frames = max(frames, latest[1])
+                    elif latest is not previous:
+                        return full is None or due
+                    pool.confirmed = generation, frames
+            return full is None or due
         finally:
             os.close(fd)
-    except OSError as exc:  # keep: 业务已提交，保留原日志并立即登记回填，不能重放这笔业务。
+    except (OSError, sqlite3.Error) as exc:  # keep: 业务已提交，保留原日志并立即登记回填，不能重放这笔业务。
         _LOGGER.error("GATEWAY_WAL_SYNC_FAILED path=%s 已提交，同步未确认，交后台回填，请检查磁盘和文件身份：%s", wal, exc)
-    sqlite_pool.schedule_wal_checkpoint(path, _checkpoint_gateway)
+        return True
 
 
 def _checkpoint_gateway(path: Path) -> bool | None:
@@ -402,7 +470,7 @@ def _checkpoint_gateway(path: Path) -> bool | None:
         return
     try:
         conn = pool.pop()
-    except IndexError:  # absent: 连接都已借出，归还时唤起。
+    except IndexError:  # absent: 连接都已借出，留给后续提交或维护。
         return
     reusable = False
     try:
@@ -498,9 +566,9 @@ def _ensure_gateway_schema(conn: sqlite3.Connection, db_key: str) -> None:
         raise
 
 
-def _pool_for(db_key: str) -> collections.deque[sqlite3.Connection]:
+def _pool_for(db_key: str) -> _GatewayPool:
     pool = _IDLE_POOLS.get(db_key)
-    return pool if pool is not None else _IDLE_POOLS.setdefault(db_key, collections.deque())
+    return pool if pool is not None else _IDLE_POOLS.setdefault(db_key, _GatewayPool())
 
 
 def _create_gateway_connection(db_path: Path, *, initialize: bool) -> sqlite3.Connection:
@@ -1228,16 +1296,8 @@ def transaction(
 
     durability = SQLiteCommitDurability.PRE_EFFECT if durable else SQLiteCommitDurability.POST_EFFECT
     if scope == "gateway":
-        with _gateway_transaction(db_path, durability, wait_ms) as (conn, after_commits):
+        with _gateway_transaction(db_path, durability, wait_ms) as conn:
             yield conn
-            if not durable:
-                page_size = conn.execute("PRAGMA page_size").fetchone()[0]
-        if durable:
-            sqlite_pool.request_wal_checkpoint(db_path, _checkpoint_gateway)
-        else:
-            _sync_gateway_wal(db_path, page_size)
-        for callback in after_commits:
-            callback()
         return
 
     with sqlite_commit_durability(durability), _user_repo(root, writable=True).transaction() as conn:
@@ -1247,66 +1307,68 @@ def transaction(
 
 # LLM: 所有人的消息、投递、收尾都写这一个库，飞书那个进程也写它。先在本进程里排队再借连接：排着的人不占连接，
 #   也不会有几十个线程同时去抢 SQLite 的锁。排队、借连接、拿写权共用同一份耐心；到点没排到的直接去问一次 SQLite，由它说忙不忙。
-# 函数用途: 网关库的一整笔写。给出连接和“提交以后才做的事”，后者由调用方在让出写权以后再做。
+# 函数用途: SQLite 提交后先交还写权，再等本次需要的日志同步，最后才执行提交后回调。
 @contextmanager
 def _gateway_transaction(
     db_path: Path, durability: SQLiteCommitDurability, wait_ms: int | None,
-) -> Iterator[tuple[sqlite3.Connection, list[Callable[[], None]]]]:
+) -> Iterator[sqlite3.Connection]:
     db_key = str(db_path)
     patience = _GATEWAY_SQLITE_TIMEOUT_SECONDS if wait_ms is None else max(0, wait_ms) / 1000
     deadline = time.monotonic() + patience
-    with sqlite_writer_turn(db_path, patience):
-        conn, _ = _checkout_gateway_connection(db_path, initialize=True)
-        try:
+    with ExitStack() as lease:
+        with sqlite_writer_turn(db_path, patience):
+            conn, _ = _checkout_gateway_connection(db_path, initialize=True)
+            lease.callback(_release_gateway_connection, db_key, conn)
+            pool = _pool_for(db_key)
             conn.execute(f"PRAGMA synchronous={durability.value}")
             _begin_write(conn, db_path, wait_ms, observe_wait=True, deadline=deadline)
-        except BaseException:
-            _release_gateway_connection(db_key, conn)
-            raise
-        _LOCAL.conns[db_key] = conn
-        _LOCAL.txn_depth[db_key] = 1
-        after_commits = _LOCAL.after_commits[db_key] = []
-        try:
-            yield conn, after_commits
-            refuse_undone(db_path)
-        except BaseException:
-            _LOCAL.txn_depth.pop(db_key, None)
-            _LOCAL.conns.pop(db_key, None)
-            _LOCAL.after_commits.pop(db_key, None)
-            _LOCAL.undone.pop(db_key, None)
-            broken = False
+            _LOCAL.conns[db_key] = conn
+            _LOCAL.txn_depth[db_key] = 1
+            after_commits = _LOCAL.after_commits[db_key] = []
             try:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-            except sqlite3.Error:  # keep: rollback failure retires broken connection without masking original error
-                broken = True
-            finally:
-                if broken or conn.in_transaction:
-                    conn.close()
-                else:
-                    _release_gateway_connection(db_key, conn)
-            raise
-        else:
-            _LOCAL.txn_depth.pop(db_key, None)
-            _LOCAL.conns.pop(db_key, None)
-            _LOCAL.after_commits.pop(db_key, None)
-            broken = False
-            try:
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
+                changes = conn.total_changes
+                schema = conn.execute("PRAGMA main.schema_version").fetchone()
+                yield conn
+                refuse_undone(db_path)
+                # DDL 不计入 total_changes。只读和未命中任何行的语句不探测日志。
+                wrote = conn.in_transaction and (
+                    changes != conn.total_changes or schema != conn.execute("PRAGMA main.schema_version").fetchone()
+                )
+                full = None
+                if wrote and durability is SQLiteCommitDurability.PRE_EFFECT:
+                    try:
+                        before = _stamp_in(None, Path(f"{db_path}-wal"))
+                    except OSError as exc:  # keep: 无法证明新增帧，不推进同步位置；仍按照 FULL 提交。
+                        _LOGGER.warning("GATEWAY_WAL_STAT_FAILED path=%s 不提前确认，请检查日志路径：%s", db_path, exc)
+                        before = None
+                    full = conn.execute("PRAGMA data_version").fetchone()[0], before
             except BaseException:
-                broken = True
                 try:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK")
-                except sqlite3.Error:  # keep: rollback failure retires broken connection without masking commit error
-                    broken = True
+                except sqlite3.Error as exc:  # keep: 撤销失败，退役这条连接，仍上抛业务原错。
+                    _LOGGER.warning("GATEWAY_ROLLBACK_FAILED path=%s 关闭本次连接，请核对原事务：%s", db_path, exc)
+                    lease.pop_all()
+                    conn.close()
                 raise
             finally:
-                if broken or conn.in_transaction:
+                _LOCAL.txn_depth.pop(db_key, None)
+                _LOCAL.conns.pop(db_key, None)
+                _LOCAL.after_commits.pop(db_key, None)
+                _LOCAL.undone.pop(db_key, None)
+            if conn.in_transaction:
+                try:
+                    conn.execute("COMMIT")
+                except BaseException:
+                    # 提交失败时直接关掉物理连接，SQLite 随之撤销未结束的事务。
+                    lease.pop_all()
                     conn.close()
-                else:
-                    _release_gateway_connection(db_key, conn)
+                    raise
+        checkpoint = wrote and _sync_gateway_wal(db_path, conn, pool, full)
+    if checkpoint:
+        sqlite_pool.schedule_wal_checkpoint(db_path, _checkpoint_gateway)
+    for callback in after_commits:
+        callback()
 
 
 @contextmanager
