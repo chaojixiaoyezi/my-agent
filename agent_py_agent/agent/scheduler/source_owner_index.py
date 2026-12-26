@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 
 from ..common.settled_files import settled_answer
 from .event_sources import event_rule_views, normalize_event_schedule
@@ -10,6 +11,14 @@ from .event_sources import event_rule_views, normalize_event_schedule
 
 class SourceOwnerIndexError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoverySchedule:
+    epoch: str
+    complete: bool
+    base_ready: bool
+    dues: tuple
 
 
 def create_source_owner_schema(conn):
@@ -69,6 +78,29 @@ class SchedulerSourceOwnerIndex:
     def source_discovery_ready(self):
         row = self._settled("discovery ready", lambda conn: _meta_value(conn, "event_source_discovery_v1"))
         return bool(row and row[0] == 'complete')
+
+    # 函数用途: 一次只读租期内取同一页的来源代次、完成标记和各户可领取时刻，归还连接后才交出结果。
+    def discovery_schedule(self, owners, base):
+        # 函数用途: 只按元数据和到期表主键点查，恢复未完成时仍区分每户的完成标记。
+        def read(conn):
+            conn.execute("BEGIN")
+            epoch = _meta_value(conn, "event_source_epoch_v1")
+            if not epoch or not isinstance(epoch[0], str) or not epoch[0]:
+                raise SourceOwnerIndexError("EVENT_SOURCE_INDEX_EPOCH_UNKNOWN")
+            complete = _meta_value(conn, "event_source_discovery_v1") == ("complete",)
+            base_ready = _meta_value(conn, _source_owner_key(base)) == ("complete",)
+            dues = []
+            for owner in owners:
+                if complete or _meta_value(conn, _source_owner_key(owner)) == ("complete",):
+                    row = conn.execute(
+                        "SELECT MAX(next_due_at,lease_until) FROM scheduler_due_owners "
+                        "WHERE provider=? AND owner_kind=? AND owner_id=?", owner,
+                    ).fetchone()
+                    if row is None or isinstance(row[0], (int, float)):
+                        dues.append((owner, None if row is None else float(row[0])))
+            return DiscoverySchedule(epoch[0], complete, base_ready, tuple(dues))
+
+        return self._settled(f"discovery schedule {base} {owners}", read)
 
     def quiet_due_page(self, owners):
         """同一只读快照取一页 owner 可再次领取的时间，没有到期行为 None。整圈和该户都没有重建完成标记的 owner 不在结果里。"""

@@ -346,7 +346,8 @@ def test_independent_positive_activity_row_keeps_its_frontier(tmp_path):
 def test_unobserved_frontier_retains_original_page_width(tmp_path, monkeypatch):
     with _fixture(tmp_path, 17) as (_, hints, _worker):
         now = time.time()
-        clock = SimpleNamespace(time=lambda: now, monotonic=lambda: now, perf_counter=time.perf_counter)
+        clock = SimpleNamespace(time=lambda: now, time_ns=lambda: int(now * 1e9),
+                                monotonic=lambda: now, perf_counter=time.perf_counter)
         monkeypatch.setattr(discovery, "time", clock)
         monkeypatch.setattr(activity, "time", clock)
         feed = hints.discovery.revisions

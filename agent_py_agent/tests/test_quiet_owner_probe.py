@@ -792,11 +792,26 @@ def test_signature_seen_only_once_is_not_trusted(rig, monkeypatch):
 
 
 @RIG
-def test_full_probe_still_runs_every_half_hour(rig):
+@pytest.mark.parametrize("covered", (True, False))
+def test_half_hour_check_keeps_maintenance_and_reopens_only_uncovered_sources(rig, monkeypatch, covered):
+    if not covered:
+        _as_a_link(rig, monkeypatch)
     rig.settle("soft")
+    probe = rig.hints.discovery
+    renewed = []
+    original = probe.renew_maintenance
+
+    # 函数用途: 轮到定期检查时，观察是否单独处理了维护期限。
+    def renew(key, home):
+        renewed.append(key)
+        original(key, home)
+
+    monkeypatch.setattr(probe, "renew_maintenance", renew)
     # The last full read was one lap before the third look of settle(), so its half hour ends one lap earlier from here.
     quiet = math.ceil(discovery._SETTLED_RECHECK_SECONDS / LAP) - 2
-    assert [rig.look() for _ in range(quiet + 1)] == [("soft", True)] * quiet + [("soft", False)]
+    assert [rig.look() for _ in range(quiet)] == [("soft", True)] * quiet and not renewed
+    assert rig.look() == ("soft", covered)
+    assert renewed == ([rig.key] if covered else [])
 
 
 def _neighbours(rig, count):
@@ -870,6 +885,8 @@ def test_full_table_keeps_the_proofs_it_has_and_reuses_a_released_place(tmp_path
 def test_periodic_full_reads_take_turns_and_nobody_waits_for_them(tmp_path, monkeypatch):
     """Four owners become due for the periodic read at once: each page reads one of them and still checks the others."""
     rig = _Rig(tmp_path, "user", monkeypatch)
+    # 路径不完全覆盖时仍需轮流完整核对，不能因其他户有可复用依据而被饿死。
+    monkeypatch.setattr(discovery, "_WATCHED_PATH_MAX_COUNT", 5)
     monkeypatch.setattr(discovery, "STORAGE_LANE_SLICE_MS", 60_000)  # one page per lap, however slow the machine is
     try:
         homes = set(_neighbours(rig, 3))
@@ -977,14 +994,15 @@ def test_unwritable_activity_index_keeps_the_answer_and_refuses_the_sweep(rig, m
     assert rig.hints.discovery._sweep_failed
 
 
-def test_page_reports_quiet_owners_and_refreshes_their_fact_time(tmp_path, monkeypatch):
+# 函数用途: 每轮仍返回安静用户，只有完整探测才推进库里最后核对的时间。
+def test_page_reports_quiet_owners_and_keeps_the_full_probe_time(tmp_path, monkeypatch):
     rig = _Rig(tmp_path, "user", monkeypatch)
     try:
         page = lambda: discovery.discover_wake_pending_owner_page(rig.hints.home.owners_dir, limit=16)  # noqa: E731
         evaluated = []
         real = discovery._evaluate_owner_fact_kind
         monkeypatch.setattr(discovery, "_evaluate_owner_fact_kind", lambda *args: evaluated.append(1) or real(*args))
-        for expected in (1, 2, 2, 2):
+        for lap, expected in enumerate((1, 2, 2, 2)):
             rig.shift += LAP
             result = page()
             assert [owner.owner_id for owner in result.soft_owners] == ["ou_quiet"] and result.scanned == 1
@@ -992,7 +1010,11 @@ def test_page_reports_quiet_owners_and_refreshes_their_fact_time(tmp_path, monke
             assert len(evaluated) == expected
             row = rig.hints.index.row(rig.key)
             assert (row["hard_facts"], row["soft_facts"]) == (0, 1)
-            assert abs(row["facts_checked_at"] - discovery.time.time()) < 5
+            if lap < 2:
+                assert abs(row["facts_checked_at"] - discovery.time.time()) < 5
+                checked = row["facts_checked_at"]
+            else:
+                assert row["facts_checked_at"] == checked
         _pending_input(rig)
         rig.shift += LAP
         assert [owner.owner_id for owner in page().hard_owners] == ["ou_quiet"]

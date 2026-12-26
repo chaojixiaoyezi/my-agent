@@ -2078,7 +2078,9 @@ def probe_dir_generation(
             if on_db_error is None:
                 raise
             on_db_error(exc)
-        disk_info = _older_directory_stat(resolved.root, resolved.family, directory)
+        # 本进程接管过整类也挡不住旧版再写。目录是否存在由这一次的磁盘事实决定。
+        disk_info = (None if step_looks.missing_directory(resolved.root, directory) else
+                     _verified_legacy_directory_stat(resolved.root, directory))
         if db_part is None and disk_info is None:
             return None
         disk_part = (
@@ -2138,7 +2140,8 @@ def probe_dir_page(
                 db_eof = True
 
         if len(names) < limit and not disk_eof:
-            disk_info = _older_directory_stat(resolved.root, resolved.family, directory)
+            disk_info = (None if step_looks.missing_directory(resolved.root, directory) else
+                         _verified_legacy_directory_stat(resolved.root, directory))
             if disk_info is None:
                 disk_eof = True
                 disk_cur = {}
@@ -2156,6 +2159,9 @@ def probe_dir_page(
                     if item not in seen_set and (pattern == "*" or fnmatchcase(item, pattern)):
                         names.append(item)
                         seen_set.add(item)
+                # 没有旧记录的空目录不触发接管。旧版重发的同名记录也要交给原有的两边比新旧逻辑。
+                if any(pattern == "*" or fnmatchcase(item, pattern) for item in disk_names):
+                    look_again(resolved.root, resolved.family.name, scope=resolved.family.scope)
 
     eof = db_eof and disk_eof
     next_cursor: dict[str, Any] = {"last_scanned": scanned}
