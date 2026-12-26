@@ -116,3 +116,13 @@ def test_scoped_cleanup_uses_same_eligibility_as_local(tmp_path, admin_entry, ca
                 assert "之前已确认，本次无新操作。" in previous["hint"]
                 assert "清理结果仍未知。" in previous["hint"] and "未结清" not in previous["hint"]
                 assert previous["settlement"]["settled_at"] == confirmed_at
+
+                filtered = _governance(admin, {**args, "older_than_days": 10})
+                report = json.loads(filtered.output)
+                skipped, = report["scheduler_cancellations"]
+                assert skipped["reason_code"] == "OLDER_THAN_FILTER" and skipped["run_id"] == run_id
+                assert not skipped["settled"] and not skipped["eligible"] and "settlement" not in skipped
+                assert repo.get_job(job["job_id"])["cancel_cleanup_checks"][run_id] == after
+                assert skipped["hint"] == "不在本次筛选范围，本次未核对确认状态。"
+                assert not filtered.next_action and "next_action" not in report and "next_call" not in skipped
+                assert filtered.ok and "tool-recovery" not in filtered.render_for_prompt()
