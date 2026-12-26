@@ -130,11 +130,18 @@ class Client:
 
     # 函数用途: 用原会话入口触发控制并核验提交结果。
     def control(self, command):
-        status, receipt = self.post({"channel": "chat", "user_id": "local-agent", "conversation_id": "history",
-                                     "goal": command, "metadata": {"message_id": uuid.uuid4().hex}})
-        if status != 200 or receipt.get("control_state") != "completed":
-            raise ValueError(f"{command} 未完成，HTTP {status}，{receipt}")
-        return receipt
+        body = {"channel": "chat", "user_id": "local-agent", "conversation_id": "history",
+                "goal": command, "metadata": {"message_id": uuid.uuid4().hex}}
+        # 停止有两分钟核实退出。受理后用同一消息编号再问，不会再停一次。
+        deadline = time.monotonic() + 150
+        while True:
+            status, receipt = self.post(body)
+            if status == 200 and receipt.get("control_state") == "completed":
+                return receipt
+            if status != 202 or time.monotonic() >= deadline:
+                raise ValueError(f"{command} 未完成，HTTP {status}，{receipt}")
+            # measured: 测试机上停两个子代理加一条后台命令，0.5 秒问一次约 3 到 20 次
+            time.sleep(0.5)
 
     # 函数用途: 走真实本地终端的提交、能力投影、读流与终态核对，只换掉连接地址。
     def terminal(self):
