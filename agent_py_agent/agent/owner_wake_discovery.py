@@ -4527,7 +4527,9 @@ def _unfinished_task_legacy(cursor, reader, repo, sweep, unlocated, matches, def
                         raise ValueError("旧账本位置无效")
                     known[task_id] = parts
                 position = page
+            # keep: 损坏的是派生续点，丢弃整份提示后照常分页核对原账本。
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                known.clear()
                 _LOGGER.warning("WAKE_SCAN_CURSOR_INVALID path=%s error=%s，重新核对旧目录", root, exc)
     for task_id in wanted.keys() & known.keys():
         yield from _unfinished_task_old_state(home, known[task_id], wanted, matches, locations, coverage)
@@ -4711,6 +4713,8 @@ def _unfinished_task_checkpoint(reader, repo, key, directory):
         if not current_writer:
             return
         value = json.dumps([body, hashlib.sha256(body.encode()).hexdigest()])
+        if value == expected:
+            return
         try:
             with repo.transaction() as conn:
                 if expected is None:
