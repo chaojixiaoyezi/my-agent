@@ -4286,7 +4286,7 @@ class UnfinishedTaskScan:
 @dataclass(frozen=True)
 class _WakeSweep:
     started_at: float
-    revisit: frozenset[str]
+    revisit: dict[Path, frozenset[str]]
 
 
 # 只记本进程走到末页的时刻和仍需点查的旧任务。调度器逐出不丢号，进程重启重新接管。
@@ -4332,7 +4332,10 @@ class WakeReconcileQueue:
 
 
 class _UnfinishedTaskSourceChanged(OSError):
-    pass
+    # 函数用途: 已读的旧代正文不能用于唤醒，仍按实耗扣减分片。
+    def __init__(self, path, bytes_read):
+        super().__init__(f"唤醒记录读取时换代 {path}")
+        self.bytes_read = bytes_read
 
 
 def unfinished_task_ids_slice(
@@ -4376,6 +4379,7 @@ def unfinished_task_ids_slice(
 @dataclass
 class _UnfinishedTaskCoverage:
     stop_reason: str = "complete"
+    page_busy: bool = False
 
     def changed(self) -> None:
         self.stop_reason = "source_changed"
@@ -4383,6 +4387,13 @@ class _UnfinishedTaskCoverage:
     def unreadable(self) -> None:
         if self.stop_reason == "complete":
             self.stop_reason = "source_unreadable"
+
+    # 函数用途: 只中止出错的目录页，库忙交给已有调度退避，已核实的候选照常交付。
+    def page_error(self, directory, exc):
+        self.unreadable()
+        self.page_busy |= classify_sqlite_operational_error(exc) == "bounded_backoff"
+        if _OwnerHomeDiagnosticLedger.claim(f"wake-cursor:{directory}:{type(exc).__name__}"):
+            _LOGGER.warning("WAKE_SCAN_PAGE_DEFERRED path=%s error=%s，保留原续点，下轮复核", directory, exc)
 
 
 # 函数用途: 只用单层任务名寻址，库里损坏的编号不能把读取带到关联目录外。
@@ -4413,6 +4424,16 @@ def _unfinished_task_scan_steps(cursor, queue):
     matches = {}
     unlocated = {}
     candidates = {}
+    previous_names = previous_sweep.revisit if previous_sweep is not None else {}
+    local_names: dict[Path, set[str]] = {}
+
+    # 函数用途: 字条和主执行还不知道目录。旧关联只回原目录查，不混入全户候选。
+    def direct_names(directory):
+        known = previous_names.get(directory, ())
+        if known:
+            local_names[directory] = set(known)
+        return candidates.keys() | known
+
     main_tasks = set()
     deferred = set()
     open_runs = ()
@@ -4426,8 +4447,6 @@ def _unfinished_task_scan_steps(cursor, queue):
             yield
             limit = max(1, min(cursor.remaining + 1, STORAGE_LANE_SLICE_ENTRIES))
             cursor.remaining -= max(0, queue.read_page(cursor.reader, limit) - 1)
-        if previous_sweep is not None:
-            candidates.update(dict.fromkeys(previous_sweep.revisit))
         for row in queue.pending.values():
             candidates[row["root_task_id"]] = row["created_at"]
             yield
@@ -4454,7 +4473,7 @@ def _unfinished_task_scan_steps(cursor, queue):
             if queue is not None and sweep:
                 history = partial(
                     _unfinished_task_resume, reader, repo, queue.started_at, sweep_times,
-                    candidates, main_tasks, matches, deferred, unlocated,
+                    direct_names, local_names,
                 )
             yield
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -4464,31 +4483,56 @@ def _unfinished_task_scan_steps(cursor, queue):
                 coverage.unreadable()
                 _LOGGER.warning("WAKE_RECONCILE_DB_UNREADABLE path=%s error=%s", db_path, exc)
     closeout_ids = {row["task_id"] for row in open_runs}
-    if sweep or candidates or open_runs:
+    if sweep or candidates or previous_names or open_runs:
         try:
             extra = _configured_task_links_dir(links_root, cursor.conversation_tasks_dir)
         except (OSError, RuntimeError):
             namespace_coverage.unreadable()
             extra = None
-        paths = _unfinished_task_link_source_paths(
-            cursor, links_root, extra, coverage, link_dirs, namespace, namespace_coverage,
-            None if sweep else candidates, history,
-        )
-        for path in paths:
+        unseen = set()
+        if not sweep:
+            for names in previous_names.values():
+                unseen.update(names)
+            unseen.difference_update(candidates)
+
+        # 函数用途: 旧版可能移走关联。原位置全失的编号本轮就去其它目录点查，仍不枚举历史。
+        def paths():
+            yield from _unfinished_task_link_source_paths(
+                cursor, links_root, extra, coverage, link_dirs, namespace, namespace_coverage,
+                None if sweep else direct_names, history,
+            )
+            if unseen:
+                missing = tuple(unseen)
+                for folder in link_dirs:
+                    checked = previous_names.get(folder, ())
+                    for task_id in missing:
+                        if task_id not in checked:
+                            yield folder / f"{task_id}.json"
+
+        for path in paths():
             yield
             if path is None:
                 continue
             task_id = path.stem
+            local = local_names.get(path.parent)
+            pending = local is not None and task_id in local
+            if pending:
+                local.remove(task_id)
             try:
                 link_generation, link = yield from _unfinished_task_read(home, path, "link", task_id)
-                if link is None or link["status"].strip().lower() != THREAD_TASK_LINK_ACTIVE_STATUS:
+                if link is None:
                     continue
+                unseen.discard(task_id)
+                if link["status"].strip().lower() != THREAD_TASK_LINK_ACTIVE_STATUS:
+                    continue
+                pending = True
                 stamps = _unfinished_task_dates(cursor, task_id, link, link_generation, candidates.get(task_id))
                 for state in _unfinished_task_states(cursor, task_id, link, stamps):
                     generation, ledger = yield from _unfinished_task_read(home, state, "ledger", task_id)
                     if ledger is None:
                         continue
-                    if ledger["status"].strip().upper() in _UNFINISHED_RUN_STATUSES:
+                    pending = ledger["status"].strip().upper() in _UNFINISHED_RUN_STATUSES
+                    if pending:
                         previous = matches.get(task_id)
                         if previous is None or str(path) > str(previous[0]):
                             matches[task_id] = path, link_generation, state, generation
@@ -4498,23 +4542,30 @@ def _unfinished_task_scan_steps(cursor, queue):
                     if task_id not in unlocated or str(path) > str(unlocated[task_id][0]):
                         unlocated[task_id] = path, link_generation
             except _UnfinishedTaskSourceChanged:
+                pending = True
                 leaf_coverage.changed()
                 deferred.add(task_id)
             except (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error) as exc:
-                if task_id in candidates or task_id in closeout_ids or task_id in matches:
+                # 首次看到的活动关联可能还没有主执行。账本读错也要随本页留下复核位置。
+                if pending or task_id in candidates or task_id in closeout_ids or task_id in matches:
                     deferred.add(task_id)
                 leaf_coverage.unreadable()
                 if _OwnerHomeDiagnosticLedger.claim(f"wake-task:{path}:{type(exc).__name__}"):
                     _LOGGER.warning("WAKE_TASK_UNREADABLE path=%s error=%s，保留该任务，继续核对其它任务", path, exc)
+            if pending and queue is not None and task_id not in main_tasks:
+                local_names.setdefault(path.parent, set()).add(task_id)
 
     if unlocated:
-        yield from _unfinished_task_legacy(
-            cursor, reader if queue is not None else None, repo, sweep, unlocated, matches, deferred, coverage,
-        )
+        try:
+            yield from _unfinished_task_legacy(
+                cursor, reader if queue is not None else None, repo, sweep, unlocated, matches, deferred, coverage,
+            )
+        except sqlite3.Error as exc:
+            coverage.page_error(home / "tasks", exc)
 
     # 补关核对关联目录拓扑及指定任务的所有关联。无关链接和账本的写入不影响该证据。
     yield from _unfinished_task_verify_namespace(namespace, namespace_coverage)
-    if open_runs and namespace_coverage.stop_reason == "complete":
+    if open_runs and namespace_coverage.stop_reason == "complete" and not coverage.page_busy:
         page = _TaskRunCloseoutPage(link_dirs)
         for task_run in open_runs:
             if not _wake_task_name_valid(task_run["task_id"]) or task_run["task_id"] in deferred:
@@ -4541,7 +4592,8 @@ def _unfinished_task_scan_steps(cursor, queue):
             deferred.add(task_id)
             continue
         filtered.extend(_filter_by_runtime_authority(
-            home, [task_id], {task_id: link}, positive_only=namespace_coverage.stop_reason != "complete",
+            home, [task_id], {task_id: link},
+            positive_only=coverage.page_busy or namespace_coverage.stop_reason != "complete",
             busy_tasks=busy_tasks, ledger_root=state.parent.parent, reader=cursor.reader,
         ))
     reason = namespace_coverage.stop_reason
@@ -4550,18 +4602,17 @@ def _unfinished_task_scan_steps(cursor, queue):
     complete = reason == "complete"
     if busy_tasks:
         reason = "task_lock_busy"
-    elif runtime_db_busy:
+    elif runtime_db_busy or coverage.page_busy:
         reason = "runtime_db_busy"
     # 缺页时不交付完成日期。已读页的续点、待复核编号仍在本户库中，下一轮从缺页接上。
     if queue is not None and complete and not runtime_db_busy:
         # 只留缺少主执行行的未结任务和暂时无法核实的旧候选，下一轮仍须重读文件。
-        revisit = (set(filtered) - main_tasks).union(busy_tasks)
-        revisit.update((matches.keys() & deferred) - main_tasks)
-        revisit.update((candidates.keys() & deferred) - main_tasks)
-        if previous_sweep is not None:
-            revisit.update(previous_sweep.revisit & deferred)
+        # 旧版的关联与账本分开发布。暂缺的账本即使没有排队字条，也要在下一次常规对账点查。
+        revisit = (set(filtered) | deferred | (unlocated.keys() - matches.keys())) - main_tasks
+        revisit.update(busy_tasks)
         queue.finished = _WakeSweep(
-            min(sweep_times, default=queue.started_at) if sweep else previous_sweep.started_at, frozenset(revisit),
+            min(sweep_times, default=queue.started_at) if sweep else previous_sweep.started_at,
+            {folder: frozenset(kept) for folder, ids in local_names.items() if (kept := ids & revisit)},
         )
     return UnfinishedTaskScan(
         task_ids=tuple(filtered), complete=complete, stop_reason=reason,
@@ -4573,8 +4624,11 @@ def _unfinished_task_scan_steps(cursor, queue):
 def _unfinished_task_read(home, path, mode, task_id):
     try:
         generation, record = _unfinished_task_record(home, path, mode, task_id)
-    except (ValueError, RecursionError, _UnfinishedTaskSourceChanged):
-        # 内容损坏或读时换代，无法用已核实的长度记账，本片不再读下一份。
+    except _UnfinishedTaskSourceChanged as exc:
+        yield exc.bytes_read
+        raise
+    except (ValueError, RecursionError):
+        # 内容损坏，无法用已核实的长度记账，本片不再读下一份。
         yield STORAGE_LANE_SLICE_BYTES
         raise
     yield generation[2] if generation else None
@@ -4592,9 +4646,15 @@ def _unfinished_task_record(home, path, mode, task_id):
     if not generation:
         return (), None
     root = home if path.is_relative_to(home) else path.parent
-    data = read_bytes_beneath(root, path.relative_to(root).parts)
-    if data is None or _unfinished_task_state_fp(path, mode) != generation:
-        raise _UnfinishedTaskSourceChanged()
+    data = read_bytes_beneath(root, path.relative_to(root).parts, max_bytes=None)
+    if data is None:
+        raise _UnfinishedTaskSourceChanged(path, 0)
+    try:
+        observed = _unfinished_task_state_fp(path, mode)
+    except _UnfinishedTaskSourceChanged as exc:
+        raise _UnfinishedTaskSourceChanged(path, len(data)) from exc
+    if observed != generation:
+        raise _UnfinishedTaskSourceChanged(path, len(data))
     record = json.loads(data)
     if task_id is None and isinstance(record, dict):
         task_id = record.get("task_id")
@@ -4808,7 +4868,7 @@ def _unfinished_task_state_fp(path, mode):
         st = path.lstat()
     except FileNotFoundError:
         if mode != "ledger":
-            raise _UnfinishedTaskSourceChanged() from None
+            raise _UnfinishedTaskSourceChanged(path, 0) from None
         return ()
     if not S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise OSError(f"任务记录不是独立普通文件 {path}")
@@ -4848,22 +4908,24 @@ def _unfinished_task_checkpoint(reader, repo, key, directory):
                     changed = conn.execute("UPDATE metadata SET value=? WHERE key=? AND value=?", (value, key, expected))
                 current_writer = changed.rowcount == 1
             expected = value
-        # keep: 续点写失败不撤掉已经发现的正向候选，重启后从上一片再核实。
-        except (sqlite3.Error, OSError) as exc:
+        # 写失败必须停在上一页，不能让下一次成功写入越过本页。
+        except OSError as exc:
             if _OwnerHomeDiagnosticLedger.claim(f"wake-cursor:{directory}:{type(exc).__name__}"):
                 _LOGGER.warning("WAKE_SCAN_SAVE_DEFERRED path=%s key=%s error=%s，保留原续点", directory, key, exc)
+            raise
 
     return expected, persist
 
 
 # 函数用途: 在本户运行库核对关联目录的页位置。只把待重读的编号和续点一起发表，绝不持久化执行决定。
-def _unfinished_task_resume(reader, repo, now, sweep_times, candidates, main_tasks, matches, deferred, unlocated,
-                            directory, generation):
+def _unfinished_task_resume(reader, repo, now, sweep_times, direct_names, local_names, directory, generation):
     from .common.cache_freshness import cache_entry_trustworthy
 
     key = "wake.reconcile.links." + hashlib.sha256(os.fsencode(directory.absolute())).hexdigest()
     expected, persist = _unfinished_task_checkpoint(reader, repo, key, directory)
-    page, active, started = {}, set(), now
+    page, started = {}, now
+    direct = direct_names(directory)
+    active = local_names.setdefault(directory, set())
     initial = list(generation)
     trusted = cache_entry_trustworthy(max(generation[2:4]))
     if expected is not None:
@@ -4879,22 +4941,20 @@ def _unfinished_task_resume(reader, repo, now, sweep_times, candidates, main_tas
             if saved["page"] and saved["initial"][:2] == initial[:2]:
                 # 同一目录的增删不能抹掉已读前缀。跨越变动的遍历不能出具未变证明。
                 page, initial = saved["page"], saved["initial"]
-                for task_id in saved["active"]:
-                    candidates.setdefault(task_id, None)
                 trusted = trusted and saved["trusted"] is True
                 started = saved["started"]
+                active.update(saved["active"])
+                direct.update(active)
             elif (not saved["page"] and trusted and saved["trusted"] is True and saved["initial"] == initial
                   and 0 <= now - saved["started"] < DAY_SECONDS):
                 sweep_times.append(saved["started"])
-                for task_id in saved["active"]:
-                    candidates.setdefault(task_id, None)
-                return None, set(candidates), None, None
+                active.update(saved["active"])
+                direct.update(active)
+                return None, direct, None, None
         # keep: 只重建派生续点，旧关联和待唤醒字条均原样保留。
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError) as exc:
             _LOGGER.warning("WAKE_SCAN_CURSOR_INVALID path=%s key=%s error=%s，重新核对本目录", directory, key, exc)
     sweep_times.append(started)
-    direct = set(candidates)
-    first = True
 
     # 函数用途: 一页只借一次库。已结束的主执行不驱动唤醒，取消投影、缺主执行和待办仍须核对原件。
     def inspect(names):
@@ -4914,18 +4974,7 @@ def _unfinished_task_resume(reader, repo, now, sweep_times, candidates, main_tas
         return [f"{task_id}.json" for task_id in ids if task_id not in finished]
 
     # 函数用途: 仅在整页关联和账本读完后前进，强退至多重看本页，另一进程先发表则不覆盖。
-    def save(names, following, complete):
-        nonlocal first
-        if first:
-            # 本轮未结主执行已有持久索引。只在第一页记一次缺权威的旧关联，不随每一片重复交集。
-            active.update((direct & matches.keys()) - main_tasks)
-            active.update((direct & unlocated.keys()) - main_tasks)
-            active.update((direct & deferred) - main_tasks)
-            first = False
-        for name in names:
-            task_id = name[:-5]
-            if task_id in matches or task_id in deferred or task_id in unlocated:
-                active.add(task_id)
+    def save(following, complete):
         body = json.dumps({"page": {} if complete else following, "initial": initial, "trusted": trusted,
                            "started": started, "active": sorted(active)})
         persist(body)
@@ -4958,7 +5007,7 @@ def _unfinished_task_names(
     if link_dirs is not None:
         link_dirs.append(directory)
         if candidates is not None:
-            for task_id in candidates:
+            for task_id in candidates(directory):
                 yield f"{task_id}.json"
             return
     # 工作区根必须列全才能证明命名空间完整；各任务目录可按确定任务名直接复核。
@@ -4993,7 +5042,7 @@ def _unfinished_task_names(
                 pending = inspect(names)
                 yield from pending
                 if complete or scanned:
-                    save(pending, following, complete)
+                    save(following, complete)
             if complete:
                 return
             if not scanned:
@@ -5002,6 +5051,8 @@ def _unfinished_task_names(
                     workspace_coverage.unreadable()
                 return
             page_cursor = following
+    except sqlite3.Error as exc:
+        coverage.page_error(directory, exc)
     except (FileNotFoundError, NotADirectoryError):
         coverage.changed()
         if workspace_coverage is not None:
