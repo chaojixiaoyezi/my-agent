@@ -45,7 +45,7 @@ def test_conflict_answer_is_a_complete_visible_replace(tmp_path, batch):
     assert "用户这次说的是更正，就马上照这个再调一次；不是更正就如实告诉用户没记上" in answer["hint"]
     assert "reason_code" not in answer["hint"]
     call = result["next_call"]
-    assert call == dict(operation, action="replace", entry_id=record.entry_id)
+    assert call == dict(operation, action="replace", entry_id=record.entry_id, version=record.version)
     assert validate_tool_input(call, tool.model_spec.input_schema).ok
     assert tool.agent.memory.read_ids([record.entry_id])[0] == record
     updated = json.loads(tool.execute(call).output)
@@ -118,3 +118,61 @@ def test_feishu_same_subject_resolves_only_inside_callers_home(tmp_path):
                     assert json.loads(tool.execute(receipt["next_call"]).output)["saved"]
         finally:
             agent.tools.close_mcp_clients()
+
+
+def test_older_suggestion_cannot_overwrite_an_intervening_correction(tmp_path):
+    tool, original, operation = _conflict(tmp_path)
+    receipt, = json.loads(tool.execute(operation).output)["results"]
+    previous_call = receipt["next_call"]
+    request = tool.agent._current_run_params
+    previous_request = request.request_id
+    request.request_id = "newer-correction"
+    newer = "这是刚刚再次更正的新编号"
+    tool.agent.conversation_store.messages.append({
+        "thread_id": request.task_attributes["conversation_thread_id"], "role": "user", "content": newer,
+        "metadata": {"gateway_request_id": request.request_id}})
+    fresh = tool.execute(dict(operation, action="replace", entry_id=original.entry_id, content=newer))
+    assert json.loads(fresh.output)["saved"], fresh.output
+    latest, = tool.agent.memory.read_ids([original.entry_id])
+    assert latest.content == newer and latest.version == original.version + 1
+    request.request_id = previous_request
+    refused = tool.execute(previous_call)
+    assert tool.agent.memory.read_ids([original.entry_id]) == [latest], refused.output
+    assert previous_call["version"] == receipt["conflicting_entry"]["version"] == original.version
+    assert not refused.ok and refused.error_code == "MEMORY_VERSION_CONFLICT"
+    assert refused.effect_outcome == "not_started" and "期间有更新" in refused.output
+    assert "保留" in refused.output and '"action":"list"' in refused.next_action
+
+
+def test_version_guard_after_visibility_and_before_observation(tmp_path):
+    tool, record, operation = _conflict(tmp_path)
+    args = dict(operation, action="replace", entry_id=record.entry_id)
+    for invalid in [True, None, 0, 1.0, "1", 1 << 63]:
+        refused = tool.execute(dict(args, version=invalid))
+        assert refused.error_code == "TOOL_INVALID_ARGUMENTS" and refused.effect_outcome == "not_started"
+    for invalid in [dict(operation, version=1), dict(args, version=1, verdict="wrong"), dict(args, note="说明")]:
+        assert tool.execute(invalid).error_code == "TOOL_INVALID_ARGUMENTS"
+    tool.agent._current_run_params.memory_recall_scope = MemoryRecallScope(())
+    hidden = tool.execute(dict(args, version=record.version + 1))
+    absent = tool.execute(dict(args, version=record.version + 1, entry_id="absent"))
+    assert hidden.output == absent.output and hidden.error_code == absent.error_code != "MEMORY_VERSION_CONFLICT"
+    assert tool.agent.memory.all() == [record]
+
+
+def test_version_change_after_observation_preserves_newer_value(tmp_path, monkeypatch):
+    tool, record, operation = _conflict(tmp_path)
+    receipt, = json.loads(tool.execute(operation).output)["results"]
+    observe = tool.agent.memory_candidates.observe_many
+
+    def race(observations):
+        assert observations[0].target_entry_version == receipt["conflicting_entry"]["version"]
+        saved = observe(observations)
+        tool.agent.memory.apply_batch([{"action": "replace", "entry_id": record.entry_id,
+                                        "content": "其他会话的新编号", "expected_version": record.version}])
+        return saved
+
+    monkeypatch.setattr(tool.agent.memory_candidates, "observe_many", race)
+    refusal = json.loads(tool.execute(receipt["next_call"]).output)
+    assert not refusal["saved"] and not refusal["active_memory_changed"]
+    assert "期间有更新" in refusal["hint"] and "保留" in refusal["hint"]
+    assert tool.agent.memory.read_ids([record.entry_id])[0].content == "其他会话的新编号"

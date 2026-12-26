@@ -218,7 +218,7 @@ def _remember_input_schema(
     }
     fields["operations"] = {"type": "array", "items": operation_schema}
     fields["cursor"] = {"type": "string"}
-    fields["version"] = {"type": "integer", "minimum": 1, "description": "correct 的原版本。"}
+    fields["version"] = {"type": "integer", "minimum": 1, "description": "correct 或 replace 时所见的原版本。"}
     fields["verdict"] = {"type": "string", "enum": list(_CORRECTION_VERDICTS),
                          "description": "纠错结论。"}
     fields["note"] = {"type": "string", "maxLength": _MAX_CONTENT_CHARS,
@@ -303,8 +303,8 @@ class RememberTool(BaseTool):
         if action not in {"add", "list", "replace", "remove", "batch", "correct"}:
             return _memory_error("action 必须是 add/list/replace/remove/batch/correct",
                                  "TOOL_INVALID_ARGUMENTS", not_started=True)
-        if action != "correct" and {"version", "verdict", "note"} & params.keys():
-            return _memory_error("version、verdict、note 仅用于 correct。请移除这些字段或改用 correct。",
+        if action != "correct" and ({"verdict", "note"} & params.keys() or ("version" in params and action != "replace")):
+            return _memory_error("version 仅用于 replace 或 correct，verdict、note 仅用于 correct。请移除不适用的字段。",
                                  "TOOL_INVALID_ARGUMENTS", not_started=True)
         memory = getattr(self.agent, "memory", None)
         if memory is None or not hasattr(memory, "all"):
@@ -392,10 +392,10 @@ def _suggest_conflict_replace(result, operation, candidate, candidates, memory, 
     result["conflicting_entry"] = {
         "entry_id": target.entry_id, "version": target.version, "content": redact_memory_quote(target.content)[:80],
     }
-    # replace 由编号继承正式范围并冻结当前版本，version 是 correct 专用参数。
+    # 范围继承正式条目，版本必须与本次展示来自同一条记录。
     call, = _memory_operations(operation, "replace")
     call.pop("scope", None)
-    call["entry_id"] = target.entry_id
+    call.update(entry_id=target.entry_id, version=target.version)
     result["next_call"] = call
 
 
@@ -578,6 +578,9 @@ def _remember_write_result(
             hint += " 原候选的有效期不一致。请核对当前可见条目；已有正式条目时用 remember(action=replace) 更新有效期。"
     if any(item.get("conflicting_entry") for item in promotion_results):
         hint += " 查看冲突项的 conflicting_entry 和 next_call。用户这次说的是更正，就马上照这个再调一次；不是更正就如实告诉用户没记上。"
+    if any(item.get("reason_code") in {"TARGET_ENTRY_STALE_OBSERVATION", "TARGET_ENTRY_CONCURRENT_WRITE"}
+           for item in promotion_results):
+        hint += " 条目期间有更新，已保留较新的值，不要重放旧更正。"
     if batch_incomplete:
         hint += " 其余操作尚未写入候选，请单独重新提交。"
     pending_bindings = [item for item in promotion_results if item.get("project_binding_status") == "pending"]
@@ -620,6 +623,7 @@ def _memory_operations(
         return [dict(item) for item in raw]
     allowed = {
         "entry_id",
+        "version",
         "content",
         "kind",
         "tags",
@@ -676,6 +680,16 @@ def _prepare_observation(
     entry_id, target = target_result
     if target is not None and scope is not None and not recall.long_term_record_matches_scope(target, scope):
         return _unavailable_target(index)
+    # 先核对可见性再报告版本冲突，后续并发变化仍由晋升与正式写入的版本检查拦截。
+    version = operation.get("version", getattr(target, "version", None))
+    if "version" in operation:
+        if action != "replace" or type(version) is not int or not 0 < version < 1 << 63:
+            return _memory_error(f"第 {index} 个操作仅 replace 可带原条目的正整数 version。",
+                                 "TOOL_INVALID_ARGUMENTS", not_started=True)
+        if version != target.version:
+            return _memory_error(f"第 {index} 个操作没记上，期间有更新，已保留较新的值。",
+                                 "MEMORY_VERSION_CONFLICT", not_started=True,
+                                 hint='请先调 remember {"action":"list"} 核对最新内容，不要重放旧更正。')
     body = _validated_candidate_body(operation, target, action=action, index=index)
     if isinstance(body, ToolHandlerOutcome):
         return body
@@ -714,7 +728,7 @@ def _prepare_observation(
         target_entry_id=entry_id,
         promotion_target="long_term",
         observation_id=observation_id,
-        target_entry_version=getattr(target, "version", None),
+        target_entry_version=version,
         learning_source=remember_source_projection(agent, provenance.message_refs, provenance.tool_refs),
     )
 
