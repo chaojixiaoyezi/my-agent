@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.adapter import delivery
 from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply
 from agent_py_agent.agent.delivery.registry import build_default_channel_registry
 from agent_py_agent.agent.delivery.service import DeliveryService
@@ -171,15 +172,36 @@ def test_changed_large_receipt_preserves_new_disposition(owner_store, monkeypatc
 
 def test_file_beyond_receipt_limit_is_kept_without_opening(owner_store, monkeypatch):
     store, _channel = owner_store
-    store._ensure_dirs()  # 第一次用要先建表，那会吃掉整片时间
+    store._ensure_dirs()
     path = store._sent_path("large")
     put_kept(path, bytes(1024 * 1024 + 1), mtime_ns=1_000_000_000)
-    native = kept_files.read_with_stat
+    clock = delivery.monotonic()
+    window = delivery._sent_receipt_window
 
-    def checked_read(candidate, **options):
-        assert candidate != path, "超限的回执只能查大小，不能先读取正文"
-        return native(candidate, **options)
+    def expire_after_selection(owner, deadline):
+        nonlocal clock
+        fresh = owner._sent_window is None
+        selected = window(owner, deadline)
+        assert selected == [path.name]
+        if fresh:
+            clock = deadline
+        return selected
 
-    monkeypatch.setattr(kept_files, "read_with_stat", checked_read)
-    report = store.maintain_sent_receipts(now=1_000_000, force=True)
+    def guard_body_read(native):
+        def checked_read(candidate, **options):
+            assert candidate != path, "超限的回执只能查大小，不能先读取正文"
+            return native(candidate, **options)
+        return checked_read
+
+    monkeypatch.setattr(kept_files, "read_with_stat", guard_body_read(kept_files.read_with_stat))
+    monkeypatch.setattr(kept_files, "read", guard_body_read(kept_files.read))
+    monkeypatch.setattr(delivery, "monotonic", lambda: clock)
+    monkeypatch.setattr(delivery, "_sent_receipt_window", expire_after_selection)
+    # 第一拍刚选出名字就到期。下一拍按原调度继续处理同一窗口，无需强制扫描。
+    first = store.maintain_sent_receipts(now=1_000_000, force=True)
+    assert not first["complete"] and first["scanned"] == first["deleted"] == 0
+    assert first["kept"] == {} and store._sent_window == [path.name] and kept_exists(path)
+    report = store.maintain_sent_receipts(now=1_000_000)
+    assert report["complete"] and report["scanned"] == 1
+    assert report["deleted"] == report["freed_bytes"] == 0
     assert report["kept"] == {"oversized": 1} and kept_exists(path)
