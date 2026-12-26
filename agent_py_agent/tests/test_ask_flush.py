@@ -234,19 +234,19 @@ def _capture_run(root, owner, tool, stop):
         mark("accepted")
         claim = claim_request(paths, pending)
         mark("claimed")
+        promote = GatewayTaskBindingWriter.__call__
+
+        # 函数用途: 记录任务目录和原执行代次都已挂回网关的时刻。
+        def promoted(writer, link):
+            result = promote(writer, link)
+            assert result
+            mark("promoted")
+            return result
+
+        patch.setattr(GatewayTaskBindingWriter, "__call__", promoted)
         if tool == "append":
             model = _Append(["A"])
             execute = WriteFileTool.execute
-            promote = GatewayTaskBindingWriter.__call__
-
-            # 函数用途: 记录任务目录和原执行代次都已挂回网关的时刻。
-            def promoted(writer, link):
-                result = promote(writer, link)
-                assert result
-                mark("promoted")
-                return result
-
-            patch.setattr(GatewayTaskBindingWriter, "__call__", promoted)
 
             # 函数用途: 文件和原子发布凭据都已生效，工具还没交回结果。
             def written(writer, params):
@@ -304,7 +304,7 @@ def _capture_run(root, owner, tool, stop):
 
 @pytest.mark.parametrize(("owner", "gw_cut", "user_cut"), [
     ("tui", "claimed", "accepted"), ("tui", "bound", "created"), ("feishu", "claimed", "created"),
-    ("tui", "claimed", "settled"), ("feishu", "delivered", "settled"),
+    ("tui", "claimed", "settled"), ("feishu", "delivered", "settled"), ("tui", "promoted", "settled"),
     ("tui", "promoted", "created"), ("feishu", "promoted", "created"),
     ("tui", "promoted", "published"), ("feishu", "promoted", "published"),
     ("tui", "published", "published"), ("feishu", "published", "published"),
@@ -324,6 +324,12 @@ def test_restart_after_cut(tmp_path, monkeypatch, owner, gw_cut, user_cut):
     rid, gateway, runtime, cuts = json.loads((tmp_path / "cuts.json").read_text())
     _cut_wal(Path(gateway), cuts[gw_cut][0])
     _cut_wal(Path(runtime), cuts[user_cut][1])
+    if user_cut == "settled":
+        # 只损坏本进程刚生成的公开副本，恢复不能依赖其存在，也不能补跑工具。
+        page, = Path(runtime).parent.glob("workspace/runtime/workspaces/*/conversations/display_archives/*/*/0.json")
+        page.unlink()
+        if owner == "feishu":
+            page.with_name("manifest.json").write_bytes(b'{"schema":')
     model = _Append(["A"], offset=100) if append else _Model(None)
     monkeypatch.setattr(http, "post_json", model)
     successor = _owner_agent(tmp_path, owner)
@@ -582,3 +588,92 @@ def test_standalone_calibration_still_waits(tmp_path, monkeypatch):
     assert calibration.read_owner_ratio(agent, "tokenizer") == {}
     assert calibration.record_owner_ratio(agent, "tokenizer", 8192, 5200)
     assert calibration.read_owner_ratio(agent, "tokenizer")["provider_input_tokens"] == 5200
+
+
+# 函数用途: 两档历史都已有真实分页、费用、展示目录和活动统计卷，再各追加同一个新任务。
+def _step_with_history(root, owner, size, calls):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation import ConversationStore, display_archive, task_history
+    from agent_py_agent.agent.conversation.models import ThreadTaskLink
+    from agent_py_agent.agent.observability import telemetry_ledger as telemetry
+    from agent_py_agent.agent.user_space import run_workspace
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
+
+    home = home_paths(root)
+    kept_files.enable_gateway_on_startup(home.root)
+    person = home.root / "owners" / owner
+    store = ConversationStore(person / "conversations")
+    agent = SimpleNamespace(conversation_store=store)
+    thread = store.threads.create(owner_id=owner, owner_home=str(person), title="已有分页的会话")
+    path = store.storage.thread_path(thread.thread_id)
+    ids = tuple(f"done-{n}" for n in range(size))
+    book = telemetry.ToolTelemetryLedger(person, owner_id=owner)
+    book.record_tool_call(dict(call_id="seed", tool_name="read"))
+    source = person.joinpath(*telemetry.PARTS, "tool_calls.jsonl")
+    with source.open("a") as stream:
+        for key in ids:
+            link = ThreadTaskLink(thread.thread_id, key, "已完成", status="completed")
+            store.storage.task_path(key).write_text(json.dumps(link.to_dict()))
+            row = telemetry.ToolCallRecord(call_id=key, task_id=key, tool_name="read", owner_id=owner)
+            stream.write(telemetry._encode(row.to_dict()))
+    assert source.stat().st_size < telemetry.TELEMETRY_VOLUME_MAX_BYTES
+    task_history.initialize(path, replace(thread, task_ids=ids))
+    store.threads.write(replace(thread, task_ids=ids[-task_history.PAGE_SIZE:], task_history_version=1))
+    cost = CostLedger(database=person / "metrics/cost.db")
+    cost._persist({(key, "2026-12-26"): 1.0 for key in ids})
+    display_archive.archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "先前展示"}])
+    request = run_workspace.EnsureRunWorkspaceRequest(
+        home=person, template="runs/{date}/{task_name}", task_name="open", user_prompt="追加新任务",
+        task_id="open", run_id="run", request_id="request", owner_id=owner, owner_home=str(person),
+    )
+    calls.clear()
+    with _count_owner_fs_calls(person) as events:
+        store.tasks.bind({"thread_id": thread.thread_id, "task_id": "open", "goal": "当前任务"})
+        run_workspace.activate_run_workspace(person / "runs/2026-12-26/open", request)
+        book.record_tool_call(dict(call_id="open", task_id="open", tool_name="read"))
+        cost._persist({("open", "2026-12-26"): 1.0})
+        ref = display_archive.archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "本次展示"}])
+    totals = len(events), len(calls)
+    reopened = ConversationStore(person / "conversations")
+    assert task_history.page(path, reopened.threads.require(thread.thread_id), cursor=size) == (("open",), None)
+    assert reopened.tasks.load("open").status == "active"
+    assert cost.total_cost() == size + 1
+    assert display_archive.read_display_archive_page(reopened, ref, 0)["rows"][0]["text"] == "本次展示"
+    return totals
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
+# 函数用途: 对照 200 和 2000 个已结束任务，本次绑定和记录不应随历史增加文件访问与同步。
+def test_history_step_cost(tmp_path, monkeypatch, owner):
+    calls = _sync_count(monkeypatch)
+    with kept_files.writable_process_scope(True):
+        small, large = (_step_with_history(tmp_path / str(size), owner, size, calls) for size in (200, 2000))
+    print(owner, "文件事件和文件同步", small, large)
+    assert large[0] <= small[0] + 2
+    assert large[1] == small[1] <= 8
+
+
+# 函数用途: 独立展示只看有界原页，缺页与截断的清单都返回明确的预览提示，并保留其它归档。
+def test_missing_public_copy_is_not_a_replay_request(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation import display_archive
+    from agent_py_agent.tests.test_display_archive import _owner
+
+    agent, thread = _owner(tmp_path)
+    store = agent.conversation_store
+    prior = display_archive.archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "旧页"}])
+    calls = _sync_count(monkeypatch)
+    ref = display_archive.archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "新页"}])
+    assert not calls
+    root = display_archive.display_archive_dir(store.storage.root / "display_archives", ref["archive_id"])
+    for path, data in (("0.json", b""), ("0.json", None), ("manifest.json", b'{"schema":')):
+        if data is None:
+            (root / path).unlink()
+        else:
+            (root / path).write_bytes(data)
+        with pytest.raises(display_archive.DisplayArchiveError) as error:
+            display_archive.read_display_archive_page(store, ref, 0)
+        assert error.value.code == "DISPLAY_ARCHIVE_UNAVAILABLE"
+        assert display_archive.read_display_archive_page(store, prior, 0)["rows"][0]["text"] == "旧页"

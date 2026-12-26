@@ -184,8 +184,8 @@ def _archive_root(store: object) -> Path:
     return root
 
 
-# LLM: UUID目录及排他新建防覆写；fdopen失败也关闭裸FD，私有文件fsync后由producer发表manifest。
-# 函数用途: 保存一个不可覆写 JSON 页，关闭前落盘，确保发布后的页面完整。
+# LLM: UUID目录及排他新建防覆写，逐页关闭后才发表清单。展示副本不承担操作回执或终答恢复。
+# 函数用途: 保存一个不可覆写 JSON 页，断电后的缺页或坏页由有界读口明确提示保留预览。
 def _write_json_new(directory: Path, name: str, payload: dict, *, dir_fd: int | None) -> None:
     if dir_fd is not None:
         descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
@@ -194,8 +194,6 @@ def _write_json_new(directory: Path, name: str, payload: dict, *, dir_fd: int | 
     with _fdopen_owned(descriptor, "w", encoding="utf-8") as stream:
         # json.dump 每次都留下一组互相引用的编码闭包，只能等全停顿的循环回收；一页有界，直接一次编码，字节相同。
         stream.write(hot_json.dumps(payload, ensure_ascii=False, compact=True))
-        stream.flush()
-        os.fsync(stream.fileno())
 
 
 # LLM: nofollow拒绝危险叶；脱链FD不接受正文而按缺失交调用方有限重读，前后fstat仍拒绝多链接。
