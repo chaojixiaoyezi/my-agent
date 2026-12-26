@@ -66,8 +66,8 @@ from .background_process_launch import (
     start_background_process,
     validate_launch_owner_scopes,
 )
-from .listen_scope import DEFAULT_LISTEN_SCOPE, LISTEN_SCOPES, normalize_listen_scope
 from .filesystem_path_recovery import locate_path_hint
+from .listen_scope import DEFAULT_LISTEN_SCOPE, LISTEN_SCOPES, normalize_listen_scope
 from .models import (
     ApprovalPolicy,
     BaseTool,
