@@ -246,6 +246,8 @@ def _round_days(rounds, errors):
             field = "ended_at"
             # 单独查调用的读者允许只给起始时刻，待办表始终同时提供两个值。
             end = item.get(field, start)
+            if end <= 0:
+                raise ValueError("轮次结束时间必须大于零")
             last = date.fromtimestamp(end) + timedelta(days=1)
             if end < start:
                 raise ValueError("轮次结束时间早于开始时间")
@@ -991,7 +993,7 @@ def prune_usage(conn, *, now, invocation_days=31, aggregate_days=92, limit=2000)
     position = _prune_position(conn, now)
     removed = 0
     detail = conn.execute(
-        "SELECT run_id,ended_at FROM usage_rounds WHERE (ended_at,run_id)>(?,?) AND ended_at<? "
+        "SELECT run_id,ended_at FROM usage_rounds WHERE (ended_at,run_id)>(?,?) AND ended_at>0 AND ended_at<? "
         "ORDER BY ended_at,run_id LIMIT ?",
         (*position, detail_cut, limit)).fetchall()
     for run_id, _ended in detail:
@@ -1000,7 +1002,8 @@ def prune_usage(conn, *, now, invocation_days=31, aggregate_days=92, limit=2000)
     if detail:
         state = {"ended_at": detail[-1][1], "run_id": detail[-1][0]}
         _save_state(conn, "prune", state)
-    for (run_id,) in conn.execute("SELECT run_id FROM usage_rounds WHERE ended_at<? LIMIT ?",
+    # 非正时间不能证明已到期，文本和越界的大数也不在这个时间区间内。
+    for (run_id,) in conn.execute("SELECT run_id FROM usage_rounds WHERE ended_at>0 AND ended_at<? LIMIT ?",
                                   (aggregate_cut, limit)).fetchall():
         conn.execute("DELETE FROM usage_state WHERE key=?", ("lookup_retry:" + run_id,))
         for table in ("usage_invocations", "run_asset_usage", "usage_rounds"):
@@ -1091,15 +1094,17 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
     result["partial"] = not reached
     progress.phase = "pending_extraction"
     # 按原 coverage/ended_at 索引（含 rowid）翻页，不重复扫描本拍已延期的队头。
-    after = (0.0, 0)
+    after = ()
     scripts = _PassScripts(owner_home)
     while time.monotonic() < deadline:
         if _lookup_delayed(failure, current):
             break
         with usage_connection(owner_home) as conn:
+            # 首批从索引的真实起点取，负时间也需要逐行记录错误。
+            seek = "AND (ended_at,r.rowid)>(?,?) " if after else ""
             pending = conn.execute(
                 "SELECT run_id,job_id,rule_id,status,started_at,ended_at,seconds,target,r.rowid,s.payload" +
-                _PENDING_SOURCE + "AND (ended_at,r.rowid)>(?,?) ORDER BY ended_at,r.rowid LIMIT ?",
+                _PENDING_SOURCE + seek + "ORDER BY ended_at,r.rowid LIMIT ?",
                 (*after, max_rounds)).fetchall()
         if not pending:
             break
