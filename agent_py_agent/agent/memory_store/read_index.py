@@ -172,8 +172,9 @@ class MemoryReadIndex:
                   "cursor": [segment_no, row_no], "completed_paths": sorted(completed), "delta_revisions": revisions,
                  "partial_path": _segment_key(root["segments"][segment_no]) if row_no else None}
         payload_bytes = sum(len(value.encode()) for row in prepared for value in row[7:])
+        # 空库的每张表和每条索引各占一页，共十七页，按二十页留。
         # 词面投影还会展开 trigram、倒排及身份 B-tree 页；SQLite 用同一边界硬限制文件增长。
-        growth = 65536 + payload_bytes * 12 + len(prepared) * 2048
+        growth = 81920 + payload_bytes * 12 + len(prepared) * 2048
         db_limit = self._admit_sqlite(admission, growth)
 
         # LLM: 本叶只有已准备的有界SQL和连接生命周期，不读取正文或等待领域锁；忙库零等待失败保原水位。
