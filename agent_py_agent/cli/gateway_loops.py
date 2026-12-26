@@ -9892,7 +9892,7 @@ class _GatewayOrphanReconciler:
                     return {}
                 rows = conn.execute(
                     "SELECT owner_ref, checked_ns, stamp FROM orphan_checked "
-                    "WHERE owner_ref IN (SELECT value FROM json_each(?))", (json.dumps(refs),))
+                    "WHERE owner_ref IN (SELECT value FROM json_each(?))", (hot_json.dumps(refs),))
                 return {row[0]: (row[1], row[2]) for row in rows}
         except (OSError, sqlite3.Error) as exc:
             _print_gateway_loop_error("gateway_orphan_reconcile.read_checked", "orphan-reconcile", exc)
