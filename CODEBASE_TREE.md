@@ -1,3 +1,10 @@
+## 静置网关的逐户检查和分片维护
+
+- `agent_py_agent/agent/owner_wake_discovery.py` 按唤醒来源核对安静依据，`agent_py_agent/agent/user_space/owner_quiet_revisions.py` 管理原有描述符额度内的目录通知。
+- `agent_py_agent/tests/test_next_idle_discovery.py` 和 `test_next_idle_minutes.py` 核对单户成本、跨进程唤醒、目录替换和百户与千户分页。
+- `agent_py_agent/tests/test_next_idle_routes.py`、`test_next_idle_events.py` 和 `test_next_idle_archive.py` 覆盖迁移见证、分批释放写权、策略变更及待补归档。
+- `agent_py_agent/tests/test_next_idle_lanes.py`、`test_next_idle_sources.py` 和 `test_next_idle_workers.py` 覆盖调度、回执、退席、通知、分片迁移、后台任务及进程清单。
+
 ## 创建事务和工具索引的分层
 
 - `agent_py_agent/agent/concurrency/creation_scope.py` 保存原创建事务的线程内登记，供持锁方和投影写入方共享退出回调。
