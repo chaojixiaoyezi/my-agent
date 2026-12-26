@@ -119,15 +119,15 @@ def entry_if_there(path: str | os.PathLike[str]) -> os.stat_result | None:
     return entry(name)
 
 
-# 函数用途: 缺失的同级旧目录共用这一步看过的上级。缺的那一级仍现查；不能凭这里的结果打开文件。
+# 函数用途: 同级旧目录共用缺失上级的核对。上级存在时，叶子只由调用方沿完整路径核验一次。
 def missing_directory(root: Path, directory: Path) -> bool:
     if _STEP.looks is None or os.name == "nt":
         return False
     parts = directory.relative_to(root).parts
-    if ".." in parts or entry_if_there(directory) is not None:
+    if len(parts) < 2 or ".." in parts or entry(directory.parent) is not None:
         return False
     current = root
-    for name in ("", *parts):
+    for name in ("", *parts[:-1]):
         current /= name
         info = entry(current)
         if info is None:
