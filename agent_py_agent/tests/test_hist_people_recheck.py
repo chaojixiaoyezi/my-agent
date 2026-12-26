@@ -61,10 +61,11 @@ def test_early_wake_between_two_regular_rounds(tmp_path, monkeypatch, count):
         probe.activate_revisions(hints._source_current)
         assert probe.revisions is None
         for _ in range(2):
-            _round(hints, clock, hints.rescan + 1, wake=False)
+            _round(hints, clock, max(0, probe.next_sweep_at - clock.tick) + 1, wake=False)
         assert len(probe._settled) == len(owners) and not probe._sweep_failed
-        first = _round(hints, clock, hints.rescan + 1, wake=False)
+        first = _round(hints, clock, probe.next_sweep_at - clock.tick, wake=False)
         planned = probe.next_sweep_at
+        assert planned - clock.tick == len(owners) * discovery._SWEEP_REST_PER_QUIET_OWNER_SECONDS > hints.rescan
         key = owners[-1]
         hints.index.note_deadline(key, "runtime_wake", clock.now - 1, revision=activity.next_hint_revision())
         early, calls = _file_operations(monkeypatch, lambda: _round(hints, clock, 1, wake=True))
@@ -102,7 +103,9 @@ def test_wake_keeps_regular_review_deadline(tmp_path, monkeypatch):
             future.set_result(hints.discovery.page(hints.home.owners_dir, limit=16, after_cursor=None, priority_wake=True))
             supervisor._apply_owner_discovery(future, None, hints.backstop)
             checks.append(supervisor._next_wake_rescan_at - deadline)
-            assert _round(hints, clock, deadline - clock.tick, wake=False) == len(owners)
+            # 到点仍来看一次；安静的户没有新动静，留给下一次扫盘。
+            assert _round(hints, clock, deadline - clock.tick, wake=False) == 0
+            assert _round(hints, clock, hints.discovery.next_sweep_at - clock.tick, wake=False) == len(owners)
     print("regular-drift", checks)
     assert checks == [0, 0]
 
@@ -392,3 +395,42 @@ def test_quiet_due_changes_between_publications(tmp_path, monkeypatch):
                 assert result[last] == hints._armed[last, "scheduler_due"] == revised
     print("changed-during-publish", costs)
     assert costs[1] <= costs[0] + 8
+
+
+# 函数用途: 数一页里看一眼、重算签名、完整判定各走了几次。
+def _stages(monkeypatch):
+    seen = []
+    for name, function in (("glance", "_sources_unchanged"), ("signature", "_owner_fact_signature_or_none"),
+                           ("facts", "_evaluate_owner_fact_kind")):
+        real = getattr(discovery, function)
+        monkeypatch.setattr(discovery, function,
+                            lambda *args, _real=real, _name=name, **options: seen.append(_name) or _real(*args, **options))
+    return seen
+
+
+# 函数用途: 数据库连接开合会在主文件夹里生成又删掉两个旁边的文件；这不算有变化，真多出一个文件才算。
+@pytest.mark.parametrize("count", (200, 2_000))
+def test_opening_a_database_does_not_wake_its_owner(tmp_path, monkeypatch, count):
+    with _gateway(tmp_path, count) as (hints, owners, _):
+        clock, probe = _clock(monkeypatch), hints.discovery
+        for _ in range(3):
+            _round(hints, clock, max(0, probe.next_sweep_at - clock.tick) + 1, wake=False)
+        assert len(probe._settled) == len(owners) and all(row.watched for row in probe._settled.values())
+        homes = [tmp_path / "owners/providers/feishu/users" / key[-1] for key in owners]
+        seen = _stages(monkeypatch)
+
+        def lap():
+            seen.clear()
+            assert _round(hints, clock, probe.next_sweep_at - clock.tick, wake=False) == len(owners)
+            return [seen.count(stage) for stage in ("glance", "signature", "facts")]
+
+        for home in homes:
+            before = home.stat().st_mtime_ns
+            (home / "runtime.db-shm").touch()
+            (home / "runtime.db-shm").unlink()
+            assert home.stat().st_mtime_ns != before
+        clock.now += 5
+        assert lap() == [len(owners), 0, 0]
+        (homes[0] / "quota.json").write_text("{}")
+        clock.now += 5
+        assert lap() == [len(owners), 1, 1]

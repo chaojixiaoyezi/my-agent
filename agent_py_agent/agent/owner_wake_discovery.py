@@ -165,9 +165,12 @@ _SNAPSHOT_LOCK = threading.Lock()
 # 600s 下稳态每 5 轮重扫现读一次,同时把未建模风险的最大陈旧窗口钉死在 10 分钟内。
 _FACT_TTL_SECONDS = 600.0
 # 逐路径覆盖已足够的户只复核维护期限，覆盖不全的仍按原规则完整重看。
-# measured: 12-24 在 40 个安静的人身上量过，完整重看一户约 340 次文件调用；十分钟一轮要占每秒十几次，半小时一轮降到四次上下。
-# 签名一直没变的 owner 隔多久兜底完整重看一次；签名核对的是全部读源的代次，真有改动下一轮就看得到，不等它。
-_SETTLED_RECHECK_SECONDS = 1800.0
+# measured: 12-26 在 1,144 人的真实数据上量过，复核一户约 175 到 570 次文件调用；半小时一轮要占每秒 110 到 360 次，六小时一轮不到 30 次。
+# 签名一直没变的 owner 隔多久兜底复核一次；签名核对的是全部读源的代次，真有改动下一轮就看得到，不等它。
+_SETTLED_RECHECK_SECONDS = 21600.0
+# measured: 12-26 同一份数据，扫完一轮只歇两分钟时每秒约 800 次文件调用，一刻不停；每户摊一秒后只剩看一眼的二三十次。
+# 整轮扫盘只兜底：本机各处的改动都另有通知。安静的人越多，两轮之间就歇得越久，每多一户多歇这么多秒。
+_SWEEP_REST_PER_QUIET_OWNER_SECONDS = 1.0
 # 条目上界按"一页 owner 数 × 若干页"取:太小时大 owners 目录会 LRU 抖动(实测 500 owner/页
 # 时 256 条会让后半页每轮重新现读)。条目本身只有摘要与时刻,1024 条约 200KB。
 _FACT_MAX_ENTRY_COUNT = 1024
@@ -224,6 +227,8 @@ class _WatchedSources:
     roots: tuple[Path, ...]
     revisions: tuple  # 不在磁盘上的代次：策展设置、各会话库的唤醒规划
     soft_revision: str
+    absent: tuple[str, ...]  # 主文件夹里还没有的名字
+    folder: tuple[int, ...]  # 确认这些名字都不在时主文件夹的代次；还没放稳时为空
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,8 +419,8 @@ class _ActivityDiscovery:
             # 最后一页也可能分拍，不能只校验 SQL 续点而沿用旧库剩余的提示。
             database = self.index.wake_database_identity()
             changes = self._changes(database, started, limit)
-            # 无目录通知时，常规两次扫盘之间仍按原间隔复核已知户。提前通知只取有信号、
-            # 未判定和到期的户。磁盘页本身已覆盖安静户，不能再按旧的完整判定时间重排一遍。
+            # 两次扫盘之间按原间隔复核的只有有待办、有新动静、未判定和到期的户。
+            # 安静的户都在扫盘那一轮里看，不能每分钟把所有人重排一遍。
             review = (self.revisions is None and after_cursor is None
                       and self.next_review_at <= started < self.next_sweep_at)
             if self._priority_tail and self._priority_tail[0] == database:
@@ -425,7 +430,7 @@ class _ActivityDiscovery:
                     now=now, facts_before=now - self.freshness_seconds, limit=limit,
                     after=priority_cursor, expected_database=database,
                     # 订阅尚未签完首轮目录时，变更队列还不能消费，保留原有的首轮复核。
-                    include_stale=review or (self.revisions is not None and self.revisions.topology is None))
+                    include_stale=self.revisions is not None and self.revisions.topology is None)
                 priorities = list(dict.fromkeys((*priorities, *changes)))
         else:
             priorities = self.index.priority_owners(now=now, facts_before=now - self.freshness_seconds, limit=limit)
@@ -503,7 +508,8 @@ class _ActivityDiscovery:
             self._priority_cursor = priority_cursor
         if page is not None and cursor is None:
             completed = time.monotonic()
-            self.next_sweep_at = completed + self.sweep_seconds
+            rest = 0.0 if self._sweep_failed else _SWEEP_REST_PER_QUIET_OWNER_SECONDS * len(self._settled)
+            self.next_sweep_at = completed + max(self.sweep_seconds, rest)
             self.next_review_at = completed + self.freshness_seconds if self.revisions is None else math.inf
             if self.revisions is not None:
                 if self._sweep_failed or self._scan_stamp != _quiet_topology(self.revisions.owners):
@@ -580,8 +586,11 @@ class _ActivityDiscovery:
                 return "none"
             if old is not None and key in looks.registered:
                 sources, started = None, time.time_ns() - step_looks.looked_ago_ns()
-                if old.watched is not None and _sources_unchanged(target.home_dir, old.watched):
+                watched = _sources_unchanged(target.home_dir, old.watched) if old.watched is not None else None
+                if watched is not None:
                     stamp = old.stamp
+                    if watched is not old.watched:
+                        old = self._settled[key] = replace(old, watched=watched)
                 else:
                     sources = _ProofSources()
                     stamp = _owner_fact_signature_or_none(target.home_dir, partial(_owner_proof_digest, sources=sources))
@@ -1679,18 +1688,24 @@ def _nearest_watched(path: str, home: str) -> tuple[str, tuple[int, ...]]:
 
 # LLM: started 是算签名之前的时刻。只收那时已经放稳的代次（见 cache_freshness）：算签名的途中、同一时间刻度里的改动都晚于它，
 #   所以这里再看一遍得到的代次就是签名所依据的那些。链接不收，目标换了看不出来。
+#   主文件夹的时间随数据库旁件开合变动，所以直接落在它里面的缺名另记，代次变了再逐个看名字。
 # 函数用途: 把签名问过的路径收成下一轮逐个看的单子；说不准时返回 None，照旧每轮重算签名。
 def _watch_sources(owner_home: Path, sources: _ProofSources, started: int, *, soft: bool) -> _WatchedSources | None:
     if not sources.whole or len(sources.paths) > _WATCHED_PATH_MAX_COUNT:
         return None
     home, settled = f"{owner_home}{os.sep}", started - int(CACHE_TRUST_AGE_SECONDS * 1_000_000_000)
     stamps: dict[str, tuple[int, ...]] = {}
+    absent: dict[str, None] = {}
     try:
+        folder = _settled_folder_stamp(owner_home, settled)
         if soft or (owner_home / "memory/curator/state.json").is_file():
             for path in curator_model_sources(owner_home):
                 sources.see(path)
-        for path in sources.paths:
-            path, stamp = _nearest_watched(path, home)
+        for name in sources.paths:
+            path, stamp = _nearest_watched(name, home)
+            if stamp and f"{path}{os.sep}" == home:
+                absent[sys.intern(name.removeprefix(home))] = None
+                continue
             if stamp and S_ISLNK(step_looks.entry(path).st_mode) or max(stamp[3:], default=0) > settled:
                 return None
             stamps[path.removeprefix(home)] = stamp
@@ -1698,7 +1713,13 @@ def _watch_sources(owner_home: Path, sources: _ProofSources, started: int, *, so
         return None
     roots = tuple(sources.roots)
     return _WatchedSources(tuple(map(sys.intern, stamps)), _stamps_digest(stamps.values()), roots, _memory_revisions(roots),
-                           _soft_revision(owner_home) if soft else "")
+                           _soft_revision(owner_home) if soft else "", tuple(absent), folder)
+
+
+# 函数用途: 主文件夹此刻的代次；还没放稳时为空，下一次照样逐个看名字。
+def _settled_folder_stamp(owner_home: Path, settled: int) -> tuple[int, ...]:
+    stamp = _watched_stamp(os.fspath(owner_home))
+    return stamp if max(stamp[3:], default=0) <= settled else ()
 
 
 def _stamps_digest(stamps) -> bytes:
@@ -1709,16 +1730,25 @@ def _memory_revisions(roots) -> tuple:
     return _curator_settings_revision(), *(_wake_planning_rev_for_root(root) for root in roots)
 
 
-def _sources_unchanged(owner_home: Path, watched: _WatchedSources) -> bool:
-    return watched.revisions == _memory_revisions(watched.roots) and _paths_unchanged(owner_home, watched)
-
-
-# 函数用途: 单子上的路径是不是一个都没变过；看不了的按变了算，由重算签名的一侧处理。
-def _paths_unchanged(owner_home: Path, watched: _WatchedSources) -> bool:
+# LLM: 先取主文件夹的代次再看名字：看完之后的增减会让下一次的代次对不上。数据库旁件开合只动文件夹的时间，不动任何读源。
+# 函数用途: 单子仍成立就返回它，主文件夹换过代次时带上新的；有变化或看不了时返回 None，由重算签名的一侧处理。
+def _sources_unchanged(owner_home: Path, watched: _WatchedSources) -> _WatchedSources | None:
+    if watched.revisions != _memory_revisions(watched.roots):
+        return None
     try:
-        return watched.stamp == _stamps_digest(_watched_stamp(os.path.join(owner_home, path)) for path in watched.paths)
+        if watched.stamp != _stamps_digest(_watched_stamp(os.path.join(owner_home, path)) for path in watched.paths):
+            return None
+        if not watched.absent:
+            return watched
+        settled = time.time_ns() - step_looks.looked_ago_ns() - int(CACHE_TRUST_AGE_SECONDS * 1_000_000_000)
+        folder = _settled_folder_stamp(owner_home, settled)
+        if folder and folder == watched.folder:
+            return watched
+        if any(step_looks.entry(os.path.join(owner_home, name)) is not None for name in watched.absent):
+            return None
     except OSError:  # keep: 看不了就说不准，重算签名；它也读不出时该户照旧完整探测
-        return False
+        return None
+    return watched if folder == watched.folder else replace(watched, folder=folder)
 
 
 def _file_stamp(path: str) -> tuple[int, ...]:

@@ -570,12 +570,14 @@ def test_10_three_level_owner_wake_discovery_glance_signature_and_full_probe(tmp
 
         # ② 只有被监视父目录的时间戳变了、业务证明内容未变：第一级不通过，到第二级 signature 即止步，不进第三级
         time.sleep(_FS_TIMESTAMP_STEP_SECONDS)
-        scratch = owner_home / "non_source_timestamp_bump.tmp"
-        scratch.write_bytes(b"x")
-        scratch.unlink()
-        levels_reached.clear()
-        assert _one_look() == ("none", True)
-        assert levels_reached == ["glance", "signature"]
+        for folder, levels in ((owner_home, ["glance"]), (owner_home / "data", ["glance", "signature"])):
+            # 主文件夹的时间随数据库旁件开合变动，逐个看过缺名就仍停在第一级。
+            scratch = folder / "non_source_timestamp_bump.tmp"
+            scratch.write_bytes(b"x")
+            scratch.unlink()
+            levels_reached.clear()
+            assert _one_look() == ("none", True)
+            assert levels_reached == levels
 
         # ③ 真有待办唤醒：穿透 glance -> signature -> full_probe 第三级，并由分页入口找到该 owner
         time.sleep(_FS_TIMESTAMP_STEP_SECONDS)
