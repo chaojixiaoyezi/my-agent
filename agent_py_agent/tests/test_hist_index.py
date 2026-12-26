@@ -3,14 +3,25 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import time
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.scheduler import repository
+from agent_py_agent.agent.user_space import home_index_rebuild
+from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.storage_lanes import (
+    StorageLaneBudget,
+    StorageLaneRequest,
+    validate_lane_receipt,
+)
 from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
 from agent_py_agent.tests.test_m1_post_storm_quiet import BOTH, _owner
 from agent_py_agent.tests.test_scheduler_service import _create
@@ -168,3 +179,182 @@ def test_schedule_after_history_catches_up(tmp_path, kind, running, monkeypatch)
     assert not any(size for _, _, size in costs)
     assert periodic[1][1] <= periodic[0][1] + 8
     assert not any(size for _, _, size in periodic)
+
+
+# 函数用途: 始终用共享目录内的规范户根，两个用户故意使用相同的任务和运行编号。
+def _home(path, kind):
+    owner = "local/main" if kind == "main" else "providers/feishu/users/ou_history"
+    base = home_paths(path)
+    return replace(base, owner_id=owner, owner_home_dir=base.root / "owners" / owner)
+
+
+# 函数用途: 生成与工作区发布器相同的两种位置引用。
+def _references(home, key, day, status):
+    root = home.owner_home_dir / "runs" / day / key
+    task = dict(owner_id=home.owner_id, task_id=key, task_path=str(root), status=status)
+    run = dict(owner_id=home.owner_id, task_id=key, run_id="run-" + key, run_path=str(root / "work"), status=status)
+    return root / "work" / "state.json", [(json.dumps(row) + "\n").encode() for row in (task, run)]
+
+
+# 函数用途: 状态原件可以独立变动，不靠新写者通知。
+def _state(path, status):
+    key = path.parents[1].name
+    path.write_text(json.dumps(dict(task_id=key, primary_run_id="run-" + key, status=status)))
+
+
+# 函数用途: 成批写入两份共享文件，最后留一件仍在运行的任务。
+def _seed(home, old):
+    home.global_index_dir.mkdir(parents=True, exist_ok=True)
+    with home.global_index_active_tasks_jsonl.open("ab") as tasks, home.global_index_active_runs_jsonl.open("ab") as runs:
+        for n in range(old + 1):
+            status = "active" if n == old else "done"
+            path, pair = _references(home, f"t{n}", "2026-10-03" if n else "2026-10-02", status)
+            path.parent.mkdir(parents=True)
+            _state(path, status)
+            tasks.write(pair[0])
+            runs.write(pair[1])
+    return path
+
+
+# 函数用途: 用原维护合同推进，重建请求对象，只传回已提交的游标。
+def _page(home, cursor, *, limit=128):
+    request = StorageLaneRequest("global_indexes", home, time.time(), cursor, StorageLaneBudget(limit, 8388608, None),
+                                 False, True, None, None)
+    return validate_lane_receipt(home_index_rebuild.maintain_home_indexes_lane(request))
+
+
+# 函数用途: 截止到本轮走完，单片不得越过预算或因坏行反复停在原地。
+def _round(home, cursor=None):
+    cursor = cursor or {}
+    reports = []
+    for _ in range(512):
+        receipt = _page(home, cursor)
+        reports.append(receipt)
+        assert receipt["items"] <= 128 and receipt["bytes"] <= 8388608
+        if receipt["complete"]:
+            assert not receipt["cursor"]
+            return reports
+        assert receipt["cursor"] != cursor
+        cursor = receipt["cursor"]
+    pytest.fail("日维护没有走完")
+
+
+# 函数用途: 只取本户同一主键的最后一行。
+def _status(home, key, phase):
+    path = (home.global_index_active_tasks_jsonl, home.global_index_active_runs_jsonl)[phase]
+    with path.open("rb") as stream:
+        rows = (json.loads(raw) for raw in stream if raw.startswith(b"{"))
+        return [row["status"] for row in rows if row["owner_id"] == home.owner_id and row["task_id"] == key][-1]
+
+
+# 函数用途: 已核终态跨日和重启不重开，未完项、变化的日期和旧写者的新行照常修正。
+@BOTH
+def test_daily_checks_do_not_grow_with_settled_workspaces(tmp_path, kind, monkeypatch):
+    monkeypatch.setattr(cache_freshness, "cache_entry_trustworthy", lambda ns: True)
+    costs = []
+    for old in (300, 3000):
+        base = tmp_path / str(old)
+        home = _home(base, kind)
+        active = _seed(home, old)
+        first = _page(home, {}, limit=13)
+        assert not first["complete"]
+        reports = _round(_home(base, kind), first["cursor"])
+        assert not any(r["errors"] for r in reports)
+        _state(active, "done")
+        with _calls(base) as calls:
+            reports = _round(_home(base, kind))
+        costs.append((sum(calls.values()), calls["open"], sum(r["bytes"] for r in reports)))
+        assert [_status(home, f"t{old}", phase) for phase in (0, 1)] == ["done", "done"]
+        first_path, _ = _references(home, "t0", "2026-10-02", "done")
+        _state(first_path, "failed")
+        (first_path.parents[2] / "change").mkdir()
+        new, rows = _references(home, "new", "2026-10-04", "active")
+        new.parent.mkdir(parents=True)
+        _state(new, "done")
+        damaged = b"broken " + json.dumps(home.owner_id).encode() + b"\n"
+        subprocess.run([sys.executable, "-I", "-c", "import sys\n"
+                        "with open(sys.argv[1], 'ab') as stream: stream.write(sys.stdin.buffer.read())",
+                        home.global_index_active_tasks_jsonl], input=damaged + rows[0], check=True)
+        reports = _round(home)
+        assert any(r["errors"] for r in reports)
+        for phase in (0, 1):
+            assert _status(home, "t0", phase) == "failed"
+            assert _status(home, "new", phase) == "done"
+    print(kind, "daily", costs)
+    assert costs[1][0] <= costs[0][0] + 12
+    assert costs[1][1] <= costs[0][1] + 4
+    assert costs[1][2] <= costs[0][2] + 4096
+
+
+# 函数用途: 共享文件整轮只解析一次，另一个用户不能重复消费首户的行或沿用其完成标记。
+def test_two_people_share_one_read_and_reject_old_offsets(tmp_path, monkeypatch):
+    monkeypatch.setattr(cache_freshness, "cache_entry_trustworthy", lambda ns: True)
+    costs, shared = [], []
+    for old in (300, 3000):
+        base = tmp_path / str(old)
+        main, user = _home(base, "main"), _home(base, "user")
+        _seed(main, old)
+        active = _seed(user, old)
+        _round(main)
+        # 第一户已读到末尾。第二户可查自己的原件，无须再从两个文件取行。
+        reads = []
+        original = Path.open
+
+        # 函数用途: 在真实文件上记录单行和分块读取，避免把跳过目录核对误认为共享了读取。
+        def observed(path, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
+            stream = original(path, mode, buffering, encoding, errors, newline)
+            if mode == "rb" and path in (user.global_index_active_tasks_jsonl, user.global_index_active_runs_jsonl):
+                read, readline = stream.read, stream.readline
+
+                # 函数用途: 计入按块跳过其它用户时读入的字节。
+                def block(size=-1):
+                    raw = read(size)
+                    reads.append(len(raw))
+                    return raw
+
+                # 函数用途: 只计有内容的物理行。
+                def counted(size=-1):
+                    raw = readline(size)
+                    if raw:
+                        reads.append(len(raw))
+                    return raw
+
+                stream.readline = counted
+                stream.read = block
+            return stream
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", observed)
+            _round(user)
+        shared.append(sum(reads))
+        _state(active, "done")
+        with _calls(base) as calls:
+            _round(user)
+        costs.append(sum(calls.values()))
+        assert _status(user, f"t{old}", 1) == "done"
+        assert _status(main, f"t{old}", 1) == "active"
+        # 两个源同时换代，任务表用原子替换，运行表在原 inode 截断。
+        for phase, path in enumerate((user.global_index_active_tasks_jsonl, user.global_index_active_runs_jsonl)):
+            target, pair = _references(user, f"t{phase}", "2026-10-02" if not phase else "2026-10-03", "active")
+            assert target.exists()
+            if phase:
+                path.write_bytes(pair[phase])
+            else:
+                draft = path.with_suffix(".new")
+                draft.write_bytes(pair[phase])
+                draft.replace(path)
+        _round(user)
+        assert _status(user, "t0", 0) == "done"
+        assert _status(user, "t1", 1) == "done"
+        foreign, _ = _references(user, "t0", "2026-10-02", "done")
+        alias = main.owner_home_dir / "runs" / "2026-10-02" / "alias"
+        alias.symlink_to(foreign.parents[1], target_is_directory=True)
+        for root in (foreign.parents[1], alias):
+            with main.global_index_active_tasks_jsonl.open("a") as stream:
+                ref = dict(owner_id=main.owner_id, task_id="t0", task_path=str(root), status="active")
+                stream.write(json.dumps(ref) + "\n")
+            assert any(r["errors"] for r in _round(main))
+            assert _status(main, "t0", 0) == "active"
+    print("shared", costs, "second reader bytes", shared)
+    assert costs[1] <= costs[0] + 12
+    assert shared == [0, 0]
