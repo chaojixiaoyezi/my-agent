@@ -35,6 +35,7 @@ from ....tooling.models import (
 from ....user_space.owner_resolver import OwnerIdentity
 
 if TYPE_CHECKING:
+    from ....conversation.models import ConversationThread
     from ....core import SimpleAgent
 
 LIST_OWNER_SESSIONS_TOOL = "list_owner_sessions"
@@ -149,10 +150,10 @@ def _owner_home(agent: object) -> str:
 
 # LLM: 子代理内部线程不是会话；记录里写了别的 owner_home 的会话一律跳过且不计数，不泄露其存在。
 # 函数用途: 判断一条会话记录是否应出现在清单里。
-def _listable(thread: object, owner_home: str) -> bool:
+def _listable(thread: ConversationThread, owner_home: str) -> bool:
     from ....conversation.thread_read_index import public_thread
 
-    return public_thread(getattr(thread, "metadata", None), getattr(thread, "owner_home", ""), owner_home)
+    return public_thread(thread.metadata, thread.owner_home, owner_home)
 
 
 # LLM: 只输出结构化字段，不输出 title/summary/消息正文；allowed_kinds 由唯一判定函数逐类算出，
