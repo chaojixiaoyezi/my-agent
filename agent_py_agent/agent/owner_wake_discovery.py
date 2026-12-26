@@ -195,11 +195,13 @@ _ACTIVITY_BINDING_LOCK = threading.Lock()
 
 
 def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_seconds, note_owner=None, forget_owner=None,
-                              on_sweep_complete=None, shared_sweep=False, curator_config_provider=None, note_quiet=None):
+                              on_sweep_complete=None, shared_sweep=False, curator_config_provider=None, note_quiet=None,
+                              prepare_page=None):
     """只在组合根登记投影，不改变原发现器的调用签名或owner权限。"""
     binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
                                  on_sweep_complete, shared_sweep=shared_sweep, note_quiet=note_quiet)
     binding.curator_config_provider = curator_config_provider
+    binding.prepare_page = prepare_page
     with _ACTIVITY_BINDING_LOCK:
         previous = _ACTIVITY_BINDINGS.get(binding.key)
         _ACTIVITY_BINDINGS[binding.key] = binding
@@ -422,8 +424,10 @@ class _ActivityDiscovery:
         disk = page.targets if page else ()
         cursor = page.next_cursor if page else None
         seen, hard, soft, revisions, settling = set(), [], [], [], []
-        proven = [key for key in dict.fromkeys((*priorities, *(owner_key(target.identity) for target in disk)))
-                  if self._proven(key)]
+        keys = tuple(dict.fromkeys((*priorities, *(owner_key(target.identity) for target in disk))))
+        if keys and self.prepare_page is not None:
+            self.prepare_page(keys)
+        proven = [key for key in keys if self._proven(key)]
         looks = _QuietLooks(proven, min(proven, key=lambda key: self._settled[key].expires, default=None),
                             next_hint_revision())
         # 每轮至少一对：不让常驻到期提示饿死未索引尾部，也不让旧目录阻塞优先提示。
