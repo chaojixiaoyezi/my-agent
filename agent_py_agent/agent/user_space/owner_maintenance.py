@@ -8,20 +8,23 @@ import hashlib
 import importlib
 import json
 import logging
+import math
 import os
 import sqlite3
+import stat
 import time
 from bisect import bisect_left, bisect_right
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
+from ..common.cleanup_calendar import DAY_SECONDS
 from ..common.host_path_safety import (
     is_real_directory_within,
     is_real_directory_within_or_raise,
@@ -63,6 +66,7 @@ from .home_retention import (
 )
 from .storage_lanes import (
     STORAGE_LANE_SLICE_BYTES,
+    STORAGE_LANE_SLICE_ENTRIES,
     STORAGE_LANE_SLICE_MS,
     owner_conversation_roots,
     owner_retention_override,
@@ -366,6 +370,11 @@ def _read_fts_maintenance_state(path):
     current = CoreStateIO.maintenance.route(path)
     if current.require_route():
         return current.snapshot().payload(current.domain)
+    return _legacy_maintenance_state(path)
+
+
+# 函数用途: 已在旧名锁里核过路由时直接取旧件，损坏仍按原合同报错。
+def _legacy_maintenance_state(path):
     report = read_json_object_report(path, context='owner_maintenance.fts_source')
     if report.load_error is not None:
         error = ValueError('FTS_MAINTENANCE_SOURCE_UNREADABLE')
@@ -568,11 +577,341 @@ def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -
         return _maintenance_due(home, float(now if now is not None else time.time()))
 
 
+# 函数用途: 摘要只比较相等，保留策略和各库都必须来自当前户。
+def _daily_digest(values):
+    return hashlib.sha256(json.dumps(values, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
+# 函数用途: 只查有索引的边界和空表；有未能确定年龄的内容就交回明天的正常维护。
+def _daily_runtime(root):
+    from ..runtime_db.repository import RuntimeRepository
+    from ..runtime_db.schema import one_read_snapshot
+    from . import kept_files
+
+    with ExitStack() as reads:
+        # 在排期探针里借已有连接。末片仍在 working_on 内，另开普通探针会把冷户写连接停放下来。
+        probing, db = kept_files.current_readonly_probe_connection(root)
+        if not probing:
+            reader = RuntimeRepository(root / 'runtime.db', read_only=True, existing_only=True)
+            db = reads.enter_context(reader._runtime_connection())
+        if db is None:
+            return None
+        reads.enter_context(one_read_snapshot(db))
+        # 日常唤醒会写 metadata，检查点又会改变主库和 WAL，二者都不是业务代次。
+        # 1208 不认识新回执，仍会写任务/执行行和关闭时间。首尾各取一行，不统计历史总数。
+        facts = db.execute("""
+            SELECT (SELECT closed_at FROM task_runs ORDER BY closed_at LIMIT 1),
+                   (SELECT closed_at FROM task_runs ORDER BY closed_at DESC LIMIT 1),
+                   EXISTS(SELECT 1 FROM agent_runs WHERE status='created'),
+                   EXISTS(SELECT 1 FROM resource_locks),
+                   EXISTS(SELECT 1 FROM tool_operations),
+                   EXISTS(SELECT 1 FROM runtime_events),
+                   EXISTS(SELECT 1 FROM tool_operation_tombstones),
+                   EXISTS(SELECT 1 FROM tool_operation_result_blobs),
+                   EXISTS(SELECT 1 FROM kept_files),
+                   EXISTS(SELECT 1 FROM telemetry_task_calls),
+                   EXISTS(SELECT 1 FROM telemetry_segments),
+                   EXISTS(SELECT 1 FROM gateway_history_facts),
+                   EXISTS(SELECT 1 FROM model_usage_events),
+                   EXISTS(SELECT 1 FROM sessiontasklist_entries),
+                   EXISTS(SELECT 1 FROM threadlist_entries),
+                   EXISTS(SELECT 1 FROM outbox_entries),
+                   EXISTS(SELECT 1 FROM ch_delivery_pending)
+        """).fetchone()
+        oldest = facts[0]
+        if any(facts[2:]) or (oldest is not None and not _daily_valid_date(oldest)):
+            return None
+        tail = []
+        for sql in ("SELECT rowid,task_id,updated_at FROM tasks ORDER BY rowid DESC LIMIT 1",
+                    "SELECT rowid,agent_run_id,updated_at,status FROM agent_runs ORDER BY rowid DESC LIMIT 1",
+                    "SELECT rowid,task_run_id,updated_at,status FROM task_runs ORDER BY rowid DESC LIMIT 1",
+                    "SELECT rowid,record_id,created_at FROM llm_call_records ORDER BY rowid DESC LIMIT 1"):
+            tail.append(tuple(db.execute(sql).fetchone() or ()))
+        # 索引先按户升序、再按时间降序。两个端点同户才可把末项作为整库时间下界。
+        newest_call = db.execute("SELECT owner_id,created_at,record_id FROM llm_call_records "
+                                 "ORDER BY owner_id,created_at DESC,record_id DESC LIMIT 1").fetchone()
+        oldest_call = None
+        if newest_call is not None:
+            first = db.execute("SELECT owner_id,created_at,record_id FROM llm_call_records "
+                               "ORDER BY owner_id DESC,created_at,record_id LIMIT 1").fetchone()
+            if newest_call[0] != first[0] or not _daily_valid_date(first[1]):
+                return None
+            oldest_call = first[1]
+            tail.extend((tuple(newest_call), tuple(first)))
+        changes = db.execute("SELECT family,enabled,changes,switched_ns FROM kept_families "
+                             "ORDER BY family LIMIT ?", (STORAGE_LANE_SLICE_ENTRIES + 1,)).fetchall()
+        if len(changes) > STORAGE_LANE_SLICE_ENTRIES:
+            return None
+        identity = os.lstat(root / 'runtime.db')
+        generation = _daily_digest((identity.st_dev, identity.st_ino, tuple(facts[:2]), tail,
+                              [tuple(row) for row in changes]))
+        return generation, oldest, oldest_call
+
+
+# 函数用途: 无效的日期撤销排期证明，超长整数也不能影响其它通道。
+def _daily_valid_date(value):
+    return type(value) in (int, float) and 0 < value < math.inf
+
+
+# 函数用途: 除本次维护回执自身外，按状态库已提交的逻辑版本认代，关 WAL 不会无故换代。
+def _daily_state(root):
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+
+    path = root / 'owner_state.sqlite3'
+    try:
+        identity = os.lstat(path)
+    except FileNotFoundError:  # absent: 尚未迁入的所有者只有原维护文件
+        return ()
+    with readonly_sqlite_connection(path, stable_wal_snapshot=True, require_private_directory=False) as db:
+        row = db.execute("""SELECT epoch,committed_rev - COALESCE(
+            (SELECT rev FROM meta WHERE domain=?),0) FROM owner_header WHERE id=1""",
+                         (CoreStateIO.maintenance.domain.name,)).fetchone()
+        if row is None:
+            raise ValueError('OWNER_STATE_HEADER_MISSING')
+        return identity.st_dev, identity.st_ino, *row
+
+
+# 函数用途: 只看固定层级、有上限的名字，未知子树的年龄不能由父目录时间代替。
+def _daily_contents(root, parts):
+    return tuple(list_names_beneath(root, parts, limit=STORAGE_LANE_SLICE_ENTRIES + 1))
+
+
+# 函数用途: 非按文件年龄清理的目录只承认空来源；带业务记录的通道没有下界时明天照常走。
+def _daily_other_lanes(root):
+    empty = ('agents', 'artifacts', 'audit', 'capability_requests', 'compact/conversations',
+             'conversations', 'data/artifact_backups', 'data/private_interactions', 'data/scheduler',
+             'logs', 'runs', 'sessions', 'tasks', 'workspace')
+    for name in empty:
+        if _daily_contents(root, tuple(name.split('/'))):
+            return False
+    allowed = {
+        'compact': {'conversations'},
+        'trash': {'.memory-retention-v2.lock'},
+    }
+    if any(set(_daily_contents(root, (name,))) - names for name, names in allowed.items()):
+        return False
+    for name in ('memory/candidates.jsonl', 'memory/ops.jsonl'):
+        info = os.lstat(root / name)
+        if info.st_size or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return False
+    return True
+
+
+# 函数用途: 按扫描器同一时间字段读小活动审计文件，老分段和不明记录走下一日原通道。
+def _daily_audit(root):
+    from ..audit.paths import audit_segment_matches
+    from ..memory_store.retention_scan import _timestamp as audit_timestamp
+
+    path = root / 'audit_log.jsonl'
+    names = _daily_contents(root, ())
+    if len(names) > STORAGE_LANE_SLICE_ENTRIES or any(
+            audit_segment_matches(path, root / name) or name.startswith('runtime.db.corrupt.') for name in names):
+        return None
+    data = read_bytes_beneath(root, ('audit_log.jsonl',), max_bytes=STORAGE_LANE_SLICE_BYTES)
+    if data is None:
+        return (), None
+    first = None
+    for line in data.splitlines():
+        row = json.loads(line)
+        stamp = audit_timestamp(row.get('timestamp')) if isinstance(row, dict) else None
+        if stamp is None:
+            # 原清理器永久保留无可解析时间戳的行。
+            continue
+        if not math.isfinite(stamp):
+            return None
+        first = min(first, stamp) if first is not None else stamp
+    return hashlib.sha256(data).hexdigest(), first
+
+
+# 函数用途: 缓存和临时文件以自身修改时刻到龄，包含就地改写；不沿目录或文件链接取证。
+def _daily_leaves(root, name):
+    from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+    from ..common.settled_files import settled_answer
+
+    names = settled_answer(f'daily leaves\0{root}\0{name}', (root / name,), lambda: _daily_contents(root, (name,)))
+    if len(names) > STORAGE_LANE_SLICE_ENTRIES:
+        return None
+    leaves = []
+    for leaf in names:
+        info = os.lstat(root / name / leaf)
+        signature = cache_stat_signature(info)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not cache_entry_trustworthy(max(signature[3:]))):
+            return None
+        leaves.append((leaf, signature))
+    return _daily_digest(leaves), min((stamp[3] / 1e9 for _, stamp in leaves), default=None)
+
+
+# 函数用途: 从本轮最后的业务写之后取各库代次和最早到期时刻，不把文件戳当作跨检查点的库版本。
+def _daily_sources(root):
+    from ..common.settled_files import settled_answer
+    from ..memory_store.retention_scan import _load_policy
+    from .owner_quota import _QUOTA_LEDGER, _read_quota_ledger
+
+    policy, error = settled_answer(f'daily policy\0{root}', (root / 'retention.json',),
+                                   lambda: _load_policy(root / 'retention.json'))
+    if error is not None or policy.legal_hold or not policy.maintenance_enabled or (
+            policy.maintenance_interval_seconds != DAY_SECONDS):
+        return None
+    identity = os.lstat(root)
+    if not stat.S_ISDIR(identity.st_mode):
+        return None
+
+    # 函数用途: 配额只记结清的修订号，不在进程里保留对账目录表。
+    def revision():
+        ledger = _read_quota_ledger(root)
+        cursor = ledger.get('reconcile_cursor')
+        if (ledger.get('dirty_since') is not None or ledger.get('reservations')
+                or not isinstance(cursor, dict) or cursor.get('complete') is not True):
+            return None
+        return ledger['revision']
+
+    number = settled_answer(f'daily quota\0{root}', (root / _QUOTA_LEDGER,), revision)
+    if number is None:
+        return None
+    # 看目录的那一刻就必须已放稳。没放稳的只用这次列出的事实，不缓存它。
+    folders = ('agents', 'artifacts', 'audit', 'capability_requests', 'compact', 'compact/conversations',
+               'conversations', 'data/artifact_backups', 'data/private_interactions', 'data/scheduler',
+               'logs', 'memory/candidates.jsonl', 'memory/ops.jsonl', 'runs', 'sessions', 'tasks', 'trash', 'workspace')
+    if not settled_answer(f'daily roots\0{root}', tuple(root / name for name in folders),
+                          lambda: _daily_other_lanes(root)):
+        return None
+    names = settled_answer(f'daily data\0{root}', (root / 'data',), lambda: _daily_contents(root, ('data',)))
+    if set(names) - {
+            'maintenance.json', 'maintenance.json.lock', 'retention_scan_cursor.json',
+            'retention_scan_cursor.json.lock', 'artifact_backups', 'retired_business',
+            'scheduler', 'private_interactions'}:
+        return None
+    facts = [identity.st_dev, identity.st_ino, number, asdict(policy)]
+    # 版本只覆盖业务事实，配额对账本身和维护回执的重新发表不算用户写入。
+    for filename in ('runtime.db', 'owner_state.sqlite3'):
+        files = (root / filename, root / (filename + '-wal'), root / (filename + '.recovery-intent.json'))
+        if filename == 'runtime.db':
+            runtime = settled_answer(f'daily runtime\0{root}', files, lambda: _daily_runtime(root))
+            if runtime is None:
+                return None
+        else:
+            facts.append(settled_answer(f'daily state\0{root}', files, lambda: _daily_state(root)))
+    audit = settled_answer(f'daily audit\0{root}', (root / 'audit_log.jsonl', root),
+                           lambda: _daily_audit(root))
+    # 取任务保留期作保守下界，物理树退役还要等回收站和另外两个维护周期。
+    until = None
+    if runtime[2] is not None and policy.audit_days > 0:
+        until = runtime[2] + policy.audit_days * DAY_SECONDS
+    for source, days in ((runtime[:2], policy.completed_task_days), (audit, policy.security_audit_days),
+                         (_daily_leaves(root, 'cache'), policy.cache_days), (_daily_leaves(root, 'tmp'), policy.tmp_days)):
+        if source is None:
+            return None
+        version, earliest = source
+        facts.append(version)
+        if earliest is not None and days > 0:
+            due = earliest + days * DAY_SECONDS
+            until = min(until, due) if until is not None else due
+    return _daily_digest(facts), until
+
+
+# 函数用途: 排期证明不可读只撤销省略资格，维护本身仍由原流程处置。
+def _daily_generation(root):
+    try:
+        return _daily_sources(root)
+    # keep: 只读排期取证失败不能阻断刚成功的维护或把损坏的来源当成空库。
+    except (OSError, ValueError, sqlite3.Error, RuntimeError, OverflowError, TypeError) as exc:
+        _logger.warning('DAILY_REVIEW_UNAVAILABLE path=%s error=%s，保留原每日排期', root, exc)
+        return None
+
+
+# 函数用途: 回执和配额最后写完后重新观察业务代次；只读时可直接复用这一代文件上的查询。
+def _daily_confirmed(root, review):
+    checked = review.get('checked_at')
+    return (_daily_valid_date(checked)
+            and _daily_generation(root) == (review.get('generation'), review.get('earliest_at')))
+
+
+# 函数用途: 仅已结清的每日轮次发表证据，缺一条通道就明确按明天排期。
+def _record_daily_review(root: Path, marker: dict):
+    marker.pop('daily_review', None)
+    if (marker.get('maintenance_partial') is not False or marker.get('status') != 'success'
+            or marker.get('apply_outcome') != 'applied' or marker.get('isolated_error_count') != 0
+            or marker.get('retention_scan_partial') is not False or marker.get('legal_hold') is not False):
+        return
+    anchor = marker.get('last_daily_cleanup_at')
+    if not _daily_valid_date(anchor):
+        return
+    proof = _daily_generation(root)
+    generation, until = proof if proof is not None else (None, anchor + DAY_SECONDS)
+    marker['daily_review'] = {'epoch': marker['maintenance_epoch'], 'generation': generation,
+                              'earliest_at': until, 'checked_at': anchor}
+
+
+# 函数用途: 只保留本轮已经实际走到的日期，避免正常连省几天被时钟跳跃保护误认为长停机。
+def _reviewed_daily_anchor(root: Path, marker: dict, current: float, last: float) -> float:
+    from ..common.settled_files import settled_answer
+
+    review = marker.get('daily_review')
+    if (not isinstance(review, dict) or marker.get('maintenance_partial') is not False
+            or review.get('epoch') != marker.get('maintenance_epoch') or review.get('checked_at') != last
+            or not isinstance(review.get('generation'), str)):
+        return last
+    until = review.get('earliest_at')
+    if 'earliest_at' not in review or (until is not None and not _daily_valid_date(until)) or last > current:
+        return last
+    # 日期由本次完整轮的绝对时间推得。只在真正核过的一天前进，绝不刷新七天上限。
+    dates = settled_answer(f'daily dates\0{root}\0{last}\0{review["generation"]}', (), set)
+    previous = max(dates.copy(), default=last)
+    # 每天最多前进一次。第七天即使业务未变也必须全量自愈。
+    weekly = last + timedelta(weeks=1).total_seconds()
+    if (current < previous + DAY_SECONDS or current > previous + 2 * DAY_SECONDS
+            or current >= weekly or (until is not None and current >= until)):
+        return previous
+    if _daily_generation(root) != (review['generation'], until):
+        return previous
+    dates.add(previous + DAY_SECONDS)
+    return previous + DAY_SECONDS
+
+
+# 函数用途: 排期只记完整轮的日期和版本。写者在取得写门后另取原件，不用此处的只读结论。
+def maintenance_schedule_marker(home: Path) -> dict:
+    from ..common.settled_files import settled_answer
+
+    path = _maintenance_state_path(home)
+    files = (home, path, home / 'owner_state.sqlite3', home / 'owner_state.sqlite3-wal',
+             home / 'runtime.db', home / 'runtime.db-wal', home / 'runtime.db.recovery-intent.json',
+             home / 'owner_state.sqlite3.recovery-intent.json')
+    fresh = None
+
+    # 函数用途: 大游标和待办不进缓存，留在原维护状态里，续片仍读原件。
+    def look():
+        nonlocal fresh
+        fresh = _read_fts_maintenance_state(path)
+        review = fresh.get('daily_review')
+        if (not isinstance(review, dict) or not isinstance(review.get('generation'), str)
+                or fresh.get('maintenance_partial') is not False or not isinstance(fresh.get('storage_maintenance'), dict)
+                or _independent_maintenance_pending(fresh)
+                or fresh.get('local_store_fts_upgrade') or _storage_fence_lagging(fresh)
+                or review.get('epoch') != fresh.get('maintenance_epoch')):
+            return None
+        storage = fresh['storage_maintenance']
+        observation = _active_quota_observation(storage)
+        if (maintenance_fence(fresh) != maintenance_fence(storage) or storage.get('quota_reconciliation')
+                or (isinstance(observation, dict) and observation.get('quota_retry_at'))
+                or not _daily_confirmed(home, review)):
+            return None
+        return {key: fresh[key] for key in (
+            'last_daily_cleanup_at', 'last_attempt_at', 'last_success_at', 'clock_gap_preserved_at',
+            'maintenance_epoch', 'maintenance_partial', 'schema_generation', 'daily_review',
+            'maintenance_independent_attempt_at') if key in fresh}
+
+    cached = settled_answer(f'maintenance schedule\0{home}', files, look)
+    if cached is not None:
+        return cached
+    return fresh if fresh is not None else _read_fts_maintenance_state(path)
+
+
 def _maintenance_due(home: Path, current: float) -> bool:
     from ..local_storage.fts_upgrade import next_upgrade_at
 
     try:
-        previous = _read_fts_maintenance_state(_maintenance_state_path(home))
+        previous = maintenance_schedule_marker(home)
     except CoreStateIO.AccessDenied as exc:
         if CoreStateIO.maintenance.route(_maintenance_state_path(home)).scoped:
             raise
@@ -652,7 +991,10 @@ def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None,
     maintenance_fence(marker.get('storage_maintenance', {}))
     last_attempt = _timestamp(marker.get("last_attempt_at"))
     current = float(now if now is not None else time.time())
-    last = max(last_attempt, _last_daily_cleanup_at(marker), _timestamp(marker.get('last_success_at')))
+    cleanup = original_cleanup = _last_daily_cleanup_at(marker)
+    if interval == _DEFAULT_INTERVAL_SECONDS and not _storage_fence_lagging(marker):
+        cleanup = _reviewed_daily_anchor(home, marker, current, cleanup)
+    last = max(last_attempt, cleanup, _timestamp(marker.get('last_success_at')))
     due, reason = cleanup_date(last, marker.get('clock_gap_preserved_at'), current)
     if reason != 'ordinary':
         return due, reason
@@ -660,8 +1002,10 @@ def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None,
         # 落后的storage快照是待偿欠账：立即到期，由完整维护丢弃旧续点并发表同轮快照，不等配额续片撞围栏。
         return current, ''
     pin_held = _pin_scan_held(marker, current, interval)
-    daily_anchor = last_attempt if pin_held else min(last_attempt, _last_daily_cleanup_at(marker))
-    daily_at = max(current, daily_anchor + interval) if daily_anchor > 0 else current
+    anchor = last_attempt if pin_held else min(last_attempt, cleanup)
+    if cleanup > original_cleanup:
+        anchor = cleanup
+    daily_at = max(current, anchor + interval) if anchor > 0 else current
     if pin_held and not _retention_policy_matches(home, marker):
         return current, ''
     retry_at = _partial_retry_at(marker, last_attempt)
@@ -1032,14 +1376,18 @@ def _preserve_clock_gap(path, previous, current):
 
 
 def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config):
+    from . import kept_files
+
     state_path = _maintenance_state_path(home.owner_home_dir)
     state_path.parent.mkdir(parents=True, exist_ok=True)
     with CoreStateIO.maintenance.writer(state_path, lock=locked_json_path) as current_pass:
         current_pass.first = None  # 到期探测不是本拍写入的前像。
-        previous = _read_fts_maintenance_state(state_path)
-        maintenance_fence(previous)
-        maintenance_fence(previous.get('storage_maintenance', {}))
-        due_at, clock = _owner_retention_schedule(home.owner_home_dir, now=current, marker=previous)
+        with kept_files.readonly_probe_scope(home.owner_home_dir):
+            previous = (_legacy_maintenance_state(state_path) if current_pass.moved is False
+                        else _read_fts_maintenance_state(state_path))
+            maintenance_fence(previous)
+            maintenance_fence(previous.get('storage_maintenance', {}))
+            due_at, clock = _owner_retention_schedule(home.owner_home_dir, now=current, marker=previous)
         retention_due = due_at is not None and due_at <= current
         if clock == 'clock_gap_preserved':
             return _preserve_clock_gap(state_path, previous, current)
@@ -2035,6 +2383,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
     payload.pop('candidate_node_continuation', None)
     _record_pin_pacing(retention, payload, previous, config)
     _record_partial_progress(retention, payload, previous, current)
+    _record_daily_review(state_path.parent.parent, payload)
     _publish_marker(state_path, payload, expected)
     _maybe_release_owner_pins(state_path.parent.parent, payload)
     # 维护状态在配额准入外写入；写完按当前内容核过data与root目录行并采纳新目录戳（锁忙或核验不过即留给准入核验）。
@@ -3074,6 +3423,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
                 and not tools.get('errors'))
         )
         _record_partial_progress(None, payload, previous, current, opaque_progress=opaque_progress)
+        _record_daily_review(state_path.parent.parent, payload)
         _publish_marker(state_path, payload, expected)
         _maybe_release_owner_pins(state_path.parent.parent, payload)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
@@ -3108,6 +3458,66 @@ def configure_owner_capacity_maintenance(root, *, running, host=None, timeout=0,
     if running:
         return resume_owner_capacity_maintenance(root, stale_after_seconds=stale_after_seconds)
     return shutdown_owner_capacity_maintenance(root, timeout=timeout, host=host, fence=True)
+
+
+# 函数用途: 一个所有者的通道共用读租约，逐次查当前见证和域版本，不沿用上一次的事务快照。
+def _lane_fence_reader(stack, path):
+    from ..io.readonly_sqlite import (
+        _ProjectionSQLiteConnection,
+        _read_wal_generation,
+        readonly_sqlite_connection,
+    )
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_recovery_pending
+    from ..runtime_db.repository import RuntimeRepository
+    from . import owner_state
+
+    current = CoreStateIO.maintenance.route(path)
+    if current.moved is False or not current.require_route():
+        # 旧件仍在原旁锁内，每次读最新文件，发表前另走原路由核验。
+        return lambda: read_json_object_report(path, context='owner_maintenance.adapter_fence').payload
+    owner = stack.enter_context(owner_state._owner(current.root))
+    repo = RuntimeRepository(owner_state.runtime_db_path(current.root), read_only=True, existing_only=True)
+    witness = stack.enter_context(owner_state._witness_reader(repo, current.root))
+    ticket = owner_state._ticket(witness, owner)
+    if not ticket or not ticket.published:
+        raise owner_state.OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
+    db = stack.enter_context(readonly_sqlite_connection(
+        owner.path, stable_wal_snapshot=True, require_private_directory=False))
+    # 无侧车的冷库可能是 immutable 读。中途出现 WAL 时，不能把打开时的旧页当作实时围栏。
+    cold = [(leaf, _read_wal_generation(leaf)) for leaf, conn in ((repo.db_path, witness), (owner.path, db))
+            if isinstance(conn, _ProjectionSQLiteConnection) and conn._verified_cold_wal]
+    snapshot = current.first or current.snapshot()
+    payload = snapshot.payload(current.domain)
+
+    # 函数用途: 每次均验证当前户、票据和路由，只有同一版本的行不必重新装配。
+    def read():
+        nonlocal snapshot, payload
+        owner.check()
+        if runtime_db_recovery_pending(repo.db_path) or runtime_db_recovery_pending(owner.path):
+            raise RuntimeDatabaseDeferred('recovery_intent')
+        if owner_state._ticket(witness, owner) != ticket:
+            raise owner_state.OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
+        db.execute("BEGIN")
+        try:
+            if db.execute("SELECT epoch FROM owner_header WHERE id=1").fetchone() != (ticket.epoch,):
+                raise owner_state.OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
+            status = owner_state._status(db, current.domain, ticket)
+            if status.state != 'imported' or not status.rev:
+                raise owner_state.OwnerStateError("OWNER_STATE_DELTA_PENDING")
+            if snapshot.epoch != ticket.epoch:
+                raise owner_state.OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
+            if snapshot.revision != status.rev:
+                snapshot = replace(snapshot, revision=status.rev, rows=owner_state._read_all(db, current.domain))
+                payload = snapshot.payload(current.domain)
+            owner.check()
+            owner.state_file(ticket)
+            if any(not version[0] or _read_wal_generation(leaf) != version for leaf, version in cold):
+                raise owner_state.OwnerStateError("OWNER_STATE_READ_BUSY")
+            return payload
+        finally:
+            db.rollback()
+
+    return read
 
 
 def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
@@ -3393,6 +3803,34 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 else:
                     raw = lane(request)
             receipt = validate_lane_receipt(raw)
+            if retention_safe and not projection_only and not pacing and not receipt['complete']:
+                # 空目录只推进阶段，不为每个空阶段重新排一整拍。重复阶段、延期、实际工作均交还调度器。
+                # 函数用途: 只认通道明确交还的阶段和已完成根，普通分页游标仍一片一页。
+                def stage(position):
+                    name = position.get('phase')
+                    if isinstance(name, str) and name:
+                        return name
+                    if position.get('configured_done') is True:
+                        return 'configured_done'
+                    if position.get('direct_done') is True:
+                        return 'direct_done'
+                    return None
+
+                phases = set() if cursor.get('complete') else {stage(cursor)}
+                while not receipt['complete'] and len(phases) < bounded.max_items:
+                    phase = stage(receipt['cursor'])
+                    if (not phase or phase in phases
+                            or any(value for key, value in receipt.items() if key not in ('cursor', 'bytes'))
+                            or bounded.exhausted(size=receipt['bytes'])):
+                        break
+                    phases.add(phase)
+                    require_maintenance_fence(read_fence(), expected)
+                    consumed = receipt['bytes']
+                    remaining = replace(bounded, max_bytes=bounded.max_bytes - consumed)
+                    if remaining.exhausted():
+                        break
+                    receipt = validate_lane_receipt(lane(replace(request, cursor=receipt['cursor'], budget=remaining)))
+                    receipt['bytes'] += consumed
             if probe is not None:
                 after = probe(home)
                 if receipt['complete'] and before == after:
@@ -3520,14 +3958,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     #   写回执的 _publish_marker 会重新认路由、重新核围栏，不会写丢。已迁布局每次从同一域重读二元组，不将旧游标充当租约。
     # 函数用途: 给统一框架提供动作前/提交前的实时CAS来源。
     marker_path = _maintenance_state_path(home.owner_home_dir)
-    moved = CoreStateIO.maintenance.route(marker_path).require_route()
-
-    def read_fence():
-        if moved:
-            return _maintenance_marker(marker_path, context='owner_maintenance.adapter_fence')
-        return read_json_object_report(marker_path, context='owner_maintenance.adapter_fence').payload
-
-    require_maintenance_fence(read_fence(), expected)
     if isinstance(config, AgentConfig):
         refresh_live_switches(config)
     # 同一维护拍用一次部署配置快照；关闭只影响之后发表的段。
@@ -3744,10 +4174,12 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         original.pop('pending_kinds', None)
         pass_started_at = float(now)
     original['pass_started_at'] = pass_started_at
-    state = run_storage_maintenance_slice(original, adapters,
-        max_items=quota_max_entries + len(adapters) + len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
-        max_seconds=max(0.1, quota_max_ms / 1000 + 0.05) + lane_budget_seconds,
-        read_fence=read_fence, order=order)
+    with ExitStack() as readers:
+        read_fence = _lane_fence_reader(readers, marker_path)
+        state = run_storage_maintenance_slice(original, adapters,
+            max_items=quota_max_entries + len(adapters) + len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
+            max_seconds=max(0.1, quota_max_ms / 1000 + 0.05) + lane_budget_seconds,
+            read_fence=read_fence, order=order)
     state['retention_deletion_safe'] = retention_safe
     state['projection_source_revisions'] = source_revisions
     state['projection_check_pending'] = sorted(projection_check_only & set(state['pending_kinds']))

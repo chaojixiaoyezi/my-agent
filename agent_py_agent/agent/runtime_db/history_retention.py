@@ -918,6 +918,23 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
     return receipt
 
 
+# 函数用途: 每棵可退役任务树都必须有早于界线的关闭行，沿关闭时间索引首项排除整批未到龄的树。
+def _tree_window_clear(conn, cutoff, now):
+    from .task_tree_retention import _TREE_KEYS, _TREE_SHADOW_CURSOR, _finite, _schema_current
+
+    if not _schema_current(conn) or _history_meta(conn, _TREE_KEYS[1]) not in (None, "", "{}"):
+        return False
+    if _history_cursor(conn, _TREE_SHADOW_CURSOR) or _history_cursor(conn, "task_trees_retire"):
+        return False
+    first = conn.execute("SELECT closed_at FROM task_runs WHERE closed_at>0 ORDER BY closed_at LIMIT 1").fetchone()
+    if first is None or not _finite(first[0]) or first[0] < cutoff:
+        return False
+    # 在原写门和同一事务中完成空候选周期，仍先跑影子周期，不把读到的时间当作删除凭据。
+    mode = _history_meta(conn, _TREE_KEYS[0]) or "shadow"
+    _advance_retire_cycle(conn, keys=_TREE_KEYS, mode=mode, retired=(), verdicts=(), complete=True, now=now)
+    return True
+
+
 # LLM: 共享通道回执的固定字段保持兼容；owner 维护可另外取得本拍追赶诊断。
 # 函数用途: 预算内推进终态历史，前台内存吃紧时保留已提交续点并让出追赶及回收。
 def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
@@ -1157,6 +1174,11 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                                           step_diagnostics=current_step_diagnostics)
                 elif table in ("task_trees_retire", "tool_result_blobs"):
                     kwargs.update(now=request.now, owner_home=owner_root)
+                    if table == "task_trees_retire":
+                        with _history_transaction(conn):
+                            if _tree_window_clear(conn, request.now - days * 86400, request.now):
+                                return {"cursor": 0, "complete": True, "items": 1, "bytes": 0}
+                            return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
                     if table == "tool_result_blobs":
                         kwargs.update(blob_unlink_options)
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)

@@ -4113,12 +4113,11 @@ class _OwnerWakeHints:
     def _maintenance_deadline(self, owner, home, current, not_before):
         from ..agent.local_storage.fts_upgrade import next_upgrade_at
         from ..agent.user_space.owner_maintenance import (
-            _maintenance_state_path,
-            _read_fts_maintenance_state,
+            maintenance_schedule_marker,
             retirement_retry_at,
         )
 
-        marker = _read_fts_maintenance_state(_maintenance_state_path(home))
+        marker = maintenance_schedule_marker(home)
         due = owner_retention_maintenance_at(home, now=current, marker=marker)
         if due is not None:
             # 积压通道游标确有前进的续片排在一个续片间隔之后（未来时刻才会真正布防）；其余到期仍交扫描间隔兜底，不自激。
