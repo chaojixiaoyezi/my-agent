@@ -5482,6 +5482,7 @@ class _ClosedLinks:
     """只证明本户本代关联目录中，游标以前的任务都已结束。"""
 
     receipt: tuple
+    folder: tuple
     generation: tuple
     previous: dict | None
     cursor: dict = field(default_factory=dict)
@@ -5527,7 +5528,7 @@ def _closed_links(home, directory, info):
     except (OSError, ValueError, RecursionError) as exc:
         _link_receipt_error(home, receipt, exc)
         return None
-    coverage = _ClosedLinks(receipt, _directory_metadata(info), old)
+    coverage = _ClosedLinks(receipt, relative.parts, _directory_metadata(info), old)
     if old and isinstance(old.get("cursor"), dict) and type(old.get("complete")) is bool:
         if old == coverage.payload(old["cursor"], old["complete"]):
             coverage.cursor, coverage.complete = old["cursor"], old["complete"]
@@ -5619,7 +5620,8 @@ class _TaskDiscoveryScan:
     links_exhausted: bool = False
     incomplete: bool = False
     active: bool = False  # 本圈见过在册关联：结论还取决于任务账本，读源签名不覆盖那里
-    unverified: bool = False
+    # 工作区逐个读到末页才切换。记住最后一个未证目录即可，整户的未完成和活跃状态仍跨目录保留。
+    unverified_folder: tuple | None = None
     retry_at: float = 0.0
     pending_path: tuple | None = None
 
@@ -5664,7 +5666,7 @@ def _active_discovery_link(home, path, read, *, scan=None):
     if scan is not None:
         if (link is None or link.get("task_id") != source.stem
                 or not conversation_task_link_is_terminal(link.get("status"))):
-            scan.unverified = True
+            scan.unverified_folder = path[:-1]
         else:
             stamp = read.stamps[source, False]
             if cache_entry_trustworthy(max(stamp[2:4]) + step_looks.looked_ago_ns()):
@@ -5752,8 +5754,8 @@ def _probe_task_discovery_page(home, scan, read):
                 scan.links_exhausted = False
                 incomplete, scan.incomplete = scan.incomplete, False
                 active, scan.active = scan.active, False
-                scan.unverified = False
-                if active:
+                unverified, scan.unverified_folder = scan.unverified_folder, None
+                if active or unverified is not None:
                     _FACTS_UNSETTLED.set(True)
                 return None if incomplete else False
             paths = scan.legacy_paths if scan.legacy_paths is not None else scan.link_paths
@@ -5775,7 +5777,7 @@ def _probe_task_discovery_page(home, scan, read):
             if path is None:
                 continue
             if isinstance(path, _ClosedLinks):
-                if read.home is None and not (scan.active or scan.incomplete or scan.unverified):
+                if read.home is None and scan.unverified_folder != path.folder:
                     path.save(home, read.deadline)
                 continue
             scan.pending_path = path
@@ -5819,6 +5821,8 @@ def _probe_task_discovery_page(home, scan, read):
             # 到期重试同一位置，坏记录才让出本页后续健康候选。
             check_io_deadline(read.deadline)
             scan.incomplete = True
+            if scan.legacy_paths is None:
+                scan.unverified_folder = path[:-1]
         scan.pending_path = None
     return None
 

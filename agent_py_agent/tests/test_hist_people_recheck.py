@@ -258,3 +258,55 @@ def test_expired_runtime_deadline_is_cleared_once_after_restart(tmp_path, monkey
                 assert reader.execute("PRAGMA data_version").fetchone() == version
     print("expired-runtime", costs)
     assert costs[1] <= costs[0] + 4
+
+
+# 函数用途: 一户先遇到坏关联，下一工作区仍能中途保存游标、重启续读、记住终态，再往后的活任务照样可见。
+@pytest.mark.parametrize("damage", ('{"task_id":"wrong","status":"completed"}', "{"), ids=("identity", "json"))
+def test_bad_workspace_does_not_poison_later_link_receipts(tmp_path, monkeypatch, damage):
+    from collections import OrderedDict
+
+    from agent_py_agent.tests.test_hist_people import _links
+
+    clock = _clock(monkeypatch)
+    costs = []
+    for bucket in ("local/main", "providers/feishu/users/person"):
+        for count in (200, 2_000):
+            home = tmp_path / str(count) / "owners" / bucket
+            healthy = _links(home, count)
+            workspaces = home.joinpath(*discovery._TASK_DISCOVERY_WORKSPACE)
+            damaged = workspaces / "a-damaged/conversations/tasks"
+            damaged.mkdir(parents=True)
+            (damaged / "broken.json").write_text(damage)
+            clock.now += 121
+            size = discovery.STORAGE_LANE_SLICE_ENTRIES
+
+            # 函数用途: 使用和真实调度相同的条目预算，第一片恰好走到健康目录的第一张签收位置。
+            def visit(entries):
+                read = discovery._RetirementRead(float("inf"), entries=entries)
+                return discovery._has_unfinished_task_ledger(home, read=read)
+
+            assert visit(size + 4) is None
+            saved = discovery._closed_links(home, healthy, healthy.lstat())
+            assert saved and saved.cursor and not saved.complete
+            monkeypatch.setattr(discovery, "_TASK_DISCOVERY_SCANS", OrderedDict())
+            for _ in range(count // size + 2):
+                visit(size)
+                if discovery._closed_links(home, healthy, healthy.lstat()).complete:
+                    break
+            else:
+                pytest.fail("健康工作区没有接续到末页")
+            assert not discovery._closed_links(home, damaged, damaged.lstat()).complete
+            monkeypatch.setattr(discovery, "_TASK_DISCOVERY_SCANS", OrderedDict())
+            result, calls = _file_operations(monkeypatch, lambda: visit(size))
+            assert result is not True
+            costs.append(sum(calls.values()))
+            state = home / "tasks/2026-12-25/live/work/state.json"
+            state.parent.mkdir(parents=True)
+            state.write_text('{"task_id":"live","status":"RUNNING"}')
+            later = workspaces / "z-later/conversations/tasks"
+            later.mkdir(parents=True)
+            (later / "live.json").write_text('{"task_id":"live","status":"active","task_path":"tasks/2026-12-25/live"}')
+            monkeypatch.setattr(discovery, "_TASK_DISCOVERY_SCANS", OrderedDict())
+            assert visit(size) is True
+    print("workspace-resume", damage, costs)
+    assert max(costs) <= min(costs) + 4
