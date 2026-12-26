@@ -157,6 +157,7 @@ def test_thread_looks(person):
 
     owner, store, path = person
     counts = []
+    locked_counts = []
     for start, end in ((0, 5_000), (5_000, 50_000)):
         if start:
             _history(path, start, end)
@@ -174,13 +175,14 @@ def test_thread_looks(person):
                 sql.clear()
                 store.threads.require(path.stem)
                 store.threads.require(path.stem)
-                assert _reads(sql) == 2
+                under_lock = _reads(sql)
             store.threads.require(path.stem)
-            assert _reads(sql) == 2
+            locked_counts.append((under_lock, _reads(sql)))
             store.threads.update_atomic(path.stem, lambda old: replace(old, title=str(end)))
             assert store.threads.require(path.stem).title == str(end)
-    print("thread", counts)
+    print("thread", counts, "locked", locked_counts)
     assert counts == [1, 1]
+    assert locked_counts == [(2, 2), (2, 2)]
 
 
 # 函数用途: 另一连接的改动在锁下和下一步可见，锁内按最新版本写回，坏行、删行及重建也能读准。
@@ -368,3 +370,90 @@ def test_locked_locations(tmp_path):
                     assert kept_files.exists(pending)
     print("locked locations", counts)
     assert counts == [1, 1]
+
+
+# 函数用途: 经过真实入队、领取、模型、会话和终态回读，对个人库和网关库的每次借用计数。
+@pytest.mark.parametrize("channel", ["chat", "feishu"])
+def test_question(tmp_path, monkeypatch, channel):
+    from agent_py_agent.agent.backends import get_backend
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts import io, request_worker
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+    from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+    from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
+    from agent_py_agent.agent.runtime_db import schema
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+
+    logs = {"runtime": [], "gateway": []}
+    borrow = schema.scoped_guarded_connection
+    gateway_connect = kept_files._checkout_gateway_connection
+
+    # 函数用途: 每条物理连接各记自己的事务边界，避免多线程把两笔算成一笔。
+    def trace(conn, db):
+        statements = []
+        logs[db].append(statements)
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    # 函数用途: 停放会清掉跟踪回调，每次借回都重新挂上。
+    @contextmanager
+    def borrowed(path, read_only, connect, *, shared, park_new, verified_identity):
+        with borrow(path, read_only, connect, shared=shared, park_new=park_new,
+                    verified_identity=verified_identity) as conn:
+            try:
+                yield trace(conn, "runtime")
+            finally:
+                conn.set_trace_callback(None)
+
+    # 函数用途: 网关连接只在从空闲池取出或新开时挂回调，外层事务内继续用原记录。
+    def gateway_opened(db_path, *, initialize):
+        conn, owned = gateway_connect(db_path, initialize=initialize)
+        if owned:
+            trace(conn, "gateway")
+        return conn, owned
+
+    monkeypatch.setattr(schema, "scoped_guarded_connection", borrowed)
+    monkeypatch.setattr(kept_files, "_checkout_gateway_connection", gateway_opened)
+    cfg = AgentConfig(my_agent_home=str(tmp_path), model_backend="echo", enable_plugins=False,
+                      gateway_per_user_owner_scoping=True)
+    agent = SimpleAgent(cfg, resolve_owner_home(tmp_path, OwnerIdentity.local_main()).home_dir)
+    paths = gateway_paths(agent)
+    ensure_gateway_folders(paths)
+    kept_files.enable_gateway_on_startup(paths.root)
+    user = "local-agent" if channel == "chat" else "ou_borrow"
+    params = GatewayAskParams(prompt="确认", chat_session_id="history", channel=channel,
+                              channel_user_id=user, canonical_user_id=user, channel_chat_type="p2p",
+                              channel_chat_id=user, tui_streaming=channel == "chat")
+
+    # 函数用途: 预热和实测都走相同的请求入口，核实成功终态和确切请求标识。
+    def ask():
+        rid, path, reply = submit_gateway_ask(paths, params=params)
+        scoped = request_worker._resolve_request_agent(agent, io.read_json_file(path))
+        scoped.backend = get_backend("echo", scoped.config)
+        assert request_worker._process_gateway_request_path(agent, paths, path, "worker")
+        response = io.read_json_file(reply)
+        assert response["id"] == rid and response["ok"] and response["status"] == "done", response
+        return scoped
+
+    selected = ask()
+    owner = selected.home_paths.owner_home_dir
+    assert owner.relative_to(tmp_path).as_posix() == (
+        "owners/local/main" if channel == "chat" else "owners/providers/feishu/users/ou_borrow"
+    )
+    path = selected.conversation_store.storage.thread_path("history")
+    counts = []
+    for start, end in ((0, 5_000), (5_000, 50_000)):
+        _history(path, start, end)
+        _history(paths.done / "history.json", start, end)
+        for loans in logs.values():
+            loans.clear()
+        assert ask().home_paths.owner_home_dir == owner
+        totals = {db: sum(_reads(log) for log in loans) for db, loans in logs.items()}
+        print(channel, end, totals)
+        assert all(totals.values())
+        counts.append(sum(totals.values()))
+    print("question", channel, counts)
+    assert 0 < counts[1] <= counts[0] + 8
+    # 起点每次至少 354 笔，这两个库的借用读应减半。全线程系统锁另由整机测量。
+    assert max(counts) <= 175
