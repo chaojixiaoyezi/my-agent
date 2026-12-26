@@ -164,12 +164,15 @@ def test_packaging_is_explicit_and_not_a_skill_or_workflow(tool):
 # 函数用途: 核对审计字段解释从描述迁到真实回执，而不是消失。
 @pytest.mark.parametrize('topic', ['decision', 'requests'])
 def test_audit_topics_return_field_glossary(monkeypatch, topic):
-    monkeypatch.setattr(audit, '_thread_ids', lambda store: ([], 0))
-    monkeypatch.setattr(audit, '_observations', lambda *args: {'available': False})
-    monkeypatch.setattr(audit, '_decision_owner_report', lambda owner, *args: {'owner_id': owner})
+    store = SimpleNamespace(
+        model_usage=SimpleNamespace(audit_thread_ids=lambda *, since: []),
+        threads=SimpleNamespace(audit_candidates=lambda ids: ([], 0, False)),
+    )
+    monkeypatch.setattr(audit, '_observations', lambda agent, owners, query: {'available': False})
+    monkeypatch.setattr(audit, '_decision_owner_report', lambda owner, host, ids, query: {'owner_id': owner})
     from agent_py_agent.agent.tooling import audit_requests_topic
-    monkeypatch.setattr(audit_requests_topic, 'requests_topic', lambda *args, **kw: {'available': False})
-    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_id='alice'), conversation_store=None)
+    monkeypatch.setattr(audit_requests_topic, 'requests_topic', lambda agent, query, *, max_owners: {'available': False})
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_id='alice'), conversation_store=store)
     query = audit.AuditQuery(topic, 'owner', '', 0, 10)
     result = audit._TOPIC_COLLECTORS[topic](agent, query)
     glossary = result.get('field_glossary', {})

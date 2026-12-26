@@ -2217,8 +2217,13 @@ def _hot_terminal_key(row):
 
 # 函数用途: 中和锚点封印和归档页引用后计算规范根，旧版即使签过锚点也不能沿用旧的归档证明。
 def _terminal_digest(index, root):
+    return _candidate_digests(index, root)[0]
+
+
+# 函数用途: 同一次中和既给归档页算来源，也核对换页前的锚点封印。
+def _candidate_digests(index, root):
     unsigned = index.put(root, "anchor/seal", None)
-    return index.put(unsigned, "pageroot/terminal", None)["ref"]["sha256"]
+    return index.put(unsigned, "pageroot/terminal", None)["ref"]["sha256"], unsigned["ref"]["sha256"]
 
 
 # 函数用途: 按旧到新走已有的排序树，只访问到第一条未到期行。
@@ -2306,9 +2311,19 @@ class _TerminalIndex:
         terminal.hot = _pack(terminal, keys)
         return terminal
 
-    # 函数用途: 只承认与当前不可变根同代的进度和排序页。
+    # 函数用途: 维护与空闲判断共用旧账本的状态计数，确认无可归档状态时不扫正文、不发表空页。
     @classmethod
     def load(cls, rows):
+        terminal = cls.published(rows)
+        if terminal is None:
+            counts = _counts(rows.index, rows.root, len(rows))["statuses"]
+            if _HOT_TERMINAL_STATUSES.isdisjoint(counts):
+                return cls(rows, 0, 0)
+        return terminal
+
+    # 函数用途: 变更规划只沿用与原根同代的持久进度，新行尚未计入原根的计数。
+    @classmethod
+    def published(cls, rows):
         from .candidate_page_index import _validated_key
 
         index, root = rows.index, rows.root
@@ -2350,14 +2365,18 @@ class _TerminalIndex:
         from .candidate_anchor_index import seal_root
 
         index = self.rows.index
+        digest, anchor_digest = _candidate_digests(index, root)
+        anchor_valid = index.get(root, "anchor/seal") == anchor_digest
         # 同一页内保存证明和两个子根，日常只需替换一条主索引路径。
         page = self._save({"entries": {
             "pageroot/terminal-hot": self.hot,
             "pageroot/terminal-damaged": self.damaged,
             "terminal/window": [self.start, self.stop, self.before_damage],
-            "terminal/seal": _terminal_digest(index, root),
+            "terminal/seal": digest,
         }})
-        return seal_root(index, index.put(root, "pageroot/terminal", page))
+        # 归档页仅能延续已有的有效封印，不能替未维护锚点的写者背书。
+        updated = index.put(root, "pageroot/terminal", page)
+        return seal_root(index, updated) if anchor_valid else updated
 
     # 函数用途: 旧账本每次核一片，失效的单条保留位置，健康行可以照常前进。
     def advance(self, checkpoint):
@@ -2734,7 +2753,7 @@ def _finish_candidate_cleanup(path, manifest, *, admissions=(), commit=None):
 # 函数用途: 单笔修改与跨文件事务都在同一份候选根上维护热终态页。
 def _plan_with_terminals(rows, terminal=None):
     if terminal is None:
-        terminal = _TerminalIndex.load(rows)
+        terminal = _TerminalIndex.published(rows)
     root, writes, cleanup = rows.plan()
     if terminal is None:
         terminal = _TerminalIndex.from_changes(rows)
@@ -2764,7 +2783,7 @@ def _write_incremental_candidates(
                 or cold_changes or cold_redaction or not hasattr(candidates, "page_build_end")):
             raise ValueError("candidate projection publication accepts only an unchanged indexed source")
         rows, archives = candidates, {}
-        terminal = _TerminalIndex.load(rows)
+        terminal = _TerminalIndex.published(rows)
         root, writes = rows.plan_page_backfill()
         if terminal is not None:
             root = terminal.seal(root)

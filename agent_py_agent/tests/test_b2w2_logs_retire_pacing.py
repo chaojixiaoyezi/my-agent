@@ -140,6 +140,10 @@ def test_legacy_rebuild_receipt_is_published_verbatim_and_is_not_progress(tmp_pa
     assert 'runtime_history' not in storage['pending_kinds']
     assert state['maintenance_partial'] is False  # 事实回执不是待办，不让维护一直 partial
 
+    # 无变化的完整轮会顺延，新增临时文件让次日维护确实到期。
+    temporary = home.owner_home_dir / 'tmp'
+    temporary.mkdir(exist_ok=True)
+    (temporary / 'new-item').write_bytes(b'new')
     state = _beat(home, _START + 86_400)
     assert len(calls) == 2 and state['maintenance_partial'] is True
     assert state['storage_maintenance']['legacy_rebuild'] == receipts[1]['legacy_rebuild']

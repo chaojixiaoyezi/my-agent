@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2223,
+  "count": 2225,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11374,10 +11374,10 @@
     {
       "name": "_SETTLED_RECHECK_SECONDS",
       "file": "agent_py_agent/agent/owner_wake_discovery.py",
-      "value": 1800.0,
+      "value": 21600.0,
       "unit": "秒",
       "category": "其它",
-      "description": "签名一直没变的 owner 隔多久兜底完整重看一次；签名核对的是全部读源的代次，真有改动下一轮就看得到，不等它。"
+      "description": "签名一直没变的 owner 隔多久兜底复核一次；签名核对的是全部读源的代次，真有改动下一轮就看得到，不等它。"
     },
     {
       "name": "_SNAPSHOT_MAX_ENTRY_COUNT",
@@ -11402,6 +11402,14 @@
       "unit": "个目录",
       "category": "上限预算",
       "description": "owner 唤醒发现单次查询子代理投影时允许扫描的最大目录数。"
+    },
+    {
+      "name": "_SWEEP_REST_PER_QUIET_OWNER_SECONDS",
+      "file": "agent_py_agent/agent/owner_wake_discovery.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "整轮扫盘只兜底：本机各处的改动都另有通知。安静的人越多，两轮之间就歇得越久，每多一户多歇这么多秒。"
     },
     {
       "name": "_WATCHED_PATH_MAX_COUNT",

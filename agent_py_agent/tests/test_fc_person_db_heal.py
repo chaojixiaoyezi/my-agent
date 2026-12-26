@@ -441,7 +441,8 @@ def test_healthy_question_and_preparation(tmp_path, kind):
         with _looks() as question:
             current = case.store.threads.get_or_create(request)
         assert current.thread_id == thread.thread_id
-    assert question == Counter(sql=33, files=0)
+    # 工作名单随会话同事务更新，另查成员、两次来源版本及两个标记，续签一次。
+    assert question == Counter(sql=39, files=0)
     if kind == 'main':
         return
     job = _monitor(case, current, identity)

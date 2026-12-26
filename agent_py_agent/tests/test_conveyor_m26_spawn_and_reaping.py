@@ -491,10 +491,16 @@ def test_passive_read_reports_redo_without_installing(authority, monkeypatch, wh
         old = time.time() - 5
         os.utime(store.root, (old, old))
         assert not store.list_pending_completion_records_report().load_errors
-        stat_key = store.root.stat()
-        publish()
-        os.utime(store.root, ns=(stat_key.st_atime_ns, stat_key.st_mtime_ns))
-        assert storage._lookup_process_records_projection(store.root) is not None
+        lookup = storage._lookup_process_records_projection
+
+        # 函数用途: 目录指纹包含无法用 utime 恢复的 ctime，在真实命中后、返回给读者前发表 redo。
+        def publish_after_hit(root):
+            hit = lookup(root)
+            assert hit is not None
+            publish()
+            return hit
+
+        monkeypatch.setattr(storage, "_lookup_process_records_projection", publish_after_hit)
     else:
         publish()
     report = store.list_pending_completion_records_report()
