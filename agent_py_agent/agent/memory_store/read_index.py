@@ -348,17 +348,25 @@ class MemoryReadIndex:
                       if not row["expires_at"] or row["expires_at"] > now]
         records = self.resolve(candidates, operation_id=root["operation_id"])
         # 只复用同批核验过的身份次序，绝不缓存正文。过期、墓碑或缺行使次序失效。
-        identities = tuple(record.entry_id for record in records)
-        key = (request, terms, identities)
-        if "order" not in windows or windows["order"][0] != key:
-            windows["order"] = key, _scoped_word_order(records, terms)
-        order = windows["order"][1]
+        key = (request, tuple(record.entry_id for record in records))
+        if "order" in windows and windows["order"][0] == key:
+            _, lengths, hits, order = windows["order"]
+        else:
+            lengths, hits, order = [], {}, []
+        if tuple(hits) != terms:
+            # 上一轮预览与本轮常有部分词重合，只补新词，不累积过往查询。
+            if hits.keys() >= set(terms):
+                hits = {term: hits[term] for term in terms}
+            else:
+                lengths, hits = _scope_frequencies(records, terms, hits)
+            order = _scoped_word_order(lengths, hits)
+            windows["order"] = key, lengths, hits, order
         selected = [records[i] for i in order]
         coverage["result_truncated"] = False
         if include_semantic:
             coverage["semantic_window_truncated"] = False
-            hits = set(order)
-            selected.extend(records[i] for i in reversed(range(len(records))) if i not in hits)
+            matched = set(order)
+            selected.extend(records[i] for i in reversed(range(len(records))) if i not in matched)
         return selected, coverage
 
     # LLM: 同一只读事务取水位及OR候选；短词/bigram编码成trigram可检索token，不丢英文关键词。
@@ -883,36 +891,44 @@ def _query_terms(folded):
         *(term for term in [folded, *folded.split()] if len(term) >= 3)]))[:64]
 
 
-# 函数用途: 在完整可见范围内按 trigram 短语频率和文长排序，同分保持原行号先后。
-def _scoped_word_order(records, terms):
-    from ..retrieval.lexical import K1, B
-
-    lengths, frequencies = [], []
-    documents = [0] * len(terms)
-    for record in records:
+# 函数用途: 每个词只保留当前页上的命中位置和次数。trigram 允许重叠短语。
+def _scope_frequencies(records, terms, previous):
+    hits = {term: previous.get(term, {}) for term in terms}
+    missing = [term for term in terms if term not in previous]
+    lengths = []
+    for index, record in enumerate(records):
         text = _lexical_projection(record)
         lengths.append(max(0, len(text) - 2))
-        counts = {}
-        for i, term in enumerate(terms):
+        for term in missing:
             pos = text.find(term)
-            if pos >= 0:
-                documents[i] += 1
-                count = 0
-                while pos >= 0:
-                    count += 1
-                    pos = text.find(term, pos + 1)
-                counts[i] = count
-        frequencies.append(counts)
-    if not any(documents):
+            if pos < 0:
+                continue
+            count = 0
+            while pos >= 0:
+                count += 1
+                pos = text.find(term, pos + 1)
+            hits[term][index] = count
+    return lengths, hits
+
+
+# 函数用途: 在完整可见范围内按 trigram 短语频率和文长排序，同分保持原行号先后。
+def _scoped_word_order(lengths, hits):
+    from ..retrieval.lexical import K1, B
+
+    if not any(hits.values()):
         return []
-    average = sum(lengths) / len(records)
-    weights = [max(1e-6, math.log((len(records) - n + 0.5) / (n + 0.5))) for n in documents]
+    average = sum(lengths) / len(lengths)
     scores = {}
-    for index, counts in enumerate(frequencies):
-        if counts:
+    for counts in hits.values():
+        documents = len(counts)
+        weight = math.log((len(lengths) - documents + 0.5) / (documents + 0.5))
+        # SQLite FTS5 对超过半数文档的词仍保留微小的正权重。
+        if weight <= 0:
+            weight = 1e-6
+        for index, n in counts.items():
             norm = K1 * (1 - B + B * lengths[index] / average)
-            scores[index] = sum(weights[i] * (n * (K1 + 1) / (n + norm)) for i, n in counts.items())
-    return sorted(scores, key=scores.__getitem__, reverse=True)
+            scores[index] = scores.get(index, 0.0) + weight * (n * (K1 + 1) / (n + norm))
+    return sorted(scores, key=lambda index: (-scores[index], index))
 
 
 def _lexical_projection(record):

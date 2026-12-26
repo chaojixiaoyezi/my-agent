@@ -107,6 +107,26 @@ def test_equivalent_words(histories):
             assert search.call_count == 2
 
 
+# 函数用途: 上轮预览只查本轮部分词时复用词频，新增词不丢失；换范围后相同词必须重新匹配。
+def test_overlapping_words(histories):
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.memory_store.recall import runtime_recall_predicate
+
+    for index in histories:
+        memory = JsonlMemory(index.store.path)
+        query = "数字"
+        predicate = runtime_recall_predicate(_SCOPE, query)
+        expected = memory.search_scoped_lexical_candidates(query, 10, predicate)
+        other = runtime_recall_predicate(MemoryRecallScope((("project", "project:0"),)), query)
+        with patch.object(read_index, "_scope_frequencies", wraps=read_index._scope_frequencies) as match:
+            with step_looks.one_step():
+                memory.search_scoped_candidates(_QUESTION, 10, runtime_recall_predicate(_SCOPE, _QUESTION))
+                assert memory.search_scoped_lexical_candidates(query, 10, predicate) == expected
+                assert match.call_count == 1
+                assert memory.search_scoped_lexical_candidates(query, 10, other) != expected
+                assert match.call_count == 2
+
+
 # 函数用途: 计数冷启动的两次正式查询，连同连接打开、水位和墓碑复核，不把导入模块的读操作算进去。
 def _reads(index, folder, library):
     import os
