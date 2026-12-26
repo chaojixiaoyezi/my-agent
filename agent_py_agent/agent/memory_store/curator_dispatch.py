@@ -61,21 +61,33 @@ def audit_shards(home):
     return tuple(root / name for name in names if name.endswith(".jsonl"))
 
 
-# 函数用途: 候选清理队列和派生索引不算新候选，旧 JSONL 仍按原件判变。
-def candidate_revision(path):
-    from .candidate_ledger import read_manifest
-    from .candidates import CandidateStoreCorruptError
+# 函数用途: 用候选仓库自己的规范根排除终态归档页和清理队列，旧 JSONL 仍按原件判变。
+def _candidate_facts(path, stamp):
+    from .candidate_ledger import CandidateRows, read_manifest
+    from .candidates import CandidateStoreCorruptError, _terminal_digest, _TerminalIndex
 
-    stamp = _disk_stamp(path)
-    if not stamp or not stamp[2]:
-        return ()
     try:
         header = read_manifest(path)
-    except CandidateStoreCorruptError as error:
+        if header is None:
+            return stamp, False
+        if not header["count"]:
+            return (), True
+        rows = CandidateRows(path, header)
+        revision = header["count"], _terminal_digest(rows.index, rows.root)
+        terminal = _TerminalIndex.load(rows)
+        settled = (terminal is not None and terminal.start == terminal.stop
+                   and terminal.hot is None and terminal.damaged is None)
+        return revision, settled
+    except (CandidateStoreCorruptError, KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"候选清单不可读 {path}") from error
-    if header is None:
-        return stamp
-    return (header["count"], header["root"]) if header["count"] else ()
+
+
+# 函数用途: 不变的候选清单不重开不可变节点。清单原子替换后重新核对。
+def candidate_facts(path):
+    stamp = _disk_stamp(path)
+    if not stamp or not stamp[2]:
+        return (), True
+    return settled_answer(f"curator.candidates:{path}", (path,), lambda: _candidate_facts(path, stamp))
 
 
 # 函数用途: 只看有实际内容的来源，压缩唤醒与待补反馈用原库的键查，不看库和 WAL 时间。
@@ -100,7 +112,7 @@ def dispatch_stamp(home, state, catalog):
                 _disk_stamp(home / "memory/curator/state.json"),
                 tuple(_disk_stamp(root / "threads") for root in roots),
                 tuple((path.name, _disk_stamp(path)) for path in audit_shards(home)),
-                candidate_revision(home / "memory/candidates.jsonl"),
+                candidate_facts(home / "memory/candidates.jsonl")[0],
                 _disk_stamp(home / "memory/long_term/memory.jsonl.manifest.json"),
                 _disk_stamp(home / "memory/long_term/memory.jsonl"),
                 tuple(_disk_stamp(home / name) for name in (
@@ -228,10 +240,12 @@ def _quiet_sources(home, state, config):
             or any(cursor.get(key) for key in ("retry", "scan_active", "active", "pending", "partial"))):
         return False
     memory = home / "memory"
-    if (step_looks.names(memory / "curator/transactions", limit=1)
+    revision, compacted = candidate_facts(memory / "candidates.jsonl")
+    if (not compacted or (revision and config.auto_promotion_policy != "manual_only"
+                          and not ("retry" in cursor and cursor.get("scan_active") is False))
+            or step_looks.names(memory / "curator/transactions", limit=1)
             or step_looks.names(memory / "lessons", limit=1)
-            or step_looks.names(memory / "daily", limit=1)
-            or candidate_revision(memory / "candidates.jsonl")):
+            or step_looks.names(memory / "daily", limit=1)):
         return False
     for file in ("long_term/memory.jsonl", "long_term/memory.jsonl.manifest.json"):
         info = step_looks.entry(memory / file)

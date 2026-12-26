@@ -14,6 +14,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as wake
+from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.curator_models import MemoryCuratorConfig, MemoryCuratorState
 from agent_py_agent.agent.memory_store.curator_state import (
     MemoryCuratorStateStore,
@@ -25,6 +26,7 @@ from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.cli import gateway_loops as loops
+from agent_py_agent.tests.test_curator_dispatch_eligibility import _pending_candidate
 from agent_py_agent.tests.test_curator_soft_facts import _Lane, _submit
 from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
 from agent_py_agent.tests.test_memory_curator_v2 import _conversation
@@ -131,9 +133,11 @@ def test_input_revision_ignores_housekeeping_and_detects_rows(tmp_path, owner):
         second = curator_source_revision(home)
         candidate = home / "memory/candidates.jsonl"
         candidate.parent.mkdir(exist_ok=True)
-        candidate.write_text('{"candidate_ledger":"memory-candidates-v2","count":1,"root":{"id":"r1"},"cleanup":[]}\n')
+        candidates = CandidateService(candidate)
+        _pending_candidate(NS(candidate_service=candidates), "pending_review")
         third = curator_source_revision(home)
-        candidate.write_text(candidate.read_text().replace('"cleanup":[]', '"cleanup":["old"]'))
+        assert third
+        candidates.compact_terminal_candidates()
         cleaned = curator_source_revision(home)
         with closing(sqlite3.connect(path)) as writer:
             writer.execute("UPDATE kept_families SET changes=changes+1 WHERE family='user_conv_thread'")
