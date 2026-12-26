@@ -11,6 +11,7 @@ from ..common.json_io import jsonl_lines, locked_json_path
 from ..common.nofollow_fs import (
     _portable_directory,
     _supports_dir_fd,
+    list_names_beneath,
     open_directory_beneath,
     read_bytes_beneath,
     unlink_file_beneath,
@@ -302,6 +303,37 @@ def discover_main(owner, store, owner_id, runtime=None):
         'after': after, 'examined': len(selected)}
 
 
+def _pending_item(raw):
+    if len(raw) > 16384:
+        raise ValueError('ARTIFACT_LOCATOR_PENDING_UNREADABLE')
+    item = json.loads(raw)
+    if not isinstance(item, dict) or any(not isinstance(item.get(key), str) or not item[key]
+                                         for key in ('artifact_id', 'root', 'run_id', 'task_id')):
+        raise ValueError('ARTIFACT_LOCATOR_PENDING_ID_MISMATCH')
+    return item
+
+
+def settle_pending_for_handoff(owner, check):
+    """停服交接才按固定目录层级检查遗留待办。1208 会逐个解码，不能交给它空文件。"""
+    parent = ('data', 'artifacts', 'locator_pending')
+    for shard in list_names_beneath(owner, parent):
+        for key in list_names_beneath(owner, (*parent, shard)):
+            folder = (*parent, shard, key)
+            for name in list_names_beneath(owner, folder):
+                parts = (*folder, name)
+                raw = read_bytes_beneath(owner, parts, max_bytes=16385)
+                if raw == b'':
+                    check()
+                    raw = read_bytes_beneath(owner, parts, max_bytes=16385)
+                    if raw == b'':
+                        unlink_file_beneath(owner, parts)
+                        continue
+                if raw is not None:
+                    item = _pending_item(raw)
+                    if key != hashlib.sha256(item['artifact_id'].encode()).hexdigest() or shard != key[:2]:
+                        raise ValueError('ARTIFACT_LOCATOR_PENDING_ID_MISMATCH')
+
+
 def lookup(owner, artifact_id):
     owner = Path(owner)
     with connection(owner) as db:
@@ -326,11 +358,8 @@ def lookup(owner, artifact_id):
                     raw = read_bytes_beneath(owner, (*parts, entry.name), max_bytes=16385)
                     if not raw:
                         continue
-                    if len(raw) > 16384:
-                        raise ValueError('ARTIFACT_LOCATOR_PENDING_UNREADABLE')
-                    item = json.loads(raw)
-                    if (not isinstance(item, dict) or item.get('artifact_id') != artifact_id
-                            or any(not isinstance(item.get(key), str) or not item[key] for key in ('root', 'run_id', 'task_id'))):
+                    item = _pending_item(raw)
+                    if item['artifact_id'] != artifact_id:
                         raise ValueError('ARTIFACT_LOCATOR_PENDING_ID_MISMATCH')
                     rows.append((item['root'], item['run_id'], item['task_id']))
         finally:
