@@ -210,7 +210,7 @@ def test_healthy_access(tmp_path, kind):
         assert case.store.threads.resolve(**identity) == thread
         with _looks() as reads:
             assert case.store.threads.resolve(**identity) == thread
-        assert reads == Counter(files=0, sql=4)
+        assert reads == Counter(files=0, sql=3)
     if kind == 'main':
         return
     job = _monitor(case, thread, identity)
@@ -222,8 +222,8 @@ def test_healthy_access(tmp_path, kind):
         assert validate_delivery_origin(case.agent, request, context)
         with _looks() as sends:
             assert validate_delivery_origin(case.agent, request, context)
-        # 摸文件的次数各系统不同（目录逐级打开的方式不一样），这里只认：库里 10 次，而且一步也没走进找回会话的代码。
-        assert (sends['sql'], sends['recovery']) == (10, 0)
+        # 摸文件的次数各系统不同（目录逐级打开的方式不一样），这里只认：库里 3 次，而且一步也没走进找回会话的代码。
+        assert (sends['sql'], sends['recovery']) == (3, 0)
     assert not validate_delivery_origin(case.agent, request, replace(context, target='ou_witness'))
 
 
@@ -442,7 +442,8 @@ def test_healthy_question_and_preparation(tmp_path, kind):
             current = case.store.threads.get_or_create(request)
         assert current.thread_id == thread.thread_id
     # 工作名单随会话同事务更新，另查成员、两次来源版本及两个标记，续签一次。
-    assert question == Counter(sql=39, files=0)
+    # 库版本和内容放进同一个读快照，多出来的是开始和结束两句，上锁从每查一次两轮减为一轮。
+    assert question == Counter(sql=43, files=0)
     if kind == 'main':
         return
     job = _monitor(case, current, identity)
@@ -452,7 +453,7 @@ def test_healthy_question_and_preparation(tmp_path, kind):
         with _looks() as preparation:
             prepared = prepare_execution(case.agent.scheduler_service, queued, now=due)
         assert prepared['origin_thread_id'] == current.thread_id
-    assert (preparation['sql'], preparation['recovery']) == (15, 0)
+    assert (preparation['sql'], preparation['recovery']) == (18, 0)
 
 
 # 函数用途: 在最后一行读完之后插入另一个窗口的绑定提交，旧扫描不能盖掉新表。

@@ -233,7 +233,7 @@ def test_committed_run_and_exit_publish_but_rollback_does_not(tmp_path, monkeypa
         _obligation_indexes(db, CURRENT_OBLIGATION_INDEX_SQL)
         repo = object.__new__(repository.RuntimeRepository)
         repo.db_path = tmp_path / "owners/local/main/runtime.db"
-        repo._runtime_connection = lambda: nullcontext(db)
+        repo._runtime_connection = repo._read_leaf = lambda: nullcontext(db)
         repo._reopen_task_run_for_attempt_conn = lambda *_: None
         monkeypatch.setattr(repository, "new_id", lambda _: "synthetic")
         before = activity.orphan_changes.cursor()
@@ -412,7 +412,7 @@ for sql in CURRENT_OBLIGATION_INDEX_SQL:
         db.execute(sql)
 repo = object.__new__(repository.RuntimeRepository)
 repo.db_path = Path(sys.argv[1]) / "runtime.db"
-repo._runtime_connection = lambda: nullcontext(db)
+repo._runtime_connection = repo._read_leaf = lambda: nullcontext(db)
 repo._reopen_task_run_for_attempt_conn = lambda *_: None
 repo.create_agent_run(task_run_id="task", run_id="run")
 """
