@@ -681,7 +681,7 @@ def _prepare_observation(
     if target is not None and scope is not None and not recall.long_term_record_matches_scope(target, scope):
         return _unavailable_target(index)
     # 先核对可见性再报告版本冲突，后续并发变化仍由晋升与正式写入的版本检查拦截。
-    version = operation.get("version", getattr(target, "version", None))
+    version = operation.get("version", target.version if target is not None else None)
     if "version" in operation:
         if action != "replace" or type(version) is not int or not 0 < version < 1 << 63:
             return _memory_error(f"第 {index} 个操作仅 replace 可带原条目的正整数 version。",
