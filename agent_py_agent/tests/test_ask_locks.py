@@ -299,3 +299,21 @@ def test_gateway_request(tmp_path):
         assert io.gateway_record_exists(path)
         assert kept_files.read_with_stat(path)[0] == large
     assert counts == [1, 1]
+
+
+# 函数用途: 未迁移的观察标记和引导状态只查一笔，异连接迁入后即刻识别。
+def test_unmarked_observations(person):
+    from agent_py_agent.agent.conversation import observation_index as obs
+
+    owner, store, _ = person
+    scope = obs.resolve_conv_db_scope(store.storage.root)[1]
+    marker = obs.observations_table_marker(scope)
+    with kept_files.writable_process_scope(), kept_files.working_on(owner), _trace(owner) as (physical, sql):
+        before = obs.query_conv_turn_flags(owner, scope, storage=store.storage)
+        count = _reads(sql)
+        assert before.has_unhandled_observations
+        with closing(sqlite3.connect(runtime_db_path(owner))) as peer, peer:
+            peer.execute("INSERT INTO kept_families(family,enabled,changes) VALUES(?,1,1)", (marker,))
+        assert not obs.query_conv_turn_flags(owner, scope, storage=store.storage).has_unhandled_observations
+        assert not physical.in_transaction
+        assert count == 1
