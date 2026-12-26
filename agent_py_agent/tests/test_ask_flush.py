@@ -444,9 +444,12 @@ def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypat
         for path in seeds[:3]:
             path.write_bytes(broken)
         assert workspace.activate_run_workspace(root, updated).delivery_contract == contract
-        for path in seeds[:2]:
+        # 空的产物清单里没有要保住的记录，当作没建过重写；有内容却读不出来的留着供排查。
+        for path in seeds[:2] if broken else seeds[:1]:
             assert not workspace._read_json_object(path)
             assert path.read_bytes() == broken
+        if not broken:
+            assert workspace._read_json_object(paths.artifact_manifest_json)["artifacts"] == []
         assert "task_id" in paths.task_yaml.read_text()
     assert paths.workspace_json.read_bytes() == old
     assert len(paths.timeline_jsonl.read_text().splitlines()) == 1
