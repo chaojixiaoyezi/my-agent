@@ -1,7 +1,7 @@
 ## 普通提问的文件调用与历史量回归
 
 - `agent_py_agent/agent/io/sqlite_pool.py` 处理运行库、网关库和托管检索库写前日志到限后的后台回填。`io/history_maintenance.py` 提供原有的会话历史修复线程池，同一时间最多回填一库。`common/step_looks.py` 与 `io/sqlite_scope.py` 管理一步内只读连接的借用和释放。
-- `agent_py_agent/tests/test_question_wal_duty.py`、`test_question_wal_receipt.py`、`test_question_wal_retirement.py` 覆盖读者退出、末次写入、回填回执和跨库清退。
+- `agent_py_agent/tests/test_question_wal_duty.py`、`test_question_wal_receipt.py`、`test_question_wal_retirement.py`、`test_question_wal_sync.py` 覆盖读者退出、末次写入、回填回执、跨库清退和网关千帧同步。
 - `agent_py_agent/tests/test_question_wal.py`、`test_question_queries.py`、`test_question_task_reads.py`、`test_question_usage.py`、`test_question_blob_checks.py` 验证提交、恢复、任务登记、遥测及用量读取的工作量与新写入可见性。
 - `agent_py_agent/tests/test_question_memory.py`、`test_question_routes.py`、`test_question_process.py`、`test_question_workspace.py`、`test_question_path_lookups.py` 覆盖删除屏障、规则、进程与目录身份变更。
 

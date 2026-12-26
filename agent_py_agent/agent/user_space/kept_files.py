@@ -36,7 +36,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
-from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, open_directory_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    ensure_private_dir,
+    open_directory_beneath,
+    open_readonly_file_beneath,
+)
 from ..common.packed_body import PACKED_HEAD_SIZE_BYTES
 from ..concurrency.lock_order import held_locks
 from ..io import sqlite_pool
@@ -360,6 +365,33 @@ def _configure_gateway_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
     conn.execute("PRAGMA wal_autocheckpoint=0")
+
+
+def _sync_gateway_wal(path: Path, page_size: int) -> None:
+    """NORMAL 交还写权后，只等日志落盘。主库和共享内存的锁仍完全交给 SQLite。"""
+    wal = Path(f"{path}-wal")
+    try:
+        try:
+            info = os.stat(wal, follow_symlinks=False)
+        except FileNotFoundError:  # absent: 最后一条连接关闭，SQLite 已收完并移除日志。
+            return
+        # 沿用旧自动检查点的千帧边界。WAL 头 32 字节，每帧有 24 字节帧头。
+        # 读者占用或循环复用时物理长度可能偏大，此时宁可多同步，不能推迟。
+        if info.st_size < 32 + 1000 * (page_size + 24):
+            return
+        if not _stat_mod.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise NoFollowPathError(f"网关日志不是普通单链接文件：{wal}")
+        fd = (open_readonly_file_beneath(wal.parent, (wal.name,)) if _OPEN_BY_DIR_FD
+              else os.open(wal, os.O_WRONLY | os.__dict__.get("O_NOFOLLOW", 0)))
+        try:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise NoFollowPathError(f"网关日志在同步前被替换：{wal}")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:  # keep: 业务已提交，保留原日志并立即登记回填，不能重放这笔业务。
+        _LOGGER.error("GATEWAY_WAL_SYNC_FAILED path=%s 已提交，同步未确认，交后台回填，请检查磁盘和文件身份：%s", wal, exc)
+    sqlite_pool.schedule_wal_checkpoint(path, _checkpoint_gateway)
 
 
 def _checkpoint_gateway(path: Path) -> bool | None:
@@ -1199,6 +1231,12 @@ def transaction(
     if scope == "gateway":
         with _gateway_transaction(db_path, durability, wait_ms) as (conn, after_commits):
             yield conn
+            if not durable:
+                page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        if durable:
+            sqlite_pool.request_wal_checkpoint(db_path, _checkpoint_gateway)
+        else:
+            _sync_gateway_wal(db_path, page_size)
         for callback in after_commits:
             callback()
         return
@@ -1270,7 +1308,6 @@ def _gateway_transaction(
                     conn.close()
                 else:
                     _release_gateway_connection(db_key, conn)
-            sqlite_pool.request_wal_checkpoint(db_path, _checkpoint_gateway)
 
 
 @contextmanager

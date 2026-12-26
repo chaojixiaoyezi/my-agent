@@ -1822,6 +1822,11 @@ def request_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None]) 
             return
     except OSError as exc:  # keep: 本次提交已成功，大小不明也必须交给后台核对。
         logging.getLogger(__name__).warning("SQLITE_WAL_STAT_FAILED path=%s 已提交，交后台核对日志：%s", path, exc)
+    schedule_wal_checkpoint(path, maintain)
+
+
+def schedule_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None]) -> None:
+    """调用方已核对本库的回填条件。"""
     registry = _REGISTRY
     with _EXTERNAL_POOL_LOCK:
         registry.checkpoints[path] = maintain
