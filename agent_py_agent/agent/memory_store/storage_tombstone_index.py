@@ -10,7 +10,9 @@ from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
-from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath, stat_regular_file_beneath
+from ..io.sqlite_connection import TrackedSQLiteConnection
+from ..io.sqlite_scope import step_budgeted_read
 
 
 # LLM: 短事务内的两类主键查询，不遍历历史删除；实例不保留连接或跨请求缓存。
@@ -43,7 +45,10 @@ class StorageTombstoneIndex:
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise NoFollowPathError("invalid storage tombstone index")
                 uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
-                conn = handoff.enter_context(close_sqlite_on_error(open_budgeted_sqlite(self.path, uri, uri=True, timeout=0)))
+                conn = handoff.enter_context(close_sqlite_on_error(open_budgeted_sqlite(
+                    self.path, uri, uri=True, timeout=0, factory=sqlite3.Connection if write else TrackedSQLiteConnection,
+                    isolation_level="" if write else None,
+                )))
                 conn.row_factory = sqlite3.Row
             except BaseException:
                 with suppress(BaseException):
@@ -119,8 +124,11 @@ class StorageTombstoneIndex:
     # 函数用途: 在同一只读事务中核屏障水位并交出点查接口。
     @contextmanager
     def snapshot(self, *, minimum_revision=0):
+        def verify():
+            stat_regular_file_beneath(self.path.parent, (self.path.name,))
+
         try:
-            with closing(self._connect()) as conn:
+            with step_budgeted_read(self.path, self._connect, verify=verify) as conn:
                 conn.execute("BEGIN")
                 state = self._state(conn)
                 if not state["complete"]:

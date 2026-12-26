@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
+from ..common import step_looks
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..runtime_db.recovery_guard import (
     RUNTIME_PARKED_TAG,
@@ -1067,6 +1068,34 @@ def scoped_budgeted_connection(path: Path, kind: str, connect, *, prepare, share
     with _scope_connection(scope, key, connect) as conn:
         prepare(conn)
         yield conn
+
+
+@contextmanager
+def _step_readers():
+    scope = _ConnectionScope()
+    try:
+        yield scope
+    finally:
+        _close_scope(scope)
+
+
+@contextmanager
+def step_budgeted_read(path: Path, connect, *, verify=None):
+    """复用一步内同一文件的只读连接。核对身份、游标清理和回滚仍按每次借用执行。"""
+    if not step_looks.in_step() or sqlite_pool.capacity_class() != "ordinary":
+        with closing(connect()) as conn:
+            yield conn
+        return
+    with step_looks.managed_once(_step_readers) as scope:
+        if not _scope_owned(scope):
+            with closing(connect()) as conn:
+                yield conn
+            return
+        key = _BudgetedKey(scope.pid, scope.thread_id, path.absolute(), ("step_read",))
+        if key in scope.entries and verify is not None:
+            verify()
+        with _scope_connection(scope, key, connect) as conn:
+            yield conn
 
 
 def _projection_slot(scope, key):

@@ -10,12 +10,14 @@ import os
 import sqlite3
 import stat
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from itertools import islice
 
 from ..common import step_looks
 from ..common.nofollow_fs import NoFollowPathError, unlink_file_beneath
 from ..common.text_norm import fold_key
+from ..io.sqlite_connection import TrackedSQLiteConnection
+from ..io.sqlite_scope import step_budgeted_read
 from .generation_manifest import MemoryGenerationStore
 from .scope_contract import canonical_scope_key
 
@@ -69,7 +71,10 @@ class MemoryReadIndex:
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise NoFollowPathError("invalid memory read index")
         uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
-        with close_sqlite_on_error(open_budgeted_sqlite(self.path, uri, uri=True, timeout=0)) as connection:
+        with close_sqlite_on_error(open_budgeted_sqlite(
+            self.path, uri, uri=True, timeout=0, factory=sqlite3.Connection if write else TrackedSQLiteConnection,
+            isolation_level="" if write else None,
+        )) as connection:
             connection.row_factory = sqlite3.Row
             return connection
 
@@ -312,12 +317,11 @@ class MemoryReadIndex:
         root = self.store.manifest(_read=_manifest_bytes)
         if root is None:
             return None
-        try:
-            connection = self._connect()
-        # absent: 旧库尚未建立索引，仍由原查询返回实际水位
-        except FileNotFoundError:
-            return None
-        with closing(connection) as conn:
+        with ExitStack() as reads:
+            try:
+                conn = reads.enter_context(step_budgeted_read(self.path, self._connect))
+            except FileNotFoundError:  # absent: 旧库尚未建立索引，仍由原查询返回实际水位
+                return None
             conn.execute("BEGIN")
             coverage = self.coverage(root, connection=conn, details=True)
             if coverage["status"] != "complete":
@@ -380,12 +384,11 @@ class MemoryReadIndex:
             return [], self.coverage(root)
         folded = fold_key(query)[:512]
         terms = _query_terms(folded)
-        try:
-            connection = self._connect()
-        except FileNotFoundError:
-            # 没拿到候选的查询必须走正式库，不能用后来才出现的索引水位作答。
-            return [], self._coverage_from_state(root, {})
-        with closing(connection) as conn:
+        with ExitStack() as reads:
+            try:
+                conn = reads.enter_context(step_budgeted_read(self.path, self._connect))
+            except FileNotFoundError:  # absent: 没拿到候选，不能用后来才出现的索引水位作答。
+                return [], self._coverage_from_state(root, {})
             conn.execute("BEGIN")
             coverage = self.coverage(root, connection=conn, details=True)
             pending = coverage.pop("pending_deltas", ())
@@ -477,7 +480,7 @@ class MemoryReadIndex:
         if root is None:
             return None
         try:
-            with closing(self._connect()) as conn:
+            with step_budgeted_read(self.path, self._connect) as conn:
                 conn.execute("BEGIN")
                 status = self.coverage(root, connection=conn)["status"]
                 if status != "complete" and (not allow_partial or status != "partial"):
