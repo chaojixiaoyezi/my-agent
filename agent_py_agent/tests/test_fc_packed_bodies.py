@@ -146,7 +146,8 @@ def test_only_known_places_read_stored_bodies_directly():
         "agent/user_space/fr_export_fc_e.py",
     }
     unpacks = {
-        "agent/conversation/store_ledger_retention.py", "agent/gateway_parts/recovery.py",
+        "agent/conversation/store_ledger_retention.py", "agent/conversation/store_threads.py",
+        "agent/gateway_parts/recovery.py",
         "agent/memory_store/retention_scan.py", "agent/observability/message_stage_timeline.py",
         "agent/user_space/context_bundle.py", "agent/user_space/kept_files.py",
     }
