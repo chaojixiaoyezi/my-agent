@@ -105,3 +105,13 @@ def test_scoped_cleanup_uses_same_eligibility_as_local(tmp_path, admin_entry, ca
                 assert after["admin_acknowledged_at"] >= now
                 row, = json.loads(outcome.output)["scheduler_cancellations"]
                 assert row["settled"] and row["settlement"]["cleanup_outcome"] == "unknown"
+                repeat = _governance(admin, args)
+                assert repeat.ok and "tool-recovery" not in repeat.render_for_prompt()
+                payload = json.loads(repeat.output)
+                previous, = payload["scheduler_cancellations"]
+                assert previous["reason_code"] == "SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED", repeat.output
+                assert not previous["settled"] and previous["settlement"]["cleanup_outcome"] == "unknown"
+                assert repo.get_job(job["job_id"])["cancel_cleanup_checks"][run_id] == after
+                assert "next_call" not in previous and not repeat.next_action and "next_action" not in payload
+                assert "之前已确认，本次无新操作。" in previous["hint"]
+                assert "清理结果仍未知。" in previous["hint"] and "未结清" not in previous["hint"]
