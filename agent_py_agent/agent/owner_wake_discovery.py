@@ -54,7 +54,11 @@ from typing import Any, Literal
 
 from .common import nofollow_fs, step_looks
 from .common.bounded_byte_cache import ShardedByteBudgetCache
-from .common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy, cache_stat_signature
+from .common.cache_freshness import (
+    CACHE_TRUST_AGE_SECONDS,
+    cache_entry_trustworthy,
+    cache_stat_signature,
+)
 from .common.capacity_profile import derived_cache_budget_bytes
 from .common.cleanup_calendar import DAY_SECONDS
 from .common.directory_lock import locked_private_directory
@@ -160,8 +164,9 @@ _SNAPSHOT_LOCK = threading.Lock()
 # gateway_loops.BACKGROUND_OWNER_WAKE_RESCAN_SECONDS=120s,TTL 若与之同量级则每两轮就现读一次、收益被抵消;
 # 600s 下稳态每 5 轮重扫现读一次,同时把未建模风险的最大陈旧窗口钉死在 10 分钟内。
 _FACT_TTL_SECONDS = 600.0
+# 逐路径覆盖已足够的户只复核维护期限，覆盖不全的仍按原规则完整重看。
 # measured: 12-24 在 40 个安静的人身上量过，完整重看一户约 340 次文件调用；十分钟一轮要占每秒十几次，半小时一轮降到四次上下。
-# 半小时轮到一次维护期限复核。不能用逐路径代次覆盖全部读源的仍完整重看。
+# 签名一直没变的 owner 隔多久兜底完整重看一次；签名核对的是全部读源的代次，真有改动下一轮就看得到，不等它。
 _SETTLED_RECHECK_SECONDS = 1800.0
 # 条目上界按"一页 owner 数 × 若干页"取:太小时大 owners 目录会 LRU 抖动(实测 500 owner/页
 # 时 256 条会让后半页每轮重新现读)。条目本身只有摘要与时刻,1024 条约 200KB。

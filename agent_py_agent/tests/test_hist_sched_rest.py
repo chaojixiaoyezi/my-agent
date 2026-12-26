@@ -62,7 +62,7 @@ def test_resting_owner_wakes_for_due_and_for_foreign_change(tmp_path, kind, old,
     assert not service.tick_slice_idle(now=5000)
     for _ in range(64):
         service.prepare_tick_slice(now=5000, deadline=time.monotonic() + 1, limit=16, direct_history=True)
-        runs = [run for run in json.loads(repo.store_path.read_bytes())["runs"].values()]
+        runs = list(json.loads(repo.store_path.read_bytes())["runs"].values())
         if runs:
             break
     assert [run["job_id"] for run in runs] == [live["job_id"]]
