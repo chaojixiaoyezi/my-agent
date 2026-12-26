@@ -266,3 +266,37 @@ def test_empty_phases(tmp_path, monkeypatch, product_clock, provider):
     print("空阶段 首片调用/遥测已完成", provider, costs)
     assert all(complete for _, complete in costs)
     assert costs[1][0] <= costs[0][0] + 30
+
+
+# 函数用途: 两个状态域都经过正式迁入，确保测到需要读见证和行版本的维护。
+def _activate(root):
+    from agent_py_agent.agent.user_space import core_state, owner_state
+
+    for name in ("maintenance.json", "retention_scan_cursor.json"):
+        source = root / "data" / name
+        source.write_bytes(b"{}")
+        source.chmod(0o600)
+    for domain in (core_state.MAINTENANCE, core_state.CURSOR):
+        assert owner_state.activate(root, domain, ready=True).state == "imported"
+
+
+# 函数用途: 逐通道查围栏时不重复开状态库，写入仍须走实库，含同日全部续片。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_moved_readers(tmp_path, monkeypatch, product_clock, provider):
+    now = time.time()
+    costs = []
+    for count in wakes._COUNTS:
+        home = usage._home(tmp_path / str(count), provider)
+        root = home.owner_home_dir
+        repo = _recent(home, count, now)
+        _activate(root)
+        assert _daily(home, now)
+        repo.record_run_creation(owner_id=home.owner_id, goal="接手", conversation_task_id="another",
+                                 run_id="other", role="main")
+        with wakes._measure(monkeypatch, root) as (calls, _):
+            changed = _daily(home, now + DAY_SECONDS)
+        assert changed and all(result.status == "success" for result in changed)
+        costs.append((calls["sqlite3.connect"], calls["open"], calls["total"], len(changed)))
+    print("迁入后 连接/打开/含路径检查/片", provider, costs)
+    assert all(connections <= 23 and slices == 1 for connections, _, _, slices in costs)
+    assert all(larger <= smaller + 25 for smaller, larger in zip(*costs))
