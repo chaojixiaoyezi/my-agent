@@ -11,7 +11,11 @@ from itertools import groupby
 from pathlib import Path
 
 from agent_py_agent.agent.conversation import task_history
-from agent_py_agent.agent.conversation.models import ConversationThread, MessageLogEntry, ThreadTaskLink
+from agent_py_agent.agent.conversation.models import (
+    ConversationThread,
+    MessageLogEntry,
+    ThreadTaskLink,
+)
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
@@ -100,7 +104,7 @@ class Task:
 
     # 函数用途: 根执行和委派执行的各表共享同一组身份。
     def name(self, kind, child=0):
-        return f"{kind}-{int(self.stamp)}-{digest(self.key + kind, child, 12)}"
+        return f"{kind}-{int(self.stamp)}-{digest(self.key + kind, child, 64)}"
 
 
 # 函数用途: 在所有日期上均匀选出指定数目的条目，保证有运行包的任务一定有运行行。
@@ -120,7 +124,8 @@ def task_plan(owner, amount, now, source):
         key = "gwreq-msg-" + digest(base, i, 32)
         date = datetime.fromtimestamp(stamp).date().isoformat()
         folder = owner.home_dir / "runs" / date / leaf(key) if i in folders else None
-        run = f"taskrun-{int(stamp)}-{digest('run/' + base, i, 12)}" if i in runs else ""
+        # 数据库执行身份保留完整摘要。只有产品有固定宽度的文件名才截短。
+        run = f"taskrun-{int(stamp)}-{digest('run/' + base, i, 64)}" if i in runs else ""
         yield Task(threads[i * len(threads) // n], key, stamp, run, folder)
 
 
@@ -191,6 +196,8 @@ def conversations(owner, tasks, source):
                                            "incomplete": False}, thread.updated_at)
         threads.append((path, replace(thread, task_history_version=1)))
         counts["conversations"] += 1
+    # 历史线程均已归档，空绑定表让网关知道没有当前会话，不必在首问全量重建。
+    kept_files.write(store.storage.bindings_path, b"{}", mtime_ns=int(tasks[-1].stamp * 1e9))
     index = store.threads._get_read_index()
     # 新库首次开启表要在外层事务之前，后续按批写入，避免每个任务单独刷盘。
     kept_files.active_ref(threads[0][0])

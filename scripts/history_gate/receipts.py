@@ -10,7 +10,10 @@ from agent_py_agent.agent.gateway_parts.control_operation_service import (
 )
 from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.gateway_parts.stop_convergence import _obligation_directory, note_stop_obligation
+from agent_py_agent.agent.gateway_parts.stop_convergence import (
+    _obligation_directory,
+    note_stop_obligation,
+)
 from agent_py_agent.agent.tooling.process_session_records import validate_process_record
 from agent_py_agent.agent.tooling.process_session_store import process_session_store_root
 

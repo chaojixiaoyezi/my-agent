@@ -92,7 +92,7 @@ def multiply(root, prototype, count, now):
         checkpoint(owner.home_dir / "runtime.db")
     if totals != Counter(target):
         raise ValueError(f"合计数量异常，期望 {target}，实际 {totals}")
-    return {"format": "history-gate.v1", "root": str(root), "as_of": now, "sizes": dict(totals), "owners": owners}
+    return {"format": "history-gate.v2", "root": str(root), "as_of": now, "sizes": dict(totals), "owners": owners}
 
 
 # 函数用途: 归档里只允许普通文件和目录，拒绝设备、链接、绝对路径和向上跳转。
@@ -136,7 +136,7 @@ def unpack(root, archive_path, count):
             raise ValueError(f"{archive_path} 缺少合成历史清单，请改用新缓存目录")
         with archive.extractfile(first) as record:
             manifest = json.load(record)
-        if (manifest["format"] != "history-gate.v1" or manifest["root"] != str(root)
+        if (manifest["format"] != "history-gate.v2" or manifest["root"] != str(root)
                 or manifest["sizes"] != sizes(count) or len(manifest["owners"]) != 21):
             raise ValueError(f"{archive_path} 的路径、用户或规模不匹配，请改用新缓存目录")
         archive.extractall(root, filter=regular)
