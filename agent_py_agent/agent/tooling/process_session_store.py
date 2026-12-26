@@ -42,7 +42,11 @@ from ..common.step_looks import step_real_path
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
-from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_BYTES, resident_owner_capacity
+from ..settings.defaults import (
+    DEFAULT_RETENTION_SCAN_SLICE_BYTES,
+    DEFAULT_RETENTION_SCAN_SLICE_ENTRIES,
+    resident_owner_capacity,
+)
 from .process_cleanup_evidence import confirm_cleanup_reference, validate_cleanup_reference
 from .process_scope import ProcessAccessScope, ProcessActivationScope, ProcessExecutionScope
 from .process_session_commit import (
@@ -155,6 +159,13 @@ def _new_list_build(root: Path) -> Path:
             db.execute("BEGIN IMMEDIATE")
             for statement in _PROCESS_LIST_SCHEMA:
                 db.execute(statement)
+            db.execute("""CREATE TABLE prune_candidates (
+                session_id TEXT PRIMARY KEY, kind TEXT NOT NULL, finished REAL NOT NULL, digest TEXT NOT NULL,
+                notice TEXT NOT NULL, destination TEXT NOT NULL
+            ) WITHOUT ROWID""")
+            db.execute("CREATE INDEX prune_order ON prune_candidates(kind,finished,session_id)")
+            db.execute("CREATE INDEX prune_archive ON prune_candidates(finished DESC,session_id) WHERE kind='archive'")
+            db.execute("CREATE TABLE prune_coverage(generation TEXT PRIMARY KEY)")
             db.execute("""
                 CREATE TABLE build (generation TEXT, stamp TEXT, discovery_stamp TEXT,
                                     cursor TEXT, after_name TEXT, discovered INTEGER)
@@ -174,6 +185,118 @@ def _process_list_row(session_id, record):
     return (session_id, process_list_scope_key(record["access_scope"]),
             int(record["status"] in PROCESS_TERMINAL_STATUSES), -float(record["started_at"]),
             _record_digest(record), process_completion_task(record))
+
+
+# 函数用途: 只登记可以搬入历史、需要核对消费或等待激活退出证据到期的终态位置。
+def _prune_row(record, row):
+    if (record is None or not _terminal_outbox_clear(record) or record.get("retain_until_consumed")
+            or _completion_pending(record)):
+        return None
+    target = record.get("completion_target")
+    if record.get("activation_scope") is not None:
+        if record["stop_requested"] or not _activation_exit_confirmed(record) or record["finished_at"] < 86400.0:
+            return None
+        kind = "activation"
+    else:
+        kind = "notice" if target else "archive"
+    return (record["session_id"], kind, record["finished_at"], row[4] if row else _record_digest(record),
+            record["completion_notice_id"], target["store_root"] if target else "")
+
+
+# 函数用途: 在原列表库跟随一次写入或搬家更新定位，删除和仍需保留的记录不占候选位置。
+def _index_prune_row(db, session_id, candidate):
+    if candidate is None:
+        db.execute("DELETE FROM prune_candidates WHERE session_id=?", (session_id,))
+    else:
+        db.execute("INSERT OR REPLACE INTO prune_candidates VALUES(?,?,?,?,?,?)", candidate)
+
+
+# 函数用途: 列表发表后只接续上一代完整候选。两次提交之间中断或旧版本写入均使代次不再相等。
+def _publish_prune_changes(root, prior, changes):
+    path, _ = _checked_process_list_path(root)
+    with closing(open_budgeted_sqlite(path, timeout=0)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if (not db.execute("SELECT 1 FROM sqlite_master WHERE name='prune_coverage'").fetchone()
+                or not db.execute("SELECT 1 FROM prune_coverage WHERE generation=?", (prior,)).fetchone()):
+            return False
+        for sid, record in changes.items():
+            _index_prune_row(db, sid, _prune_row(record, None))
+        db.execute("UPDATE prune_coverage SET generation=(SELECT generation FROM publication)")
+        return True
+
+
+@dataclass
+class ProcessPruneSweep:
+    """只记录本轮上一次核过的候选位置，不保存消费结论。"""
+
+    local_store: Path | None = None
+    after: tuple[str, float, str] | None = None
+    complete: bool = False
+
+
+# 函数用途: 用原列表的发表代次和目录戳验证候选覆盖，旧写者换代或未安装的提交都不能沿用。
+def _prune_covered(db, stamp):
+    return (db.execute("SELECT 1 FROM sqlite_master WHERE name='prune_coverage'").fetchone()
+            and db.execute("SELECT 1 FROM publication JOIN completion_coverage USING(generation) "
+                           "JOIN prune_coverage USING(generation) WHERE stamp=?", (stamp,)).fetchone())
+
+
+# 函数用途: 普通命令结清即可移走，通知仍待消费时只查收件库，激活证据只按可信结束时间查。
+def _prune_page(db, sweep, max_finished, max_age_seconds, now, consumed):
+    page = []
+    limit = DEFAULT_RETENTION_SCAN_SLICE_ENTRIES + 1
+    for kind in ("activation", "archive", "notice"):
+        if sweep.after and kind < sweep.after[0] or kind == "notice" and consumed is None:
+            continue
+        if kind == "activation":
+            if max_age_seconds is None or not 0 < max_age_seconds or not math.isfinite(now):
+                continue
+            cutoff = now - max_age_seconds
+        else:
+            cutoff = math.inf
+        if kind == "archive" and max_finished is not None:
+            # 数量边界只适用于无通知目标的普通件，保留原先结束时间倒序、同刻文件名正序。
+            limit += max_finished
+            page.extend(db.execute(
+                "SELECT kind,finished,session_id,digest,notice,destination FROM prune_candidates "
+                "WHERE kind='archive' ORDER BY finished DESC,session_id LIMIT ?", (limit - len(page),),
+            ))
+        else:
+            after = sweep.after[1:] if sweep.after and sweep.after[0] == kind else (0, "")
+            page.extend(db.execute(
+                "SELECT kind,finished,session_id,digest,notice,destination FROM prune_candidates "
+                "WHERE kind=? AND finished<=? AND (finished,session_id)>(?,?) "
+                "ORDER BY finished,session_id LIMIT ?", (kind, cutoff, *after, limit - len(page)),
+            ))
+        if len(page) >= limit:
+            break
+    return page[:limit - 1], len(page) < limit
+
+
+# 函数用途: 已有清单只在核过所有健康项后才能用于裁剪，损坏项仍留在构建库等待下轮核对。
+def _read_prune_page(root, sweep, max_finished, max_age_seconds, now, consumed):
+    stamp = _process_list_stamp(root)
+    _raise_if_process_redo_pending(root)
+    try:
+        with _read_process_list_db(root) as db:
+            db.execute("BEGIN")
+            if _prune_covered(db, stamp):
+                return _prune_page(db, sweep, max_finished, max_age_seconds, now, consumed)
+    # absent: 首次接管和老版本留下的目录可能只有尚未发布的构建库。
+    except FileNotFoundError:
+        pass
+    try:
+        path = _checked_list_build(root)
+    # absent: 后台还没开始接管这个目录，前台不能接管完整扫描。
+    except FileNotFoundError:
+        return None
+    with closing(open_budgeted_sqlite(path, f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+        db.execute("BEGIN")
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE name='prune_coverage'").fetchone()
+                and db.execute("SELECT 1 FROM build JOIN prune_coverage USING(generation) WHERE stamp=?",
+                               (stamp,)).fetchone()):
+            return _prune_page(db, sweep, max_finished, max_age_seconds, now, consumed)
+    return None
 
 
 def _process_records_capacity() -> int:
@@ -956,6 +1079,35 @@ class ProcessSessionTransaction:
             locations.update((record["session_id"], history) for record in history_records)
         # finished/ 的位置证明通知已在搬家前核验消费；维护不能因缺少跨会话 resolver 永久保留历史。
         consumed = (lambda _notice: True) if finished_only and is_notice_consumed is None else is_notice_consumed
+        return self._prune_records(records, locations, max_finished, max_age_seconds, now, consumed)
+
+    # 函数用途: 候选仅供定位，原目录锁内按准确版本核验每条记录，过期或坏的索引不能授权删除。
+    def prune_candidates(self, sweep, page, max_finished, max_age_seconds, now, consumed):
+        self._require_active()
+        rows, last_page = page
+        records = []
+        for kind, finished, sid, digest, notice, destination in rows:
+            deadline = _PROCESS_COMPLETION_DEADLINE.get()
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            sweep.after = (kind, finished, sid)
+            if kind == "notice" and destination == str(sweep.local_store) and not consumed(notice):
+                continue
+            try:
+                record = _read_completion_candidate(self.root, sid)
+                if record is None or _record_digest(record) != digest:
+                    raise ProcessSessionRevisionConflict("待裁剪的后台命令已经换代")
+            except (OSError, TypeError, ValueError, RecursionError) as exc:
+                _LOGGER.warning("PROCESS_PRUNE_RECORD_DEFERRED session=%s error=%s", sid, type(exc).__name__)
+                continue
+            records.append(record)
+        else:
+            sweep.complete = last_page
+        locations = {record["session_id"]: self.root for record in records}
+        return self._prune_records(records, locations, max_finished, max_age_seconds, now, consumed)
+
+    # 函数用途: 显式裁剪与日常候选共用原保留、通知消费、退出证明和按版本搬移合同。
+    def _prune_records(self, records, locations, max_finished, max_age_seconds, now, consumed):
         finished = [
             record
             for record in records
@@ -1014,15 +1166,18 @@ class ProcessSessionTransaction:
                 if self.list_changes or stamp != before:
                     publish_process_list(self.root, stamp, self.list_changes, rebuild=False)
                     published = True
-                return False
+                    if _publish_prune_changes(self.root, prior[0], self.list_changes):
+                        return False
+                else:
+                    return False
             try:
                 build = _checked_list_build(self.root)
             except FileNotFoundError:
-                return bool(self.list_changes)
+                return not published and bool(self.list_changes)
             with closing(open_budgeted_sqlite(build, timeout=0)) as db, db:
                 state = _ProcessListBuild.read(db)
                 if state.stamp != before:
-                    return bool(self.list_changes)
+                    return not published and bool(self.list_changes)
                 for session_id, record in self.list_changes.items():
                     # 只有已经发现、仍待读正文的名称，才可能被锁外旧读覆盖。
                     db.execute("""
@@ -1031,6 +1186,7 @@ class ProcessSessionTransaction:
                         AND EXISTS (SELECT 1 FROM names WHERE name=?)
                     """, (session_id, f"{session_id}.json"))
                     row = _process_list_row(session_id, record)
+                    _index_prune_row(db, session_id, _prune_row(record, row))
                     if row is None:
                         db.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
                         db.execute("DELETE FROM completion_tasks WHERE session_id=?", (session_id,))
@@ -1042,7 +1198,7 @@ class ProcessSessionTransaction:
                             db.execute("DELETE FROM completion_tasks WHERE session_id=?", (row[0],))
                 db.execute("UPDATE build SET stamp=?", (stamp,))
                 entries = state.discovery_entries
-                return bool(self.list_changes) and (
+                return not published and bool(self.list_changes) and (
                     entries is None or entries <= _PROCESS_LIST_MIGRATION_MAX_ENTRIES
                     or any(record is None for record in self.list_changes.values())
                 )
@@ -1337,7 +1493,7 @@ class ProcessSessionStore:
                         transaction = ProcessSessionTransaction(self.root)
                         transaction.list_changes.update((record["session_id"], record) for record in recovered.records)
                         transaction.publish_list(before)
-                if self.list_projection_current():
+                if self.list_projection_current() and (inline is not None or self._prune_published()):
                     return "complete", None, ()
                 build = self._prepare_list_build()
                 with closing(open_budgeted_sqlite(build, timeout=0)) as db:
@@ -1353,8 +1509,14 @@ class ProcessSessionStore:
                             if next(islice(entries, remaining, None), None) is not None:
                                 return "pending", None, ()
                     names = db.execute(
-                        "SELECT name, discovery_stamp FROM names ORDER BY name LIMIT ?", (remaining + 1,),
+                        "SELECT name, discovery_stamp FROM names WHERE name>? ORDER BY name LIMIT ?",
+                        (state.after, remaining + 1),
                     ).fetchall()
+                    if not names and state.after:
+                        # 未能核实的叶保留在原清单，下一轮维护只重看这些叶。
+                        names = db.execute(
+                            "SELECT name, discovery_stamp FROM names ORDER BY name LIMIT ?", (remaining + 1,),
+                        ).fetchall()
                 return "pending", state, names
 
         try:
@@ -1374,9 +1536,10 @@ class ProcessSessionStore:
                         break
                     if discovery_stamp != state.discovery_stamp:
                         # 升级前的旧构建可能留有已经失效的名称。
-                        indexed.append((name, None, True))
+                        indexed.append((name, None, None, True))
                         continue
                     row = None
+                    candidate = None
                     valid = True
                     try:
                         session_id = validate_session_id(name[:-len(".json")])
@@ -1388,7 +1551,9 @@ class ProcessSessionStore:
                         )
                         if raw is not None:
                             read_bytes += len(raw)
-                            row = _process_list_row(session_id, _decode_active_process_record(session_id, raw))
+                            record = _decode_active_process_record(session_id, raw)
+                            row = _process_list_row(session_id, record)
+                            candidate = _prune_row(record, row)
                     except RetiredProcessRecord:
                         pass
                     except ManagedFileReadLimitExceeded as exc:
@@ -1397,9 +1562,7 @@ class ProcessSessionStore:
                         valid = False
                     except (OSError, ValueError, TypeError, RecursionError):
                         valid = False
-                    indexed.append((name, row, valid))
-                    if not valid:
-                        break
+                    indexed.append((name, row, candidate, valid))
                 if not indexed:
                     break
                 visited += len(indexed)
@@ -1428,6 +1591,7 @@ class ProcessSessionStore:
             # 丢弃旧版本未完成轮次留下的候选，所有正文由完整清单重新核验。
             db.execute("DELETE FROM names")
             db.execute("DELETE FROM sessions")
+            db.execute("DELETE FROM prune_candidates")
             db.execute("DELETE FROM mutations")
             with os.scandir(self.root) as entries:
                 db.executemany("INSERT INTO names VALUES (?,?)", candidates(entries))
@@ -1446,7 +1610,8 @@ class ProcessSessionStore:
         stamp = _process_list_stamp(self.root)
         try:
             with closing(open_budgeted_sqlite(build, timeout=0)) as db:
-                if _ProcessListBuild.read(db).stamp == stamp:
+                if (_ProcessListBuild.read(db).stamp == stamp
+                        and db.execute("SELECT 1 FROM sqlite_master WHERE name='prune_coverage'").fetchone()):
                     return build
         except sqlite3.OperationalError as exc:
             if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
@@ -1469,13 +1634,14 @@ class ProcessSessionStore:
                 covered = len(indexed) == count
                 blocked = False
                 after = current.after
-                for name, row, valid in indexed:
+                for name, row, candidate, valid in indexed:
                     mutated = db.execute("SELECT 1 FROM mutations WHERE session_id=?",
                                          (name[:-len(".json")],)).fetchone()
                     if not valid and mutated is None:
-                        covered = False
-                        blocked = True
-                        break
+                        after = name
+                        continue
+                    if candidate is not None and mutated is None:
+                        _index_prune_row(db, name[:-len(".json")], candidate)
                     if row is not None and mutated is None:
                         db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?)", row[:5])
                         if row[5]:
@@ -1488,6 +1654,10 @@ class ProcessSessionStore:
                     after = name
                 if after != current.after:
                     db.execute("UPDATE build SET after_name=?", (after,))
+                if covered:
+                    db.execute("INSERT OR IGNORE INTO prune_coverage VALUES(?)", (state.generation,))
+                    blocked = db.execute("SELECT 1 FROM names LIMIT 1").fetchone() is not None
+                    covered = not blocked
                 if covered:
                     db.execute("DELETE FROM publication")
                     db.execute("INSERT INTO publication VALUES (?,?)", (state.generation, stamp))
@@ -1961,12 +2131,41 @@ class ProcessSessionStore:
         with self.transaction() as transaction:
             return transaction.request_stop_with_coverage(scope, include_terminal=include_terminal)
 
+    # 函数用途: 老列表仍能服务原分页，只有后台维护会补齐缺失的裁剪位置。
+    def _prune_published(self) -> bool:
+        with _read_process_list_db(self.root) as db:
+            return bool(_prune_covered(db, _process_list_stamp(self.root)))
+
+    # 函数用途: 前台和附接只选已发表的到期位置，接管旧目录的正文扫描由已有后台切片推进。
+    def _prune_due(self, sweep, max_finished, max_age_seconds, now, consumed):
+        deadline = _PROCESS_COMPLETION_DEADLINE.get()
+        try:
+            page = _read_prune_page(self.root, sweep, max_finished, max_age_seconds, now, consumed)
+            if page is None and deadline is not None:
+                state, _, _ = self.maintain_list_projection(
+                    max_entries=DEFAULT_RETENTION_SCAN_SLICE_ENTRIES, deadline=deadline,
+                )
+                if state in {"complete", "blocked"}:
+                    page = _read_prune_page(self.root, sweep, max_finished, max_age_seconds, now, consumed)
+        except sqlite3.Error as exc:
+            raise ProcessSessionScanIncomplete(f"prune_projection_{type(exc).__name__}") from exc
+        if page is None:
+            return []
+        if not page[0]:
+            sweep.complete = True
+            return []
+        with self.transaction() as transaction:
+            return transaction.prune_candidates(sweep, page, max_finished, max_age_seconds, now, consumed)
+
     # LLM: 原目录锁先恢复redo；省略数量只做TTL，旧数量调用保持原裁剪，通知未消费无证明时保留。
     # 函数用途: 回收安全的历史终态档案，返回实际删除列表；缺失目录无副作用。
     def prune_finished(self, max_finished: int | None = None, *, max_age_seconds: float | None = 86400.0,
                        now: float | None = None, is_notice_consumed: Callable[[str], bool] | None = None,
-                       session_id: str | None = None) -> list[str]:
+                       session_id: str | None = None, due: ProcessPruneSweep | None = None) -> list[str]:
         if self.root.exists():
+            if due is not None:
+                return self._prune_due(due, max_finished, max_age_seconds, time.time() if now is None else now,
+                                       is_notice_consumed)
             with self.transaction() as transaction:
                 return transaction.prune_finished(max_finished, max_age_seconds=max_age_seconds, now=now,
                                                   is_notice_consumed=is_notice_consumed, session_id=session_id)
