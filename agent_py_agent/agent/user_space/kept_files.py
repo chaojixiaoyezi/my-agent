@@ -2643,12 +2643,15 @@ def _scan_family_legacy_files(root: Path, family: KeptFileFamily) -> list[tuple[
 
 # 函数用途: 每类只存一行。整批相同只读行头的摘要，变化时才取连续的指纹核出哪些叶子仍没变。
 def _legacy_empty_proof(root, family, current):
+    # 函数用途: 冷户核对旧目录只借只读连接，避免为了已存的证明再安装运行库结构。
+    def read_proof(conn):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='kept_legacy_empty' AND type='table'").fetchone():
+            return None
+        return conn.execute("SELECT digest, CASE WHEN digest<>? THEN entries END "
+                            "FROM kept_legacy_empty WHERE family=?", (current, family.name)).fetchone()
+
     try:
-        with read_connection(root, scope=family.scope) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='kept_legacy_empty' AND type='table'").fetchone():
-                return None, set()
-            row = conn.execute("SELECT digest, CASE WHEN digest<>? THEN entries END "
-                               "FROM kept_legacy_empty WHERE family=?", (current, family.name)).fetchone()
+        row = peek(root, read_proof, scope=family.scope)
         if row is None or row[0] == current:
             return (current if row is not None else None), set()
         digest, entries = row
