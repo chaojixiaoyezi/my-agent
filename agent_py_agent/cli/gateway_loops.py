@@ -7930,26 +7930,28 @@ def _curator_candidates(
 def _settle_quiet_curator(supervisor, kind, candidate, ticket):
     from ..agent.memory_api import MemoryCuratorStateStore, _owner_home_skill_learning_state
 
-    base = supervisor._base_agent
-    agent = base if kind == "owner" else candidate
+    agent = getattr(supervisor, "_base_agent", None) if kind == "owner" else candidate
     curator = getattr(agent, "memory_curator", None)
+    effective = getattr(curator, "_effective_config", None)
     if (not isinstance(getattr(curator, "state_store", None), MemoryCuratorStateStore)
+            or not callable(effective) or not getattr(agent, "home_paths", None)
             or not getattr(agent.config, "memory_curator_enabled", True)
             or _startup_grace_active(supervisor)):
         return False
     if kind == "owner":
         if not isinstance(candidate, OwnerIdentity):
             return False
-        owner = resolve_owner_home(base.home_paths.root, candidate)
+        owner = resolve_owner_home(agent.home_paths.root, candidate)
         home, owner_id = owner.home_dir, owner.owner_id
     else:
         home = getattr(agent.home_paths, "owner_home_dir", None)
         if not home or curator.state_store.path != Path(home) / "memory/curator/state.json":
             return False
         home, owner_id = Path(home), getattr(agent, "owner_id", "local/main")
-        if _skill_learning_pending(agent):
+        if not _agent_memory_enabled(agent) or _skill_learning_pending(agent):
             return False
     if (getattr(agent.config, "enable_self_learning", False)
+            and (home / "data/skill_learning").is_dir()
             and _owner_home_skill_learning_state(home) != "not_due"):
         return False
 
@@ -7965,7 +7967,7 @@ def _settle_quiet_curator(supervisor, kind, candidate, ticket):
 
     now = time.time()
     deadline = MemoryCuratorStateStore.settle_idle(
-        home, config=curator._effective_config(), timezone_name=getattr(agent.config, "timezone", ""),
+        home, config=effective(), timezone_name=getattr(agent.config, "timezone", ""),
         now=now, commit=commit)
     if deadline is None:
         return False

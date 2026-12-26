@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-import os
-from itertools import islice
+import stat
 
 from ..common import step_looks
 from ..common.cache_freshness import cache_stat_signature
@@ -27,16 +26,13 @@ def _stores(home):
     yield home / "conversations"
     yield home / "data/conversations"
     # 只读一小页工作区，超出预算视为证据不足，不把目录前缀签成完整的空闲证明。
-    try:
-        with os.scandir(home / "workspace/runtime/workspaces") as entries:
-            page = list(islice(entries, 17))
-            names = sorted(entry.name for entry in page if entry.is_dir(follow_symlinks=False))
-    except FileNotFoundError:
-        return
-    if len(page) > 16:
+    directory = home / "workspace/runtime/workspaces"
+    names = step_looks.names(directory, limit=16)
+    if len(names) > 16:
         raise OSError("curator workspace revision budget")
     for name in names:
-        yield home / "workspace/runtime/workspaces" / name / "conversations"
+        if step_looks.kind(directory / name) == stat.S_IFDIR:
+            yield directory / name / "conversations"
 
 
 # 函数用途: 原始审计按日原位追加，目录时间只能证明名字没变，不能证明行没变。
@@ -92,6 +88,10 @@ def dispatch_stamp(home, state, catalog):
                 candidate_revision(home / "memory/candidates.jsonl"),
                 _disk_stamp(home / "memory/long_term/memory.jsonl.manifest.json"),
                 _disk_stamp(home / "memory/long_term/memory.jsonl"),
+                tuple(_disk_stamp(home / name) for name in (
+                    "memory/daily", "memory/lessons", "memory/curator/transactions", "USER.md",
+                    "data/skill_learning/requests", "data/skill_learning/requests_overflow",
+                )),
                 runtime_work(connection()),
             )
         else:
