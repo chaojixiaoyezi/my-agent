@@ -3647,18 +3647,20 @@ def _schedule_evidence(home, root, parts, known=None):
     log = _kept_db_family_stamp(kept_files.db_path_for_root(home, "user"))
     quiet = known is not None and known.log is not None and known.log == log
     stamps = tuple(
-        known.stamp[0][index] if quiet and _generation_of_rows(home, part, known.stamp[0][index])
+        known.stamp[0][index] if quiet and _same_schedule_directory(home.joinpath(*part), known.stamp[0][index])
         else _schedule_stamp(home, part)
         for index, part in enumerate(sources)
     )
     return (stamps, pending_schedule_stamp(root)), log if _kept_stamp_trustworthy(log) else None
 
 
-# 函数用途: 这个代次是不是库里的（见 kept_files.probe_dir_generation：开头是 1），而且磁盘上没有剩下的旧文件夹。
-def _generation_of_rows(home, part, generation):
-    return (resolve_kept_dir_ref(home.joinpath(*part)) is not None
-            and generation is not None and generation[0] == 1 and generation[4] == -1
-            and step_looks.entry_if_there(home.joinpath(*part)) is None)
+# 已核对同代库，含尚未接管的类。只剩旧目录可能有新记录，目录缺失也须查新建。
+def _same_schedule_directory(path, saved):
+    disk = saved[4:] if saved is not None and len(saved) == 10 else saved
+    info = step_looks.entry(path)
+    if info is None:
+        return disk is None or disk[0] == -1
+    return S_ISDIR(info.st_mode) and disk == _directory_metadata(info) and _directory_stamp_trusted(disk)
 
 
 def _schedule_view(pending, due, backoff, now):
@@ -3771,15 +3773,7 @@ def owner_schedule_still_empty(home, owner_id, root, log):
             or time.monotonic() >= known.expires or known.stamp[1] != pending_schedule_stamp(root)):
         return False
     paths = (root.joinpath(*part) for part in (*sources, (*sources[0][:-1], "attempts")))
-    for path, saved in zip(paths, known.stamp[0], strict=True):
-        disk = saved[4:] if saved is not None and len(saved) == 10 else saved
-        info = step_looks.entry_if_there(path)
-        if info is None:
-            if disk is not None and disk[0] != -1:
-                return False
-        elif not S_ISDIR(info.st_mode) or disk != _directory_metadata(info) or not _directory_stamp_trusted(disk):
-            return False
-    return True
+    return all(_same_schedule_directory(path, saved) for path, saved in zip(paths, known.stamp[0], strict=True))
 
 
 def owner_wake_schedule(owner_home, owner_id, store_root, *, planner_deadline=None, advance=True):

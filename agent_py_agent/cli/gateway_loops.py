@@ -3081,7 +3081,7 @@ class _RequestDispatcher:
             summary["deadline_yield"] = True
         return summary
 
-    # 函数用途: 回执目录外只剩一处登记或损坏原件时，核对这两处即可。仍按原节拍再看，不延后停止恢复。
+    # 函数用途: 回执目录外只需核对停止登记及本页的损坏原件。仍按原节拍再看，不延后停止恢复。
     @staticmethod
     def _control_receipt_pause(paths, days, now):
         from ..agent.common.cache_freshness import cache_entry_trustworthy
@@ -3093,18 +3093,17 @@ class _RequestDispatcher:
             proof = operations._CONTROL_RETENTION_PROOFS.get(paths.root)
             if proof is None:
                 return None
-            # 轮转表会被扫描者取走，只在原锁内截取一个不可变的文件戳，不在锁内查盘。
+            # 轮转表会被扫描者取走。只在原锁内截取一页不可变的文件戳，不在锁内查盘。
             registered = proof.registration_stamp is not None
-            if len(proof.recheck) + int(registered) > 1:
+            if len(proof.recheck) > operations._ControlRetentionScan.recheck_page_size:
                 return None
-            damaged = next(iter(proof.recheck.items()), None)
-        if not registered and damaged is None:
+            damaged = tuple(proof.recheck.items())
+        if not registered and not damaged:
             remaining = operations.control_retention_idle_seconds(paths, now=now, retention_days=days)
             return None if remaining is None else {"receipt_idle_seconds": remaining, "budget_exhausted": False}
         if operations._control_retention_proven(paths, cutoff=now - days * operations.DAY_SECONDS, now=now) is not proof:
             return None
-        if damaged is not None:
-            name, stamp = damaged
+        for name, stamp in damaged:
             # 无戳的是未结义务、读失败或锁忙，必须照常推进。
             if stamp is None or not cache_entry_trustworthy(stamp[3]):
                 return None
