@@ -8,6 +8,9 @@ from types import SimpleNamespace
 from agent_py_agent.agent.agent_core.model import llm_metrics
 from agent_py_agent.agent.contracts.model_call_ledger import ModelCallRecord
 
+# 直接观察磁盘上的旧文件，和接管后的数据库记录分开核对。
+KEPT_VIEW = False
+
 
 # 函数用途: 用 SQLite 虚拟机指令数衡量扫描工作，避开系统页缓存和机器负载。
 @contextmanager
@@ -593,3 +596,159 @@ def test_policy_roots(tmp_path, monkeypatch):
     _bounded("policy root resolutions", root_calls)
     assert max(file_calls) <= 10
     assert max(root_calls) <= 10
+
+
+# 函数用途: 模拟两个用户分别接管日期目录和工作区，重启不再遍历已查清的目录，旧版新写的仍要接回。
+def test_legacy_folders(tmp_path, monkeypatch):
+    import json
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    import pytest
+
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space.kept_file_families import FAMILIES, KeptFileFamily
+    from agent_py_agent.tests._old_release_trees import child, release_1208
+
+    clock = time.time() + cache_freshness.CACHE_TRUST_AGE_SECONDS * 100
+    monkeypatch.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: clock))
+    listings, entries, stamps, revisited = [], [], [], []
+    family = FAMILIES["user_context_bundle"]
+    bindings = FAMILIES["user_ws_conv_channel_bindings"]
+    scandir, lstat, match = os.scandir, os.lstat, KeptFileFamily.matches_name
+    for n in (200, 2_000):
+        looked, listed, names = [], [], []
+        home = tmp_path / str(n) / "owners"
+        local = home / "local" / "main"
+        remote = home / "providers" / "feishu" / "users" / "example"
+        days = local.joinpath(*family.relative_dir[:-1])
+        workspaces = remote.joinpath(*bindings.relative_dir[:3])
+        dates = [days / f"2026-12-{i + 1:02}" for i in range(20)]
+        folders = [workspaces / f"w{i}" / "conversations" for i in range(200)]
+        for path in dates + folders:
+            path.mkdir(parents=True)
+        for i in range(n):
+            (dates[i % len(dates)] / f"retired-{i}.json.tmp").touch()
+            (folders[i % len(folders)] / f"retired-{i}.json").touch()
+
+        # 函数用途: 只数两个待查目录树里的系统调用。
+        def listing(path):
+            if not isinstance(path, int) and (Path(path).is_relative_to(days) or Path(path).is_relative_to(workspaces)):
+                listed.append(Path(path))
+            return scandir(path)
+
+        # 函数用途: 另记逐目录核对开销。
+        def stamp(path, *, dir_fd=None):
+            if Path(path).is_relative_to(days) or Path(path).is_relative_to(workspaces):
+                looked.append(path)
+            return lstat(path, dir_fd=dir_fd)
+
+        # 函数用途: 每检查一个叶目录条目记一次。
+        def count_name(group, name):
+            if group in (family, bindings):
+                names.append(name)
+            return match(group, name)
+
+        # 函数用途: 关掉连接和进程内的已查标记，从数据库重新接手两类目录。
+        def reopen():
+            for owner, group in ((local, family), (remote, bindings)):
+                kept_files.close_connections(owner)
+                assert kept_files._ensure_family_active(owner, group)
+
+        try:
+            with kept_files.writable_process_scope():
+                reopen()
+                reopen()
+                with monkeypatch.context() as watch:
+                    watch.setattr(os, "scandir", listing)
+                    watch.setattr(os, "lstat", stamp)
+                    watch.setattr(KeptFileFamily, "matches_name", count_name)
+                    reopen()
+                    listings.append(len(listed))
+                    entries.append(len(names))
+                    stamps.append(len(looked))
+                    listed.clear()
+                    changed = dates[3] / "again.json"
+                    fresh = workspaces / "fresh" / "conversations" / bindings.filename_suffix
+                    fresh.parent.mkdir(parents=True)
+                    receipt = child(release_1208(), """
+from agent_py_agent.agent.common.json_io import write_private_json_file_atomic_no_newline
+write_private_json_file_atomic_no_newline(Path(sys.argv[1]), {"after": 1208})
+write_private_json_file_atomic_no_newline(Path(sys.argv[2]), {"after": "restart"})
+print(json.dumps([Path(p).read_text() for p in sys.argv[1:]]))
+""", changed, fresh)
+                    assert [json.loads(item) for item in receipt] == [{"after": 1208}, {"after": "restart"}]
+                    (days / "linked").symlink_to(fresh.parent, target_is_directory=True)
+                    kept_files.close_connections(local)
+                    with pytest.raises(RuntimeError, match="rollback"):
+                        with kept_files.transaction(local, scope="user"):
+                            assert kept_files.read(changed) == receipt[0].encode()
+                            raise RuntimeError("rollback")
+                    assert changed.exists()
+                    if os.name == "posix":
+                        kept_files.close_connections(remote)
+                        killed = subprocess.run([sys.executable, "-B", "-c", """
+import os, signal, sys
+from pathlib import Path
+from agent_py_agent.agent.user_space import kept_files
+with kept_files.writable_process_scope(), kept_files.transaction(Path(sys.argv[1]), scope="user"):
+    assert kept_files.read(Path(sys.argv[2])) == sys.argv[3].encode()
+    os.kill(os.getpid(), signal.SIGKILL)
+""", str(remote), str(fresh), receipt[1]], check=False)
+                        assert killed.returncode == -signal.SIGKILL and fresh.exists()
+                    reopen()
+                    assert kept_files.read(changed) == receipt[0].encode()
+                    assert kept_files.read(fresh) == receipt[1].encode()
+                    assert not changed.exists() and not fresh.exists()
+                    revisited.append(len(set(listed) & (set(dates + folders) - {changed.parent})))
+        finally:
+            kept_files.close_connections(local)
+            kept_files.close_connections(remote)
+    print("legacy entries", entries, "listings", listings, "unrelated", revisited)
+    _bounded("legacy lstat", stamps, 2)
+    assert entries == listings == revisited == [0, 0]
+
+    # 损坏通配层的记录必须重列，刚被改过的目录连续重启也不能信。
+    try:
+        with kept_files.writable_process_scope(), monkeypatch.context() as watch:
+            with kept_files.transaction(local, scope="user") as conn:
+                assert conn.execute(
+                    "UPDATE kept_legacy_folders SET children='[' WHERE directory=?",
+                    (days.relative_to(local).as_posix(),),
+                ).rowcount == 1
+            recent = dates[5]
+            os.utime(recent, (clock, clock))
+            listed.clear()
+            watch.setattr(os, "scandir", listing)
+            reopen()
+            reopen()
+            assert listed.count(days) == 1 and listed.count(recent) == 2
+
+            # 第一批写完后打断扫描，重启只补未查清的部分。
+            with kept_files.transaction(remote, scope="user") as conn:
+                conn.execute("DROP TABLE kept_legacy_folders")
+            visited = []
+
+            # 函数用途: 在完成一批目录核对后模拟扫描中断。
+            def interrupted(path):
+                if not isinstance(path, int) and Path(path).parent.parent == workspaces:
+                    visited.append(Path(path))
+                    if len(visited) > kept_files._OLDER_PILE_FILES_COUNT:
+                        raise OSError("interrupted")
+                return scandir(path)
+
+            watch.setattr(os, "scandir", interrupted)
+            with pytest.raises(OSError, match="interrupted"):
+                reopen()
+            watch.setattr(os, "scandir", listing)
+            listed.clear()
+            reopen()
+            assert visited[0] not in listed and visited[-1] in listed
+    finally:
+        kept_files.close_connections(local)
+        kept_files.close_connections(remote)
