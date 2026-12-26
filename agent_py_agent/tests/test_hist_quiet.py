@@ -24,11 +24,13 @@ from agent_py_agent.agent.gateway_parts import stop_convergence as stops
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.subagents import cancellation
 from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
 from agent_py_agent.agent.user_space import automatic_storage_upgrade as upgrade
-from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space import kept_files, storage_migration
 from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id, resolve_owner_home_location
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
@@ -260,3 +262,77 @@ def test_finished_runner_after_first_proof_check(tmp_path, relative, finished, m
     stops._INDEXES.clear()
     clock.now += stops._STOP_QUIET_MAX_SECONDS
     assert receipts._drain(agent, paths) is None
+
+
+# 函数用途: 在新控制器上走完指定用户的四域，统计实际进入归档入口的次数。
+def _archive_pass(context, home):
+    controller = loops._GatewayStorageMigrationController(context)
+    controller._owner = home
+    with patch.object(storage_migration, "run_storage_migration_slice",
+                      wraps=storage_migration.run_storage_migration_slice) as run:
+        for _ in storage_migration.DOMAIN_ORDER:
+            controller.tick()
+            if controller._owner is None:
+                break
+        assert controller._owner is None and not controller._retry and not controller._backlog
+        return run.call_count
+
+
+# 函数用途: 真实 SQLite 开关空日志不重做四域，另一进程提交和损坏的完结票仍须实查。
+@OWNERS
+@HISTORY
+def test_migration_restart_with_empty_wal(tmp_path, relative, finished):
+    home = tmp_path / "owners" / relative
+    path = _history(home, finished)
+    retire_idle_runtime_connections(path)
+    context, _, _ = context_for(tmp_path)
+    config = AgentConfig(storage_migration_cpu_budget_percent=100, retention_scan_slice_entries=128,
+                         retention_scan_slice_ms=75)
+    context.agent.config = config
+    budget = storage_migration.storage_migration_slice_budget(config)
+    domains = len(storage_migration.DOMAIN_ORDER)
+    for _ in range(3 * domains):
+        storage_migration.run_storage_migration_slice(home, **{**budget, "slice_seconds": 30})
+    retire_idle_runtime_connections(path)
+    wal = home / "runtime.db-wal"
+    with closing(sqlite3.connect(path)) as reader:
+        assert reader.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        assert wal.stat().st_size == 0
+        assert _archive_pass(context, home) == domains
+    assert not wal.exists()
+    removed = _archive_pass(context, home)
+    with closing(sqlite3.connect(path)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT 1 FROM task_runs LIMIT 1").fetchone()
+        assert wal.stat().st_size == 0
+        created = _archive_pass(context, home)
+        subprocess.run([sys.executable, "-I", "-c", """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+with conn:
+    conn.execute("UPDATE task_runs SET updated_at=3 WHERE task_run_id='run-1'")
+conn.close()
+""", str(path)], check=True)
+        assert wal.stat().st_size > 0
+        assert _archive_pass(context, home) == domains
+    assert _archive_pass(context, home) == domains
+    mark = home / "data/storage-migration/migration-idle.json"
+    mark.write_text("{")
+    assert _archive_pass(context, home) == domains
+    assert _archive_pass(context, home) == 0
+    assert (removed, created) == (0, 0)
+
+
+# 函数用途: 合包目录的存在性只查一次，不能跟随换入的链接。
+@OWNERS
+@HISTORY
+def test_pack_directory_probe(tmp_path, relative, finished):
+    home = tmp_path / "owners" / relative
+    path = _history(home, finished)
+    linked = home / "linked"
+    linked.symlink_to(home, target_is_directory=True)
+    probe = loops._GatewayStorageMigrationController._pack_source_present
+    assert not probe(linked) and not probe(path) and not probe(home / "missing")
+    with patch.object(os, "stat", wraps=os.stat) as stats, patch.object(os, "lstat", wraps=os.lstat) as links:
+        assert probe(home)
+    assert stats.call_count + links.call_count == (2 if os.name == "nt" else 1)

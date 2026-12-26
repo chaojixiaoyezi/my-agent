@@ -4735,7 +4735,9 @@ class _GatewayStorageMigrationController:
 
     @staticmethod
     def _pack_source_present(directory: Path) -> bool:
-        return directory.is_dir() and not directory.is_symlink()
+        if os.name == "nt":  # Windows 的目录联接不同于符号链接，沿用原判定。
+            return directory.is_dir() and not directory.is_symlink()
+        return directory.is_dir(follow_symlinks=False)
 
     def _host_pack_owner_root(self, paths: GatewayPaths) -> Path | None:
         from ..agent.common.host_path_safety import is_real_directory_within

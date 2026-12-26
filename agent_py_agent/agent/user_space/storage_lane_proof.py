@@ -30,7 +30,7 @@ def _digest(value):
                                      allow_nan=False).encode()).hexdigest()
 
 
-def _stamp(root, relative, parents):
+def _stamp(root, relative, parents, sources):
     # 票据会跨进程读取；目录名来自上次观察，不把它当成任意路径的读取许可。
     parts = relative.split("/")
     if len(parts) > 16 or any(p in ("", ".", "..") or "\\" in p or "\0" in p for p in parts):
@@ -48,6 +48,10 @@ def _stamp(root, relative, parents):
         return None
     if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
         raise ValueError("unverified storage source")
+    # 只读连接也会建空日志，末连接会删掉它。主库同轮受检时两者等价，孤立或多链接日志仍保留原戳。
+    if (relative.endswith("-wal") and sources.get(relative[:-4]) is not None
+            and stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0):
+        return None
     return list(source_stamp(relative, info))
 
 
@@ -96,7 +100,7 @@ class StorageObservation:
                 if len(self.sources) >= _STORAGE_PROOF_MAX_SOURCES:
                     self.valid = False
                     return
-                self.sources[name] = _stamp(self.owner, name, self._parents)
+                self.sources[name] = _stamp(self.owner, name, self._parents, self.sources)
         except (OSError, ValueError):
             self.valid = False
 
@@ -148,7 +152,7 @@ class StorageLaneProofs:
             self._deadlines.put(owner, record["due"])
 
     def _read(self, owner):
-        if _stamp(owner, "/".join(self.parts), set()) is None:
+        if _stamp(owner, "/".join(self.parts), set(), {}) is None:
             return None
         data = read_bytes_beneath(owner, self.parts, max_bytes=_STORAGE_PROOF_MAX_BYTES)
         if not data:
@@ -171,7 +175,7 @@ class StorageLaneProofs:
                 and record["version"] == version and record["identity"] == _owner_identity(owner)):
             return False
         parents = set()
-        return all(stamp == _stamp(owner, name, parents) for name, stamp in sources.items())
+        return all(stamp == _stamp(owner, name, parents, sources) for name, stamp in sources.items())
 
     # LLM: 只认查完、当时没事可做的那一次；没查完的没有记录。换了策略、到了它自己的期限就不算。
     # 函数用途: 这个人是不是一小时内刚查完，这期间他的库再怎么变都不必重查。
