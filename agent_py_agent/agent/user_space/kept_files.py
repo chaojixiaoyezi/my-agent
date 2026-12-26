@@ -1467,6 +1467,50 @@ def read(
     return ref.family.plain(row[0])
 
 
+# 函数用途: 只合并这一步内查阅同一请求的几处去向。持锁、写回和独立探针都重新取行。
+def _gateway_look(ref: KeptFileRef) -> bool:
+    if ref.family.scope != "gateway" or not ref.family.move_group or not step_looks.in_step():
+        return False
+    if _LOCAL.conns or _LOCAL.readonly_probes or _LOCAL.lock_scopes or held_locks():
+        step_looks.forget_records(ref.family.name)
+        return False
+    return True
+
+
+class _GatewayRow(NamedTuple):
+    stored: bytes | None
+    mtime_ns: int
+    revision: int
+
+
+# 函数用途: 沿同组各类的主键一次点查，小记录顺带取回原始字节。大记录和压缩正文都不在查存在性时展开。
+def _gateway_exists(ref: KeptFileRef, families: Mapping[str, KeptFileFamily]) -> bool:
+    if step_looks.known_record(ref.family.name, ref) is not None:
+        return True
+    # 旁边位置的预取行只能回答“在不在”，不能直接拿去回答取消等实时正文查询。
+    answer = step_looks.known_record(ref.family.name, ("location", ref))
+    if answer is None:
+        group = [f for f in families_for_scope("gateway", families) if f.move_group == ref.family.move_group]
+        names = [family.name for family in group]
+        with read_leaf(ref.root, "gateway") as conn:
+            rows = conn.execute(
+                "SELECT family, CASE WHEN typeof(body)='blob' AND length(body)<=? THEN body END, mtime_ns, revision "
+                f"FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?",
+                (_GATEWAY_PAGE_BYTES, *names, ref.key),
+            ).fetchall()
+        found = {name: _GatewayRow(body, mtime, rev) for name, body, mtime, rev in rows}
+        for family in group:
+            key = KeptFileRef(ref.root, family, ref.key)
+            step_looks.remember_record(family.name, ("location", key), found.get(family.name, ()))
+        answer = found.get(ref.family.name, ())
+    if not answer:
+        # 归档查询后会复核热队列，不能拿同一份“没有”回答第二次。
+        step_looks.forget_records(ref.family.name)
+        return False
+    step_looks.remember_record(ref.family.name, ref, answer)
+    return True
+
+
 def read_with_stat(
     path: Path,
     *,
@@ -1477,6 +1521,16 @@ def read_with_stat(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
+    if _gateway_look(ref):
+        saved = step_looks.known_record(ref.family.name, ref)
+        if saved is not None:
+            # 只供紧接着的第一次正文读取。轮询取消或重新确认时必须取新行。
+            step_looks.forget_records(ref.family.name)
+            if isinstance(saved, _GatewayRow) and saved.stored is not None and tail_bytes is None:
+                body = ref.family.plain(saved.stored)
+                info = KeptStat(len(body), int(saved.mtime_ns), int(saved.revision))
+                step_looks.remember_record(ref.family.name, ref, info)
+                return body, info
     whole = tail_bytes is None or ref.family.packed
     if whole:
         columns, params = "body, mtime_ns, revision", ()
@@ -1727,6 +1781,8 @@ def exists(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
+    if _gateway_look(ref):
+        return _gateway_exists(ref, families)
     with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             "SELECT revision FROM kept_files WHERE family=? AND key=?",
@@ -1757,6 +1813,11 @@ def stat_file(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
+    if _gateway_look(ref):
+        saved = step_looks.known_record(ref.family.name, ref)
+        if isinstance(saved, KeptStat):
+            step_looks.forget_records(ref.family.name)
+            return saved
     with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             f"SELECT {ref.family.size_sql()}, mtime_ns, revision FROM kept_files WHERE family=? AND key=?",
@@ -1778,7 +1839,11 @@ def record_look(ref: KeptFileRef, look: Callable[[], _Answer]) -> _Answer:
     if _LOCAL.conns or _LOCAL.readonly_probes or _LOCAL.lock_scopes or held_locks():
         step_looks.forget_records(ref.family.name)
         return look()
-    return step_looks.record(ref.family.name, ref, look)
+    answer = step_looks.known_record(ref.family.name, ref)
+    if answer is None:
+        answer = look()
+        step_looks.remember_record(ref.family.name, ref, answer)
+    return answer
 
 
 # 函数用途: 供每次改写都会推进类变更号的查询缓存判新。锁内仍登记准确的单行版本，供后续条件写。

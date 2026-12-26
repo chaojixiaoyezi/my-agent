@@ -39,11 +39,12 @@ def person(tmp_path, request):
 def _history(path, start, end):
     ref = kept_files.active_ref(path)
     prefix = ref.key.removesuffix(path.name)
-    with kept_files.transaction(ref.root, scope="user") as conn:
+    with kept_files.transaction(ref.root, scope=ref.family.scope) as conn:
         conn.executemany(
             "INSERT INTO kept_files(family,key,body,mtime_ns,revision) VALUES(?,?,?,?,?)",
             ((ref.family.name, f"{prefix}old-{i}.json",
-              ref.family.stored(json.dumps({"thread_id": f"old-{i}", "archived": True}).encode()), i, i + 1)
+              ref.family.stored(json.dumps({"id": f"old-{i}", "status": "done"} if ref.family.scope == "gateway"
+                                          else {"thread_id": f"old-{i}", "status": "archived"}).encode()), i, i + 1)
              for i in range(start, end)),
         )
         kept_files._bump_family_changes_in_tx(conn, ref.family.name, end - start)
@@ -232,3 +233,69 @@ def test_observation_version(person):
                 raise ValueError("观察回滚")
         assert obs.query_conv_turn_flags(owner, scope, storage=store.storage) == after
         assert checks == 1
+
+
+# 函数用途: 同一请求的几处去向、正文与版本共读一次，归档后复核、改写和回滚仍看真实行。
+def test_gateway_request(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.gateway_parts import io
+    from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
+
+    root = tmp_path / "gateway"
+    path = root / "requests/pending/one.json"
+    target = root / "requests/processing/one.json"
+    done = root / "requests/done/one.json"
+    path.parent.mkdir(parents=True)
+    kept_files.enable_gateway_on_startup(root)
+    kept_files.write(path, b'{"id":"one"}')
+    counts = []
+    for start, end in ((0, 5_000), (5_000, 50_000)):
+        _history(done, start, end)
+        sql = []
+        with kept_files.read_connection(root) as physical:
+            physical.set_trace_callback(sql.append)
+        try:
+            with sqlite_wakeup():
+                for _ in range(4):
+                    assert io.gateway_record_exists(path)
+                assert not io.gateway_record_exists(target)
+                assert not io.gateway_record_exists(done)
+                assert io.read_json_file(path)["id"] == "one"
+                assert kept_files.stat_file(path).revision > 0
+                assert not physical.in_transaction
+                counts.append(_reads(sql))
+        finally:
+            physical.set_trace_callback(None)
+    with kept_files.read_connection(root) as conn:
+        plan = conn.execute("EXPLAIN QUERY PLAN " + next(s for s in sql if s.startswith("SELECT"))).fetchall()
+    print("gateway", counts, plan)
+    assert any("SEARCH kept_files" in row[3] and "family=? AND key=?" in row[3] for row in plan)
+    with sqlite_wakeup(), ThreadPoolExecutor(1) as other:
+        assert io.gateway_record_exists(path)
+        other.submit(kept_files.write, path, b'{"id":"new"}').result()
+        with io.locked_file_transition(path):
+            assert io.read_json_file(path)["id"] == "new"
+            kept_files.write(path, b'{"id":"one"}')
+        with pytest.raises(ValueError, match="撤销"):
+            with kept_files.transaction(root):
+                kept_files.write(path, b'{"id":"two"}')
+                assert io.read_json_file(path)["id"] == "two"
+                raise ValueError("撤销")
+        assert io.read_json_file(path)["id"] == "one"
+        assert not io.gateway_record_exists(target)
+        other.submit(kept_files.move, path, target).result()
+        assert io.gateway_record_exists(target)
+        assert io.read_json_file(target)["id"] == "one"
+        other.submit(kept_files.write, target, b'{"id":"one","cancel_requested":true}').result()
+        assert io.read_json_file(target)["cancel_requested"]
+        kept_files.move(target, path)
+        assert not io.gateway_record_exists(target)
+        assert io.gateway_record_exists(path)
+        kept_files.remove(path)
+        assert not io.gateway_record_exists(path)
+        large = b"x" * (2 * kept_files._GATEWAY_PAGE_BYTES)
+        kept_files.write(path, large)
+        assert io.gateway_record_exists(path)
+        assert kept_files.read_with_stat(path)[0] == large
+    assert counts == [1, 1]
