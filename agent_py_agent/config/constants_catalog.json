@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2218,
+  "count": 2222,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -474,6 +474,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "measured: 2026-12-23 通道入站去重与隔离清理保留 7 天，与 _TERMINAL_RETENTION_SECONDS 对齐"
+    },
+    {
+      "name": "_COMMAND_REPLY_MAX_ATTEMPT_COUNT",
+      "file": "agent_py_agent/agent/adapter/manager.py",
+      "value": 55,
+      "unit": "个",
+      "category": "重试",
+      "description": "一条命令的回话在自己的车道里最多试几次；每次最多隔 60 秒，加起来约 50 分钟。"
     },
     {
       "name": "_REPLY_WORKERS_COUNT",
@@ -7500,6 +7508,22 @@
       "description": "已消费输入回执时间戳缓存的最大条目数。"
     },
     {
+      "name": "_FIRST_RECEIPT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/input_delivery_service.py",
+      "value": 20.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "一片里的第一条回执自己最多能用的时间。一片的时间只决定还要不要再开始下一条，不打断正在办的这一条。"
+    },
+    {
+      "name": "_LATE_REQUEUE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/input_delivery_service.py",
+      "value": 259200.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "收下超过这么久、排队请求却不在的输入，对账不再替用户补办：周末停机后照常补办，很多天前的旧话不突然执行。"
+    },
+    {
       "name": "_QUEUED_MATERIALIZED_ENTRY_OVERHEAD_BYTES",
       "file": "agent_py_agent/agent/gateway_parts/input_delivery_service.py",
       "value": 512,
@@ -8106,6 +8130,14 @@
       "unit": "个游标",
       "category": "上限预算",
       "description": "进程内扫描游标 LRU 的容量上限，超出按最久未用淘汰（连同对应的库标记）。"
+    },
+    {
+      "name": "_NAMED_DEBT_MAX_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 8,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "被唤醒时按名直接核对的待核记录最多这么多条；再多就不点名，按游标整页轮着办。"
     },
     {
       "name": "_PROJECTION_JOURNAL_LIMIT",

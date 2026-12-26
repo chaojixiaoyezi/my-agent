@@ -183,7 +183,7 @@ def _looks():
 
     # 函数用途: 记录文件访问、SQLite 语句和有没有走进找回会话的代码，不替换读写函数。
     def count(frame, event, func):
-        if event == 'call' and frame.f_code.co_filename.endswith(('binding_recovery.py', 'origin_recovery.py')):
+        if event == 'call' and frame.f_code.co_name in ('_rebuild_bindings', '_scan_bindings', 'reopened_draft', 'creator_notice_route'):
             counts['recovery'] += 1
         if event != 'c_call':
             return
@@ -456,7 +456,7 @@ def test_healthy_question_and_preparation(tmp_path, kind):
 
 # 函数用途: 在最后一行读完之后插入另一个窗口的绑定提交，旧扫描不能盖掉新表。
 def test_a_simultaneous_binding_write_wins(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation import binding_recovery
+    from agent_py_agent.agent.conversation import store_threads
 
     case = _start(tmp_path, 'user')
     source, identity = _chat(case, 'user')
@@ -464,7 +464,7 @@ def test_a_simultaneous_binding_write_wins(tmp_path, monkeypatch):
     path = case.store.storage.bindings_path
     mapping = json.loads(kept_files.read(path))
     _damage(case, 'missing', source)
-    scan = binding_recovery._scan
+    scan = store_threads._scan_bindings
 
     # 函数用途: 读写交错只发生一次，写入仍走正常的个人库事务。
     def interleave(threads, ref, owner_id):
@@ -473,7 +473,7 @@ def test_a_simultaneous_binding_write_wins(tmp_path, monkeypatch):
         kept_files.write(path, b'{}')
         return scanned
 
-    monkeypatch.setattr(binding_recovery, '_scan', interleave)
+    monkeypatch.setattr(store_threads, '_scan_bindings', interleave)
     assert case.store.threads.resolve(**identity) is None
     assert kept_files.read(path) == b'{}'
 
@@ -576,7 +576,7 @@ def test_same_thread_monitor_keeps_its_execution_mode(tmp_path):
 
 # 函数用途: 恢复草稿生成后，另一窗口暂停监控；迟到的提交不能覆盖版本或发出唤醒。
 def test_job_changed_while_reopening_does_not_publish_a_stale_wake(tmp_path, monkeypatch):
-    from agent_py_agent.agent.scheduler.origin_recovery import ReopenedOrigin
+    from agent_py_agent.agent.scheduler.thread_fallback import ReopenedOrigin
 
     case = _start(tmp_path, 'user')
     _old_threads(case)

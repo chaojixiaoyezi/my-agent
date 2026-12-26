@@ -27,7 +27,7 @@ from .monitor_attention import reports_to_chat
 
 if TYPE_CHECKING:
     from ..conversation.models import ConversationThread
-    from .origin_recovery import ReopenedOrigin
+    from .thread_fallback import ReopenedOrigin
 
 
 class ScheduledModelDeferred(InterruptedError):
@@ -1171,7 +1171,7 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
     draft = page.after.preparation if page is not None else None
     original = service.conversation_store.threads.load(run['origin_thread_id']) if draft is None else draft.origin
     if draft is None and original is None and reports_to_chat(run):
-        from .origin_recovery import reopened_draft
+        from .thread_fallback import reopened_draft
 
         draft = reopened_draft(service, run, execution, admitted_job)
     if draft is None and original is None:
@@ -1189,7 +1189,7 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
         try:
             draft = _origin_draft(service, run, original, execution, admitted_job)
         except KeyError:
-            from .origin_recovery import reopened_draft
+            from .thread_fallback import reopened_draft
 
             draft = reopened_draft(service, run, execution, admitted_job)
     if page is not None:
