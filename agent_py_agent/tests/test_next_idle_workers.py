@@ -123,3 +123,39 @@ def test_idle_submission_guards_and_due_wakeup(tmp_path, kind, count, monkeypatc
     assert ready() == (thread_id,)
     assert not service.tick_slice_idle(now=now + 600)
     assert sum(planner.values()) <= 5 and sum(monitor.values()) <= 5
+
+
+@OWNERS
+@HISTORY
+def test_fixed_monitor_waits_then_runs(tmp_path, kind, count, monkeypatch, capsys):
+    from agent_py_agent.tests import test_monitor_pre_script_e2e as monitor
+
+    space = monitor.P._space(tmp_path, kind)
+    agent = space.agent
+    _history(agent.home_paths.owner_home_dir, count)
+    monitor._save_script(space, "sum_check", "assert sum(range(1000000)) == 499999500000\n", effects="read_only")
+    job_id = monitor._create_monitor(space, "sum_check")
+    repo, service = agent.scheduler_repository, agent.scheduler_service
+    due = repo.get_job(job_id)["next_run_at"]
+    service._gateway_history_repair = repo._advance_history_index_slice
+    with monkeypatch.context() as patch:
+        clock = SimpleNamespace(time=lambda: time.time() + 10, time_ns=lambda: time.time_ns() + 10_000_000_000)
+        patch.setattr(cache_freshness, "time", clock)
+        for _ in range(8):
+            service.prepare_tick_slice(now=due - 10, deadline=time.monotonic() + 2, limit=16, direct_history=True)
+            future = getattr(getattr(service, "round_supervision", None), "future", None)
+            if future is not None:
+                future.result(timeout=5)
+            if service.tick_slice_idle(now=due - 1):
+                break
+        idle, guard = _file_operations(monkeypatch, lambda: service.tick_slice_idle(now=due - 1))
+        assert idle and not service.tick_slice_idle(now=due)
+    run, = repo.reserve_due_runs(now=due)
+    done, actual = _file_operations(monkeypatch, lambda: monitor._round(space, job_id, reserved=run))
+    with capsys.disabled():
+        print("monitor", kind, count, "guard", dict(guard), "active", dict(actual), flush=True)
+    rows, errors = repo.history(job_id=job_id)
+    row = next(item for item in rows if item["run_id"] == done.run_id)
+    assert not errors and not done.model
+    assert row["status"] == "done" and row["delivery_reason"] == "pre_script_quiet"
+    assert sum(guard.values()) <= 5
