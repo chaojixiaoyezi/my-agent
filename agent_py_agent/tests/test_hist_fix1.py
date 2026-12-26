@@ -5,19 +5,25 @@ import json
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.assets import asset_usage
+from agent_py_agent.agent.assets import usage_store as usage
 from agent_py_agent.agent.conversation import BackgroundMainAgentRuntime, BackgroundMainAgentScheduler, killed_turns
 from agent_py_agent.agent.conversation.background_delivery import cached_owner_delivery
+from agent_py_agent.agent.conversation.models import ThreadTaskLink
 from agent_py_agent.agent.conversation.run_claim import detached_task_claim_scope_id
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.memory_store.curator_inputs import _audit_input
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space.home_indexes import task_ref_projection
 from agent_py_agent.tests import test_killed_background_turn as killed
 from agent_py_agent.tests import test_scheduled_round_after_sudden_death as lives
-from agent_py_agent.tests.test_hist_memory import _file_calls
+from agent_py_agent.tests.test_hist_memory import _file_calls, _publish
 from agent_py_agent.tests.test_hist_question import _finished_runs
 
 
@@ -154,3 +160,85 @@ def test_shared_summary(tmp_path, channel, moment):
         case.agent.tools.close_mcp_clients()
     print(channel, "同次领取", costs)
     assert costs[1] <= costs[0] + 4
+
+
+# 函数用途: 在已有定位投影里写入冷任务，核对查单个任务用到的组合主键。
+def _locations(owner, count, entries):
+    with task_ref_projection(owner) as (scope, db):
+        db.execute("""
+            WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?)
+            INSERT INTO task_refs SELECT ?, 'old-'||i, 'tasks/2024-01-01/old-'||i, 'legacy' FROM ids
+        """, (count, scope.owner_id))
+        db.executemany("INSERT INTO task_refs VALUES(?,?,?,'legacy')",
+                       [(scope.owner_id, task, str(folder)) for task, folder in entries.items()])
+        plan = db.execute("EXPLAIN QUERY PLAN SELECT path,origin FROM task_refs WHERE owner_id=? AND task_id=? "
+                          "ORDER BY origin DESC LIMIT 2",
+                          (scope.owner_id, next(iter(entries)))).fetchone()[3]
+        assert "SEARCH" in plan and "owner_id=? AND task_id=?" in plan
+        return scope.owner_id
+
+
+# 函数用途: 旧工作区的人类目录名和复用的新目录都不能从本轮日期推算。
+def _tool_record(owner, folder, task, owner_id, now):
+    index = folder / "work/blobs/tool_outputs/index.jsonl"
+    index.parent.mkdir(parents=True)
+    state = folder / "work/state.json"
+    state.write_text(json.dumps({"task_id": task, "owner_id": owner_id, "status": "DONE"}))
+    row = {"kind": "tool_output", "task_id": task, "run_id": f"run-{task}", "call_id": task,
+           "tool": "run_command", "parameters": {"command": "pwd"}, "created_at": now - 1,
+           "path": str(owner / "artifact")}
+    index.write_text("{bad\n" + json.dumps(row) + "\n")
+    return state
+
+
+# 函数用途: 旧名、新名、坏绑定和缺绑定在同一拍各自判定，外部修好后原行仍可结算。
+@pytest.mark.parametrize("channel", ["tui", "feishu"])
+def test_task_folders(tmp_path, channel):
+    costs, outcomes = [], []
+    now = time.time()
+    for count in (5000, 50000):
+        case = _session(tmp_path / str(count), channel)
+        root = case.agent.home_paths.owner_home_dir
+        old, reused, damaged, missing = tasks = [f"srun_{n:032x}" for n in range(1, 5)]
+        legacy = root / "tasks/2024-01-01/巡检"
+        current = root / "runs/2025-02-02/another-key"
+        broken = root / "tasks/2024-01-01/坏归属"
+        owner_id = _locations(root, count, {old: legacy, damaged: broken})
+        _tool_record(root, legacy, old, owner_id, now)
+        _tool_record(root, current, reused, owner_id, now)
+        state = _tool_record(root, broken, damaged, "other-owner", now)
+        links = case.store.storage.tasks_dir
+        links.mkdir(parents=True, exist_ok=True)
+        link = ThreadTaskLink(thread_id="thread", task_id=reused, goal="巡检", status="completed", task_path=str(current))
+        (links / f"{reused}.json").write_text(json.dumps(link.to_dict()))
+        events = tuple(_audit_input(dict(event_type="tool_call", tool_call_id=task, task_id=task,
+                                         run_id=f"run-{task}", created_at=datetime.fromtimestamp(now).isoformat()))
+                       for task in tasks)
+        with usage.usage_connection(root) as db:
+            for task in tasks:
+                facts = usage.round_facts({"job_id": "watch", "run_id": task, "status": "done",
+                                           "started_at": now - 2, "ended_at": now})
+                usage._insert_pending(db, facts, now=now)
+        with _file_calls() as calls:
+            result = usage.run_owner_usage_maintenance(case.agent.home_paths, now=now)
+        with _file_calls() as reads:
+            refs, errors = case.agent.memory_curator.tool_reference_source.read(events, limit_per_run=10)
+        costs.append((len(calls), len(reads)))
+        assert not errors
+        assert not any(event in ("os.scandir", "os.listdir") for event, _ in calls + reads)
+        report = asset_usage.monitor_usage(root, "watch", now=now)
+        outcomes.append((result["calls"], sorted(key[1] for key in refs), report["coverage"]["rounds_pending"],
+                         report["coverage"]["rounds_without_calls"]))
+        _publish(state, json.dumps({"task_id": damaged, "owner_id": owner_id}))
+        later = usage.run_owner_usage_maintenance(case.agent.home_paths, now=now + 1)
+        outcomes[-1] += (later["calls"],)
+        restored = root / "tasks/2024-01-01/补登"
+        _tool_record(root, restored, missing, owner_id, now)
+        _publish(case.agent.home_paths.global_index_active_tasks_jsonl, json.dumps({
+            "task_id": missing, "owner_id": owner_id, "task_path": str(restored)}) + "\n")
+        settled = usage.run_owner_usage_maintenance(case.agent.home_paths, now=now + 2)
+        outcomes[-1] += (settled["calls"], settled["partial"])
+        case.agent.tools.close_mcp_clients()
+    print(channel, "任务目录（使用账、策展）", costs, outcomes)
+    assert outcomes == [(2, [old, reused], 2, 0, 1, 1, False)] * 2
+    assert all(b <= a + 4 for a, b in zip(*costs, strict=True))

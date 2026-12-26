@@ -233,25 +233,26 @@ def _sealed_before(name: str, floor: float) -> bool:
     return last + 2 * 86400.0 < floor
 
 
-# LLM: 一轮的工具行只写进它自己的运行目录（目录名由编号算出，见 owner_run_storage_key），或者写进本户的总索引和封存段。
-#   所以按编号直接去取，不翻全部历史目录：翻一遍的开销随运行总数增长，一户几万个目录时一次要几十万次文件调用。
-#   日期目录取轮次起止日，前后各宽一天：开工前后跨零点、改时区都落在里面。
-# 函数用途: 列出一批轮次的工具行可能在的索引文件，总索引在前。
-def _round_index_paths(owner_home: Path, rounds) -> tuple[Path, ...]:
+# 函数用途: 一批只读一次公共来源，优先取实际绑定的工作区，未定位的再按轮次日期找。
+def _round_index_paths(owner_home: Path, rounds, bound) -> tuple[Path, ...]:
     from ..common.tool_output_paths import (
         check_tool_output_index_deadline,
+        task_tool_output_index,
         tool_output_index_paths_for_lookup,
-        tool_output_root,
     )
 
     check_tool_output_index_deadline()
     runs, own = owner_home / "runs", []
     for item in rounds:
+        if item["run_id"] in bound:
+            own.append(bound[item["run_id"]])
+            continue
         first = date.fromtimestamp(item["started_at"]) - timedelta(days=1)
         last = date.fromtimestamp(item.get("ended_at") or item["started_at"]) + timedelta(days=1)
         for offset in range((last - first).days + 1):
             folder = runs / (first + timedelta(days=offset)).isoformat() / owner_run_storage_key(item["run_id"])
-            own.append(tool_output_root(folder / "work") / "index.jsonl")
+            if (index := task_tool_output_index(owner_home, folder)) is not None:
+                own.append(index)
     return (*tool_output_index_paths_for_lookup(owner_home, include_history=False), *dict.fromkeys(own))
 
 
@@ -358,7 +359,10 @@ def _page_rows(owner_home, path, run_ids, deadline):
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
 def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
                         margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None):
+    from ..common.nofollow_fs import open_readonly_file_beneath
     from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
+    from ..memory_archive.control_plane import bound_tool_indexes
+    from ..user_space import read_packed_run_file
 
     wanted = frozenset(item["run_id"] for item in rounds)
     found: dict[str, dict[str, dict]] = {run_id: {} for run_id in wanted}
@@ -371,15 +375,59 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
     wanted_bytes = frozenset(run_id.encode() for run_id in wanted)
     anchor = Path(owner_home).expanduser().resolve(strict=False)
     marks = marks if isinstance(marks, dict) else {}
-    for path in _round_index_paths(anchor, rounds):
+
+    # 函数用途: 散件和已归档的同名索引都按原调用身份过滤、去重和隔离超时。
+    def collect(lines):
+        for raw in lines:
+            try:
+                row = json.loads(raw)
+            # absent: 破损的索引行没有可归属的结构化调用，保留原文件并继续读取。
+            except ValueError:
+                continue
+            try:
+                if timed_out and _index_run_id(row, wanted) in timed_out:
+                    continue
+                parsed = _call_from_index_row(row, wanted)
+            # absent: 无法解析的单行不能提供工具事实，不影响其余完整行。
+            except ValueError:
+                continue
+            except ToolOutputIndexLookupTimeout:
+                # 同一轮可能有多行，前面已读到的部分也不能结算。无法证明归属则按共享失败处理。
+                if timed_out is None or not (run_id := _index_run_id(row, wanted)):
+                    raise
+                timed_out.add(run_id)
+                deferred.add(run_id)
+                continue
+            if parsed is not None:
+                run_id, call = parsed
+                found[run_id].setdefault(call["call_id"] or f"anon:{len(found[run_id])}", call)
+
+    bound = bound_tool_indexes(anchor, wanted)
+    by_path = {path: run_id for run_id, path in bound.items()}
+    for path in _round_index_paths(anchor, rounds, bound):
         if _sealed_before(path.name, floor):
             continue
+        run_id = by_path.get(path)
         try:
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            if run_id is not None and os.name != "nt":
+                try:
+                    descriptor = open_readonly_file_beneath(anchor, path.relative_to(anchor).parts)
+                except FileNotFoundError:
+                    packed = read_packed_run_file(path)
+                    if packed is not None:
+                        collect(packed.splitlines())
+                    continue
+            else:
+                # absent: 部分平台没有禁止跟随链接的打开标志，沿用平台提供的只读标志
+                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except FileNotFoundError:
+            if run_id is not None:
+                deferred.add(run_id)
             continue
         except OSError as exc:
             unreadable.append(f"{path.name}:{type(exc).__name__}")
+            if run_id is not None:
+                deferred.add(run_id)
             continue
         try:
             info = os.fstat(descriptor)
@@ -399,31 +447,15 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
                 continue
             if tracked:
                 observed[key] = _with_mark(marks.get(key) or {}, info, [seen_at, end, _anchor(descriptor, end)], keep=keep)
-            for raw in lines:
-                try:
-                    row = json.loads(raw)
-                except ValueError:
-                    continue
-                try:
-                    if timed_out and _index_run_id(row, wanted) in timed_out:
-                        continue
-                    parsed = _call_from_index_row(row, wanted)
-                except ValueError:
-                    continue
-                except ToolOutputIndexLookupTimeout:
-                    # 同一轮可能有多行，前面已读到的部分也不能结算。无法证明归属则按共享失败处理。
-                    if timed_out is None or not (run_id := _index_run_id(row, wanted)):
-                        raise
-                    timed_out.add(run_id)
-                    deferred.add(run_id)
-                    continue
-                if parsed is not None:
-                    run_id, call = parsed
-                    found[run_id].setdefault(call["call_id"] or f"anon:{len(found[run_id])}", call)
+            collect(lines)
         except OSError as exc:
             unreadable.append(f"{path.name}:{type(exc).__name__}")
+            if run_id is not None:
+                deferred.add(run_id)
         finally:
             os.close(descriptor)
+    # 缺少可核实的目录且没有任何正证据时，保留原待办，不能固化成 no_calls 或 target。
+    deferred.update(run_id for run_id in wanted - bound.keys() if not found[run_id])
     return ({run_id: sorted(calls.values(), key=lambda call: call["at"]) for run_id, calls in found.items()},
             unreadable, observed, deferred)
 
