@@ -341,3 +341,45 @@ def test_due_rechecks_precede_full_page_of_file_notices(tmp_path, monkeypatch, h
         feed.poll()
         assert set(feed.take(now + 60, 2, wall + 60)) == stores.keys()
         assert not feed.pending(now + 60, wall + 60)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
+@pytest.mark.parametrize("people", (100, 1000))
+@pytest.mark.parametrize("local", (False, True))
+def test_insufficient_wake_slots_preserve_existing_subscriptions(tmp_path, people, local, capsys):
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.user_space.admin_binding_publication import _darwin_local_volume
+
+    with _gateway(tmp_path, 450 * people, people) as (hints, owners, _):
+        hints.discovery.activate_revisions(hints._source_current)
+        feed = hints.discovery.revisions
+        users = feed.owners / "providers/feishu/users"
+        for key in owners[:-2]:
+            assert feed.begin(key, users / key[-1], local_volume=_darwin_local_volume)
+            feed.finish(key, True, 0)
+        donor, new = owners[-2:]
+        if local:
+            donor = ("local", "main", "main")
+        home = feed.owners / "local/main" if local else users / donor[-1]
+        relative = "data/scheduler/store.json"
+        store = home / relative
+        for path in (store, users / new[-1] / relative):
+            path.parent.mkdir(parents=True)
+            path.write_text('{"jobs":{},"runs":{}}')
+        watch = feed.cover(donor, home, [relative], (), discovery._stamps_digest(()),
+                           local_volume=_darwin_local_volume, entry=step_looks.entry)
+        assert len(watch.descriptors) == 3
+        # 即使让出这三个句柄也不能装下新户的四级路径。
+        before = tuple(watch.descriptors)
+        feed.capacity = len(feed.handles)
+        assert not feed.begin(new, users / new[-1], local_volume=_darwin_local_volume)
+        feed.finish(new, False, time.monotonic() + 60)
+        with capsys.disabled():
+            print("slots", people, donor[0], "closed", len(before) - len(watch.descriptors),
+                  "extra", len(feed.dirty), flush=True)
+        assert watch.valid and tuple(watch.descriptors) == before
+        assert not feed.dirty and new in feed.retry and len(feed.handles) == feed.capacity
+        store.write_text('{"jobs":{},"runs":{"late":{"status":"queued"}}}')
+        feed.poll()
+        assert feed.take(time.monotonic(), 1, time.time()) == [donor]
+    assert feed.queue.closed and not feed.handles

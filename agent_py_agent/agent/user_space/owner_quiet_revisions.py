@@ -8,6 +8,7 @@ import stat
 import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from itertools import islice
 
 from ..common.cache_freshness import cache_stat_signature
 from ..common.keyed_heap import KeyedHeap
@@ -104,13 +105,14 @@ class QuietOwnerRevisions:
         self.dirty.pop(key, None)
 
     def _reserve_wake(self, count):
-        # 同一张句柄表中可选订阅排在最前面。只按缺额归还，不遍历其他户。
-        if count > self.capacity:
+        missing = len(self.handles) + count - self.capacity
+        if missing <= 0:
+            return True
+        # 可选句柄连续排在表首。最多看本次所缺的几格，末格不够就一份也不撤。
+        if not isinstance(next(islice(self.handles.values(), missing - 1, missing), None), SourceWatch):
             return False
         while len(self.handles) + count > self.capacity:
             watch = next(iter(self.handles.values()))
-            if not isinstance(watch, SourceWatch):
-                return False
             # 关闭会连同未取的通知一起撤销，即使先取再关也有空隙。只将让位户交回原优先队列。
             self.dirty[watch.owner] = None
             watch.close()
