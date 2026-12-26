@@ -37,7 +37,10 @@ def _audit(event, args):
         _watch.calls[event] += 1
 
 
-sys.addaudithook(_audit)
+# 函数用途: 仅在运行本文件时注册审计函数，收集其它单测时不安装。
+@pytest.fixture(scope="module", autouse=True)
+def audit_window():
+    sys.addaudithook(_audit)
 
 
 # 函数用途: 仅在被测线程、被测操作内计数，保持 dir_fd 等系统能力判断。
@@ -189,6 +192,19 @@ def test_policy_changes_and_paths(homes, monkeypatch):
             assert source.path_policy.dangerous_roots[0] == moved
             policy = PathAccessPolicy.from_values(dangerous_roots=[blocked], agent_home_root=home.root)
             assert policy.check(moved / "a").code == "PATH_DANGEROUS_ROOT_BLOCKED"
+        declared = home.root.parent / "updated-policy"
+        declared.mkdir()
+        revised = json.loads(original)
+        revised["filesystem"]["dangerous_paths"] = [str(declared)]
+        subprocess.run([sys.executable, "-I", "-c",
+                        "import pathlib, sys; p=pathlib.Path(sys.argv[1]); t=p.with_suffix('.new'); "
+                        "t.write_bytes(sys.stdin.buffer.read()); t.replace(p)",
+                        str(home.owner_permissions_json)], input=json.dumps(revised).encode(), check=True)
+        with step_looks.one_step():
+            assert source.path_policy.dangerous_roots == (moved, declared)
+            for path, code in table:
+                answer = source.path_policy.check(path)
+                assert (answer.allowed, answer.code) == (not code, code), (path, answer)
         subprocess.run([sys.executable, "-I", "-c",
                         "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(b'{')",
                         str(home.owner_permissions_json)], check=True)
@@ -200,6 +216,8 @@ def test_policy_changes_and_paths(homes, monkeypatch):
             fresh = _repository(home, (blocked,)).agents_source
             fresh.require_permission(fresh._default_configuration())
             assert fresh.path_policy.dangerous_roots[0] == moved
+            assert declared not in fresh.path_policy.dangerous_roots
+        print(home.owner_id, "路径回执", [code or "ALLOW" for _, code in table], denied.value.code)
 
 
 # 函数用途: 稳定段与同一步模型请求复用输入，下一步重新看用户原件和线程失效屏障。
@@ -518,7 +536,7 @@ def test_source_activation_calls(homes, monkeypatch):
 
     from agent_py_agent.agent.common import cache_freshness
 
-    totals = []
+    totals, body_reads = [], []
     for home in homes:
         monkeypatch.setenv("HOME", str(home.root.parent))
         source = _repository(home, DEFAULT_DANGEROUS_PATH_ROOTS).agents_source
@@ -534,7 +552,7 @@ def test_source_activation_calls(homes, monkeypatch):
                     assert metadata["identity"]
                     totals.append(calls.total())
                     print(home.owner_id, "激活", calls)
-                    assert calls["read"] == 0
+                    body_reads.append(calls["read"])
             previous = path.stat()
             path.write_bytes(b"other")
             os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
@@ -552,6 +570,7 @@ def test_source_activation_calls(homes, monkeypatch):
         with step_looks.one_step():
             assert source.load().content == "other"
     _bounded("默认来源激活", totals, 66)
+    assert body_reads == [0, 0]
 
 
 # 函数用途: 本地人格的路径检查和缓存键使用同一规范位置；链接仍不能把另一个用户的正文带进投影。
