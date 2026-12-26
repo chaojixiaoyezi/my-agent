@@ -35,6 +35,7 @@ from .process_session_records import (
     PROCESS_TERMINAL_STATUSES,
 )
 from .process_session_store import (
+    ProcessPruneSweep,
     ProcessSessionStore,
     process_session_error_report,
 )
@@ -958,7 +959,7 @@ class ProcessRegistry:
         finished.sort(key=lambda item: item[1].finished_at or item[1].started_at)
         for key, _record in finished[:max(0, len(finished) - _MAX_FINISHED_COUNT)]:
             self._discard_cached(key)
-        ProcessSessionStore(store_root).prune_finished(_MAX_FINISHED_COUNT)
+        ProcessSessionStore(store_root).prune_finished(_MAX_FINISHED_COUNT, due=ProcessPruneSweep())
 
     # LLM: 精确 session/目录或唯一同名缓存才可撤下；沿原有界句柄回收，不写权威或发信号。
     # 函数用途: 忘记已到期测试会话，保留其它共享资源的无 root 查询能力。
