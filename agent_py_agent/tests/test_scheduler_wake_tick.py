@@ -121,8 +121,8 @@ def test_reconcile_upserts_goal_tick_only_for_active_goal_tasks(tmp_path) -> Non
     thread = _new_thread(agent)
     goal_task = "req-goal"
     plain_task = "req-plain"
-    _bind(agent, thread.thread_id, goal_task)
-    _bind(agent, thread.thread_id, plain_task)
+    _bind(agent, thread.thread_id, goal_task, task_path="tasks/2026-08-08/goal-task")
+    _bind(agent, thread.thread_id, plain_task, task_path="tasks/2026-08-08/plain-task")
     _create_goal(agent, thread.thread_id, goal_task)
     home = Path(agent.home_paths.owner_home_dir)
     _write_task(home, "2026-08-08", "goal-task", goal_task, "RUNNING")
@@ -144,7 +144,7 @@ def test_reconcile_gated_by_five_minute_interval(tmp_path) -> None:
     agent = _agent(tmp_path)
     thread = _new_thread(agent)
     task_id = "req-freq"
-    _bind(agent, thread.thread_id, task_id)
+    _bind(agent, thread.thread_id, task_id, task_path="tasks/2026-08-08/freq")
     _create_goal(agent, thread.thread_id, task_id)
     _write_task(Path(agent.home_paths.owner_home_dir), "2026-08-08", "freq", task_id, "RUNNING")
 
@@ -190,7 +190,7 @@ def test_reconcile_skips_audit_work_kind_tasks(tmp_path) -> None:
     task_id = "audit-aggregate-capacity"
     _bind(
         agent, thread.thread_id, task_id,
-        goal="持续审计", work_kind="audit", work_name="安全审计",
+        goal="持续审计", work_kind="audit", work_name="安全审计", task_path="tasks/2026-08-08/安全审计",
     )
     _create_goal(agent, thread.thread_id, task_id)  # 即使有 active goal 也跳过
     _write_task(
@@ -210,7 +210,7 @@ def test_goal_tick_note_pops_after_cooldown_and_wakes(tmp_path) -> None:
     agent = _agent(tmp_path)
     thread = _new_thread(agent)
     task_id = "req-333"
-    _bind(agent, thread.thread_id, task_id)
+    _bind(agent, thread.thread_id, task_id, task_path="tasks/2026-08-08/celery")
     _create_goal(agent, thread.thread_id, task_id)
     _write_task(Path(agent.home_paths.owner_home_dir), "2026-08-08", "celery", task_id, "RUNNING")
 

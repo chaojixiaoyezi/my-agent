@@ -81,22 +81,25 @@ def test_reconcile_preserves_active_sleep_when_run_directory_is_unreadable(owner
     state.write_text(json.dumps({"task_id": "sleeping", "status": "RUNNING"}))
     links = owner_home / "workspace" / "runtime" / "workspaces" / "active" / "conversations" / "tasks"
     links.mkdir(parents=True)
-    (links / "sleeping.json").write_text(json.dumps({"task_id": "sleeping", "status": "active"}))
+    (links / "sleeping.json").write_text(json.dumps({
+        "task_id": "sleeping", "status": "active", "task_path": str(state.parents[1]),
+    }))
     wake = dict(repo.upsert_wake(root_task_id="sleeping", next_due_at=5000.0, root_thread_id="thread"))
 
-    directory_page = discovery.directory_page
+    read = discovery.read_bytes_beneath
     rejected = []
 
-    def fail_runs(path, *args, **kwargs):
-        if path == root.resolve():
+    # 函数用途: 现在按路径打开账本，在同一运行目录的读入口注入拒绝访问。
+    def fail_runs(path, parts, *, max_bytes):
+        if path.joinpath(*parts) == state:
             rejected.append(path)
             raise PermissionError("runs 目录读取失败")
-        return directory_page(path, *args, **kwargs)
+        return read(path, parts, max_bytes=max_bytes)
 
     def load_report(task_id):
         pytest.fail(f"不完整扫描不得核对 {task_id} 的待处理闹钟")
 
-    monkeypatch.setattr(discovery, "directory_page", fail_runs)
+    monkeypatch.setattr(discovery, "read_bytes_beneath", fail_runs)
     scheduler = _scheduler(owner_home, repo, load_report)
     for _ in range(16):
         scheduler._reconcile_wake_queue(now=1000.0)

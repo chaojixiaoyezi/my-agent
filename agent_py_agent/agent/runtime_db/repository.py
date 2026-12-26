@@ -1504,6 +1504,45 @@ class RuntimeRepository(
                    "after_task_run_id": items[-1]["task_run_id"]} if items and partial else None)
         return {"items": items, "next_cursor": cursor, "partial": partial}
 
+    # 函数用途: 从未终态执行的部分索引出发，按执行总账主键取任务和本地日期所需的时间。
+    def open_main_wake_page(self, after, limit: int):
+        # run_id 可以为空或重用。最后两列让同名的执行也能跨页，库连接不跨片。
+        query = (
+            "SELECT a.run_id, a.task_run_id, a.rowid, r.task_id, r.created_at "
+            "FROM agent_runs a INDEXED BY idx_agent_runs_current_run "
+            "CROSS JOIN task_runs r ON r.task_run_id=a.task_run_id "
+            "WHERE a.role='main' AND a.parent_agent_run_id='' AND " + _RUN_OPEN.replace("status", "a.status")
+        )
+        if after is not None:
+            query += " AND (a.run_id,a.task_run_id,a.rowid)>(?,?,?)"
+        query += " ORDER BY a.run_id,a.task_run_id,a.rowid LIMIT ?"
+        with self._runtime_connection() as conn:
+            rows = conn.execute(query, (limit,) if after is None else (*after, limit)).fetchall()
+        following = tuple(rows[-1][:3]) if len(rows) == limit else None
+        return rows, following
+
+    # 函数用途: 沿到期索引分片读取全部待处理字条，保留原行给事务内逐字段比对。
+    def pending_wakes_reconcile_page(self, after, limit: int):
+        query = "SELECT rowid AS position, * FROM wake_queue INDEXED BY idx_wake_queue_due WHERE status='pending' "
+        with self._runtime_connection() as conn:
+            rows = []
+            if after is not None:
+                # 同一时刻到期的字条可能很多，按 rowid 续读，避免每页重走同一段。
+                rows = conn.execute(query + "AND next_due_at=? AND rowid>? ORDER BY rowid LIMIT ?",
+                                    (*after, limit)).fetchall()
+            if len(rows) < limit:
+                if after is not None:
+                    query += "AND next_due_at>? "
+                rows.extend(conn.execute(
+                    query + "ORDER BY next_due_at,rowid LIMIT ?",
+                    (limit,) if after is None else (after[0], limit - len(rows)),
+                ).fetchall())
+        following = (rows[-1]["next_due_at"], rows[-1]["position"]) if len(rows) == limit else None
+        wakes = [dict(row) for row in rows]
+        for wake in wakes:
+            del wake["position"]
+        return wakes, following
+
     # LLM: S4-5g：游标值没变（空载时每轮都是 {} → {}）就不开写事务，免得每次发现都推进 runtime.db WAL、
     #   让后台规划器误以为 owner 有新写入；值变了照旧写，进度语义与并发覆盖规则不变。
     # 函数用途: 读一页未收口的任务运行并保存轮转游标，游标不变时不写库。
