@@ -126,7 +126,7 @@ class JsonlMemoryIndexMixin:
             self._project_committed_vectors(records)
         if records and not removed:
             try:
-                self.rebuild_read_index(**({} if _admission is None else {"_admission": _admission}))
+                self.rebuild_read_index(_admission=_admission, _committed=records)
             except Exception:
                 pass
                 # 可重建投影失败不撤销已提交事实，下次正常写入继续按水位推进。

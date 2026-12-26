@@ -43,7 +43,7 @@ from ..runtime_context import (
     current_task_attributes,
     run_scope_for_owner,
 )
-from ..runtime_db.current_obligations import rare_event
+from ..runtime_db.current_obligations import pending_foreground_event
 from ..runtime_db.repository import AGENT_RUN_TERMINAL_STATUSES
 from ..runtime_db.run_takeover import TAKEOVER_RUNTIME_SOURCE
 from ..settings.live_switches import refresh_live_switches
@@ -392,20 +392,18 @@ def _pending_foreground_recovery_attempts(repo, row, params: RunParams) -> tuple
     if not agent_run_id and not thread_id:
         return ()
     with repo._runtime_connection() as conn:
-        # 主轮直接定位。子轮写入时已核对任务线程，先沿该线程取运行号，再核对原事件中的线程。
+        # 从未交接的尝试出发，回查原事件。子轮还须沿运行号反查任务线程，不能单凭载荷认领。
         rows = conn.execute(
-            f"SELECT e.attempt_id FROM runtime_events e WHERE e.event_type='attempt_recovered' AND {rare_event('e.')} "
-            "AND e.agent_run_id IN (SELECT ? WHERE ?!='' UNION ALL "
-            "SELECT ar.agent_run_id FROM tasks t CROSS JOIN task_runs tr ON tr.task_id=t.task_id "
-            "CROSS JOIN agent_runs ar ON ar.task_run_id=tr.task_run_id WHERE t.thread_id=? AND ?!='') "
-            "AND CASE WHEN json_valid(e.payload_json) THEN "
-            "json_extract(e.payload_json, '$.operator')='foreground-user-turn' "
-            "AND ((e.agent_run_id=? AND ?!='') OR ("
+            "SELECT e.attempt_id FROM pending_foreground_recoveries p "
+            "CROSS JOIN runtime_events e INDEXED BY idx_runtime_events_attempt ON e.attempt_id=p.attempt_id "
+            f"WHERE {pending_foreground_event()} AND ((e.agent_run_id=? AND ?!='') OR ("
+            "CASE WHEN json_valid(e.payload_json) THEN "
             "json_extract(e.payload_json, '$.recovery_target')='child_agent_run' "
-            "AND json_extract(e.payload_json, '$.thread_id')=? AND ?!='')) END "
-            "AND NOT EXISTS (SELECT 1 FROM runtime_events d WHERE d.attempt_id=e.attempt_id "
-            "AND d.event_type='foreground_recovery_notice_delivered') ORDER BY +e.rowid",
-            (agent_run_id, agent_run_id, thread_id, thread_id, agent_run_id, agent_run_id, thread_id, thread_id),
+            "AND json_extract(e.payload_json, '$.thread_id')=? AND ?!='' END "
+            "AND EXISTS (SELECT 1 FROM agent_runs ar CROSS JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+            "CROSS JOIN tasks t ON t.task_id=tr.task_id WHERE ar.agent_run_id=e.agent_run_id AND t.thread_id=?))) "
+            "ORDER BY +e.rowid",
+            (agent_run_id, agent_run_id, thread_id, thread_id, thread_id),
         ).fetchall()
     return tuple(str(item["attempt_id"]) for item in rows)
 

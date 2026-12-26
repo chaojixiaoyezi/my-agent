@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import time
 from contextlib import closing
+from itertools import islice
 
 from ..common import step_looks
 from ..common.nofollow_fs import NoFollowPathError, unlink_file_beneath
@@ -19,6 +20,9 @@ from .scope_contract import canonical_scope_key
 
 # 水位版本 6 以不可变分片路径保留已覆盖的行。
 _READ_INDEX_FORMAT_VERSION = 6
+
+# measured: 5 万行中只有 160 行在范围外时，先探至多一个最大查询窗口，避免列出其余 49,840 个行号。
+_MAX_QUERY_WINDOW_ROWS = 1000
 
 
 def _unmigrated_coverage():
@@ -195,10 +199,10 @@ class MemoryReadIndex:
                 if actual.get("format_version") != _READ_INDEX_FORMAT_VERSION:
                     conn.execute("DELETE FROM entries")
                     conn.execute("DELETE FROM entries_fts")
+                    # 新建和重新投影从空表开始，旧库增量则始终只发表本批。
+                    _create_scope_index(conn)
                 elif actual != before["watermark"]:
                     raise ValueError("MEMORY_INDEX_CURSOR_CONFLICT")
-                # 范围相等后按隐含 rowid 倒读。旧库只读时不建表，随下次索引发布补齐。
-                conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_recent ON entries(scope_type,scope_key)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_subject ON entries(scope_type,scope_key,subject_key)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_content_hash ON entries(content_hash)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_segment ON entries(segment_path)")
@@ -216,6 +220,23 @@ class MemoryReadIndex:
                 conn.execute("INSERT OR REPLACE INTO metadata VALUES ('watermark',?)", (json.dumps(state),))
         publish()
         return self.coverage(root)
+
+    # 函数用途: 只有独立的已追平维护步才给旧库补索引，事务中断后仍能使用原主题索引。
+    def maintain_scope_index(self, admission):
+        with closing(self._connect()) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='entries_scope_recent'").fetchone():
+                return
+            # 仅有限配额需要估算。覆盖索引中两列字节加行号、记录头和分裂余量，不读取正文。
+            key_bytes = 0
+            if admission is not None and admission.enabled:
+                key_bytes = conn.execute(
+                    "SELECT total(length(CAST(scope_type AS BLOB))+length(CAST(scope_key AS BLOB))+24) FROM entries"
+                ).fetchone()[0]
+        db_limit = self._admit_sqlite(admission, 65536 + 2 * int(key_bytes))
+        with closing(self._connect(write=True)) as conn, conn:
+            self._write_pragmas(conn, db_limit)
+            conn.execute("BEGIN IMMEDIATE")
+            _create_scope_index(conn)
 
     def _admit_sqlite(self, admission, growth):
         from ..user_space.owner_quota import OwnerQuotaChange
@@ -283,7 +304,7 @@ class MemoryReadIndex:
         root = self.store.manifest(_read=_manifest_bytes)
         if root is None:
             return [], _unmigrated_coverage()
-        if not 1 <= limit <= 1000:
+        if not 1 <= limit <= _MAX_QUERY_WINDOW_ROWS:
             return [], self.coverage(root)
         folded = fold_key(query)[:512]
         from ..retrieval.lexical import tokenize
@@ -332,22 +353,8 @@ class MemoryReadIndex:
                     rows = _recent_window(conn, coordinates, expiry, now, paths, scopes, limit + 1)
                 elif terms:
                     expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
-                    # 范围索引能完整列出本页候选时，跳过区间外的倒排记录。区间内仍按原范围过滤、全库相关性排序。
-                    range_sql, bounds = "", ()
-                    if scopes is not None:
-                        low, high, count = conn.execute(
-                            "SELECT min(r),max(r),count(*) FROM (SELECT e.rowid AS r FROM entries e WHERE 1=1"
-                            + scope_sql + " LIMIT ?)", (*scope_args, limit + 1)).fetchone()
-                        if count == 0:
-                            return []
-                        if count <= limit:
-                            range_sql, bounds = " AND f.rowid BETWEEN ? AND ?", (low, high)
-                    # 小范围保留行号约束；否则由倒排表按相关性吐出候选，取足即停。
-                    order = " ORDER BY +f.rank LIMIT ?" if bounds else " ORDER BY rank LIMIT ?"
-                    rows = conn.execute(
-                        f"SELECT {coordinates} FROM entries_fts f CROSS JOIN entries e ON e.rowid=f.rowid WHERE entries_fts MATCH ?"
-                        + range_sql + expiry + scope_sql + order,
-                        (expression, *bounds, now, paths, *scope_args, limit + 1)).fetchall()
+                    rows = _word_window(conn, coordinates, expression, expiry, now, paths, scopes,
+                                        scope_sql, scope_args, limit + 1)
                 else:
                     rows = conn.execute(
                         f"SELECT {coordinates} FROM entries e WHERE instr(e.search_text,?) > 0"
@@ -701,25 +708,93 @@ def record_index_scope(record):
         return None
 
 
+# 函数用途: 从范围索引两端及相邻范围的间隙看最多一页，范围外很少时直接用倒排表排序。
+def _few_outside_rows(conn, scopes):
+    groups = {}
+    for kind, key in sorted(scopes):
+        groups.setdefault(kind, []).append(key)
+    budget = _MAX_QUERY_WINDOW_ROWS
+    # 行值不等式在有大量相同前缀时仍会逐一跳过。先按类型，再按同一类型下的键分别定位。
+    for kind, keys in [(None, groups), *groups.items()]:
+        column = "scope_type" if kind is None else "scope_key"
+        for lower, upper in zip([None, *keys], [*keys, None]):
+            parts, args = ([], []) if kind is None else (["scope_type=?"], [kind])
+            if lower is not None:
+                parts.append(column + ">?")
+                args.append(lower)
+            if upper is not None:
+                parts.append(column + "<?")
+                args.append(upper)
+            row = conn.execute("SELECT count(*) FROM (SELECT 1 FROM entries WHERE "
+                               + " AND ".join(parts) + " LIMIT ?)", (*args, budget + 1)).fetchone()
+            budget -= row[0]
+            if budget < 0:
+                return False
+    return True
+
+
+# 函数用途: 按各范围现有覆盖索引取行号，合并相邻区间；跨过其它项目的大段空隙时另起一段。
+def _scope_ranges(conn, scopes, size):
+    streams = [conn.execute(
+        "SELECT rowid FROM entries WHERE scope_type=? AND scope_key=? ORDER BY rowid", scope,
+    ) for scope in scopes]
+    low = high = None
+    for (rowid,) in heapq.merge(*streams, key=lambda row: row[0]):
+        if low is None:
+            low = rowid
+        elif rowid - high > size:
+            yield low, high
+            low = rowid
+        high = rowid
+    if low is not None:
+        yield low, high
+
+
+# 函数用途: 先给倒排表限定行号，再按原全库相关性合并各段。同分时沿用原始行号顺序。
+def _word_window(conn, coordinates, expression, expiry, now, paths, scopes, scope_sql, scope_args, size):
+    source = " FROM entries_fts f CROSS JOIN entries e ON e.rowid=f.rowid WHERE entries_fts MATCH ?"
+    tail = expiry + scope_sql + " ORDER BY rank LIMIT ?"
+    filters = (now, paths, *scope_args, size)
+    if scopes is None:
+        return conn.execute("SELECT " + coordinates + source + tail, (expression, *filters)).fetchall()
+    if not scopes:
+        return []
+    # 小范围直接给倒排表行号边界，不为一页以内的项目先做第二次全文探测。
+    sample = conn.execute("SELECT e.rowid FROM entries e WHERE 1=1" + scope_sql + " LIMIT ?",
+                          (*scope_args, size)).fetchall()
+    if not sample:
+        return []
+    if len(sample) == size:
+        # 全库只命中一页时直接过滤这一页，避免为稀有词遍历当前项目的所有行号。
+        probe = conn.execute("SELECT f.rowid" + source + " LIMIT ?", (expression, size)).fetchall()
+        if not probe:
+            return []
+        if len(probe) < size or _few_outside_rows(conn, scopes):
+            return conn.execute("SELECT " + coordinates + source + tail, (expression, *filters)).fetchall()
+    sql = "SELECT f.rank,f.rowid," + coordinates + source + " AND f.rowid BETWEEN ? AND ?" + tail
+    best = []
+    for low, high in _scope_ranges(conn, scopes, size):
+        rows = conn.execute(sql, (expression, low, high, *filters)).fetchall()
+        best = list(islice(heapq.merge(best, rows, key=lambda row: (row[0], row[1])), size))
+    return [{key: row[key] for key in row.keys()[2:]} for row in best]
+
+
+# 函数用途: 固定范围后可用索引隐含的行号从最新记录开始读。
+def _create_scope_index(conn):
+    conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_recent ON entries(scope_type,scope_key)")
+
+
 # 函数用途: 每个范围只取最新一页再按原行号合并，过滤到期和旧分片后才截断。
 def _recent_window(conn, coordinates, expiry, now, paths, scopes, size):
     tail = expiry + " ORDER BY e.rowid DESC LIMIT ?"
     if scopes is None:
         return conn.execute("SELECT " + coordinates + " FROM entries e WHERE 1=1" + tail,
                             (now, paths, size)).fetchall()
-    indexed = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='entries_scope_recent'").fetchone()
     merged = []
     for kind, key in scopes:
-        source = " FROM entries e"
-        if not indexed:
-            # 旧版范围索引在行号之前还按主题排序。小范围点查，大范围从表尾倒读，避免整段排序。
-            full_page = conn.execute(
-                "SELECT 1 FROM entries WHERE scope_type=? AND scope_key=? LIMIT 1 OFFSET ?",
-                (kind, key, size - 1)).fetchone()
-            if full_page:
-                source = " FROM entries e NOT INDEXED"
+        # 旧库按已有主题索引先收窄范围，只有本范围的行参加排序。
         rows = conn.execute(
-            "SELECT e.rowid," + coordinates + source + " WHERE e.scope_type=? AND e.scope_key=?" + tail,
+            "SELECT e.rowid," + coordinates + " FROM entries e WHERE e.scope_type=? AND e.scope_key=?" + tail,
             (kind, key, now, paths, size)).fetchall()
         merged = list(heapq.merge(merged, rows, key=lambda row: row[0], reverse=True))[:size]
     return [{key: row[key] for key in row.keys()[1:]} for row in merged]

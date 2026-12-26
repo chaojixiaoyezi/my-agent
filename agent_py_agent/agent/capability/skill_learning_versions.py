@@ -39,6 +39,13 @@ _BASE_READ_TEXT_BENEATH = read_text_beneath
 
 
 @dataclass(frozen=True)
+class VerifiedSkillStats:
+    root: Path
+    revision: tuple | None
+    signatures: dict[str, tuple]
+
+
+@dataclass(frozen=True)
 class _LearningStateMemo:
     registry_stat: tuple
     registry: SkillLearningRegistry
@@ -386,6 +393,25 @@ def invalidate_learning_state_cache(home_paths: object) -> None:
         _LEARNING_STATE_MEMO.pop(key, None)
 
 
+# 函数用途: 正常归档会移走整个在役目录，不能把断链、坏正文或普通技能丢失当成这种缺席。
+def _active_facts_settled(memo: _LearningStateMemo) -> bool:
+    for name, (path, sig, marker) in memo.active_facts.items():
+        if sig[0] == "ok" and stat.S_ISREG(sig[9]) and marker in {"match", "diff"}:
+            continue
+        if not _is_missing_stat(sig) or memo.registry.skills[name].maintenance.get("state") != "archived":
+            return False
+        try:
+            path.parent.lstat()
+        # absent: 只有归档且确实移走了在役目录，才能凭树代次复用缺席事实
+        except FileNotFoundError:
+            continue
+        # absent: 无法证明在役目录已经移走，本轮不得签发递归凭据
+        except OSError:
+            return False
+        return False
+    return True
+
+
 def _load_memo_or_state(
     home_paths: object,
 ) -> tuple[SkillLearningStore | None, _LearningStateMemo | None, str]:
@@ -416,7 +442,7 @@ def _load_memo_or_state(
         proof = (_memo_stats_match, key)
         if trusted and observed is not None and observed == cached.revision:
             return store, cached, "ok"
-        if trusted and step_looks.once(proof, lambda: None) is cached:
+        if trusted and observed is None and cached.revision is None and step_looks.once(proof, lambda: None) is cached:
             return store, cached, "ok"
         if (not trusted or observed == cached.revision) and _memo_stats_match(store, cached, reg_stat):
             if trusted:
@@ -432,7 +458,7 @@ def _load_memo_or_state(
 
     memo = _build_memo(store, reg_stat, registry, cached)
     if (trusted and observed is not None and observed == _learning_revision(store, register=False)
-            and all(sig[0] == "ok" and stat.S_ISREG(sig[9]) for _, sig, _ in memo.active_facts.values())
+            and _active_facts_settled(memo)
             and all(valid and sig[0] == "ok" and stat.S_ISREG(sig[9]) for sig, _, valid in memo.version_facts.values())):
         memo = replace(memo, revision=observed)
     with _LEARNING_MEMO_LOCK:
@@ -568,7 +594,7 @@ def learning_catalog_projection(home_paths, *, recommended_limit: int, explore_p
     store, memo, status = _load_memo_or_state(home_paths)
     if memo is None:
         marker = "learning-state-unavailable" if status == "unavailable" else ""
-        return marker, marker, {}
+        return marker, marker, None
     key = (learning_catalog_projection, store.directory, store.skills_root)
     verified, signatures = step_looks.once(key, lambda: (None, {}))
     if verified is not memo:
@@ -578,7 +604,9 @@ def learning_catalog_projection(home_paths, *, recommended_limit: int, explore_p
                 _, mtime, ctime, size, *identity = sig
                 signatures[str(path)] = (str(path), mtime, size, ctime, *identity)
         step_looks.look_again(key, lambda: (memo, signatures))
-    return memo.default_fingerprint, _selection_digest(memo, recommended_limit, explore_percent), signatures
+    # 只能携带取得签名时的在役代次。此处再读一次会把中途改写后的代次贴到旧签名上。
+    verified = VerifiedSkillStats(store.skills_root, memo.revision[0] if memo.revision else None, signatures)
+    return memo.default_fingerprint, _selection_digest(memo, recommended_limit, explore_percent), verified
 
 
 # LLM: 只投影影响发现目录、版本绑定与默认推荐选集的语义事实；纯计数器与时间戳写入不触发失效，坏文件永不缓存。

@@ -48,7 +48,12 @@ from ..io.sqlite_scope import (
     sqlite_connection_scope,
 )
 from ..observability import health_metrics
-from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
+from .current_obligations import (
+    CURRENT_OBLIGATION_INDEX_SQL,
+    foreground_obligation_schema,
+    pending_foreground_event,
+    rare_event,
+)
 from .identity import runtime_db_identity
 from .maintenance import execute_runtime_statement
 from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
@@ -243,6 +248,22 @@ CH_DELIVERY_SQL = (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     ) WITHOUT ROWID""",
+)
+
+_MODEL_RECORD_SCHEMA_SQL = (
+    # 只新增终态模型调用记录及有界查询索引；不改写旧表，仍由原schema事务逐条安装。
+    "CREATE TABLE IF NOT EXISTS llm_call_records ("
+    "record_id TEXT PRIMARY KEY, call_id TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL, "
+    "request_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', "
+    "role TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', "
+    "backend TEXT NOT NULL DEFAULT '', profile_id TEXT NOT NULL DEFAULT '', purpose TEXT NOT NULL DEFAULT '', "
+    "status TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, "
+    "cached_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0, "
+    "error_code TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}', "
+    "started_at REAL NOT NULL, finished_at REAL, created_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_created ON llm_call_records(owner_id, created_at DESC, record_id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_task ON llm_call_records(owner_id, task_id, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_model ON llm_call_records(owner_id, model, created_at DESC)",
 )
 
 _BASE_RUNTIME_SQL = (
@@ -590,19 +611,7 @@ _BASE_RUNTIME_SQL = (
         processed_at REAL NOT NULL DEFAULT 0
     )
     """,
-    # 只新增终态模型调用记录及有界查询索引；不改写旧表，仍由原schema事务逐条安装。
-    "CREATE TABLE IF NOT EXISTS llm_call_records ("
-    "record_id TEXT PRIMARY KEY, call_id TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL, "
-    "request_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '', "
-    "role TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', "
-    "backend TEXT NOT NULL DEFAULT '', profile_id TEXT NOT NULL DEFAULT '', purpose TEXT NOT NULL DEFAULT '', "
-    "status TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, "
-    "cached_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0, "
-    "error_code TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}', "
-    "started_at REAL NOT NULL, finished_at REAL, created_at REAL NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_created ON llm_call_records(owner_id, created_at DESC, record_id DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_task ON llm_call_records(owner_id, task_id, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_model ON llm_call_records(owner_id, model, created_at DESC)",
+    *_MODEL_RECORD_SCHEMA_SQL,
     "CREATE INDEX IF NOT EXISTS idx_outbox_scope_owner ON outbox_entries(scope, owner_id, created_at, outbox_id)",
     # 纠正回执是权威事实，schema 升级和派生记忆索引重建均保留原行。
     """
@@ -1195,9 +1204,34 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+# 1208 的诊断扩展会在运行库摘要不变时独立补回这些索引，只退役确定的旧名字。
+_RETIRED_MODEL_RECORD_INDEX_NAMES = (
+    "idx_llm_records_task_keyset", "idx_llm_records_model_keyset",
+    "idx_llm_records_filter_role", "idx_llm_records_filter_status",
+    "idx_llm_records_filter_task_id_role", "idx_llm_records_filter_task_id_model",
+    "idx_llm_records_filter_task_id_status", "idx_llm_records_filter_role_model",
+    "idx_llm_records_filter_role_status", "idx_llm_records_filter_model_status",
+    "idx_llm_records_filter_task_id_role_model", "idx_llm_records_filter_task_id_role_status",
+    "idx_llm_records_filter_task_id_model_status", "idx_llm_records_filter_role_model_status",
+    "idx_llm_records_filter_task_id_role_model_status",
+)
+
+
+# 函数用途: 独立记账没有运行库宿主，首次创建或旧版回写时才在本事务里改变账本结构。
+def ensure_model_record_schema(conn):
+    names = {row[1] for row in conn.execute("PRAGMA index_list(llm_call_records)")}
+    if not {"idx_llm_records_owner_created", "idx_llm_records_owner_task", "idx_llm_records_owner_model"} <= names:
+        for statement in _MODEL_RECORD_SCHEMA_SQL:
+            conn.execute(statement)
+    for name in _RETIRED_MODEL_RECORD_INDEX_NAMES:
+        if name in names:
+            conn.execute("DROP INDEX " + name)
+
+
 # LLM: 每问一句，事件、执行、用量这几张表都要写好几次，多一个索引就每次多改一页。这些索引的列是别的索引或唯一约束的开头几列
 #   （用量表那三个只服务后台列表的筛选，沿时间索引过滤就够），查得到同样的行。1208 打开时会照自己的定义补建。
 _RETIRED_INDEX_NAMES = (
+    *_RETIRED_MODEL_RECORD_INDEX_NAMES,
     "idx_agent_attempts_run", "idx_agent_attempts_stale_time", "idx_agent_attempts_status_ended", "idx_agent_runs_active_tree",
     "idx_agent_runs_current_attempt", "idx_agent_runs_parent", "idx_agent_runs_parent_task_status", "idx_runtime_events_type",
     "idx_runtime_events_type_identity", "idx_runtime_events_type_seq", "idx_task_runs_closed_at",
@@ -1217,7 +1251,18 @@ _RUNTIME_MIGRATION_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_runtime_events_task_run ON runtime_events(task_run_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_resource_mutations_state ON resource_mutations(state)",
     *CURRENT_OBLIGATION_INDEX_SQL,
+    *foreground_obligation_schema(),
 )
+
+
+# 函数用途: 旧库结构摘要可能随备份恢复，额外确认可重建的前台待办表仍在。
+def _runtime_schema_current(conn, fingerprint):
+    if not schema_is_current(conn, fingerprint):
+        return False
+    if not conn.execute("PRAGMA table_info(pending_foreground_recoveries)").fetchone():
+        return False
+    return not any(row[1] in _RETIRED_MODEL_RECORD_INDEX_NAMES
+                   for row in conn.execute("PRAGMA index_list(llm_call_records)"))
 
 
 # LLM: RuntimeDB 迁移仅对内部固定表名查询 PRAGMA 元数据，操作失败返回 False；不接受外部表名，不在此执行 DDL 或提交。
@@ -1835,7 +1880,7 @@ class RuntimeSchemaMixin:
     # 函数用途: 在新建或丢失的库上原子安装原schema，返回本次是否实际安装。
     def _install_runtime_schema(self, conn) -> bool:
         fingerprint = schema_fingerprint((_BASE_RUNTIME_SQL, _RUNTIME_MIGRATIONS, _RUNTIME_MIGRATION_SQL))
-        if schema_is_current(conn, fingerprint):
+        if _runtime_schema_current(conn, fingerprint):
             metadata_present, generation, _ = _read_runtime_schema_generation(conn)
             if (not metadata_present or generation >= RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS
                     or not _has_live_tool_result_blobs(conn)):
@@ -1859,7 +1904,7 @@ class RuntimeSchemaMixin:
         before_changes = conn.total_changes
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if schema_is_current(conn, fingerprint):
+            if _runtime_schema_current(conn, fingerprint):
                 adopted = _adopt_tool_result_blob_generation_in_tx(conn)
                 if adopted or conn.total_changes > before_changes:
                     conn.commit()
@@ -1911,7 +1956,17 @@ class RuntimeSchemaMixin:
                     # 并发连接已先完成本列迁移，目标态已达成。
         # WK-INT: 状态机索引在迁移后统一确保（列可能由 ALTER 补上，基础
         # schema 阶段建索引会因列缺失失败；CREATE IF NOT EXISTS 幂等）。
+        # 首次接管只沿稀有事件索引找恢复记录。建表、安装触发器、补齐旧待办与结构盖章同事务。
+        installed = conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_foreground_recoveries'"
+        ).fetchone()
         RuntimeSchemaMixin._execute_runtime_schema(conn, _RUNTIME_MIGRATION_SQL)
+        if not installed:
+            conn.execute(
+                "INSERT OR IGNORE INTO pending_foreground_recoveries(attempt_id) "
+                "SELECT e.attempt_id FROM runtime_events e INDEXED BY idx_runtime_events_rare_type "
+                f"WHERE {rare_event('e.')} AND {pending_foreground_event()}"
+            )
 
     # LLM: RuntimeDB 在调用方同一 schema 事务逐条执行固定 SQL，不使用会隐式提交的 executescript；失败必须由原事务回滚。
     # 函数用途: 执行建表及迁移语句，保持 schema 初始化的原子提交边界。

@@ -40,6 +40,41 @@ def has_parent(alias: str = "") -> str:
     return f"{alias}parent_agent_run_id<>''"
 
 
+# 函数用途: 投影只收尚未送达的前台恢复，读取时仍用同一条件核对原事件。
+def pending_foreground_event():
+    return (
+        "e.event_type='attempt_recovered' AND CASE WHEN json_valid(e.payload_json) THEN "
+        "json_extract(e.payload_json,'$.operator')='foreground-user-turn' END "
+        "AND NOT EXISTS (SELECT 1 FROM runtime_events d WHERE d.attempt_id=e.attempt_id "
+        "AND d.event_type='foreground_recovery_notice_delivered')"
+    )
+
+
+# 函数用途: 只在恢复或送达事件改变时按尝试号复核，旧版写入和保留清理也在原事务里同步。
+def _refresh_pending_attempt(source):
+    return (
+        f"DELETE FROM pending_foreground_recoveries WHERE attempt_id={source}.attempt_id; "
+        "INSERT INTO pending_foreground_recoveries(attempt_id) "
+        "SELECT e.attempt_id FROM runtime_events e INDEXED BY idx_runtime_events_attempt "
+        f"WHERE e.attempt_id={source}.attempt_id AND {pending_foreground_event()} LIMIT 1; "
+    )
+
+
+# 函数用途: 仅持久化待办的键，修改尝试号时同时复核新旧两侧。
+def foreground_obligation_schema():
+    events = "('attempt_recovered','foreground_recovery_notice_delivered')"
+    return (
+        "CREATE TABLE IF NOT EXISTS pending_foreground_recoveries (attempt_id TEXT PRIMARY KEY) WITHOUT ROWID",
+        *(f"CREATE TRIGGER IF NOT EXISTS sync_foreground_recovery_{verb} AFTER {verb} ON runtime_events "
+          f"WHEN {source}.event_type IN {events} BEGIN {_refresh_pending_attempt(source)} END"
+          for verb, source in (("insert", "NEW"), ("delete", "OLD"))),
+        "CREATE TRIGGER IF NOT EXISTS sync_foreground_recovery_update "
+        "AFTER UPDATE OF event_type,attempt_id,payload_json ON runtime_events "
+        f"WHEN OLD.event_type IN {events} OR NEW.event_type IN {events} BEGIN "
+        f"{_refresh_pending_attempt('OLD')}{_refresh_pending_attempt('NEW')} END",
+    )
+
+
 CURRENT_OBLIGATION_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_agent_attempts_open_time ON agent_attempts(started_at, agent_run_id, attempt_id, status) "
     f"WHERE {open_attempt()}",

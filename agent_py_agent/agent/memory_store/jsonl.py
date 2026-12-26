@@ -1681,14 +1681,21 @@ class _JsonlMemoryLifecycleMixin:
 
     # LLM: 沿原quota→policy→formal锁序；晋升透传活准入避免自锁，独立维护仍自行准入，每批至多1000条。
     # 函数用途: 有界追平冷热派生读索引，复用外层配额且保持水位同事务提交。
-    def rebuild_read_index(self, *, batch_size=1000, _admission: OwnerQuotaAdmission | None = None):
+    def rebuild_read_index(
+        self, *, batch_size=1000, _admission: OwnerQuotaAdmission | None = None,
+        _committed: list[MemoryRecord] | None = None,
+    ):
         from .read_index import MemoryReadIndex
 
         owner = self.path.parents[2] if len(self.path.parents) >= 3 else self.path.parent
         with _quota_admission(self.quota_enforcer, _admission) as admission, _managed_policy_scope(owner):
             with self._locked_memory():
-                return MemoryReadIndex(self.path).rebuild_step(
-                    batch_size=batch_size, admission=admission)
+                index = MemoryReadIndex(self.path)
+                progress = index.rebuild_step(batch_size=batch_size, admission=admission)
+                # 并发提交可能已替本批追平水位。只有独立维护能另行准入，写库仍须与遗忘擦除互斥。
+                if _committed is None and progress["status"] == "complete":
+                    index.maintain_scope_index(admission)
+                return progress
 
     # LLM: 兼容仅需记录的维护调用方；破坏性跨阶段操作使用带source_opened的快照，不以空列表推断缺库。
     # 函数用途: 读取严格维护快照中的全部活跃事实，保留普通召回all的兼容语义。

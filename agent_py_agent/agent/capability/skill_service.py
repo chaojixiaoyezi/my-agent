@@ -28,6 +28,7 @@ from ..contracts.gates.skill_guard import SkillGuardRequest, evaluate_skill_guar
 from ..settings.defaults import owner_agent_slot_count
 from ..user_space.owner_policy import EffectiveOwnerPolicy
 from .package_snapshot import CapabilityPackageSnapshot
+from .skill_learning_versions import VerifiedSkillStats
 from .skill_learning_versions import (
     learning_recommendation_projection as _DEFAULT_LEARNING_PROJECTION,
 )
@@ -353,7 +354,7 @@ class SkillsService:
             and skill_learning_versions.learning_recommendation_projection is _DEFAULT_LEARNING_PROJECTION
             and _path_stat_signature is _DEFAULT_PATH_STAT_SIGNATURE
         )
-        verified_stats = {}
+        verified_stats = None
         if (
             not force_reload
             and default_learning_hooks
@@ -537,7 +538,7 @@ class SkillsService:
         validate_roots: bool = False,
         validate_private_roots: bool = False,
         known_missing: frozenset[Path] = frozenset(),
-        verified_stats: dict[str, tuple] | None = None,
+        verified_stats: VerifiedSkillStats | None = None,
     ):
         generations = getattr(self.home_paths, 'immutable_skill_root_generations', {})
         generations = generations if isinstance(generations, dict) else {}
@@ -817,7 +818,7 @@ class SkillsService:
 # 来源和真实存在的路径参与身份；缺失根为空分量，不能让工作区名称挤占内容缓存。
 # 函数用途: 计算单个根在根集合签名里的分量，供整组签名与按根复用共用。
 def _root_signature_part(root: SkillRoot, generations: dict, tree_cache: dict | None, *, validate: bool = False,
-                         verified_stats: dict[str, tuple] | None = None,
+                         verified_stats: VerifiedSkillStats | None = None,
                          owner_home: Path | None = None) -> bytes:
     head = repr((str(root.path), root.source)).encode()
     generation = generations.get(str(root.path)) if root.source in {'builtin', 'shared'} else None
@@ -857,7 +858,7 @@ def _path_stat_signature(path: Path) -> tuple:
 # 在 Skill 目录之外均按发现同一深度与隐藏目录边界遍历；公开根传 path_limit 与受管遍历对齐，私有根不做路径截断；Skill 目录内均完整列名。
 def _skill_tree_state(
     path: Path, *, builtin: bool = False, cache: dict | None = None, validate: bool = False, path_limit: int | None = None,
-    verified_stats: dict[str, tuple] | None = None, owner_home: Path | None = None,
+    verified_stats: VerifiedSkillStats | None = None, owner_home: Path | None = None,
 ) -> _SkillTreeState:
     first = _path_stat_signature(path)
     now = time.monotonic()
@@ -882,9 +883,13 @@ def _skill_tree_state(
             return cached
     if cached is not None and revision is None and not validate and (builtin or 0 <= now - cached.validated_at < CACHE_TRUST_AGE_SECONDS):
         return cached
-    # 只复用当前快照已核准的常规文件。重列目录时仍按原口径前后复核。
+    # 子根的代次不能与父根通用。没有递归凭据时只在本步共用，永不据此签发跨步凭据。
+    signatures = None
+    if (verified_stats is not None and verified_stats.revision == revision
+            and (revision is None or verified_stats.root == path)):
+        signatures = verified_stats.signatures
     if (cached is not None and (builtin or cached.settled)
-            and all((verified_stats[row[0]] if verified_stats and row[0] in verified_stats
+            and all((signatures[row[0]] if signatures and row[0] in signatures
                      else _path_stat_signature(Path(row[0]))) == row for row in cached.stats[1:])):
         state = replace(cached, validated_at=now, revision=None)
     else:
@@ -911,11 +916,11 @@ def _skill_tree_state(
             and revision == managed_tree_revision(owner_home, path, register=False)):
         state = replace(state, revision=revision)
     # owner 根与它的子根重叠。仅借用本步已逐项核过且离开粗时间片的真实目录。
-    if verified_stats is not None and state.settled:
+    if signatures is not None and revision is None and state.settled:
         for row in state.stats[1:]:
             if (len(row) >= 7 and stat.S_ISDIR(row[-1])
                     and cache_entry_trustworthy(row[1] + step_looks.looked_ago_ns())):
-                verified_stats[row[0]] = row
+                signatures[row[0]] = row
     with _PROCESS_SKILL_CACHE_LOCK:
         if cache is not None and key is not None:
             cache[str(path)] = (key, state)
