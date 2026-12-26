@@ -60,7 +60,7 @@ def _activity_rows(threads, conn, scope):
         leading = threads.load_report(first[:-5])
         advanced = leading[0] is not None and leading[0].updated_at > head[0]
         if advanced:
-            yield leading
+            yield first[:-5], *leading
     while head is not None:
         stamp = head[0]
         cursor = conn.execute("SELECT path" + source + "sort_at=? ORDER BY path", (*args, stamp))
@@ -69,9 +69,9 @@ def _activity_rows(threads, conn, scope):
                 if not name.endswith(".json") or not is_opaque_id(name[:-5], kind="thread_id"):
                     continue
                 if name != first:
-                    yield threads.load_report(name[:-5])
+                    yield name[:-5], *threads.load_report(name[:-5])
                 elif not advanced:
-                    yield leading
+                    yield name[:-5], *leading
         head = conn.execute(top + "sort_at<?" + order, (*args, stamp)).fetchone()
 
 
@@ -234,7 +234,7 @@ class ThreadReadIndex(SessionListIndex):
                                  and is_opaque_id(name[:-5], kind="thread_id") and self.threads.load_report(name[:-5])[1])
                 available = bool(selected)
             if not available:
-                available = any(row is not None for row, error in _activity_rows(self.threads, conn, scope))
+                available = any(row is not None for _, row, error in _activity_rows(self.threads, conn, scope))
             return [name for _, _, name in sorted(selected)], unreadable, available
 
     # 函数用途: 工作分块最终按公开编号而非文件名排序；用上页末编号定位，同一快照核对原会话。
@@ -309,17 +309,19 @@ class ThreadReadIndex(SessionListIndex):
             if source is None:
                 rows, errors = self.threads.list_report(limit=0)
                 rows.sort(key=lambda row: row.updated_at, reverse=True)
-                return [row for row in rows if include(row)][:limit], errors
+                return [row for row in rows if include(row)][:limit], len(errors)
             conn, scope = source
-            result, errors = [], []
-            for thread, error in _activity_rows(self.threads, conn, scope):
-                if error:
-                    errors.append(error)
+            indexed = scope is not None and self._rt_meta(conn, "work_ready") == "1"
+            unreadable = int(self._rt_meta(conn, "work_unreadable", "0")) if indexed else 0
+            result = []
+            for name, thread, error in _activity_rows(self.threads, conn, scope):
+                if error and (not indexed or self._rt_meta(conn, "work:" + name) != "unreadable"):
+                    unreadable += 1
                 if thread is not None and include(thread):
                     result.append(thread)
                     if len(result) == limit:
                         break
-            return result, errors
+            return result, unreadable
 
     @staticmethod
     def _partial_error() -> dict[str, object]:

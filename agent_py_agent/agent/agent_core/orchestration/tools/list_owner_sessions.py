@@ -90,7 +90,7 @@ class ListOwnerSessionsTool(BaseTool):
             )
         try:
             owner_home = _owner_home(self.agent)
-            items, load_errors = threads.visible_report(limit=limit + 1, include=lambda row: _listable(row, owner_home))
+            items, unreadable = threads.visible_report(limit=limit + 1, include=lambda row: _listable(row, owner_home))
         except Exception as exc:  # noqa: BLE001 - 统一转成结构化失败
             detail = compact_error_message(exc)
             report = runtime_error_report(exc, context="list_owner_sessions")
@@ -107,7 +107,7 @@ class ListOwnerSessionsTool(BaseTool):
         rows = [_session_row(thread, identity, current, config) for thread in items]
         rows.sort(key=lambda row: row["last_activity_at"], reverse=True)
         payload = {"sessions": rows[:limit], "current_thread_id": current, "returned": min(len(rows), limit),
-                   "truncated": len(rows) > limit, "unreadable_records": len(load_errors)}
+                   "truncated": len(rows) > limit, "unreadable_records": unreadable}
         return ToolHandlerOutcome(LIST_OWNER_SESSIONS_TOOL, True, json.dumps(payload, ensure_ascii=False, indent=2))
 
 

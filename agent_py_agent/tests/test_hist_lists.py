@@ -80,6 +80,9 @@ def test_list_visible_sessions(tmp_path, identity):
         agent = _home(tmp_path / str(size), size, identity)
         store = agent.conversation_store
         tool = listing.ListOwnerSessionsTool(agent)
+        broken = store.storage.thread_path("damaged")
+        kept_files.write(broken, b'{"bad":')
+        publish_thread(store.threads, broken)
         for limit in (1, 5, 20):
             expected = _old_list(agent, limit)
             with kept_files.readonly_snapshot(agent.home_paths.owner_home_dir):
