@@ -942,6 +942,18 @@ def handle_input_status(handler, server) -> None:
     handler._send_json(200, gateway_http_input_status_payload(receipt))
 
 
+def _result_wait_owner(payload: dict, access: _ResultAccessContext) -> bool:
+    """等待回执只认原请求的认证用户和渠道。旧正文的兼容规则不赋予等待权限。"""
+    metadata = payload.get("metadata")
+    channel = _normalized_channel(access.channel)
+    return (payload.get("id") == access.request_id and isinstance(metadata, dict)
+            and isinstance(access.user_id, str) and access.user_id.strip() not in {"", "anonymous"}
+            and payload.get("user_id") == access.user_id and metadata.get("user_id", access.user_id) == access.user_id
+            and isinstance(access.channel, str) and channel not in {"", "unknown"}
+            and isinstance(metadata.get("channel"), str)
+            and _normalized_channel(metadata["channel"]) == channel)
+
+
 def _result_wait_access(paths: tuple[Path, ...], access: _ResultAccessContext) -> _FinishedRequestAccess:
     """移动中的请求也须核实原请求身份。任何一份原件归属不符都不能透露等待状态。"""
     from .gateway_state_bounds import GATEWAY_RECORD_MAX_BYTES
@@ -952,8 +964,7 @@ def _result_wait_access(paths: tuple[Path, ...], access: _ResultAccessContext) -
             return _FinishedRequestAccess.NOT_FOUND
         for raw in records:
             payload = json.loads(raw)
-            if (not isinstance(payload, dict) or payload.get("id") != access.request_id or not access.user_id
-                    or not _same_payload_owner(payload, access.user_id, access.channel)):
+            if not isinstance(payload, dict) or not _result_wait_owner(payload, access):
                 return _FinishedRequestAccess.DENIED
             validated_gateway_request_fingerprint(payload, access.request_id)
     # keep: 原件暂不可读时不能证明归属，不向客户端暴露存储位置或取数错误。
@@ -1033,7 +1044,7 @@ def _send_archived_terminal_result(
         _send_request_denial(handler, 403, "forbidden", access.request_id)
         return True
     if terminal_report.durability_pending:
-        if not access.user_id or not _same_payload_owner(payload, access.user_id, access.channel):
+        if not _result_wait_owner(payload, access):
             _send_request_denial(handler, 403, "forbidden", access.request_id)
             return True
         handler._send_json(202, {"request_id": access.request_id, "status": "waiting",
