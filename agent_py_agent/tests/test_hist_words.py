@@ -92,10 +92,93 @@ def histories(tmp_path_factory, request):
 
 # 函数用途: 两个短问形成同一个 MATCH 表达式，同步共享窗口，新一步重新检索。
 def test_equivalent_words(histories):
+    from agent_py_agent.agent.common import step_looks
+
     for index in histories:
-        with patch.object(read_index, "_word_window", wraps=read_index._word_window) as search:
+        with patch.object(read_index, "_word_window", wraps=read_index._word_window) as search, step_looks.one_step():
+            first, _ = index.query("数", scopes=_SCOPE.keys)
+            second, _ = index.query("数！", scopes=_SCOPE.keys)
+            assert first and first == second and search.call_count == 1
+        with patch.object(read_index, "_scoped_word_order", wraps=read_index._scoped_word_order) as search:
             first, second = _pair(index.store.path, "数", "数！")
             assert first and first == second
             assert search.call_count == 1
             assert _pair(index.store.path, "数！", "数") == (second, first)
             assert search.call_count == 2
+
+
+# 函数用途: 计数冷启动的两次正式查询，连同连接打开、水位和墓碑复核，不把导入模块的读操作算进去。
+def _reads(index, folder, library):
+    import os
+    import subprocess
+    import sys
+
+    from scripts.history_gate.counter import CounterFile
+
+    with CounterFile(folder, library) as counter:
+        with counter.phase("plain"):
+            subprocess.run([sys.executable, "-m", "agent_py_agent.tests.test_hist_words", str(index.store.path)],
+                           env={**os.environ, **counter.env}, check=True)
+        counter.rows()
+        counts = [calls for _, _, _, op, path, _, calls in counter.detail
+                  if op in ("pread", "pread64") and ".sqlite3" in path]
+        assert counts
+        return sum(counts)
+
+
+# 函数用途: 冷连接两个入口总读页不随范围外记录放大，仅给水位和索引树高度留少量页。
+def test_scoped_words(histories, tmp_path):
+    from scripts.history_gate.counter import compile_counter
+
+    library = compile_counter(tmp_path)
+    reads = [_reads(index, tmp_path, library) for index in histories]
+    print("pages", reads, flush=True)
+    assert max(reads) <= 300 and reads[1] <= reads[0] + 24
+
+
+# 函数用途: 保留原倒排排序作对照，核对两个入口最终返回的编号顺序、截断和有效候选数。
+@pytest.mark.parametrize("offset", [0, 10, 20, 30])
+def test_same_answers(histories, offset):
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.memory_store.recall import runtime_recall_predicate
+
+    questions = [
+        _QUESTION, "数字", "只回", "数", "回答", "加七", "于几", "等于", "六加", "星河",
+        "apple", "橙子", "星河 apple", "APPLE 数字", "项目", "时间", "zzunfound", "55555", "只回 加七", "?",
+        "！", "a", "apple 橙子", "交付 星河", "数字 回答", "回答 星河", "六加 等于", "只回 回答", "不存在的词汇", "记录",
+        "计", "APPLE！", "星河 数字", "回答 橙子", "星河 加七", "星河 星河", "APP", "几", "橙子 数", "状态",
+    ]
+    assert len(set(questions)) == 40
+    for index in histories:
+        memory = JsonlMemory(index.store.path)
+
+        # 函数用途: 起点的完整水位读取流程，按全库 rank 选完再核验。
+        def original(query, top_k, *, scopes, include_semantic=False):
+            rows, facts = index.query(query, limit=top_k, scopes=scopes, include_semantic=include_semantic)
+            return index.resolve(rows, operation_id=facts["operation_id"]), facts
+
+        for i in range(offset, offset + 10):
+            question = questions[i]
+            scope = _SCOPE
+            if i % 4 == 1:
+                scope = MemoryRecallScope((("project", "project:0"),))
+            if i in (11, 16, 30):
+                scope = MemoryRecallScope((("project", "project:170"),))
+            predicate = runtime_recall_predicate(scope, question)
+            with patch.object(memory, "_search_tier_index", original), step_looks.one_step():
+                expected, before = memory.search_scoped_candidates_report(question, 10, predicate, latency_safe=True)
+            with step_looks.one_step():
+                rows, after = memory.search_scoped_candidates_report(question, 10, predicate, latency_safe=True)
+                previous = memory.search_scoped_lexical_candidates(question, 10, predicate)
+            assert after["coverage"] == before["coverage"] and after["scoped_entries"] == before["scoped_entries"]
+            assert [r.entry_id for r in rows] == [r.entry_id for r in expected] == [r.entry_id for r in previous], question
+            assert not any(r.expires_at == 1 for r in rows)
+
+
+if __name__ == "__main__":
+    import sys
+    from pathlib import Path
+
+    ids, again = _pair(Path(sys.argv[1]), _QUESTION, _QUESTION)
+    assert ids and ids == again
+    print("hits", ids, flush=True)

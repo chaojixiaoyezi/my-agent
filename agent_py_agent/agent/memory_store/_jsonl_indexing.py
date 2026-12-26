@@ -95,7 +95,12 @@ class JsonlMemoryIndexMixin:
             options["include_semantic"] = True
         for _attempt in range(2):
             try:
-                candidates, coverage = index.query(query, limit=min(1000, max(1, top_k)), **options)
+                limit = min(1000, max(1, top_k))
+                if scopes:
+                    page = index.scoped_page(query, scopes, limit, include_semantic)
+                    if page is not None:
+                        return page
+                candidates, coverage = index.query(query, limit=limit, **options)
                 if coverage["status"] not in ("complete", "partial"):
                     return None, coverage
                 return index.resolve(candidates, operation_id=coverage["operation_id"]), coverage
