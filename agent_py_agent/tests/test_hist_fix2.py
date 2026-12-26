@@ -78,3 +78,43 @@ def test_deferred_days(tmp_path, monkeypatch, capsys, owner):
     _show(capsys, "未读日", owner, counts)
     assert all(row[1:] == (1, {days[1]: 1}, False, 3, False, False) for row in counts)
     assert counts[1][0] <= counts[0][0] + 4
+
+
+# 函数用途: 已迁入库后重启，普通读取不能为缺失的空目录证明取写权，写事务下仍可留证。
+@pytest.mark.parametrize("owner", sweep._OWNERS)
+def test_legacy_read_without_write(tmp_path, monkeypatch, capsys, owner):
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests import test_hist_quiet as quiet
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs = []
+    for count in (5000, 50000):
+        home = tmp_path / str(count) / "owners" / owner
+        quiet._history(home, count)
+        path = home / "memory_archive/runtime_facts/active/task.json"
+        path.parent.mkdir(parents=True)
+        try:
+            kept_files.write(path, b'{"source": 1}')
+            kept_files.close_connections(home)
+            (path.parent / "retired.tmp").touch()
+            with (patch.object(kept_files, "_begin_write", wraps=kept_files._begin_write) as begin,
+                  patch.object(kept_files, "_legacy_names", wraps=kept_files._legacy_names) as listed):
+                assert kept_files.read(path) == b'{"source": 1}'
+                before = begin.call_count, listed.call_count
+            kept_files.close_connections(home)
+            with kept_files.transaction(home, scope="user") as conn:
+                assert kept_files.read(path) == b'{"source": 1}'
+                kept_files.write(path, b'{"source": 2}')
+                assert conn.execute("SELECT 1 FROM kept_legacy_empty WHERE family=?",
+                                    ("user_runtime_fact_task",)).fetchone()
+            kept_files.close_connections(home)
+            with (patch.object(kept_files, "_begin_write", wraps=kept_files._begin_write) as begin,
+                  patch.object(kept_files, "_legacy_names", wraps=kept_files._legacy_names) as listed):
+                assert kept_files.read(path) == b'{"source": 2}'
+                costs.append((*before, begin.call_count, listed.call_count))
+        finally:
+            kept_files.close_connections(home)
+    _show(capsys, "缺证及有证的写事务/叶目录枚举", owner, costs)
+    assert costs == [(0, 1, 0, 0)] * 2
