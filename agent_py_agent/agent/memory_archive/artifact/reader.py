@@ -301,6 +301,12 @@ class _ArtifactSourceScan:
         observation = (before, digest)
         if self.observations.get(path) == observation:
             return
+        if before is None and packed_map is not None and not packed_map:
+            # 散件缺席且本轮没有月包，不必打开空来源再取一次代次。发表前仍逐项复查新发布。
+            self.records.pop(path, None)
+            self.errors.pop(path, None)
+            self.observations[path] = observation
+            return
         query = replace(self.query, open_errors=[])
         rows = (
             _index_records(
@@ -447,17 +453,6 @@ def _run_index_hints(scope, run_id, task_id):
         if len(located["paths"]) > 1 or located["coverage"]["index_errors_total"]:
             return None
         folders.update(root / path for path in located["paths"])
-    # 旧 tasks 的目录名不含任务号，不能用运行日期排除同名旧来源。
-    if _index_path_generation(root / "tasks") is not None:
-        if os.scandir not in os.supports_fd:
-            return None
-        descriptor = open_directory_beneath(root, ("tasks",), require_dir_fd=True)
-        try:
-            with os.scandir(descriptor) as entries:
-                if next(entries, None) is not None:
-                    return None
-        finally:
-            os.close(descriptor)
     key = owner_run_storage_key(task_id)
     for stamp in dates:
         day = datetime.fromtimestamp(stamp).date()
@@ -509,13 +504,16 @@ def _target_run_index(root, trusted_root, request, query):
         return None
 
 
-# 函数用途: 只提前返回完整匹配且无冲突的行，重复、别名及未命中继续走原来的有界查找。
+# 函数用途: 日期只决定先读哪个来源。只有显式指定规范物理路径才能直接核对单个包装。
 def _target_run_record(scan, root, trusted_root, request):
     hint = _target_run_index(root, trusted_root, request, scan.query)
     if hint is None:
         return None
     path, task_id, run_id = hint
     scan.refresh(root, trusted_root, path)
+    if scan.query.resolved_ref is None:
+        # 候选留在本次续扫中，散件和月包合并后由原选择器按来源次序裁决。
+        return None
     rows = scan.records.get(path, ())
     if len(rows) != 1 or scan.errors or not rows[0].exact_match or rows[0].error is not None:
         return None
@@ -526,10 +524,7 @@ def _target_run_record(scan, root, trusted_root, request):
     registered = Path(str(record.get("path") or ""))
     if registered.parent != path.parent:
         return None
-    if scan.query.resolved_ref is None:
-        if record.get("scoped_call_id") != scan.query.artifact_ref:
-            return None
-    elif registered != scan.query.resolved_ref or (_request_has_scope(request) and not _exact_scope_matches([record], request)):
+    if registered != scan.query.resolved_ref or (_request_has_scope(request) and not _exact_scope_matches([record], request)):
         return None
     return path, deepcopy(record)
 

@@ -26,7 +26,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     ensure_owner_home,
     home_paths_with_owner,
 )
-from agent_py_agent.tests.test_hist_lists import _home, _measure, _old_list, _public_page
+from agent_py_agent.tests.test_hist_lists import _archive, _home, _measure, _old_list, _public_page
 
 
 # 函数用途: 两种户根各跑一遍相同的存储合同。
@@ -215,3 +215,85 @@ def test_large_thread_is_not_unreadable(tmp_path, identity):
         counts.append((work, listed, repaired))
     print("large_wrong", wrong, "work_list_repair", counts)
     assert not wrong and counts[0] == counts[1] and counts[0][0] == 5 and counts[0][1] <= 24
+
+
+# 函数用途: 相隔数月的同户制品由原选择器裁决，查到日期提示后中断也不得先交付。
+def test_date_hint_is_not_winner(tmp_path, identity):
+    from agent_py_agent.agent.memory_archive.artifact import reader
+    from agent_py_agent.tests.test_memory_artifact_read import _write_externalized_tool_output
+
+    counts = []
+    mismatches = []
+    for size in (200, 2000):
+        owner, wrapper, request = _archive(tmp_path / str(size), size, identity)
+        hinted = wrapper.with_name("index.jsonl")
+        primary = owner / "blobs/tool_outputs/index.jsonl"
+        copies = []
+        for day in ("2026-01-01", "2026-12-01"):
+            work = owner / "runs" / day / hinted.parents[3].name / "work"
+            work.mkdir(parents=True)
+            (work / "state.json").write_bytes((hinted.parents[2] / "state.json").read_bytes())
+            copies.append(_write_externalized_tool_output(
+                work, run_id=request.run_id, task_id=request.task_id, content=day * 30))
+        first, last = copies
+        paths = primary, first.with_name("index.jsonl"), hinted, last.with_name("index.jsonl")
+        expected = reader._find_index_record(owner, request.artifact_ref, request, index_paths=paths)
+        assert Path(expected["path"]) == last
+        with (patch.object(reader, "_index_path_generation", wraps=reader._index_path_generation) as probes,
+              patch.object(reader, "_index_records", wraps=reader._index_records) as reads,
+              patch.object(reader, "historical_tool_output_index_paths", side_effect=reader.ToolOutputIndexLookupTimeout)):
+            interrupted = reader.prepare_tool_output_artifact_read(request)
+        assert [call.args[0] for call in reads.call_args_list if call.args[0] != primary] == [hinted]
+        with patch.object(reader, "_index_path_generation", wraps=reader._index_path_generation) as full:
+            plan = reader.prepare_tool_output_artifact_read(request)
+        if plan.record != expected or interrupted.record is not None:
+            mismatches.append((size, Path(plan.record["path"]).parents[4].name, last.parents[4].name))
+            continue
+        assert interrupted.index_state == "lookup_incomplete"
+        assert reader.read_tool_output_artifact(request, prepared=plan)["content"] == "2026-12-01" * 30
+        unscoped = replace(request, task_id="", run_id="", scope_mode="")
+        assert reader.prepare_tool_output_artifact_read(unscoped).record == expected
+        with patch.object(reader, "_index_path_generation", wraps=reader._index_path_generation) as exact:
+            physical = reader.read_tool_output_artifact(replace(request, artifact_ref=str(wrapper)))
+        assert physical["content"] == "完整制品正文" * 50
+        counts.append((probes.call_count, exact.call_count, full.call_count))
+    print("wrong_date", mismatches, "hint_physical_resumed", counts)
+    assert not mismatches and counts[0][:2] == counts[1][:2] and max(counts[0][:2]) <= 30
+
+
+# 函数用途: 真正打包日期靠后的副本，随后在更早的日期还原同一引用，月包仍参加原顺序选择。
+@pytest.mark.parametrize("channel", ("local", "feishu"))
+def test_packed_duplicate(tmp_path, monkeypatch, channel):
+    from datetime import datetime, timedelta
+
+    from agent_py_agent.agent.memory_archive.artifact import reader
+    from agent_py_agent.tests.test_fr_export_resumed_run import _write_output
+    from agent_py_agent.tests.test_fr_monitor_run_pack import _maintain, _run, _toy_env
+    from agent_py_agent.tests.test_hist_lists import _sql_history
+
+    counts = []
+    for size in (200, 2000):
+        with monkeypatch.context() as scope:
+            ctx, env, wiring = _toy_env(tmp_path / str(size), scope, channel)
+            wiring.finish(ctx)
+            task, folder = _run(env, 901)
+            record = _write_output(folder, task, task, "saved", "月包中的副本")
+            state = (folder / "work/state.json").read_bytes()
+            assert _maintain(env)["packed_runs"] == 1 and not folder.exists()
+            earlier = datetime.fromisoformat(folder.parent.name) - timedelta(days=7)
+            recovered = env.root / "runs" / earlier.date().isoformat() / folder.name
+            (recovered / "work").mkdir(parents=True)
+            (recovered / "work/state.json").write_bytes(state)
+            _write_output(recovered, task, task, "saved", "还原的散件")
+            with kept_files.transaction(env.root, scope="user") as conn:
+                _sql_history(conn, size)
+                conn.execute("INSERT INTO tasks(task_id,owner_id,created_at,updated_at) VALUES(?,?,?,?)",
+                             (task, env.home.owner_id, earlier.timestamp(), earlier.timestamp()))
+            request = reader.ReadToolOutputArtifactRequest(
+                env.root, record["scoped_call_id"], run_id=task, task_id=task, scope_mode="current_run")
+            with patch.object(reader, "_index_path_generation", wraps=reader._index_path_generation) as probes:
+                outcome = reader.read_tool_output_artifact(request)
+            assert outcome["ok"] and outcome["content"] == "月包中的副本", outcome
+            counts.append(probes.call_count)
+    print("packed_duplicate", counts)
+    assert counts[0] == counts[1] and max(counts) <= 32

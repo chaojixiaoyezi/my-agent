@@ -273,23 +273,35 @@ def test_artifact_target(tmp_path, identity):
     from agent_py_agent.agent.memory_archive.artifact import reader
     from agent_py_agent.tests.test_memory_artifact_read import _write_externalized_tool_output
 
-    counts = []
+    counts, history = [], []
     for size in (200, 2000):
         owner, path, request = _archive(tmp_path / str(size), size, identity)
         index = path.with_name("index.jsonl")
         primary = owner / "blobs/tool_outputs/index.jsonl"
         old_paths = (primary, index)
-        samples = []
+        samples, decoded = [], []
         unscoped = replace(request, run_id="", task_id="", scope_mode="")
         for query in (request, replace(request, artifact_ref=str(path)), unscoped, replace(unscoped, artifact_ref=str(path))):
-            with patch.object(reader, "_index_path_generation", wraps=reader._index_path_generation) as probes:
+            with (patch.object(reader, "_index_path_generation", wraps=reader._index_path_generation) as probes,
+                  patch.object(reader, "_index_records", wraps=reader._index_records) as reads):
                 result = reader.read_tool_output_artifact(query)
             samples.append(probes.call_count)
+            decoded.append(reads.call_count)
             expected = reader._find_index_record(owner, query.artifact_ref, query, index_paths=old_paths)
             plan = reader.PreparedToolOutputArtifactRead(query, owner, query.artifact_ref, old_paths, expected)
             assert result == reader.read_tool_output_artifact(query, prepared=plan)
             assert result["ok"] and result["content"] == "完整制品正文" * 50
-        counts.append(samples)
+        # 只有主索引精确命中和规范物理路径可直接作答。无覆盖证明的历史不能用日期跳过重名核验。
+        history.append(samples[::2])
+        direct = samples[1::2]
+        _write_externalized_tool_output(owner, task_id=request.task_id, run_id=request.run_id,
+                                        call_id="primary-hit", content="主索引精确正文" * 50)
+        for query in (request, unscoped):
+            with patch.object(reader, "_index_path_generation", wraps=reader._index_path_generation) as probes:
+                exact = reader.read_tool_output_artifact(replace(query, artifact_ref=request.run_id + ":primary-hit"))
+            assert exact["content"] == "主索引精确正文" * 50
+            direct.append(probes.call_count)
+        counts.append(direct + decoded[::2])
         denied = reader.read_tool_output_artifact(replace(request, run_id="other-run"))
         assert denied["error_code"] == "tool_permission_denied"
         # 同一引用在旧目录也有，任务登记有冲突时仍按旧顺序解析。
@@ -305,8 +317,11 @@ def test_artifact_target(tmp_path, identity):
         index.unlink()
         index.symlink_to(outside.with_name("index.jsonl"))
         assert legacy_path.exists() and reader.read_tool_output_artifact(request)["content"] == "旧版新发布" * 30
-    print("artifact", counts)
+    print("artifact_direct", counts, "artifact_history", history)
     assert counts[0] == counts[1] and max(counts[1]) <= 30
+    # 每个无索引旧目录最多一次发现、一次最终复核，不再重复打开空来源。
+    for size, samples in zip((200, 2000), history, strict=True):
+        assert max(samples) <= 2 * size + 30
 
 
 # 函数用途: 在同一份真实库结构另铺冷分区，检查没有统计表时，跨分区及分区内都能定位到目标行。
