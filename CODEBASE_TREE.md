@@ -2114,7 +2114,7 @@ agent_py_agent/tests/
 ```text
 agent_py_agent/agent/
 |-- adapter/lifecycle_records.py               # 只读关联原飞书接入与投递记录并标明覆盖范围
-|-- conversation/runtime_reconciliation.py     # 按准确任务、执行与能力请求事实预检或修复
+|-- conversation/runtime_reconciliation.py     # 按任务、执行和能力请求事实对账，日常整理时核实缺链的活动运行
 |-- conversation/thread_read_index.py          # 历史线程有界发现与渐进索引维护
 |-- io/readonly_sqlite.py                      # 共享现存数据库只读连接与身份核验边界
 |-- observability/task_call_retention.py       # 按原 owner 策略分拍治理调用遥测归档

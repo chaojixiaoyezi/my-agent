@@ -41,8 +41,10 @@ from .transcript_position_index import (
     transcript_derived_paths,
 )
 
+_LINK_COUNTERS = ('quarantined_task_links', 'pruned_task_ids', 'rebuilt_task_links',
+                  'retired_active_task_ids', 'unresolved_task_links')
 COUNTERS = ('archived_policies', 'archived_claims', 'archived_wake_quarantine',
-            'cleaned_orphan_locks', 'quarantined_task_links', 'pruned_task_ids', 'settled_thread_files')
+            'cleaned_orphan_locks', 'settled_thread_files', *_LINK_COUNTERS)
 _PHASES = ('policies', 'claims', 'quarantine', 'unreadable', 'loose_ledger', 'locks', 'threads')
 # 对话结束（claim 终态）且线程静止后再等这么久才退役活动件：盖过 bot 会话 30 分钟前台窗口与普通续聊间隔。
 THREAD_SETTLE_GRACE_SECONDS = 3600
@@ -547,10 +549,14 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                         return result
                     result['bytes'] += read_budget
                     page = store.tasks.heal_broken_links(
-                        thread, cursor=state.get('task', {}), limit=min(16, remaining), run_write=write)
+                        thread, cursor=state.get('task', {}), limit=min(16, remaining), run_write=write,
+                        max_bytes=None if max_bytes is None else max_bytes - result['bytes'])
                     result['items'] += page['items']
-                    for key in ('quarantined_task_links', 'pruned_task_ids'):
+                    result['bytes'] += page['bytes']
+                    for key in _LINK_COUNTERS:
                         result[key] += page[key]
+                    if result['unresolved_task_links']:
+                        result['skipped'] = {'TASK_LINK_RUN_UNPROVEN': result['unresolved_task_links']}
                     state['task'] = page['cursor']
                     if not page['complete']:
                         continue

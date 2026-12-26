@@ -541,6 +541,57 @@ def register_run_ref(home: MyAgentHomePaths, ref: RunIndexRef) -> dict[str, Any]
     return payload
 
 
+def recent_run_ref(scope: TaskRefLookupScope, task_id: str) -> Path | None:
+    """显式续跑先看末片，未命中时沿同一代运行索引有界读完前段。"""
+    from io import BytesIO
+
+    from ..common.nofollow_fs import open_readonly_file_beneath, read_tail_snapshot_beneath
+    from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES
+
+    path = scope.source.with_name("active_runs.jsonl")
+    tail = read_tail_snapshot_beneath(
+        path.parent.parent, (path.parent.name, path.name), max_bytes=STORAGE_LANE_SLICE_BYTES,
+    )
+    if tail is None:
+        return None
+    incomplete = False
+
+    def latest(rows, end):
+        nonlocal incomplete
+        found = None
+        while rows.tell() < end:
+            raw = rows.readline(min(STORAGE_LANE_SLICE_BYTES, end - rows.tell()))
+            if not raw.endswith(b"\n"):
+                raise ValueError("运行索引行不完整或超出单片预算")
+            try:
+                row = json.loads(raw)
+            except (ValueError, RecursionError):  # keep: 仍核实后续精确引用，坏行不能证明任务不存在
+                incomplete = True
+                continue
+            if (isinstance(row, dict) and row.get("owner_id") == scope.owner_id and row.get("task_id") == task_id
+                    and isinstance(row.get("run_path"), str) and row["run_path"]):
+                found = Path(row["run_path"])
+        return found
+
+    prefix = tail.stat.st_size - len(tail.content)
+    with BytesIO(tail.content) as rows:
+        if prefix:
+            prefix += len(rows.readline())  # 跨片的那一行留给前段完整读取。
+        found = latest(rows, len(tail.content))
+    if found is None and prefix:
+        stamp = _task_ref_source_stamp(tail.stat)
+        fd = open_readonly_file_beneath(path.parent.parent, (path.parent.name, path.name))
+        with os.fdopen(fd, "rb") as rows:
+            if _task_ref_source_stamp(os.fstat(rows.fileno())) != stamp:
+                raise OSError("运行索引在查找期间已更换")
+            found = latest(rows, prefix)
+            if _task_ref_source_stamp(path.lstat()) != stamp:
+                raise OSError("运行索引在查找期间已变化")
+    if found is None and incomplete:
+        raise ValueError("运行索引含不可读记录")
+    return found
+
+
 # LLM: Agent projection follows the same change-only rule as task/run indexes;
 # identity and status come from structured refs, never display text.
 # 函数用途: 登记子代理最新引用，避免每次状态刷新都写一模一样的记录。

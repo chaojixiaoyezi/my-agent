@@ -211,6 +211,8 @@ class MemoryRetentionReport:
     uncurated_threads: int = 0
     held_conversations: dict[str, int] = field(default_factory=dict, kw_only=True)
     curator_switch: ExtractionSwitchRead | None = field(default=None, kw_only=True)
+    # 仅随本片只读计划交给执行器，不进入报告 JSON 或续点。
+    workspace_repairs: tuple[tuple[Path, str, str], ...] = field(default=(), kw_only=True, repr=False)
 
     # LLM: 任一策略/状态/动作错误都使报告不成功；legal hold 是安全停止而非错误。
     # 函数用途: 告诉 CLI 是否可把本轮视为完整成功。

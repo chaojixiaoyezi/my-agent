@@ -1480,6 +1480,48 @@ def _gateway_look(ref: KeptFileRef) -> bool:
     return not (_LOCAL.conns or _LOCAL.readonly_probes or _LOCAL.lock_scopes or held_locks())
 
 
+def _gateway_places(root: Path, key: str, names: list[str]) -> set[str]:
+    with read_leaf(root, "gateway") as conn:
+        return {row[0] for row in conn.execute(
+            f"SELECT family FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?",
+            (*names, key)).fetchall()}
+
+
+def gateway_request_records(paths: tuple[Path, ...], *, max_bytes: int) -> list[bytes]:
+    """一次按主键读出同一请求各位置的原件，不能用位置存在代替归属。"""
+    from ..common.nofollow_fs import read_bytes_beneath
+
+    refs = []
+    records = []
+    for path in paths:
+        ref = active_ref(path)
+        if ref is not None:
+            refs.append(ref)
+        elif path.is_file():
+            path = path.absolute()
+            raw = read_bytes_beneath(path.anchor, path.parts[1:], max_bytes=max_bytes)
+            if raw is not None:
+                records.append(raw)
+    if not refs:
+        return records
+    first = refs[0]
+    if any(ref.family.scope != "gateway" or ref.root != first.root or ref.key != first.key for ref in refs):
+        raise ValueError("核对请求位置需要同一网关和同一请求编号")
+    families = {ref.family.name: ref.family for ref in refs}
+    with read_leaf(first.root, "gateway") as conn:
+        rows = conn.execute(
+            "SELECT family,CASE WHEN length(body)<=? THEN body END FROM kept_files "
+            f"WHERE family IN ({','.join('?' * len(families))}) AND key=?",
+            (max_bytes, *families, first.key),
+        ).fetchall()
+    for name, body in rows:
+        family = families[name]
+        if body is None or family.plain_size(body[:PACKED_HEAD_SIZE_BYTES], len(body)) > max_bytes:
+            raise ValueError(f"请求原件超过读取上限 family={name} limit={max_bytes}")
+        records.append(family.plain(body))
+    return records
+
+
 # LLM: 一条请求按主键一次查齐在哪几处，只看覆盖索引。答案只供挨着的几眼用，每处只回答一次；中间读写过别的网关记录
 #   （见 _borrow_read_connection 和两个登记改动的函数）就作废。正文、停止标记、执行编号永远现读，不从这里带出去。
 # 函数用途: 判断一条请求在不在某一处，挨着问的其余几处不再各查一遍。
@@ -1488,10 +1530,7 @@ def _gateway_exists(ref: KeptFileRef, families: Mapping[str, KeptFileFamily], gr
     places = step_looks.known_record(_gateway_exists, key)
     if places is None or ref.family.name not in places:
         names = [f.name for f in families_for_scope("gateway", families) if f.move_group == ref.family.move_group]
-        with read_leaf(ref.root, "gateway") as conn:
-            found = {row[0] for row in conn.execute(
-                f"SELECT family FROM kept_files WHERE family IN ({','.join('?' * len(names))}) AND key=?",
-                (*names, ref.key)).fetchall()}
+        found = _gateway_places(ref.root, ref.key, names)
         places = {name: name in found for name in names}
         step_looks.remember_record(_gateway_exists, key, places)
     return places.pop(ref.family.name)
@@ -2430,6 +2469,23 @@ def dir_stats(
                     val = int(row[1])
                     oldest = val if oldest is None or val < oldest else oldest
     return total, oldest
+
+
+def gateway_queue_counts(root: Path, folders: Mapping[str, Path]) -> dict[str, int] | None:
+    """队列间的移动由一次提交完成，首屏也必须在同一条语句中数完各队列。"""
+    names = {}
+    for label, directory in folders.items():
+        ref = resolve_kept_dir_ref(directory)
+        if (ref is None or ref.root != root or ref.key_prefix or ref.family.scope != "gateway"
+                or ref.family.filename_suffix != ".json" or not _ensure_family_active(root, ref.family)):
+            return None
+        names[label] = ref.family.name
+    with read_leaf(root, "gateway") as conn:
+        counts = dict(conn.execute(
+            f"SELECT family, COUNT(*) FROM kept_files WHERE family IN ({','.join('?' * len(names))}) GROUP BY family",
+            tuple(names.values()),
+        ))
+    return {label: counts.get(name, 0) for label, name in names.items()}
 
 
 def marked_gateway_queue_stats(

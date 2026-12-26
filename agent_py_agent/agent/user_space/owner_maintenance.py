@@ -1601,6 +1601,7 @@ def _run_workspace_lock_page(home, retention, current, cursor, previous):
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
     from ..gateway_parts.io import try_existing_file_transition_at
     from ..memory_archive.tool_output_retention import OWNER_TOOL_OUTPUT_RETENTION_DAYS
+    from .run_workspace import repair_empty_workspace_state
     from .run_workspace_locks import (
         RunLockMaintenance,
         scheduler_busy_run_ids,
@@ -1637,7 +1638,7 @@ def _run_workspace_lock_page(home, retention, current, cursor, previous):
     # 有任何保全（全户或单任务）时上面已整页不做（_own_store_deletion_safe）。
     ports = RunLockMaintenance(directory_page, try_existing_file_transition_at, task_unsettled,
                                lambda: scheduler_busy_run_ids(owner), THREAD_SETTLE_GRACE_SECONDS, lookback_days,
-                               pack=True)
+                               repair_empty_state=repair_empty_workspace_state, pack=True)
     return settle_run_workspace_locks(scoped, cursor, now=current, since=since, ports=ports)
 
 

@@ -448,11 +448,12 @@ def run_manual_resume(
     from ..agent.agent_core.runtime.loop_models import RunParams
     from ..agent.agent_core.runtime.run_params import run_params_with_request_id
 
-    facts = _load_task_facts(agent, task_ref)
+    search = _ResumeSearch()
+    facts = _load_task_facts(agent, task_ref, search=search)
     if facts is None:
         return CliResumeOutcome(
             status="unresumable", rounds=0, final_result=None,
-            reason="task_facts_not_found",
+            reason=search.reason,
         )
     base_params = run_params_with_request_id(
         RunParams(
@@ -632,95 +633,190 @@ def _next_manual_resume_seq(agent: object, facts: dict) -> int | None:
     return max_seq + 1
 
 
-def _load_task_facts(agent: object, task_ref: str) -> dict | None:
-    """从 task.yaml/run_workspace.json 读取持久事实源(EXEC-33)。"""
-    import json as _json
-    from pathlib import Path as _Path
+@dataclass
+class _ResumeSearch:
+    incomplete: bool = False
+    unreadable: bool = False
+
+    @property
+    def reason(self) -> str:
+        if self.incomplete:
+            return "task_search_incomplete"
+        if self.unreadable:
+            return "task_facts_unreadable"
+        return "task_facts_not_found"
+
+
+def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: str = "") -> dict | None:
+    """目录或索引只给出位置，两份原件中已有的身份必须一致。"""
+    import json
 
     from ..agent.user_space import RunFileSource
 
-    home = getattr(agent, "home_paths", None)
-    tasks_root = None
-    if home is not None:
-        owner_home = str(getattr(home, "owner_home_dir", "") or "").strip()
-        if owner_home:
-            tasks_root = _Path(owner_home) / "tasks"
-
-    def _read_workspace_dir(candidate: _Path):
-        # 本版整目录打包的运行原目录已退役：两份事实从月段读（run_dir_pack）。
-        task_yaml = RunFileSource(candidate / "task.yaml")
-        ws_json = RunFileSource(candidate / "run_workspace.json")
-        if not task_yaml.exists() or not ws_json.exists():
-            return None
-        try:
-            # task.yaml 由 workspace 写入器生成, 是简单的 "key: JSON 值" 行格式
-            # (项目不依赖第三方 yaml 库, 这里做最小解析)。
-            meta: dict = {}
-            # JSONL 记录边界只能是物理 LF：splitlines() 会在 U+0085/U+2028/U+2029 等合法正文字符处切开记录。
-            for line in jsonl_lines(task_yaml.read_bytes().decode("utf-8")):
-                line = line.strip()
-                if not line or line.startswith("#") or ":" not in line:
-                    continue
-                key, _, value = line.partition(":")
-                value = value.strip()
-                if value:
-                    try:
-                        meta[key.strip()] = _json.loads(value)
-                    except Exception:
-                        meta[key.strip()] = value
-        except Exception:
-            return None
-        try:
-            ws = _json.loads(ws_json.read_bytes().decode("utf-8")) or {}
-        except Exception:
-            return None
-        return meta, ws, candidate
-
-    ref = str(task_ref or "").strip()
-    candidates: list[_Path] = []
-    p = _Path(ref).expanduser()
-    if p.is_dir() or RunFileSource(p / "work" / "run_workspace.json").exists():
-        candidates.append(p / "work")
-        candidates.append(p)
-    if tasks_root is not None and tasks_root.exists():
-        # 目录名以 task 标题命名;task_id 存于 task.yaml——扫描所有任务目录的
-        # work/task.yaml 按 task_id 精确匹配(目录名含 ref 也收)。
-        for day_dir in tasks_root.iterdir():
-            if not day_dir.is_dir():
+    owner = scope.owner_root
+    if not work.is_relative_to(owner) or ".." in work.parts:
+        return None
+    card = RunFileSource(work / "task.yaml")
+    workspace = RunFileSource(work / "run_workspace.json")
+    try:
+        raw = card.read_bytes(owner_root=owner)
+        meta = {}
+        for line in jsonl_lines(raw.decode("utf-8")):
+            key, _, value = line.strip().partition(":")
+            if not value.strip() or key.startswith("#"):
                 continue
-            for tdir in day_dir.iterdir():
-                if not tdir.is_dir():
-                    continue
-                if ref in tdir.name or ref in str(tdir):
-                    candidates.append(tdir / "work")
-                    candidates.append(tdir)
-                else:
-                    candidates.append(tdir / "work")
-    for cand in candidates:
-        hit = _read_workspace_dir(cand)
-        if not hit:
-            continue
-        meta, ws, work_dir = hit
-        # 任务卡在断电后可能是空的，同目录冻结身份里有同样的编号。两处都没有编号的不能续跑，否则会另开一个没有来历的运行。
-        meta = {**{key: ws.get(key) for key in ("task_id", "run_id", "request_id", "task_title")}, **meta}
-        task_id = str(meta.get("task_id") or meta.get("request_id") or "")
-        if not task_id:
-            continue
-        if task_id != ref and ref not in str(cand):
-            # 扫描候选按 task_id 精确匹配;目录路径含 ref 的候选放行(模糊输入)
-            continue
-        task_root = str(work_dir.parent)
-        return {
-            "task_id": task_id,
-            "run_id": str(meta.get("run_id") or meta.get("request_id") or ""),
-            "request_id": str(meta.get("request_id") or ""),
-            "thread_id": str(meta.get("thread_id") or ""),
-            "title": str(meta.get("task_title") or ""),
-            "latest_attempt_id": str(meta.get("latest_attempt_id") or ""),
-            "run_workspace": {
-                "task_root": task_root,
-                "output_dir": str(ws.get("output_dir") or _Path(task_root) / "output"),
-                "work_dir": str(ws.get("work_dir") or work_dir),
-            },
-        }
+            try:
+                meta[key.strip()] = json.loads(value)
+            except json.JSONDecodeError:  # keep: 旧任务卡允许不带引号的纯文本字段
+                meta[key.strip()] = value.strip()
+        if expected and meta.get("task_id") and meta["task_id"] != expected:
+            return None
+        ws = json.loads(workspace.read_bytes(owner_root=owner))
+        if not isinstance(ws, dict):
+            search.unreadable = True
+            return None
+    except FileNotFoundError:  # absent: 散件和整目录包都缺失时，区分缺一份与整个位置已不存在
+        search.unreadable |= card.read_found or workspace.exists()
+        return None
+    except (OSError, ValueError, RecursionError):  # keep: 拒绝损坏或越界的候选，保留原目录
+        search.unreadable = True
+        return None
+
+    root = work.parent
+    for source in (meta, ws):
+        if (source.get("owner_id") not in (None, "", scope.owner_id)
+                or source.get("owner_home") not in (None, "", str(owner))):
+            search.unreadable = True
+            return None
+    if (ws.get("task_root") not in (None, "", str(root)) or ws.get("work_dir") not in (None, "", str(work))
+            or ws.get("output_dir") not in (None, "", str(root / "output"))):
+        search.unreadable = True
+        return None
+    for name in ("task_id", "run_id", "request_id"):
+        if meta.get(name) and ws.get(name) and meta[name] != ws[name]:
+            search.unreadable = True
+            return None
+        meta[name] = meta.get(name) or ws.get(name) or ""
+        if not isinstance(meta[name], str):
+            search.unreadable = True
+            return None
+    task_id = meta["task_id"] or meta["request_id"]
+    if not task_id:
+        search.unreadable = True
+        return None
+    if expected and task_id != expected:
+        return None
+    return {
+        "task_id": task_id,
+        "run_id": meta["run_id"] or meta["request_id"],
+        "request_id": meta["request_id"],
+        "thread_id": str(meta.get("thread_id") or ""),
+        "title": str(meta.get("task_title") or ws.get("task_title") or ""),
+        "latest_attempt_id": str(meta.get("latest_attempt_id") or ""),
+        "run_workspace": {
+            "task_root": str(root),
+            "output_dir": str(root / "output"),
+            "work_dir": str(work),
+        },
+    }
+
+
+def _resume_dirs(scope, ref: str, search: _ResumeSearch):
+    """运行和任务引用只定位到本人的 runs 或 tasks，任何引用都不授予目录访问权。"""
+    import sqlite3
+
+    from ..agent.user_space.home_indexes import lookup_task_ref, recent_run_ref
+
+    owner = scope.owner_root
+    try:
+        # 每次只推进一页发布源。半行或并发换代使续点不再前进时，不能从头空转。
+        offset = 0
+        while True:
+            result = lookup_task_ref(owner, ref, busy_retries=0)
+            coverage = result["coverage"]
+            if coverage["index_complete"]:
+                search.incomplete |= bool(coverage["index_errors_total"])
+                break
+            if coverage["index_offset"] <= offset:
+                search.incomplete = True
+                break
+            offset = coverage["index_offset"]
+        paths = result["paths"]
+    except (OSError, sqlite3.Error, ValueError):  # keep: 定位投影暂不可读，仍核实原运行引用和旧任务卡
+        search.incomplete = True
+        paths = ()
+    for path in paths:
+        root = owner / path
+        if root.is_relative_to(owner / "runs") or root.is_relative_to(owner / "tasks"):
+            yield root / "work"
+    try:
+        run = recent_run_ref(scope, ref)
+    except (OSError, ValueError):  # keep: 共享运行索引不可读不影响本户旧任务卡
+        search.incomplete = True
+        run = None
+    if run is not None:
+        path = owner / run
+        if path.is_relative_to(owner / "runs"):
+            yield path if path.name == "work" else path / "work"
+    yield from _legacy_resume_dirs(owner, search)
+
+
+def _legacy_resume_dirs(owner: Path, search: _ResumeSearch):
+    """没有发布位置的旧任务卡也能续跑，沿用定位器的单次目录预算。"""
+    import os
+
+    from ..agent.conversation.task_locator import TASK_LOCATOR_SCAN_MAX_FILES
+    from ..agent.user_space.directory_paging import directory_page
+
+    def entries(parts):
+        cursor = {}
+        try:
+            while True:
+                names, page, done = directory_page(owner, parts, cursor, TASK_LOCATOR_SCAN_MAX_FILES,
+                                                   require_dir_fd=os.name != "nt")
+                if cursor and page.get("directory_identity") != cursor.get("directory_identity"):
+                    search.incomplete = True
+                    return
+                yield from names
+                if done:
+                    return
+                if not page.get("last_scanned") or page == cursor:
+                    search.incomplete = True
+                    return
+                cursor = page
+        except (OSError, ValueError):  # keep: 一页不可读时继续其余日期，最终不能断言不存在
+            search.incomplete = True
+
+    for day in entries(("tasks",)):
+        for name in entries(("tasks", day)):
+            yield owner / "tasks" / day / name / "work"
+
+
+def _load_task_facts(agent: object, task_ref: str, *, search: _ResumeSearch | None = None) -> dict | None:
+    """先限定到当前用户，按显式目录或精确任务编号读取同一份续跑事实。"""
+    from ..agent.user_space.home_indexes import task_ref_lookup_scope
+
+    search = search or _ResumeSearch()
+    ref = str(task_ref or "").strip()
+    if not ref or agent.home_paths is None or not agent.home_paths.owner_home_dir:
+        search.incomplete = True
+        return None
+    try:
+        scope = task_ref_lookup_scope(agent.home_paths.owner_home_dir)
+        explicit = Path(ref).expanduser().absolute()
+    except (OSError, ValueError, RuntimeError):  # keep: 无法核实个人目录时不尝试读取指定位置
+        search.incomplete = True
+        return None
+    owner = scope.owner_root
+    if explicit.is_relative_to(owner) and ".." not in explicit.parts:
+        work = explicit if explicit.name == "work" else explicit / "work"
+        facts = _resume_workspace_facts(scope, work, search)
+        if facts is not None:
+            return facts
+    if Path(ref).is_absolute() or len(Path(ref).parts) != 1:
+        return None
+    for work in _resume_dirs(scope, ref, search):
+        facts = _resume_workspace_facts(scope, work, search, ref)
+        if facts is not None:
+            return facts
     return None

@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Iterable
@@ -94,22 +95,13 @@ def _update_thread_file_atomic(
         committed = True
         _drop_cached_thread(path)
 
-    if update_json_file_atomic.__module__.endswith(".gateway_parts.io"):
-        try:
-            return update_json_file_atomic(
-                path,
-                updater,
-                require_existing=require_existing,
-                commit_scope=on_commit,
-            )
-        except BaseException:
-            if not committed:
-                _drop_cached_thread(path)
-            raise
     try:
-        return update_json_file_atomic(path, updater, require_existing=require_existing)
+        return update_json_file_atomic(
+            path, updater, require_existing=require_existing, commit_scope=on_commit, durable=durable,
+        )
     finally:
-        _drop_cached_thread(path)
+        if not committed:
+            _drop_cached_thread(path)
 
 
 # LLM: 身份只来自 typed keyword；已有主根不能被新发言人覆盖，旧未知根不自动补认。
@@ -306,7 +298,13 @@ def _packed_link_text(path: Path, packed: dict | None = None) -> str:
 # 函数用途: 一批任务记录里原件缺失的，一次读出本户打包件；打包件读不了时每个缺原件的路径都带上这个读错，
 #   逐条读取原样报错，不再逐条重读。
 def _packed_links(paths) -> dict:
-    missing = [path for path in paths if not os.path.lexists(path)]
+    missing = []
+    for path in paths:
+        try:
+            if not _record_written(path):
+                missing.append(path)
+        except OSError:  # keep: 无法核实散件，交给逐条读取报告原始错误
+            continue
     if not missing:
         return {}
     from ..user_space import read_packed_task_files
@@ -333,7 +331,7 @@ def _absent_task_links(storage: ConversationStorage, task_ids) -> set[str]:
 # LLM: 迟到写入口的前置：原件已打包删除时，先在原 JSON 锁内把打包原字节放回原名，后续原写口照常读改写，新散件为准。
 # 函数用途: 写任务记录前恢复已打包的原件；返回是否放回，没有打包件时不做任何事。blocking 沿原写口的取锁方式。
 def _restore_packed_link(path: Path, *, blocking: bool = True) -> bool:
-    if os.path.lexists(path):
+    if _record_written(path):
         return False
     from ..user_space import restore_packed_task_record
 
@@ -344,7 +342,7 @@ def _restore_packed_link(path: Path, *, blocking: bool = True) -> bool:
 #   打包先发表、后删原件，这样判出的缺失就是记录不存在，直接返回，不取锁、不留空锁文件；其余都进锁内读改写。
 # 函数用途: 判断一条任务记录在原件和打包件里都不存在。
 def _task_link_absent(path: Path) -> bool:
-    return not os.path.lexists(path) and not _restore_packed_link(path) and not os.path.lexists(path)
+    return not _record_written(path) and not _restore_packed_link(path) and not _record_written(path)
 
 
 # LLM: 任务记录 require_existing 读改写的统一入口：先放回已打包的原件；放回检查与取锁之间若被打包页删掉原件，
@@ -374,14 +372,14 @@ def update_task_link_file(
 # LLM: bind 的更新器在原 JSON 锁内：原件缺失而本户有打包修订时以它为当前值合并，绝不按“新任务”重建或复活终态。
 # 函数用途: 返回原 JSON 锁内的当前记录字典（原件优先，缺失读打包件，都没有为空）。
 def _current_link_payload(path: Path, data: dict[str, Any]) -> dict[str, Any]:
-    if data or os.path.lexists(path):
+    if data or _record_written(path):
         return data
     try:
         text = _packed_link_text(path)
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: 同户同路径没有已经发表的打包修订
         return data
     payload = json.loads(text)
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("task_id") != path.stem or not payload.get("thread_id"):
         raise DataCorruptionError(f"conversation task link is unreadable: {path.stem}")
     return payload
 
@@ -425,8 +423,10 @@ def _read_task_link(
             if gone:
                 raise
             text = _packed_link_text(resolved_path, packed)
-        if not text:  # absent: 刚建的记录还没写到盘上就断电，只剩空文件，和没建过一样
-            raise FileNotFoundError(resolved_path)
+        if not text and not gone:
+            # 空散件不能遮住已结算的原件，打包内容也不能按空散件的指纹缓存。
+            text = _packed_link_text(resolved_path, packed)
+            before_fp = None
         payload = json.loads(text)
         if not isinstance(payload, dict):
             raise ValueError(f"conversation task link is {type(payload).__name__}, expected object")
@@ -498,8 +498,6 @@ def sync_task_workspace_status(
             "task workspace state path unavailable(task=%s): %s", link.task_id, exc
         )
         return
-    if not state_path.is_file():
-        return
     projected_status = _TASK_WORKSPACE_STATUS_BY_LINK.get(
         str(link.status or "").strip().lower(),
         str(link.status or "UNKNOWN").strip().upper(),
@@ -514,7 +512,11 @@ def sync_task_workspace_status(
     # 函数用途: 只在当前任务投影尚未一致时更新状态，保留其它任务和已一致记录。
     def updater(data: dict[str, Any]) -> dict[str, Any]:
         if not data:
-            raise DataCorruptionError(f"task workspace state is unreadable: {link.task_id}")
+            from ..user_space.run_workspace import unwritten_workspace_state
+
+            data = unwritten_workspace_state(state_path, owner=Path(owner_path))
+            if data.get("task_id") != link.task_id:
+                raise DataCorruptionError(f"任务状态不可读或冻结身份不符 task={link.task_id} path={state_path}")
         state_task_id = str(data.get("task_id") or "").strip()
         if state_task_id and state_task_id != link.task_id:
             return data
@@ -531,6 +533,13 @@ def sync_task_workspace_status(
         return updated
 
     try:
+        if not state_path.is_file():
+            from ..user_space.run_workspace import repair_empty_workspace_state
+
+            if (link.status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
+                    or not repair_empty_workspace_state(state_path, Path(owner_path),
+                                                        task_id=link.task_id, status=projected_status)):
+                return
         try:
             existing_raw = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, ValueError):
@@ -557,7 +566,8 @@ def sync_task_workspace_status(
             updated_state,
         )
         _publish_task_workspace_index(task_root, Path(owner_path), updated_state)
-    except (DataCorruptionError, OSError, TypeError, ValueError) as exc:
+    # keep: 运行证明不可读时保留原目录，链接本身已写入。
+    except (DataCorruptionError, OSError, TypeError, ValueError, sqlite3.Error, OverflowError, RecursionError) as exc:
         _STORE_LOGGER.warning(
             "task workspace state sync failed(task=%s,status=%s): %s",
             link.task_id,
@@ -631,9 +641,10 @@ def _sync_task_workspace_summary_status(
         write_private_text_file_atomic(summary_path, next_text)
 
 
-# 函数用途: 这条任务记录写进过内容没有；断电后剩下的空文件等于没建过。
 def _record_written(path: Path) -> bool:
-    return path.exists() and path.stat().st_size > 0
+    from ..user_space import task_record_written
+
+    return task_record_written(path)
 
 
 # LLM: 重复绑定保留终态/身份/已发布路径及选择marker；typed pending只传给真正新建分支，不为旧任务补资格。
@@ -1061,6 +1072,7 @@ class TaskStore:
     # 函数用途: 自愈长寿会话里的坏活动任务链接与幽灵历史链接，返回 (隔离数, 剔除数)。
     def heal_broken_links(
         self, thread: ConversationThread, *, cursor: dict | None = None, limit: int = 128, run_write=None,
+        max_bytes: int | None = None,
     ) -> dict:
         """维护只消费一页活动/历史定位；续点不授予删除权。"""
         if type(limit) is not int or not 0 < limit <= 128:
@@ -1071,6 +1083,7 @@ class TaskStore:
         if any(type(value) is not int or value < 0 for value in (active, history)):
             raise ValueError("invalid_task_link_heal_cursor")
         result = {"quarantined_task_links": 0, "pruned_task_ids": 0,
+                  "rebuilt_task_links": 0, "retired_active_task_ids": 0, "unresolved_task_links": 0, "bytes": 0,
                   "items": 0, "cursor": position, "complete": False}
         write = run_write or (lambda operation: operation())
         if thread.task_history_version == 0 and (thread.task_ids or thread.active_task_ids):
@@ -1092,6 +1105,35 @@ class TaskStore:
         stale_marks = []
         for task_id in thread.active_task_ids[active:active + limit]:
             link, error = self.load_report(task_id)
+            active += 1
+            result["items"] += 1
+            position["active"] = active - result["retired_active_task_ids"]
+            if link is None and error is None:
+                from .runtime_reconciliation import link_from_run
+
+                try:
+                    def repair():
+                        version = _file_fingerprint(self.storage.task_path(task_id))
+                        proof = link_from_run(self, thread, task_id, max_bytes, result)
+                        if proof is None:
+                            return "unresolved_task_links"
+                        return self._repair_missing_link(thread, proof, version, max_bytes, result)
+
+                    outcome = write(repair)
+                # keep: 原始记录损坏或暂不可读时保留这一项，记录未能核实的编号并继续同页其他任务。
+                except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError,
+                        RecursionError, OverflowError) as exc:
+                    outcome = "unresolved_task_links"
+                    _STORE_LOGGER.warning("TASK_LINK_REPAIR_UNAVAILABLE thread=%s task=%s error=%s",
+                                          thread.thread_id, task_id, exc)
+                result[outcome] += 1
+                _STORE_LOGGER.info("TASK_LINK_REPAIR thread=%s task=%s result=%s", thread.thread_id, task_id, outcome)
+                # 未核实的停放标志也保留，不能把旧的中断任务当成在跑。
+                if outcome == "retired_active_task_ids":
+                    position["active"] -= 1
+                    continue
+                if outcome == "unresolved_task_links":
+                    continue
             if (error is not None and error.get('error_type') in {
                     'JSONDecodeError', 'UnicodeDecodeError', 'DataCorruptionError'}
                     and not self.storage.task_path(task_id).is_symlink()):
@@ -1100,9 +1142,6 @@ class TaskStore:
             if (link is not None and link.thread_id == thread.thread_id
                     and link.status == "interrupted") != (task_id in marked):
                 stale_marks.append(task_id)
-            active += 1
-            result["items"] += 1
-            position["active"] = active
         if stale_marks:
             write(lambda: self._reconcile_interrupted_index(thread.thread_id, tuple(stale_marks)))
         remaining = limit - result["items"]
@@ -1119,6 +1158,46 @@ class TaskStore:
         position["history"] = next_cursor if next_cursor is not None else history + len(ids)
         result["complete"] = next_cursor is None
         return result
+
+    def _repair_missing_link(self, thread: ConversationThread, evidence, version, max_bytes, costs) -> str:
+        from .runtime_reconciliation import link_from_run
+
+        proof = ThreadTaskLink.from_dict(evidence.record)
+        path = self.storage.task_path(proof.task_id)
+
+        def same_member(latest):
+            return (latest.thread_id == thread.thread_id and latest.owner_id == thread.owner_id
+                    and latest.owner_home == thread.owner_home and proof.task_id in latest.active_task_ids)
+
+        def publish(data):
+            if (_record_written(path) or _current_link_payload(path, data)
+                    or _file_fingerprint(path) != version):
+                raise ValueError(f"补链前原件已变化 task={proof.task_id}")
+            latest, error = self._load_thread_report(thread.thread_id)
+            if (error or latest is None or not same_member(latest)
+                    or link_from_run(self, latest, proof.task_id, max_bytes, costs) != evidence):
+                raise ValueError(f"补链前会话成员或运行代次已变化 task={proof.task_id}")
+            return evidence.record
+
+        update_json_file_atomic(path, publish, blocking=False, durable=True)
+        if proof.status not in THREAD_TASK_LINK_INACTIVE_STATUSES:
+            return "rebuilt_task_links"
+
+        removed = False
+
+        def retire(data):
+            nonlocal removed
+            latest = ConversationThread.from_dict(data)
+            if not same_member(latest) or path.is_symlink() or _read_task_link(path, proof.task_id) != (proof, None):
+                return data
+            removed = True
+            return replace(latest,
+                           active_task_ids=tuple(key for key in latest.active_task_ids if key != proof.task_id),
+                           interrupted_task_ids=tuple(key for key in latest.interrupted_task_ids
+                                                      if key != proof.task_id)).to_dict()
+
+        _update_thread_file_atomic(self.storage.thread_path(thread.thread_id), retire, durable=True)
+        return "retired_active_task_ids" if removed else "unresolved_task_links"
 
     # LLM: 只由 heal_broken_links 经维护写入口调用：线程锁内重读给定链接，本线程且为 interrupted 才标记，缺失/坏账/其它状态摘除；
     #   只改标记，不动活动集、updated_at 和历史版本，全部一致时零写入。
@@ -1247,10 +1326,13 @@ class TaskStore:
             if work_kind and work_name:
                 _assert_no_named_task_conflict(self, thread.thread_id, task_id, work_kind, work_name)
             path = self.storage.task_path(task_id)
+            created = False
 
             # 原件已打包删除时以打包修订为当前值合并（锁内读），新散件为准；绝不当作新任务重建。
             def write(data):
+                nonlocal created
                 data = _current_link_payload(path, data)
+                created = not data
                 return _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
                     data,
                     request=request,
@@ -1262,16 +1344,15 @@ class TaskStore:
                     pack_origin=pack_origin,
                 ), host_channel_actor, thread), host_message_context).to_dict()
 
-            payload = update_json_file_atomic(path, write)
+            payload = update_json_file_atomic(path, write, durable=lambda: created and not pack_origin)
             link = ThreadTaskLink.from_dict(payload)
             indexed_thread = self.update_thread_index(
                 thread.thread_id,
                 task_id,
                 link.status,
                 current,
-                # 没分页的会话里，独立派发的任务只登记在会话这一行：任务文件已经落盘，这一行也要等，断电后会话才找得到它。
-                # 跟着当前消息走的任务，重做这句话时会再登记；分了页的，成员文件自己等过落盘。
-                durable=not link.pack_origin and thread.task_history_version == 0,
+                # 分页成员只记历史位置，独立任务的活动身份仍要随会话行落盘。
+                durable=not link.pack_origin,
             )
             sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
             return link
@@ -1648,17 +1729,21 @@ def _close_terminal_task_effects(store: TaskStore, link: ThreadTaskLink, current
         close_task_creation_root(store._subagent_workspace, store, link)
 
 
+class _UnconfirmedTaskEnd(Exception):
+    """缺链时没有足够的终态证据，撤销本次写入。"""
+
+
 # LLM: 仅供TaskStore.update_status，保原JSON锁/CAS；两个幂等路径也补工作区及终态策略，全部一致才零写返回。
 # 函数用途: 提交状态、修复线程成员并补偿中断的终态副作用，不把链接已完成误当作所有收尾均完成。
 def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | None:
     task_id = str(request.get("task_id") or "")
     path = store.storage.task_path(task_id)
     cached_link = store.load(task_id)
-    if cached_link is None:
-        return None
-    current = now(request.get("now"))
     requested_status = str(request.get("status") or "active")
     expected_status = str(request.get("expected_status") or "").strip().lower()
+    if cached_link is None and (expected_status or requested_status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES):
+        return None
+    current = now(request.get("now"))
     if (cached_link is not None and str(cached_link.status or "") == requested_status
             and (not expected_status or str(cached_link.status or "").strip().lower() == expected_status)):
         thread, _ = store._load_thread_report(cached_link.thread_id)
@@ -1699,10 +1784,38 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         return replace(link_current, status=requested_status).to_dict()
 
     # 重开顺序：先摘已中断标记，再写链接，最后更新索引；中途崩溃只留下未标记的已中断链接，状态查询照常核读。
-    released = (requested_status.strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES
+    released = (cached_link is not None and requested_status.strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES
                 and str(cached_link.status or "") == "interrupted"
                 and store.release_interrupted_index(cached_link.thread_id, task_id))
-    payload = update_task_link_file(path, updater)
+    if cached_link is None:
+        from ..settings.defaults import default_config_int
+        from .runtime_reconciliation import link_from_run
+
+        def finish(data):
+            nonlocal updated
+            # 先读缺失、后取得写权时，维护可能已经发表活动链接。仍按本次原账收口。
+            proof = link_from_run(store, None, task_id, default_config_int("retention_scan_slice_bytes"), {"bytes": 0})
+            if proof is None or (request.get("thread_id") and request["thread_id"] != proof.record["thread_id"]):
+                raise _UnconfirmedTaskEnd
+            status = requested_status.lower()
+            if proof.status != status and (proof.status, status) != ("done", "completed"):
+                raise _UnconfirmedTaskEnd
+            if data:
+                if data.get("thread_id") != proof.record["thread_id"] or data.get("status") != "active":
+                    raise _UnconfirmedTaskEnd
+                return updater(data)
+            if _record_written(path) or _current_link_payload(path, data):
+                raise _UnconfirmedTaskEnd
+            updated = True
+            return {**proof.record, "status": status}
+
+        try:
+            payload = update_json_file_atomic(path, finish, durable=True)
+        except _UnconfirmedTaskEnd:  # keep: 运行未结算或链接另有原件时退出写入，不能发表空对象
+            _STORE_LOGGER.info("TASK_END_UNCONFIRMED task=%s status=%s", task_id, requested_status)
+            return None
+    else:
+        payload = update_task_link_file(path, updater)
     if not updated and not already_satisfied:
         if released:
             # CAS 未命中：按链接现状重新推导，补回刚摘掉的标记。
@@ -1710,7 +1823,10 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         return None
     link = ThreadTaskLink.from_dict(payload)
     # 终态保留历史身份但移出热索引；原文件锁内合并，避免并发任务索引互相覆盖。
-    indexed_thread = store.update_thread_index(link.thread_id, task_id, link.status, current)
+    indexed_thread = store.update_thread_index(
+        link.thread_id, task_id, link.status, current,
+        durable=not link.pack_origin and link.status not in THREAD_TASK_LINK_INACTIVE_STATUSES,
+    )
     sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
     _close_terminal_task_effects(store, link, current)
     return link

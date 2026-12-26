@@ -163,9 +163,8 @@ def update_manifest(owner_root: Path, mutate: Callable[[dict], None]) -> dict:
         mutate(current)
         current["revision"] = int(current.get("revision") or 0) + 1
         current["updated_at"] = time.time()
-        # 第一份清单等到真正落盘再算写好：断电后留个空清单，这个人的归档会一直停着。以后的更新沿用原来的整份替换。
-        write = write_private_json_file_atomic_unlocked if current["revision"] == 1 else write_json_file_atomic_unlocked
-        write(path, current)
+        # 每次整份替换都会换文件，前一版的同步保护不了本次的迁移游标。
+        write_private_json_file_atomic_unlocked(path, current)
     return current
 
 

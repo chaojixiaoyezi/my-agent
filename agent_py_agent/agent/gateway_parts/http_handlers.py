@@ -199,6 +199,7 @@ from .io import (
     gateway_request_remaining_seconds,
     gateway_turn_transition,
     read_json_snapshot,
+    validated_gateway_request_fingerprint,
     write_json_file_atomic,
 )
 from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_stall, loop_health
@@ -357,11 +358,17 @@ def _request_channel(handler) -> tuple[str, str]:
 def _can_read_payload(payload: dict, user_id: str, permission: Any, channel: str | None = None) -> bool:
     if permission is None or permission.can_access_all_users:
         return True
-    payload_user = payload.get("user_id", payload.get("metadata", {}).get("user_id", ""))
+    return _same_payload_owner(payload, user_id, channel)
+
+
+def _same_payload_owner(payload: dict, user_id: str, channel: str | None) -> bool:
+    metadata = payload.get("metadata", {})
+    if not isinstance(metadata, dict):
+        return False
+    payload_user = payload.get("user_id", metadata.get("user_id", ""))
     if payload_user != user_id:
         return False
-    metadata = payload.get("metadata")
-    payload_channel = metadata.get("channel") if isinstance(metadata, dict) else None
+    payload_channel = metadata.get("channel")
     if channel is None or payload_channel is None or payload_channel == "":
         return True
     return _normalized_channel(payload_channel) == _normalized_channel(channel)
@@ -457,9 +464,7 @@ class _StatusRequestCounts(ReadView):
     # 两只目录都在网关库里时，冷启动直接数行：计数不再另存一份，也就没有要写回的种子。
     def _counted_rows(self) -> dict[str, int] | None:
         folders = {"pending": self.paths.inbox, "processing": self.paths.processing}
-        if any(kept_files.active_dir(folder) is None for folder in folders.values()):
-            return None
-        return {name: kept_files.count_dir(folder, "*.json") for name, folder in folders.items()}
+        return kept_files.gateway_queue_counts(self.paths.root, folders)
 
     def _seed_from_export(self, entry) -> None:
         from ..common.nofollow_fs import read_bytes_beneath
@@ -900,6 +905,11 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         include_sealed=True,
     ):
         return
+    # 领取后可能又退回，前面分开看的三个位置都可能恰好错过它。
+    paths = server.paths
+    name = f"{request_id}.json"
+    if _send_result_wait(handler, access, (paths.inbox / name, paths.processing / name, paths.terminal / name)):
+        return
     _send_request_denial(handler, 404, "not found", request_id)
 
 
@@ -932,7 +942,38 @@ def handle_input_status(handler, server) -> None:
     handler._send_json(200, gateway_http_input_status_payload(receipt))
 
 
-# 函数用途: 原记录正在移动、改写或暂时读不到，归属还核不了：请客户端稍后按原编号再查，不当成没有权限。
+def _result_wait_access(paths: tuple[Path, ...], access: _ResultAccessContext) -> _FinishedRequestAccess:
+    """移动中的请求也须核实原请求身份。任何一份原件归属不符都不能透露等待状态。"""
+    from .gateway_state_bounds import GATEWAY_RECORD_MAX_BYTES
+
+    try:
+        records = kept_files.gateway_request_records(paths, max_bytes=GATEWAY_RECORD_MAX_BYTES)
+        if not records:
+            return _FinishedRequestAccess.NOT_FOUND
+        for raw in records:
+            payload = json.loads(raw)
+            if (not isinstance(payload, dict) or payload.get("id") != access.request_id or not access.user_id
+                    or not _same_payload_owner(payload, access.user_id, access.channel)):
+                return _FinishedRequestAccess.DENIED
+            validated_gateway_request_fingerprint(payload, access.request_id)
+    # keep: 原件暂不可读时不能证明归属，不向客户端暴露存储位置或取数错误。
+    except (OSError, sqlite3.Error, ValueError, DataCorruptionError, RecursionError):
+        return _FinishedRequestAccess.DENIED
+    return _FinishedRequestAccess.ALLOWED
+
+
+def _send_result_wait(handler, access, paths) -> bool:
+    state = _result_wait_access(paths, access)
+    if state is _FinishedRequestAccess.NOT_FOUND:
+        return False
+    if state is _FinishedRequestAccess.ALLOWED:
+        _send_record_busy(handler, access.request_id)
+    else:
+        _send_request_denial(handler, 403, "forbidden", access.request_id)
+    return True
+
+
+# 函数用途: 请客户端稍后按原编号再查，结果查询须先确认原请求归属。
 def _send_record_busy(handler, request_id: str) -> None:
     handler._send_json(503, {"request_id": request_id, "ok": False, "status": "waiting",
                              "error_code": "GATEWAY_LOCK_BUSY", "effect_outcome": "not_started",
@@ -960,8 +1001,10 @@ def _send_archived_terminal_result(
         include_sealed=include_sealed,
     )
     payload = terminal_report.payload
-    # 索引忙/覆盖初始化/暂时读不到只说明暂时无法核对归属，普通用户也回可重试 503，不能当越权 403 让渠道隔离待回送。
     if terminal_report.lock_busy or terminal_report.transient:
+        if _result_wait_access((archive_path,), access) is not _FinishedRequestAccess.ALLOWED:
+            _send_request_denial(handler, 403, "forbidden", access.request_id)
+            return True
         pending = isinstance(terminal_report.source_error, GatewayArchiveCoveragePending)
         handler._send_json(503, {
             "request_id": access.request_id,
@@ -990,6 +1033,9 @@ def _send_archived_terminal_result(
         _send_request_denial(handler, 403, "forbidden", access.request_id)
         return True
     if terminal_report.durability_pending:
+        if not access.user_id or not _same_payload_owner(payload, access.user_id, access.channel):
+            _send_request_denial(handler, 403, "forbidden", access.request_id)
+            return True
         handler._send_json(202, {"request_id": access.request_id, "status": "waiting",
                                  "status_phase": "closing",
                                  "status_message": "原终态已写入，正在确认持久提交。请查询原请求，无需重发。"})
@@ -1490,8 +1536,12 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
         return False
     observed = read_json_snapshot(request_path, context="gateway.http_pending.read")
     payload, request_load_error = observed.payload, observed.load_error
-    if not payload and request_load_error is None and not gateway_record_exists(request_path):
-        return False  # 处理期间队列原子移出，应继续检查规范终态。
+    if not payload and request_load_error is None:
+        return _send_result_wait(handler, access, (request_path,))
+    if observed.lock_busy or observed.transient:
+        if not _send_result_wait(handler, access, (request_path,)):
+            _send_request_denial(handler, 403, "forbidden", access.request_id)
+        return True
     # 请求记录损坏时无法证明 owner；普通用户必须 fail-closed，不能顺带拿到
     # load report 中的服务器路径。管理员仍保留完整诊断视图。
     can_read = (
@@ -1499,10 +1549,7 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
         if payload else _all_user_access(access)
     )
     if not can_read:
-        if observed.lock_busy or observed.transient:
-            _send_record_busy(handler, access.request_id)
-        else:
-            _send_request_denial(handler, 403, "forbidden", access.request_id)
+        _send_request_denial(handler, 403, "forbidden", access.request_id)
         return True
     response = {"status": status, "request_id": access.request_id}
     if payload and request_load_error is None:
@@ -1666,7 +1713,7 @@ def _public_result(result: dict) -> dict[str, object]:
 # LLM: /progress 读权限判定的三态：ALLOWED 放行；NOT_FOUND 表示请求记录在热队列与终态目录里
 #   都不存在（调用方回 404）；DENIED 表示记录存在但读不出或身份不符（调用方保持 403）。
 #   调用方只能按本枚举分流，不得把结果再压回 bool。
-# 类用途: 描述一次 /progress 读权限判定的结果类别。
+# 类用途: 描述一次进度或结果等待回执的权限判定。
 class _FinishedRequestAccess(Enum):
     ALLOWED = "allowed"
     NOT_FOUND = "not_found"

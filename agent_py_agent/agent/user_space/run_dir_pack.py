@@ -403,11 +403,25 @@ class RunFileSource:
         self._packed = packed
         self.read_found = False
 
-    def read_bytes(self) -> bytes:
+    def read_bytes(self, *, owner_root: Path | None = None) -> bytes:
         self.read_found = False
         try:
-            data = self.path.read_bytes()
-        except FileNotFoundError:
+            if owner_root is None:
+                data = self.path.read_bytes()
+            else:
+                from ..common.nofollow_fs import read_bytes_snapshot_beneath
+                from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES
+
+                snapshot = read_bytes_snapshot_beneath(owner_root, self.path.relative_to(owner_root).parts,
+                                                        max_bytes=STORAGE_LANE_SLICE_BYTES)
+                if snapshot is None:
+                    raise FileNotFoundError(self.path)
+                data = snapshot.content
+        except FileNotFoundError:  # absent: 只有散件已退役时才查原位置的月段
+            if owner_root is not None:
+                located = _locate(self.path)
+                if located is None or located[0] != owner_root:
+                    raise
             data = self._packed.get(self.path) if self._packed is not None else None
             if data is None:
                 # 预取时还是散件、读时恰好已归档：只补查这个成员一次；失败仍是原来的缺失或读取错误。

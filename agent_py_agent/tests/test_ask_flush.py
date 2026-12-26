@@ -427,8 +427,8 @@ def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypat
     )
     calls = _sync_count(monkeypatch)
     paths = workspace.activate_run_workspace(root, request)
-    # 身份和首次状态各等两次（文件和目录）。空的状态文件会让这个人以后每轮整理都停住，所以它不能省。
-    assert 0 < len(calls) <= 4
+    # 只有冻结身份需要同步文件和目录，零字节状态可从本次运行重建。
+    assert 0 < len(calls) <= 2
     updated = replace(request, delivery_contract={"task_workspace": {"output_dir": str(home / "changed")}})
     old = paths.workspace_json.read_bytes()
     seeds = [paths.state_json, paths.artifact_manifest_json, paths.task_yaml, paths.collab_blackboard_md,
@@ -445,10 +445,11 @@ def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypat
             path.write_bytes(broken)
         assert workspace.activate_run_workspace(root, updated).delivery_contract == contract
         # 空的产物清单里没有要保住的记录，当作没建过重写；有内容却读不出来的留着供排查。
-        for path in seeds[:2] if broken else seeds[:1]:
+        for path in seeds[:2] if broken else ():
             assert not workspace._read_json_object(path)
             assert path.read_bytes() == broken
         if not broken:
+            assert workspace._read_json_object(paths.state_json)["primary_run_id"] == request.run_id
             assert workspace._read_json_object(paths.artifact_manifest_json)["artifacts"] == []
         assert "task_id" in paths.task_yaml.read_text()
     assert paths.workspace_json.read_bytes() == old
@@ -475,9 +476,14 @@ def test_short_history_and_pack_boundary(tmp_path, monkeypatch, owner):
         calls = _sync_count(monkeypatch)
         request = {"thread_id": thread.thread_id, "task_id": "first", "goal": "核对历史"}
         store.tasks.bind(request)
+        # 两笔独立任务各同步一次文件和目录，状态更新与短历史都不额外同步。
+        assert len(calls) == 2
+        calls.clear()
         store.tasks.update_status({"task_id": "first", "status": "completed"})
-        store.tasks.bind(dict(request, task_id="second"))
         assert not calls
+        store.tasks.bind(dict(request, task_id="second"))
+        assert len(calls) == 2
+        calls.clear()
         reopened = ConversationStore(root / "conversations")
         latest = reopened.threads.require(thread.thread_id)
         assert latest.task_history_version == 0

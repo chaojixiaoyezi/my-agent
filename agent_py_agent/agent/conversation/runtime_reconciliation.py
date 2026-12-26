@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.bounded_read import read_at_most
@@ -433,6 +434,150 @@ def scheduler_parent_absent_reason(agent, root_id: str) -> str | None:
     except (OSError, ValueError, RuntimeError, sqlite3.Error, AttributeError, KeyError, TypeError):
         return None
     return 'parent_turn_ended'
+
+
+def _run_payload(owner, workspace, run_id, remaining, costs):
+    from ..common.nofollow_fs import read_bytes_beneath
+    from ..subagents.services.agent_run_state import (
+        canonical_state_path_from_payload,
+        is_agent_state_locator,
+    )
+
+    def read(path):
+        limit = None if remaining is None else remaining - costs["bytes"]
+        raw = read_bytes_beneath(owner, path.relative_to(owner).parts, max_bytes=limit)
+        if raw is None:
+            return None
+        costs["bytes"] += len(raw)
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError(f"运行记录应为对象 {path}")
+        return payload
+
+    record = read(workspace / run_id / "task.json")
+    if record is None:
+        record = read(owner / "agents" / run_id / "state.json")
+    if record is None or not is_agent_state_locator(record):
+        return record
+    canonical = canonical_state_path_from_payload(record, workspace=owner)
+    if (record.get("run_id") != run_id or canonical is None
+            or record.get("canonical_state_ref") != str(canonical)):
+        raise ValueError(f"运行定位与同户原件不符 run_id={run_id}")
+    payload = read(canonical)
+    if payload is None:
+        raise ValueError(f"运行定位缺少原件 {canonical}")
+    return payload
+
+
+@dataclass(frozen=True)
+class RunLinkProof:
+    record: dict
+    generation: tuple
+
+    @property
+    def status(self):
+        return self.record["status"]
+
+
+def link_from_run(store, thread, run_id: str, remaining, costs):
+    """日常整理只核实已登记的活动编号，不领取执行，也不按目标或相邻任务补身份。"""
+    from ..common.opaque_id import is_opaque_id
+    from ..contracts.protocol_status import (
+        SUBAGENT_DISPATCH_READY_STATUSES,
+        SUBAGENT_TASK_STATUSES,
+        SUBAGENT_TERMINAL_STATUSES,
+        TaskStatus,
+    )
+    from ..runtime_db.repository import RuntimeRepository
+    from ..user_space.kept_file_families import extract_user_owner_root
+
+    root = store.storage.root
+    scope = extract_user_owner_root(root.parts)
+    if thread is None and not scope:
+        return None
+    owner = Path(thread.owner_home) if thread is not None else scope[0]
+    if (not owner.is_absolute() or not is_opaque_id(run_id, kind="run_id")
+            or not root.is_relative_to(owner) or owner.resolve() != owner):
+        return None
+    relative = root.relative_to(owner).parts
+
+    def same_owner(member):
+        identity = ("owners", *Path(member.owner_id).parts)
+        return (member.owner_id and member.owner_home == str(owner)
+                and (not scope or (scope[0] == owner and owner.parts[-len(identity):] == identity)))
+
+    if thread is not None and not same_owner(thread):
+        return None
+    if relative != ("conversations",) and not (
+        len(relative) == 5 and relative[:3] == ("workspace", "runtime", "workspaces")
+        and relative[-1] == "conversations"
+    ):
+        return None
+    workspace = Path(store._subagent_workspace or root.parent / "subagents")
+    payload = _run_payload(owner, workspace, run_id, remaining, costs)
+    db = owner / "runtime.db"
+    if db.is_symlink():
+        return None
+    row = (RuntimeRepository(db, read_only=True, existing_only=True).task_link_run(run_id)
+           if db.is_file() else None)
+    if row is None and payload is None:
+        return None
+    attrs = payload.get("attributes") if payload is not None else None
+    if thread is None:
+        # 正常收尾也可能先遇到缺链。只沿本户该次运行里的精确会话号点查。
+        if row is None and not isinstance(attrs, dict):
+            return None
+        thread_id = row["thread_id"] if row is not None else attrs.get("conversation_thread_id")
+        if not isinstance(thread_id, str) or not thread_id:
+            return None
+        thread, error = store._load_thread_report(thread_id)
+        if (error or thread is None or not same_owner(thread)
+                or thread.thread_id != thread_id or run_id not in thread.active_task_ids):
+            return None
+
+    def proof(status, goal, created_at, task_path=""):
+        # 只保留原账能证明的字段，代次只供本次单链接写入核对。
+        record = {"thread_id": thread.thread_id, "task_id": run_id, "status": status}
+        if goal:
+            record["goal"] = goal
+        if created_at:
+            record["created_at"] = created_at
+        if task_path:
+            record["task_path"] = task_path
+        return RunLinkProof(record, (tuple(row) if row is not None else None, payload))
+
+    ended = False
+    if row is not None:
+        if (row["owner_id"], row["thread_id"]) != (thread.owner_id, thread.thread_id):
+            return None
+        ended = row["status"] in AGENT_RUN_TERMINAL_STATUSES
+        if ended:
+            if row["attempt_status"] != row["status"] or not row["ended_at"]:
+                return None
+        elif (row["status"] not in {"created", "running"} or row["attempt_status"] not in {"pending", "running"}
+              or row["ended_at"] != 0):
+            return None
+    if payload is None:
+        # 子运行共用父任务的目标，无独立正文时不能把父任务的目标抄给子运行。
+        goal = "" if row["parent_agent_run_id"] else row["goal"]
+        return proof(row["status"] if ended else "active", goal, row["created_at"])
+    status = payload.get("status")
+    if (payload.get("id") != run_id or payload.get("owner") != thread.owner_id
+            or not isinstance(attrs, dict) or attrs.get("conversation_thread_id") != thread.thread_id
+            or not isinstance(status, str) or status not in SUBAGENT_TASK_STATUSES):
+        return None
+    terminal = status in SUBAGENT_TERMINAL_STATUSES
+    if (terminal and payload.get("runner_active_attempt_id") != "") or (row is not None and ended != terminal):
+        return None
+    if terminal or status == TaskStatus.BLOCKED:
+        projected = status.lower()
+    elif status == TaskStatus.RUNNING or status in SUBAGENT_DISPATCH_READY_STATUSES:
+        projected = "active"
+    else:
+        # 仍在活动集合中不代表正在运行，例如 PAUSED 没有唯一对应的会话状态。
+        return None
+    return proof(projected, str(payload.get("goal") or ""),
+                 float(payload.get("created_at") or 0), str(payload.get("task_dir") or ""))
 
 
 def _canonical_subagent_loader(agent, budget):

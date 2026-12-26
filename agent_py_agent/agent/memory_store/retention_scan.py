@@ -846,6 +846,8 @@ def build_retention_plan(
         actions = _validated_actions(_collect_retention_actions(context), context.errors)
     unique = {action.action_id: action for action in actions}
     ordered = tuple(sorted(unique.values(), key=lambda item: (item.category, str(item.path))))
+    repairs = tuple(context.workspace_repairs)
+    context.workspace_repairs.clear()
     return MemoryRetentionReport(
         applied=False,
         actions=ordered,
@@ -855,6 +857,7 @@ def build_retention_plan(
         scan_cursor=context.scan_cursor,
         uncurated_threads=context.uncurated_threads,
         held_conversations=dict(context.held_conversations),
+        workspace_repairs=repairs,
         curator_switch=context.curator_facts[0] if context.curator_facts is not None else None,
     )
 
@@ -875,6 +878,7 @@ class _RetentionScanContext:
     config: object = None
     discovery_context: object = None
     discovery_actions: list = field(default_factory=list)
+    workspace_repairs: dict[tuple[Path, str, str], None] = field(default_factory=dict)
     pin_projection: object = None
     requested_roots: tuple[Path, ...] | None = None
     policy_fingerprint: str = ""
@@ -3151,7 +3155,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             raise OSError(22, "unsafe task state parent", str(work))
         self._remember(work, stamp, None)
         self._remember_scope(work, "settled")
-        if stamp is None or self._stamp(path) is None:
+        state_stamp = self._stamp(path) if stamp is not None else None
+        if state_stamp is None:
             self._remember(path, None, None)
             yield 1
             return external
@@ -3160,6 +3165,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 yield 1
                 continue
             status = str(row.get("status") or "").upper()
+            if state_stamp[3] == 0 and self.sources[path][0] == state_stamp:
+                # 预览读到的是临时保护状态，不能让下一轮沿用它而跳过真实修复。
+                external = True
+                if self.context.discovery_context is not None and row["task_id"] not in policy.legal_hold_task_ids:
+                    self.context.workspace_repairs[path, row["task_id"], row["primary_run_id"]] = None
             consulted = (status == "RUNNING" and path.is_relative_to(pins.home / "runs")
                          and row.get("task_id") not in policy.legal_hold_task_ids)
             external |= consulted
@@ -6298,6 +6308,10 @@ def _read_state(
 ) -> dict[str, Any] | None:
     report = read_json_object_report(path, context="memory_retention.state")
     if report.load_error is not None or not report.payload:
+        from ..user_space.run_workspace import empty_workspace_state
+
+        if empty_workspace_state(path):
+            return None  # 未写状态没有回收资格，引用扫描另核冻结身份。
         errors.append(_state_error(code, path))
         return None
     return report.payload
@@ -6860,7 +6874,10 @@ def _pin_rows(path: Path, *, required: bool = False, jsonl: bool | None = None):
         reader = io.BufferedReader(verifier) if verifier is not None else raw
         with io.TextIOWrapper(reader, encoding="utf-8") as source:
             is_jsonl = jsonl if jsonl is not None else path.suffix == ".jsonl"
-            rows = (json.loads(line) for line in source if line.strip()) if is_jsonl else (json.load(source),)
+            if not is_jsonl and before.st_size == 0:
+                rows = (_unwritten_task_pin(path),)
+            else:
+                rows = (json.loads(line) for line in source if line.strip()) if is_jsonl else (json.load(source),)
             for row in rows:
                 if not isinstance(row, dict):
                     raise ValueError("pin source contains non-object rows")
@@ -6877,11 +6894,23 @@ def _pin_rows(path: Path, *, required: bool = False, jsonl: bool | None = None):
     watch_pin_source(path)
 
 
+def _unwritten_task_pin(path: Path) -> dict:
+    from ..user_space.run_workspace import unwritten_workspace_state
+
+    state = unwritten_workspace_state(path)
+    if not state:
+        raise ValueError(f"空状态无法核实运行身份 {path}")
+    # 预览不写盘，只保护这一棵。留存执行和运行目录维护共用原状态写门。
+    return state
+
+
 # LLM: JSON对象入口完整耗尽读取器以核对首末FD和路径，不允许未验证首行充当权威状态。
 # 函数用途: 读取唯一pin状态对象，缺失或多对象拒绝。
 def _pin_object(path: Path) -> dict[str, Any]:
     contents = reference_pins._SOURCE_CONTENTS.get()
     buffered = contents.get("object_input") if contents is not None else None
+    if buffered is not None and buffered[0] == path and buffered[1] == b"":
+        return _unwritten_task_pin(path)
     rows = ([json.loads(buffered[1].decode("utf-8"))] if buffered is not None and buffered[0] == path
             else list(_pin_rows(path, required=True)))
     if len(rows) != 1 or not isinstance(rows[0], dict):
