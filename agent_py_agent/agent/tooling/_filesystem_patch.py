@@ -31,6 +31,7 @@ from .file_syntax_diagnostics import (
     attach_syntax_diagnostics,
     update_syntax_diagnostics,
 )
+from .filesystem_path_recovery import locate_path_hint, stale_write_hint, stale_write_result
 from .models import (
     EffectResolverPolicy,
     IdempotencyPolicy,
@@ -218,7 +219,7 @@ class ApplyPatchTool(FileSystemTool):
                 patch_started = True
                 touched = _apply_simple_patch(changes, self, versions=versions, diagnostics=diagnostics)
         except StaleFileVersionError as exc:
-            return ToolHandlerOutcome("apply_patch", False, str(exc), error_code="STALE_VERSION", effect_outcome="not_started", retryable=True)
+            return stale_write_result(self, exc)
         except (OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
             outcome = owner_quota_error_result("apply_patch", exc)
             if not patch_started and not outcome.effect_outcome:
@@ -250,6 +251,7 @@ class ApplyPatchTool(FileSystemTool):
                 False,
                 _patch_failure_message(exc),
                 error_code=exc.error_code,
+                next_action=stale_write_hint(self, exc.cause) if exc.error_code == "STALE_VERSION" else "",
                 effect_outcome="not_started" if untouched else "unknown",
                 result_envelope=envelope,
             ), diagnostics)
@@ -260,7 +262,7 @@ class ApplyPatchTool(FileSystemTool):
                 "apply_patch",
                 False,
                 str(exc),
-                error_code="PATH_NOT_FOUND",
+                error_code="PATH_NOT_FOUND", next_action=locate_path_hint(),
                 effect_outcome="not_started",
             )
         except WriteScopeError as exc:

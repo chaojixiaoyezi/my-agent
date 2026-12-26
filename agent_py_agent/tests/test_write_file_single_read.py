@@ -275,6 +275,7 @@ class _ReferencePreFixWriteTool(FileSystemTool):
                 False,
                 str(exc),
                 error_code="STALE_VERSION",
+                next_action='先调 read_file({"path": "shared.txt"}) 核对最新内容和 file_version，再决定如何合并，勿重放旧写入。',
                 effect_outcome="not_started",
                 retryable=True,
             )

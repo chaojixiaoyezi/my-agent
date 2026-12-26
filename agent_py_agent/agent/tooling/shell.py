@@ -67,6 +67,7 @@ from .background_process_launch import (
     validate_launch_owner_scopes,
 )
 from .listen_scope import DEFAULT_LISTEN_SCOPE, LISTEN_SCOPES, normalize_listen_scope
+from .filesystem_path_recovery import locate_path_hint
 from .models import (
     ApprovalPolicy,
     BaseTool,
@@ -427,7 +428,7 @@ def _working_dir_from_params(
             "run_command",
             False,
             f"COMMAND_ACCESS_DENIED: {field} does not exist or is not a directory: {target}",
-            error_code="PATH_NOT_FOUND",
+            error_code="PATH_NOT_FOUND", next_action=locate_path_hint(),
             effect_outcome="not_started",
         )
     mode = _normalize_access_mode(access_mode)

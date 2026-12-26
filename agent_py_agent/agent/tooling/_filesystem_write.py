@@ -78,6 +78,7 @@ from .file_syntax_diagnostics import (
     unavailable_observation,
     update_syntax_diagnostics,
 )
+from .filesystem_path_recovery import stale_write_result
 from .models import (
     EffectResolverPolicy,
     IdempotencyPolicy,
@@ -271,7 +272,7 @@ class WriteFileTool(FileSystemTool):
         try:
             request = _write_request(self, params)
         except StaleFileVersionError as exc:
-            return ToolHandlerOutcome("write_file", False, str(exc), error_code="STALE_VERSION", effect_outcome="not_started", retryable=True)
+            return stale_write_result(self, exc)
         except OSError as exc:
             return os_error_outcome(
                 "write_file",
@@ -434,7 +435,7 @@ def _atomic_write_or_error(
             if append_plan is not None:
                 bytes_written = append_plan.bytes_written
     except StaleFileVersionError as exc:
-        return 0, ToolHandlerOutcome("write_file", False, str(exc), error_code="STALE_VERSION", effect_outcome="not_started", retryable=True)
+        return 0, stale_write_result(tool, exc)
     except (OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
         outcome = owner_quota_error_result("write_file", exc)
         if not write_published and not outcome.effect_outcome:
