@@ -448,11 +448,12 @@ def run_manual_resume(
     from ..agent.agent_core.runtime.loop_models import RunParams
     from ..agent.agent_core.runtime.run_params import run_params_with_request_id
 
-    facts = _load_task_facts(agent, task_ref)
+    search = _ResumeSearch()
+    facts = _load_task_facts(agent, task_ref, search=search)
     if facts is None:
         return CliResumeOutcome(
             status="unresumable", rounds=0, final_result=None,
-            reason="task_facts_not_found",
+            reason=search.reason,
         )
     base_params = run_params_with_request_id(
         RunParams(
@@ -632,7 +633,21 @@ def _next_manual_resume_seq(agent: object, facts: dict) -> int | None:
     return max_seq + 1
 
 
-def _resume_workspace_facts(scope, work: Path, expected: str = "") -> dict | None:
+@dataclass
+class _ResumeSearch:
+    incomplete: bool = False
+    unreadable: bool = False
+
+    @property
+    def reason(self) -> str:
+        if self.incomplete:
+            return "task_search_incomplete"
+        if self.unreadable:
+            return "task_facts_unreadable"
+        return "task_facts_not_found"
+
+
+def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: str = "") -> dict | None:
     """目录或索引只给出位置，两份原件中已有的身份必须一致。"""
     import json
 
@@ -641,13 +656,12 @@ def _resume_workspace_facts(scope, work: Path, expected: str = "") -> dict | Non
     owner = scope.owner_root
     if not work.is_relative_to(owner) or ".." in work.parts:
         return None
+    card = RunFileSource(work / "task.yaml")
+    workspace = RunFileSource(work / "run_workspace.json")
     try:
-        card = RunFileSource(work / "task.yaml").read_bytes(owner_root=owner)
-        ws = json.loads(RunFileSource(work / "run_workspace.json").read_bytes(owner_root=owner))
-        if not isinstance(ws, dict):
-            return None
+        raw = card.read_bytes(owner_root=owner)
         meta = {}
-        for line in jsonl_lines(card.decode("utf-8")):
+        for line in jsonl_lines(raw.decode("utf-8")):
             key, _, value = line.strip().partition(":")
             if not value.strip() or key.startswith("#"):
                 continue
@@ -655,27 +669,42 @@ def _resume_workspace_facts(scope, work: Path, expected: str = "") -> dict | Non
                 meta[key.strip()] = json.loads(value)
             except json.JSONDecodeError:  # keep: 旧任务卡允许不带引号的纯文本字段
                 meta[key.strip()] = value.strip()
-    except FileNotFoundError:  # absent: 散件和整目录包都没有完整的续跑材料
+        if expected and meta.get("task_id") and meta["task_id"] != expected:
+            return None
+        ws = json.loads(workspace.read_bytes(owner_root=owner))
+        if not isinstance(ws, dict):
+            search.unreadable = True
+            return None
+    except FileNotFoundError:  # absent: 散件和整目录包都缺失时，区分缺一份与整个位置已不存在
+        search.unreadable |= card.read_found or workspace.exists()
         return None
     except (OSError, ValueError, RecursionError):  # keep: 拒绝损坏或越界的候选，保留原目录
+        search.unreadable = True
         return None
 
     root = work.parent
     for source in (meta, ws):
         if (source.get("owner_id") not in (None, "", scope.owner_id)
                 or source.get("owner_home") not in (None, "", str(owner))):
+            search.unreadable = True
             return None
     if (ws.get("task_root") not in (None, "", str(root)) or ws.get("work_dir") not in (None, "", str(work))
             or ws.get("output_dir") not in (None, "", str(root / "output"))):
+        search.unreadable = True
         return None
     for name in ("task_id", "run_id", "request_id"):
         if meta.get(name) and ws.get(name) and meta[name] != ws[name]:
+            search.unreadable = True
             return None
         meta[name] = meta.get(name) or ws.get(name) or ""
         if not isinstance(meta[name], str):
+            search.unreadable = True
             return None
     task_id = meta["task_id"] or meta["request_id"]
-    if not task_id or (expected and task_id != expected):
+    if not task_id:
+        search.unreadable = True
+        return None
+    if expected and task_id != expected:
         return None
     return {
         "task_id": task_id,
@@ -692,7 +721,7 @@ def _resume_workspace_facts(scope, work: Path, expected: str = "") -> dict | Non
     }
 
 
-def _resume_dirs(scope, ref: str):
+def _resume_dirs(scope, ref: str, search: _ResumeSearch):
     """运行和任务引用只定位到本人的 runs 或 tasks，任何引用都不授予目录访问权。"""
     import sqlite3
 
@@ -700,9 +729,21 @@ def _resume_dirs(scope, ref: str):
 
     owner = scope.owner_root
     try:
-        # 两份索引一起发布，平时点查按任务编号建键的那一份。
-        paths = lookup_task_ref(owner, ref, busy_retries=0)["paths"]
+        # 每次只推进一页发布源。半行或并发换代使续点不再前进时，不能从头空转。
+        offset = 0
+        while True:
+            result = lookup_task_ref(owner, ref, busy_retries=0)
+            coverage = result["coverage"]
+            if coverage["index_complete"]:
+                search.incomplete |= bool(coverage["index_errors_total"])
+                break
+            if coverage["index_offset"] <= offset:
+                search.incomplete = True
+                break
+            offset = coverage["index_offset"]
+        paths = result["paths"]
     except (OSError, sqlite3.Error, ValueError):  # keep: 定位投影暂不可读，仍核实原运行引用和旧任务卡
+        search.incomplete = True
         paths = ()
     for path in paths:
         root = owner / path
@@ -710,62 +751,72 @@ def _resume_dirs(scope, ref: str):
             yield root / "work"
     try:
         run = recent_run_ref(scope, ref)
-    except OSError:  # keep: 共享运行索引不可读不影响本户旧任务卡
+    except (OSError, ValueError):  # keep: 共享运行索引不可读不影响本户旧任务卡
+        search.incomplete = True
         run = None
     if run is not None:
         path = owner / run
         if path.is_relative_to(owner / "runs"):
             yield path if path.name == "work" else path / "work"
-    yield from _legacy_resume_dirs(owner)
+    yield from _legacy_resume_dirs(owner, search)
 
 
-def _legacy_resume_dirs(owner: Path):
+def _legacy_resume_dirs(owner: Path, search: _ResumeSearch):
     """没有发布位置的旧任务卡也能续跑，沿用定位器的单次目录预算。"""
     import os
 
     from ..agent.conversation.task_locator import TASK_LOCATOR_SCAN_MAX_FILES
     from ..agent.user_space.directory_paging import directory_page
 
-    days, _, _ = directory_page(owner, ("tasks",), {}, TASK_LOCATOR_SCAN_MAX_FILES, require_dir_fd=os.name != "nt")
-    remaining = TASK_LOCATOR_SCAN_MAX_FILES
-    for day in days:
-        if remaining <= 0:
-            break
+    def entries(parts):
+        cursor = {}
         try:
-            names, page, _ = directory_page(owner, ("tasks", day), {}, remaining, require_dir_fd=os.name != "nt")
-        except OSError:  # keep: 某一天的目录已移走或不安全，其余日期仍可定位
-            remaining -= 1
-            continue
-        remaining -= max(1, page.get("last_scanned", len(names)))
-        for name in names:
+            while True:
+                names, page, done = directory_page(owner, parts, cursor, TASK_LOCATOR_SCAN_MAX_FILES,
+                                                   require_dir_fd=os.name != "nt")
+                if cursor and page.get("directory_identity") != cursor.get("directory_identity"):
+                    search.incomplete = True
+                    return
+                yield from names
+                if done:
+                    return
+                if not page.get("last_scanned") or page == cursor:
+                    search.incomplete = True
+                    return
+                cursor = page
+        except (OSError, ValueError):  # keep: 一页不可读时继续其余日期，最终不能断言不存在
+            search.incomplete = True
+
+    for day in entries(("tasks",)):
+        for name in entries(("tasks", day)):
             yield owner / "tasks" / day / name / "work"
 
 
-def _load_task_facts(agent: object, task_ref: str) -> dict | None:
+def _load_task_facts(agent: object, task_ref: str, *, search: _ResumeSearch | None = None) -> dict | None:
     """先限定到当前用户，按显式目录或精确任务编号读取同一份续跑事实。"""
     from ..agent.user_space.home_indexes import task_ref_lookup_scope
 
+    search = search or _ResumeSearch()
     ref = str(task_ref or "").strip()
     if not ref or agent.home_paths is None or not agent.home_paths.owner_home_dir:
+        search.incomplete = True
         return None
     try:
         scope = task_ref_lookup_scope(agent.home_paths.owner_home_dir)
         explicit = Path(ref).expanduser().absolute()
     except (OSError, ValueError, RuntimeError):  # keep: 无法核实个人目录时不尝试读取指定位置
+        search.incomplete = True
         return None
     owner = scope.owner_root
     if explicit.is_relative_to(owner) and ".." not in explicit.parts:
         work = explicit if explicit.name == "work" else explicit / "work"
-        facts = _resume_workspace_facts(scope, work)
+        facts = _resume_workspace_facts(scope, work, search)
         if facts is not None:
             return facts
     if Path(ref).is_absolute() or len(Path(ref).parts) != 1:
         return None
-    try:
-        for work in _resume_dirs(scope, ref):
-            facts = _resume_workspace_facts(scope, work, ref)
-            if facts is not None:
-                return facts
-    except OSError:  # absent: 本户没有可读的旧任务目录
-        return None
+    for work in _resume_dirs(scope, ref, search):
+        facts = _resume_workspace_facts(scope, work, search, ref)
+        if facts is not None:
+            return facts
     return None

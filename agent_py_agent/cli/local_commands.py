@@ -139,12 +139,14 @@ def _run_owned_agent(agent, args, completion_status_ref: list[str]) -> int:
             print("[task_resume] 会话持久化失败", exc)
             return 2
         result = outcome.final_result
-        if outcome.status == "unresumable":
-            print(
-                "[task_resume]\n"
-                "无法续跑该任务：找不到任务事实源（task.yaml / run_workspace.json）。\n"
-                "请确认传入的是任务 ID 或任务目录路径。"
-            )
+        if outcome.status == "unresumable" and outcome.rounds == 0:
+            spinner.stop()
+            messages = {
+                "task_search_incomplete": "任务查找未完成，续跑未启动。请稍后重试或指定本人的任务目录。",
+                "task_facts_unreadable": "任务原件不可读或身份不一致，续跑未启动。请核对 task.yaml 和 run_workspace.json。",
+                "task_facts_not_found": "未找到该任务，续跑未启动。请核对任务 ID 或本人的任务目录路径。",
+            }
+            print(f"[task_resume] {outcome.reason}\n{messages[outcome.reason]}")
             return 2
         spinner.stop()
         print_run_result(result, show_prompt=args.show_prompt, streamed_text=str(stream_state["text"]))

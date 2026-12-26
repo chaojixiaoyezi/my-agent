@@ -410,9 +410,10 @@ class RunFileSource:
                 data = self.path.read_bytes()
             else:
                 from ..common.nofollow_fs import read_bytes_snapshot_beneath
+                from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES
 
                 snapshot = read_bytes_snapshot_beneath(owner_root, self.path.relative_to(owner_root).parts,
-                                                        max_bytes=None)
+                                                        max_bytes=STORAGE_LANE_SLICE_BYTES)
                 if snapshot is None:
                     raise FileNotFoundError(self.path)
                 data = snapshot.content
