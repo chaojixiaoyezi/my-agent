@@ -619,7 +619,7 @@ def _reserve_successor_creation(store, request, *, selection):
         created = True
         return initial.to_dict()
 
-    payload = update_json_file_atomic(path, reserve)
+    payload = update_json_file_atomic(path, reserve, durable=lambda: created)
     return ThreadTaskLink.from_dict(payload), created
 
 

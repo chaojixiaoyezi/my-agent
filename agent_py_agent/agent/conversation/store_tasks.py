@@ -94,22 +94,13 @@ def _update_thread_file_atomic(
         committed = True
         _drop_cached_thread(path)
 
-    if update_json_file_atomic.__module__.endswith(".gateway_parts.io"):
-        try:
-            return update_json_file_atomic(
-                path,
-                updater,
-                require_existing=require_existing,
-                commit_scope=on_commit,
-            )
-        except BaseException:
-            if not committed:
-                _drop_cached_thread(path)
-            raise
     try:
-        return update_json_file_atomic(path, updater, require_existing=require_existing)
+        return update_json_file_atomic(
+            path, updater, require_existing=require_existing, commit_scope=on_commit, durable=durable,
+        )
     finally:
-        _drop_cached_thread(path)
+        if not committed:
+            _drop_cached_thread(path)
 
 
 # LLM: 身份只来自 typed keyword；已有主根不能被新发言人覆盖，旧未知根不自动补认。
@@ -1247,10 +1238,13 @@ class TaskStore:
             if work_kind and work_name:
                 _assert_no_named_task_conflict(self, thread.thread_id, task_id, work_kind, work_name)
             path = self.storage.task_path(task_id)
+            created = False
 
             # 原件已打包删除时以打包修订为当前值合并（锁内读），新散件为准；绝不当作新任务重建。
             def write(data):
+                nonlocal created
                 data = _current_link_payload(path, data)
+                created = not data
                 return _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
                     data,
                     request=request,
@@ -1262,16 +1256,15 @@ class TaskStore:
                     pack_origin=pack_origin,
                 ), host_channel_actor, thread), host_message_context).to_dict()
 
-            payload = update_json_file_atomic(path, write)
+            payload = update_json_file_atomic(path, write, durable=lambda: created and not pack_origin)
             link = ThreadTaskLink.from_dict(payload)
             indexed_thread = self.update_thread_index(
                 thread.thread_id,
                 task_id,
                 link.status,
                 current,
-                # 没分页的会话里，独立派发的任务只登记在会话这一行：任务文件已经落盘，这一行也要等，断电后会话才找得到它。
-                # 跟着当前消息走的任务，重做这句话时会再登记；分了页的，成员文件自己等过落盘。
-                durable=not link.pack_origin and thread.task_history_version == 0,
+                # 分页成员只记历史位置，独立任务的活动身份仍要随会话行落盘。
+                durable=not link.pack_origin,
             )
             sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
             return link
@@ -1710,7 +1703,10 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         return None
     link = ThreadTaskLink.from_dict(payload)
     # 终态保留历史身份但移出热索引；原文件锁内合并，避免并发任务索引互相覆盖。
-    indexed_thread = store.update_thread_index(link.thread_id, task_id, link.status, current)
+    indexed_thread = store.update_thread_index(
+        link.thread_id, task_id, link.status, current,
+        durable=not link.pack_origin and link.status not in THREAD_TASK_LINK_INACTIVE_STATUSES,
+    )
     sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
     _close_terminal_task_effects(store, link, current)
     return link

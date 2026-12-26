@@ -746,6 +746,7 @@ def update_json_file_atomic(
     *,
     require_existing: bool = False,
     force_write: bool = False,
+    durable: bool | Callable[[], bool] = False,
     blocking: bool = True,
     deadline: float | None = None,
     commit_scope: Callable[[], AbstractContextManager[None]] | None = None,
@@ -776,11 +777,15 @@ def update_json_file_atomic(
         ):
             check_io_deadline(deadline)
             return updated
+        # 只有更新器在原锁内读到当前记录后，才知道这次是否首次发布。
+        persist = durable() if callable(durable) else durable
         options = {} if deadline is None else {"deadline": deadline}
+        if persist:
+            options["durable"] = True
         check_io_deadline(deadline)
         with _ready_projection_scope(path, updated, blocking=blocking, deadline=deadline, after_ready=ready.callback,
                                      directory_before=directory_before):
-            with _kept_write_in_time(ref, deadline, blocking=blocking, durable=False):
+            with _kept_write_in_time(ref, deadline, blocking=blocking, durable=persist):
                 _mark_gateway_request_started()
                 # 可选提交门只包最后的真实替换；原始读取、严格代次校验及写入去重保持原语义。
                 with commit_scope() if commit_scope is not None else nullcontext():
