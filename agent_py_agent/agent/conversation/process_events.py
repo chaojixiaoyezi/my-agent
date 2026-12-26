@@ -329,7 +329,7 @@ def reconcile_process_completions(agent: object, *, deadline: float | None = Non
         else:
             _LOG.warning("PROCESS_COMPLETION_STORE_ERRORS count=%s shown=%s omitted=%s details=%s",
                          len(errors), len(details), len(errors) - len(details), json.dumps(details, ensure_ascii=False))
-    sent = sum(_reconcile_process_record(store, authority, payload, root=root) for payload in records)
+    sent = sum(_reconcile_process_record(store, authority, payload) for payload in records)
     _prune_consumed_process_records(store, authority)
     return sent
 
@@ -442,7 +442,7 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
                     return sent
                 if payload is not None and enabled:
                     progress.live_until.pop(name, None)
-                    sent += _reconcile_process_record(store, authority, payload, root=authority.root, deadline=deadline,
+                    sent += _reconcile_process_record(store, authority, payload, deadline=deadline,
                                                       live_until=progress.live_until)
                 if payload is not None and _may_still_notify(store, payload):
                     progress.open_names.append(name)
@@ -463,7 +463,7 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
     return sent
 
 
-def _reconcile_process_record(store, authority, payload, *, root, deadline=None, live_until=None) -> int:
+def _reconcile_process_record(store, authority, payload, *, deadline=None, live_until=None) -> int:
     if not _may_still_notify(store, payload):
         return 0
     target = payload["completion_target"]
@@ -474,9 +474,9 @@ def _reconcile_process_record(store, authority, payload, *, root, deadline=None,
     session_id = str(payload["session_id"])
     try:
         if deadline is None:
-            summary = _process_completion_status(session_id, root, payload=payload)
+            summary = _process_completion_status(session_id, authority, payload=payload)
         else:
-            lock = process_registry._root_lock(str(root))
+            lock = process_registry._root_lock(str(authority.root))
             if not lock.acquire(blocking=False):
                 return 0  # 这条进程仍在同一活跃目录，下轮再次核实。
             try:

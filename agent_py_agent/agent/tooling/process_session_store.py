@@ -41,6 +41,7 @@ from ..common.nofollow_fs import (
 from ..common.step_looks import step_real_path
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..io.sqlite_pool import open_budgeted_sqlite
+from ..path_access_policy import real_path
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
 from ..settings.defaults import (
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
@@ -813,7 +814,7 @@ class ProcessSessionTransaction:
         if not self.active:
             raise RuntimeError("managed process transaction is no longer active")
 
-    # 函数用途: 在原目录锁内用已核验的列表定位本激活可能欠清理的记录，逐个重读后再交给调用者。
+    # 准入仍在目录锁内逐条现查完整指纹，不能拿目录戳或单独的 inode 当作清理证据。
     def activation_records(self, scope: dict) -> list[dict[str, object]]:
         self._require_active()
         hit = _current_process_folder(self.root)
@@ -833,20 +834,20 @@ class ProcessSessionTransaction:
         else:
             records = hit.activation_records
         result = []
+        previous = _process_record_files(self.root)
         for record in records:
             if record.get("activation_scope") != scope:
                 continue
             session_id = record["session_id"]
             try:
-                _listed_metadata(self.root, f"{session_id}.json", None)
-                current = read_process_record(self.root, session_id)
+                current, _ = _read_listed_record(self.root, f"{session_id}.json", previous.entries, {})
             except (OSError, ValueError, TypeError) as exc:
                 raise ValueError("插件原资源目录不可读") from exc
-            if current is None or current.get("activation_scope") != scope:
+            if not isinstance(current, dict) or current.get("activation_scope") != scope:
                 raise ValueError("插件原资源记录已变化")
             if current.get("termination") is not None and not isinstance(current["termination"], dict):
                 raise ValueError(f"插件原资源清理凭证格式无效，未准入。请核对 {session_id}.json 的 termination 对象")
-            result.append(current)
+            result.append(deepcopy(current))
         return result
 
     # LLM: 损坏与缺失不合并；这里抛出读取错误，让更高层决定是否能执行副作用。
@@ -1448,7 +1449,7 @@ class ProcessSessionStore:
     # LLM: 构造只规范路径，不创建目录；缺失目录的纯查询保持无副作用。
     # 函数用途: 绑定一个后台会话权威目录。
     def __init__(self, root: str | Path) -> None:
-        self.root = Path(root).expanduser().resolve(strict=False)
+        self.root = real_path(Path(root).expanduser())
 
     # LLM: 文件地址只由已校验句柄生成，不能接受分隔符、相对路径或不匹配正文的别名。
     # 函数用途: 返回 session 的原 JSON 路径。
