@@ -23,6 +23,7 @@ from ..common.json_io import (
     locked_json_path,
 )
 from ..common.step_looks import step_real_path
+from ..path_access_policy import resolve_access_path
 from ..user_space.owner_quota import (
     OwnerQuotaAdmission,
     OwnerQuotaChange,
@@ -365,7 +366,7 @@ class PersonaRepository:
                 path = self.owner_home / "AGENTS.md"
         if not str(path):
             raise PersonaRepositoryError(f"{target} path is unavailable")
-        resolved = path.resolve(strict=False)
+        resolved = resolve_access_path(path)
         try:
             resolved.relative_to(self.owner_home)
         except ValueError as exc:
@@ -374,6 +375,41 @@ class PersonaRepository:
 
     def snapshot(self) -> dict[str, PersonaDocumentSnapshot]:
         return {target: self.load(target) for target in ("agents", "soul", "user")}
+
+    # 函数用途: 给同一步的线程渲染核对原件。显式来源、管理员底稿或刚写过的文档仍逐次加载。
+    def projection_stamp(self) -> tuple | None:
+        from .agents_source_repository import AgentsSourceRepository
+
+        source = self.agents_source
+        if not isinstance(source, AgentsSourceRepository) or source.default_path != self.paths["agents"]:
+            return None
+        governance, _ = _get_managed_governance()
+        if governance(self.owner_home) is not None:
+            return None
+        try:
+            if resolve_access_path(self.owner_home) != self.owner_home:
+                return None
+            try:
+                source.config_path.lstat()
+            except FileNotFoundError:  # absent: 只有缺少显式来源配置才按固定的三个本地原件核对。
+                pass
+            else:
+                return None
+            stamps = []
+            for path in self.paths.values():
+                if path.parent != self.owner_home:
+                    return None
+                info = path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or not cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns))):
+                    return None
+                stamps.append((str(path), cache_stat_signature(info)))
+        except (OSError, ValueError, RuntimeError):  # absent: 无法核实原件时交还原加载流程给出准确诊断。
+            return None
+        factory = _agents_factory_cache_stamp(self)
+        if factory is None:
+            return None
+        return source, self._explicit_prompt_max_chars, factory, tuple(stamps)
 
     # LLM: 只汇总既有安全加载诊断，不暴露正文或私有路径。
     # 函数用途: 返回运行时人格来源健康状态。
@@ -393,7 +429,7 @@ class PersonaRepository:
                 info = path.lstat()
             except FileNotFoundError:
                 return prepend_managed_persona_base(self, target, _empty_persona_snapshot(target, "missing"))
-            resolved_key = str(path.resolve(strict=False))
+            resolved_key = str(resolve_access_path(path))
             max_chars_key = getattr(self, "_explicit_prompt_max_chars", self.prompt_max_chars)
             factory_stamp: tuple[object, ...] | None = _agents_factory_cache_stamp(self) if target == "agents" else ()
             cached: PersonaDocumentSnapshot | None = None

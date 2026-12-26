@@ -200,3 +200,40 @@ def test_policy_changes_and_paths(homes, monkeypatch):
             fresh = _repository(home, (blocked,)).agents_source
             fresh.require_permission(fresh._default_configuration())
             assert fresh.path_policy.dangerous_roots[0] == moved
+
+
+# 函数用途: 稳定段与同一步模型请求复用输入，下一步重新看用户原件和线程失效屏障。
+def test_persona_render_calls(homes, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.prompting_parts.builder import _thread_persona_context
+    from agent_py_agent.agent.prompting_parts.thread_persona import ThreadPersonaScope
+
+    # 文件先放稳再测第二问，不等待墙钟。下方恢复真实时钟，核实同一步中新写的原件。
+    totals = []
+    for home in homes:
+        monkeypatch.setenv("HOME", str(home.root.parent))
+        repo = _repository(home, DEFAULT_DANGEROUS_PATH_ROOTS)
+        builder = SimpleNamespace(home_paths=home, persona_repository=repo, config=SimpleNamespace(home_context_enabled=True),
+                                  _persona_projection=None)
+        scope = ThreadPersonaScope("ask", 0, "profile", ("echo", "native"))
+        request = SimpleNamespace(thread_persona=scope)
+        home.owner_user_md.write_text("本轮读原文甲。", encoding="utf-8")
+        with step_looks.one_step():
+            before = _thread_persona_context(builder, request, False)
+            assert any("本轮读原文甲" in item for item in before[0])
+        with step_looks.one_step():
+            with monkeypatch.context() as aged:
+                later = time.time() + 2 * cache_freshness.CACHE_TRUST_AGE_SECONDS
+                aged.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: later))
+                stable = _thread_persona_context(builder, request, False)
+                with _count_calls(monkeypatch) as calls:
+                    assert _thread_persona_context(builder, request, False) == stable
+                print(home.owner_id, "复看", calls)
+                totals.append(calls.total())
+            home.owner_user_md.write_text("本轮读新文乙。", encoding="utf-8")
+            assert "本轮读新文乙" in _thread_persona_context(builder, request, False)[1]
+        with step_looks.one_step():
+            assert "本轮读新文乙" in _thread_persona_context(builder, request, False)[1]
+    _bounded("同一步再次渲染", totals, 110)
