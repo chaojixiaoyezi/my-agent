@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
+from itertools import combinations
 
 import pytest
 
@@ -29,6 +30,16 @@ OLD = {
     "idx_telemetry_task_status": "telemetry_task_calls(status, started_at, task_id)",
     "idx_telemetry_task_trigger": "telemetry_task_calls(trigger_kind, started_at, task_id)",
     "idx_tool_operations_run": "tool_operations(agent_run_id)",
+    "idx_llm_records_task_keyset": "llm_call_records(owner_id, task_id, created_at DESC, record_id DESC)",
+    "idx_llm_records_model_keyset": "llm_call_records(owner_id, model, created_at DESC, record_id DESC)",
+    # 按旧账本的筛选组合独立重建，确保迁移既不漏删也不误删。
+    **{
+        "idx_llm_records_filter_" + "_".join(fields):
+            "llm_call_records(owner_id, " + ", ".join(fields) + ", created_at DESC, record_id DESC)"
+        for width in range(1, 5)
+        for fields in combinations(("task_id", "role", "model", "status"), width)
+        if fields not in {("task_id",), ("model",)}
+    },
 }
 LOOKUPS = {
     "agent_attempts WHERE agent_run_id=?": "sqlite_autoindex_agent_attempts_2",
