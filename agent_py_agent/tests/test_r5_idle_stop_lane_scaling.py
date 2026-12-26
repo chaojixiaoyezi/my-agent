@@ -179,15 +179,18 @@ def test_new_stop_converges_at_once_and_a_quiet_stop_on_its_terminal(gateway, mo
 def test_cleanup_outcome_rouses_a_quiet_stop(gateway, monkeypatch):
     agent, paths, _ = gateway
     _hold_queued_settlement(monkeypatch)
-    _pending_stops(gateway, 1)
+    queued, = _pending_stops(gateway, 1).values()
     clock = _Clock()
     monkeypatch.setattr(stop_convergence, "time", clock)
     _run_lane(agent, paths, clock, clock.now + _STEADY_FROM_SECONDS)
     assert operations.drain_stop_obligations(agent, paths) > stop_convergence._STOP_CHECK_MAX_SECONDS
-    # 本进程资源清理出了结果（停止证明读的进程内事实）：车道下一拍提前复查。
+    # 无关清理不唤醒；原目标的本进程资源清理出了结果，车道下一拍提前复查。
     stop_convergence.note_cleanup_started("synthetic-root")
     stop_convergence.run_tracked_cleanup("synthetic-root", lambda: {"main": {"status": "not_selected"},
                                                                      "children": {"ok": True}})
+    assert operations.drain_stop_obligations(agent, paths) > stop_convergence._STOP_CHECK_MAX_SECONDS
+    stop_convergence.note_cleanup_started(queued.stem)
+    stop_convergence.run_tracked_cleanup(queued.stem, lambda: (True, True))
     assert operations.drain_stop_obligations(agent, paths) <= stop_convergence._STOP_CHECK_BASE_SECONDS
 
 

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import subprocess
 import sys
 import time
@@ -11,7 +13,10 @@ from types import SimpleNamespace
 
 from agent_py_agent.agent.gateway_parts import control_operation_service as ops
 from agent_py_agent.agent.gateway_parts import control_service
+from agent_py_agent.agent.gateway_parts import stop_convergence as stops
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.session_lock import service as session_lock
+from agent_py_agent.agent.subagents.cancellation import checkpoint_stopped_runner
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_s4_5g_idle_floor import DAY, _fs_calls, _settle_directory
 
@@ -173,3 +178,242 @@ def test_resume_changed_directory_without_reopening_young_receipts(tmp_path, mon
         _cold(paths)
     _compare(capsys, "resume", rows)
     assert all(row["rereads"] == 0 for row in rows)
+
+
+# 函数用途: 生成数周前仅欠冻结执行器物证的终态回执与旧版登记。
+def _waiting(paths, number):
+    receipt = _receipt(number)
+    root, run = f"request-{number}", f"run-{number}"
+    when = _NOW - 21 * DAY
+    ids = dict(roots=[root], requests=[], processes=[], turns=[])
+    manifest = dict(schema=stops.STOP_MANIFEST_SCHEMA, complete=True, frozen_at=when, stop_started_at=when,
+                    thread_ids=["thread"], candidates=ids, acted=ids, stop_requests=[], stop_attempts=[],
+                    stop_request_generations={}, late_proof_window_seconds=600,
+                    runner_refs=[[root, run, "attempt", "session"]])
+    convergence = dict(pending=[dict(kind="runner", id=run, missing=["physical_exit"])], pending_count=1)
+    receipt = replace(receipt, state="physical_exit_unconfirmed", updated_at=when, stop_manifest=manifest,
+                      result=dict(kind="stop", ok=False, message="未确认", details=dict(convergence=convergence)))
+    _store(paths, receipt)
+    path = paths.root / "stop_obligations" / f"{receipt.operation_id}.json"
+    path.write_text(json.dumps(dict(schema_version=stops._OBLIGATION_SCHEMA,
+                                    operation_id=receipt.operation_id, noted_at=when)), encoding="utf-8")
+    return receipt
+
+
+# 函数用途: 按真实车道的页宽取到本拍到期的全部义务，不能靠截断掩盖唤醒风暴。
+def _drain(agent, paths):
+    for _ in range(256):
+        wait = ops.drain_stop_obligations(agent, paths)
+        if wait != 0:
+            return wait
+    raise AssertionError("停止车道没有退避")
+
+
+# 函数用途: 为原代核验提供受控会话，实际执行既有子代理撤权和终态证据判断。
+def _agent(finished, visits, archived=()):
+    # 函数用途: 尚无物证时保持执行中，指定的同代会话随后发表退出时刻。
+    def load(run):
+        visits[run] += 1
+        done = run in finished
+        session = dict(schema_version="runner_session_pool.v1", run_id=run, attempt_id="attempt",
+                       session_id="session", started_at=_NOW - 22 * DAY,
+                       status="completed" if done else "running", ended_at=_NOW - DAY if done else 0)
+        attrs = {"runner_session": session}
+        if run in archived:
+            attrs["runner_session_history"] = [session]
+            attrs["runner_session"] = dict(session, attempt_id="next", session_id="next", status="running", ended_at=0)
+        return SimpleNamespace(id=run, attributes=attrs, status="CANCELLED")
+
+    manager = SimpleNamespace(load=load, persistence=SimpleNamespace(checkpoint_runner_exits=lambda refs: False))
+
+    # 函数用途: 复用原代会话检查，保留终态、未知两种结果的真实分支。
+    def checkpoint(run, attempt, session, *, now):
+        return checkpoint_stopped_runner(manager, run, attempt, session, now=now)
+
+    manager.lifecycle = SimpleNamespace(checkpoint_stopped_runner=checkpoint)
+    return SimpleNamespace(subagents=manager)
+
+
+# 函数用途: 在无关清理、重启和新停止到来时，旧义务不再整批撕开退避窗口。
+def test_quiet_proofs_do_not_restart_on_cleanup_or_reboot(tmp_path, monkeypatch, capsys):
+    clock = SimpleNamespace(now=_NOW, monotonic=time.monotonic)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(stops, "time", clock)
+    monkeypatch.setattr(ops, "time", clock)
+    monkeypatch.setattr(stops, "_INDEXES", {})
+    monkeypatch.setattr(stops, "_CLEANUPS", stops.OrderedDict())
+    monkeypatch.setattr(control_service, "_request_agent_for_scope", lambda agent, scope: agent)
+    rows, cases = [], []
+    for size in _SIZES:
+        paths = gateway_paths_from_root(tmp_path / str(size))
+        for directory in ("control_operations", "stop_obligations"):
+            (paths.root / directory).mkdir(parents=True)
+        waits = [_waiting(paths, i) for i in range(size)]
+        (paths.root / "stop_obligations" / "broken.json").write_bytes(b"{")
+        assert stops.due_stop_obligations(paths)[0]
+        for receipt in waits:
+            stops.mark_stop_obligation_state(paths, receipt.operation_id, _NOW - DAY, manifest=receipt.stop_manifest)
+            for step in (0, 0.25, 0.75, 1.75, 3.75, 7.75, 15.75, 31.75):
+                stops.defer_stop_obligation(paths, receipt.operation_id, now=_NOW + step, quiet_until=math.inf)
+        clock.now = _NOW + 36
+        assert stops.due_stop_obligations(paths)[0] == []
+        done, visits = set(), Counter()
+        agent = _agent(done, visits)
+        stops.note_cleanup_started("other")
+        stops.run_tracked_cleanup("other", lambda: (True, True))
+        with _fs_calls() as cleanup:
+            ops.drain_stop_obligations(agent, paths)
+            clock.now += 0.5
+            _drain(agent, paths)
+        before = visits.total()
+        stops._INDEXES.clear()
+        clock.now += 1
+        fresh = _receipt(size)
+        _store(paths, fresh)
+        assert stops.note_stop_obligation(paths, fresh.operation_id)
+        # 两条车道并发启动，保留车道可能先来。此时停止车道还没有内存索引。
+        _settle_directory(paths)
+        past = time.time() - 60
+        os.utime(paths.root / "stop_obligations", (past, past))
+        with _fs_calls() as cold:
+            first = ops.prune_terminal_control_operations(
+                paths, now=clock.now, retention_days=7, max_entries=4096, max_ms=5000)
+        _cold(paths)
+        with _fs_calls() as restart:
+            wait = _drain(agent, gateway_paths_from_root(paths.root))
+        assert not (paths.root / "stop_obligations" / f"{fresh.operation_id}.json").exists()
+        _settle_directory(paths)
+        os.utime(paths.root / "stop_obligations", (past, past))
+        with _fs_calls() as retention:
+            checked = ops.prune_terminal_control_operations(
+                paths, now=clock.now, retention_days=7, max_entries=4096, max_ms=5000)
+        rows.append(dict(cleanup=sum(cleanup.values()), proofs=before, restart=sum(restart.values()),
+                         rechecks=visits.total() - before, cold=sum(cold.values()), retention=sum(retention.values())))
+        assert wait is not None
+        cases.append((paths, waits, agent, done, visits, first, checked, stops._INDEXES.pop(stops._root_key(paths))))
+        clock.now = _NOW
+    _compare(capsys, "quiet", rows)
+    assert all(row["proofs"] == row["rechecks"] == 0 for row in rows)
+    for paths, waits, agent, done, visits, first, checked, index in cases:
+        size = len(waits)
+        assert first["examined"] == 1 and first["kept_referenced"] == size and not first["budget_exhausted"]
+        assert checked["examined"] == 0 and checked["kept_referenced"] == size and not checked["budget_exhausted"]
+        stops._INDEXES[stops._root_key(paths)] = index
+        clock.now = _NOW + 37.5
+        visits.clear()
+        done.add("run-1")
+        cleanup_key = stops.stop_authority_close_key("request-1")
+        stops.note_cleanup_started(cleanup_key)
+        stops.run_tracked_cleanup(cleanup_key, lambda: (True, True))
+        targeted = ops.drain_stop_obligations(agent, paths)
+        assert targeted == stops._STOP_CHECK_BASE_SECONDS
+        clock.now += targeted
+        _drain(agent, paths)
+        assert visits == {"run-1": 1}
+        closed = ops.read_gateway_control_operation(paths, waits[1].operation_id)
+        assert closed.state == "physical_exit_unconfirmed"
+        assert closed.result["details"]["convergence"]["identity_observation_closed"] is True
+        assert not (paths.root / "stop_obligations" / f"{closed.operation_id}.json").exists()
+        # 停机跨过到期时刻后应立即核证一次；仍未知的原代继续留在封顶间隔。
+        stops._INDEXES.clear()
+        clock.now += stops._STOP_QUIET_MAX_SECONDS
+        urgent = _receipt(size + 1)
+        _store(paths, urgent)
+        assert stops.note_stop_obligation(paths, urgent.operation_id)
+        new, page, _ = stops.due_stop_batches(paths)
+        assert new == [urgent.operation_id] and len(page) + 1 == stops._STOP_OBLIGATION_PAGE_RECORDS
+        ops.drain_stop_obligations(agent, paths, page=new)
+        assert not (paths.root / "stop_obligations" / f"{urgent.operation_id}.json").exists()
+        ops.drain_stop_obligations(agent, paths, page=page)
+        index = stops._INDEXES[stops._root_key(paths)]
+        assert all(index.records[op]["next_check_at"] == clock.now + stops._STOP_QUIET_MAX_SECONDS for op in page)
+        _settle_directory(paths)
+        os.utime(paths.root / "stop_obligations", (past, past))
+        _pass(paths, clock.now)
+        lost = paths.root / "stop_obligations" / f"{waits[0].operation_id}.json"
+        lost.unlink()
+        _pass(paths, clock.now)
+        assert json.loads(lost.read_bytes())["noted_at"] == waits[0].stop_manifest["frozen_at"]
+        _cold(paths)
+        stops._INDEXES.clear()
+
+
+# 函数用途: 真实推进未知原代至封顶，外进程换代立即结清，机器重启只认原会话的退出证据。
+def test_quiet_external_change_and_machine_boot(tmp_path, monkeypatch, capsys):
+    clock = SimpleNamespace(now=_NOW, monotonic=time.monotonic, boot="machine-a")
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(stops, "time", clock)
+    monkeypatch.setattr(ops, "time", clock)
+    monkeypatch.setattr(session_lock, "_host_boot_id", lambda: clock.boot)
+    monkeypatch.setattr(stops, "_INDEXES", {})
+    monkeypatch.setattr(control_service, "_request_agent_for_scope", lambda agent, scope: agent)
+    rows = []
+    for size in _SIZES:
+        clock.now, clock.boot = _NOW, "machine-a"
+        paths = gateway_paths_from_root(tmp_path / str(size))
+        for folder in ("control_operations", "stop_obligations"):
+            (paths.root / folder).mkdir(parents=True)
+        for i in range(size):
+            _store(paths, _receipt(i))
+        first, second = (_waiting(paths, i) for i in (size, size + 1))
+        done, visits, archived = set(), Counter(), set()
+        agent = _agent(done, visits, archived)
+        for expected in (0.25, 0.5, 1, 2, 4, 8, 16, 30):
+            assert _drain(agent, paths) == expected
+            if expected < 30:
+                clock.now += expected
+        visits.clear()
+        stops._INDEXES.clear()
+        target = ops.gateway_control_operation_path(paths, first.operation_id)
+        staged = paths.root / "old-version"
+        staged.write_text(json.dumps(_receipt(size).to_dict()), encoding="utf-8")
+        subprocess.run([sys.executable, "-I", "-c", "import os,sys; os.replace(sys.argv[1],sys.argv[2])",
+                        staged, target], check=True)
+        calendar = paths.root / "projection_state" / "stop_obligation_calendar.log"
+        calendar.parent.mkdir(exist_ok=True)
+        with calendar.open("ab") as handle:
+            handle.write(b"torn")
+        with _fs_calls() as replaced:
+            assert _drain(agent, paths) == 30
+        assert not visits and not (paths.root / "stop_obligations" / target.name).exists()
+        # 外进程用原文件名重新登记，旧的退避不能推迟核验，原代依然没有退出证据。
+        registration = paths.root / "stop_obligations" / f"{second.operation_id}.json"
+        staged.write_bytes(registration.read_bytes())
+        subprocess.run([sys.executable, "-I", "-c", "import os,sys; os.replace(sys.argv[1],sys.argv[2])",
+                        staged, registration], check=True)
+        with _fs_calls() as changed:
+            assert _drain(agent, paths) == stops._STOP_CHECK_BASE_SECONDS
+        assert visits and registration.exists()
+        clock.boot = "machine-b"
+        stops._INDEXES.clear()
+        run = f"run-{size + 1}"
+        done.add(run)
+        archived.add(run)
+        with _fs_calls() as reboot:
+            assert _drain(agent, paths) is None
+        final = ops.read_gateway_control_operation(paths, second.operation_id)
+        assert final.state == "physical_exit_unconfirmed"
+        assert final.result["details"]["convergence"]["identity_observation_closed"]
+        assert set(visits) == {run}
+        # 原代退出证据超过一页，按原有每页上限核完全部后就停止预约。
+        many = _waiting(paths, size + 2)
+        damaged = paths.root / "stop_obligations" / "overflow.json"
+        damaged.write_text(json.dumps(dict(schema_version=stops._OBLIGATION_SCHEMA,
+                                           operation_id=damaged.stem, noted_at=10 ** 512)), encoding="utf-8")
+        root = many.stop_manifest["acted"]["roots"][0]
+        refs = [[root, f"child-{i}", "attempt", "session"] for i in range(2 * stops._STOP_PENDING_DETAIL_RECORDS + 1)]
+        many.stop_manifest["runner_refs"] = refs
+        many.result["details"]["convergence"]["pending_count"] = len(refs)
+        _store(paths, many)
+        done.update(ref[1] for ref in refs)
+        stops._INDEXES.clear()
+        with _fs_calls() as pages:
+            for delay in (0.25, 0.5):
+                assert _drain(agent, paths) == delay
+                clock.now += delay
+            assert _drain(agent, paths) is None
+        assert all(visits[ref[1]] == 1 for ref in refs)
+        assert not damaged.exists()
+        rows.append(dict(replaced=sum(replaced.values()), changed=sum(changed.values()),
+                         reboot=sum(reboot.values()), pages=sum(pages.values())))
+    _compare(capsys, "identity", rows)

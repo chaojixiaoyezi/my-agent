@@ -644,6 +644,7 @@ class _ControlRetentionProof:
     held_until: float | None
     recheck: OrderedDict[str, tuple | None]
     calendar: _ReceiptCalendar
+    registration_stamp: tuple | None
 
 
 @dataclass
@@ -652,6 +653,8 @@ class _ControlRetentionScan:
     audit_after: float
     calendar: _ReceiptCalendar
     entries: Any = None
+    registered: dict[str, int] = field(default_factory=dict)
+    registration_stamp: tuple | None = None
     oldest: float = math.inf
     remaining: int = 0
     recheck: OrderedDict[str, tuple | None] = field(default_factory=OrderedDict)
@@ -698,16 +701,22 @@ def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadli
     if scan is None:
         if proof is not None and proof.stamp == stamp:
             scan = _ControlRetentionScan(stamp, proof.audit_after, proof.calendar, oldest=proof.oldest,
+                                         registration_stamp=proof.registration_stamp,
                                          remaining=min(8, len(proof.recheck)), recheck=proof.recheck)
         else:
+            from .stop_convergence import registered_stop_proofs
+
             if previous is not None and previous.stamp[:2] == stamp[:2]:
                 calendar = previous.calendar
             else:
                 calendar = _ReceiptCalendar(stamp)
                 calendar.load(key, result)
+            registered, registration_stamp = registered_stop_proofs(paths)
             scan = _ControlRetentionScan(
                 stamp, time.monotonic() + _CONTROL_FULL_AUDIT_SECONDS, calendar, entries=os.scandir(directory),
-                blocked=info.st_mtime > _retention_wall_clock() - _CONTROL_RETENTION_RACY_STAMP_SECONDS,
+                registered=registered, registration_stamp=registration_stamp,
+                blocked=(info.st_mtime > _retention_wall_clock() - _CONTROL_RETENTION_RACY_STAMP_SECONDS
+                         or registration_stamp is not None and not cache_entry_trustworthy(registration_stamp[3])),
             )
     try:
         # 目录项已给出文件代次。列名仍受本片时间约束，条数预算只消费需要核实的回执。
@@ -726,7 +735,11 @@ def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadli
             if not name.endswith(".json") or not _CONTROL_OPERATION_ID.fullmatch(name[:-5]):
                 continue
             if entry is not None:
-                updated = scan.calendar.lookup(_receipt_generation(name, entry.inode()), cutoff)
+                inode = entry.inode()
+                if scan.registered.get(name) == inode:
+                    result["kept_referenced"] += 1
+                    continue
+                updated = scan.calendar.lookup(_receipt_generation(name, inode), cutoff)
                 if updated is not None:
                     scan.oldest = min(scan.oldest, updated)
                     continue
@@ -767,7 +780,8 @@ def _publish_control_retention_proof(key, directory, scan, fence, now, held_unti
     if _control_retention_stamp(info) != scan.stamp or not cache_entry_trustworthy(info.st_mtime_ns):
         return
     audit_after = time.monotonic() + 30.0 if scan.overflowed else scan.audit_after
-    proof = _ControlRetentionProof(scan.stamp, scan.oldest, audit_after, now, held_until, scan.recheck, scan.calendar)
+    proof = _ControlRetentionProof(scan.stamp, scan.oldest, audit_after, now, held_until, scan.recheck, scan.calendar,
+                                   scan.registration_stamp)
     with _CONTROL_RETENTION_SCAN_LOCK:
         _CONTROL_RETENTION_PROOFS[key] = proof
         while len(_CONTROL_RETENTION_PROOFS) > _CONTROL_RETENTION_MAX_CURSORS:
@@ -790,6 +804,11 @@ def _control_retention_proven(paths, *, cutoff, now):
     if (current == proof.stamp and cache_entry_trustworthy(current[3])
             and proof.sampled_at <= now <= proof.sampled_at + 2 * DAY_SECONDS
             and date_valid and time.monotonic() < proof.audit_after):
+        if proof.registration_stamp is not None:
+            from .stop_convergence import stop_proofs_still_registered
+
+            if not stop_proofs_still_registered(paths, proof.registration_stamp):
+                return None
         return proof
     # 失效的是整目录免扫证明，同目录其它代次的到龄依据仍可由下一片领取。
     return None
@@ -801,7 +820,7 @@ def control_retention_idle_seconds(paths, *, now, retention_days):
         return None
     cutoff = now - retention_days * 86400
     proof = _control_retention_proven(paths, cutoff=cutoff, now=now)
-    if proof is None or proof.recheck:
+    if proof is None or proof.recheck or proof.registration_stamp is not None:
         return None
     horizon = (proof.held_until - now if proof.held_until is not None else proof.oldest - cutoff)
     return max(0.0, min(horizon, proof.audit_after - time.monotonic()))
@@ -2108,6 +2127,7 @@ def drain_stop_obligations(agent, paths, *, page=None) -> float | None:
     from .logging import _report_gateway_side_effect_error
     from .stop_convergence import (
         abandon_stop_obligation,
+        checkpoint_quiet_obligations,
         count_stop_outcome,
         defer_stop_obligation,
         due_stop_obligations,
@@ -2147,6 +2167,7 @@ def drain_stop_obligations(agent, paths, *, page=None) -> float | None:
                 abandon_stop_obligation(paths, operation_id)
                 count_stop_outcome("obligation_abandoned")
                 _report_gateway_side_effect_error("abandon_stop_obligation", operation_id, error)
+        checkpoint_quiet_obligations(paths)
     # 外层已取页的调度器由完成事件唤醒，不必为每条首送重扫全部到期时刻。
     return next_stop_obligation_seconds(paths) if select_page else None
 
