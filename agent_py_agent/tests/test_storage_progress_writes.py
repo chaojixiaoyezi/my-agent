@@ -31,14 +31,13 @@ def test_progress_on_repeated_fence(tmp_path, monkeypatch, size):
         activation.Activation(tmp_path).tick()
         with control.snapshot(tmp_path) as db:
             assert control.read(db, "progress")["discovery"] == status
-    print(size, counts)
-    assert counts == [1, 0, 1]
+    owner_writes = []
     with original(tmp_path) as db, db:
         for owner in ("local/main", "providers/feishu/users/old-1"):
             control.record(db, owner, "idle", {"domain": "idle"})
             before = db.total_changes
             control.record(db, owner, "idle", {"domain": "idle"})
-            assert db.total_changes == before
+            owner_writes.append(db.total_changes - before)
             control.record(db, owner, "idle", {"domain": "ready"})
             assert control.read(db, "domains:" + owner) == {"domain": "ready"}
             activation._record(db, owner, "busy", {}, {})
@@ -47,3 +46,6 @@ def test_progress_on_repeated_fence(tmp_path, monkeypatch, size):
             control.record(db, owner, "ready", {})
             assert db.execute("SELECT 1 FROM owner_rechecks WHERE owner=?", (owner,)).fetchone() is None
             assert db.execute("SELECT outcome FROM results WHERE owner=?", (owner,)).fetchone() == ("activated",)
+    print(size, counts, owner_writes)
+    assert counts == [1, 0, 1]
+    assert owner_writes == [0, 0]
