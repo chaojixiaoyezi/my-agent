@@ -331,7 +331,7 @@ class MemoryReadIndex:
                 # 先截行数再核有效期，避免为过期或脱代历史无界翻页。旧库可用主题索引。
                 rows = conn.execute(
                     "SELECT e.rowid,e.id,e.version,e.content_hash,e.segment,e.row_no,e.segment_path,e.expires_at"
-                    " FROM entries e WHERE e.segment_path IS NOT NULL" + scope_sql + " LIMIT ?",
+                    " FROM entries e WHERE e.id IS NOT NULL" + scope_sql + " LIMIT ?",
                     (*args, limit + 1)).fetchall()
                 if len(rows) > limit:
                     return None
@@ -844,9 +844,10 @@ def _word_window(conn, coordinates, expression, expiry, now, paths, scopes, scop
 # 函数用途: 固定范围后可用索引隐含的行号从最新记录开始读。
 def _create_scope_index(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_recent ON entries(scope_type,scope_key)")
+    # 只给需要可核验身份的整页查询使用，不抢按行号倒读的语义查询。
     conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_coordinates ON entries("
                  "scope_type,scope_key,id,version,content_hash,segment,row_no,segment_path,expires_at) "
-                 "WHERE segment_path IS NOT NULL")
+                 "WHERE id IS NOT NULL")
 
 
 # 函数用途: 每个范围只取最新一页再按原行号合并，过滤到期和旧分片后才截断。

@@ -77,7 +77,7 @@ def _pair(path, first, second):
     return [r.entry_id for r in current], [r.entry_id for r in previous]
 
 
-# 函数用途: 两档历史共用同一可见范围，后续用例只读同一份已发布的库。
+# 函数用途: 两档历史共用同一可见范围，变更检验单独使用不参与四十问的项目。
 @pytest.fixture(scope="module", params=["local", "feishu"])
 def histories(tmp_path_factory, request):
     from agent_py_agent.tests.test_hist_usage import _home
@@ -173,6 +173,54 @@ def test_same_answers(histories, offset):
             assert after["coverage"] == before["coverage"] and after["scoped_entries"] == before["scoped_entries"]
             assert [r.entry_id for r in rows] == [r.entry_id for r in expected] == [r.entry_id for r in previous], question
             assert not any(r.expires_at == 1 for r in rows)
+
+
+# 函数用途: 旧库按原主题索引读，维护后自行补齐；单行坐标损坏不影响其它命中，外部写入后新对象能查到。
+def test_reopen_and_repair(histories):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.memory_store.recall import runtime_recall_predicate
+
+    for index in histories:
+        scope = MemoryRecallScope((("project", "project:0"),))
+        predicate = runtime_recall_predicate(scope, "星河")
+        path = index.store.path
+        memory = JsonlMemory(path)
+        before = memory.search_scoped_lexical_candidates("星河", 4, predicate)
+        assert len(before) == 4
+        damaged = before[0].entry_id
+        with closing(index._connect(write=True)) as db, db:
+            db.execute("DROP INDEX entries_scope_coordinates")
+            offset = db.execute("SELECT row_no FROM entries WHERE id=?", (damaged,)).fetchone()[0]
+            db.execute("UPDATE entries SET row_no=-1 WHERE id=?", (damaged,))
+        try:
+            surviving = memory.search_scoped_lexical_candidates("星河", 10, predicate)
+            ids = {row.entry_id for row in surviving}
+            assert damaged not in ids and before[1].entry_id in ids
+        finally:
+            with closing(index._connect(write=True)) as db, db:
+                db.execute("UPDATE entries SET row_no=? WHERE id=?", (offset, damaged))
+        assert memory.rebuild_read_index()["status"] == "complete"
+        with closing(index._connect()) as db:
+            assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='entries_scope_coordinates'").fetchone()
+            target = db.execute("SELECT id FROM entries WHERE scope_type='project' AND scope_key='project:151'"
+                                " AND expires_at=0").fetchone()[0]
+        query = "nebula_revision"
+        scoped = runtime_recall_predicate(MemoryRecallScope((("project", "project:151"),)), query)
+        with step_looks.one_step():
+            assert not memory.search_scoped_candidates(query, 5, scoped)
+            subprocess.run([sys.executable, "-c", """
+import sys
+from pathlib import Path
+from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
+memory = JsonlMemory(Path(sys.argv[1]))
+memory.apply_batch([{"action":"replace","entry_id":sys.argv[2],"expected_version":1,"content":sys.argv[3]}])
+""", str(path), target, query], check=True)
+        with step_looks.one_step():
+            result = JsonlMemory(path).search_scoped_candidates(query, 5, scoped)
+        assert [(row.entry_id, row.version) for row in result] == [(target, 2)]
 
 
 if __name__ == "__main__":
