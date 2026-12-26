@@ -204,10 +204,9 @@ def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_sec
                               prepare_page=None, renew_maintenance=None):
     """只在组合根登记投影，不改变原发现器的调用签名或owner权限。"""
     binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
-                                 on_sweep_complete, shared_sweep=shared_sweep, note_quiet=note_quiet)
+                                 on_sweep_complete, shared_sweep=shared_sweep, note_quiet=note_quiet,
+                                 prepare_page=prepare_page, renew_maintenance=renew_maintenance)
     binding.curator_config_provider = curator_config_provider
-    binding.prepare_page = prepare_page
-    binding.renew_maintenance = renew_maintenance
     with _ACTIVITY_BINDING_LOCK:
         previous = _ACTIVITY_BINDINGS.get(binding.key)
         _ACTIVITY_BINDINGS[binding.key] = binding
@@ -253,7 +252,8 @@ class _QuietLooks:
 
 class _ActivityDiscovery:
     def __init__(self, owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
-                 on_sweep_complete=None, *, shared_sweep=False, note_quiet=None):
+                 on_sweep_complete=None, *, shared_sweep=False, note_quiet=None, prepare_page=None,
+                 renew_maintenance=None):
         self.key = str(Path(owners_dir).resolve())
         self.index = index
         self.sweep_seconds = sweep_seconds
@@ -270,6 +270,8 @@ class _ActivityDiscovery:
         self._priority_cursor = None
         self._priority_refresh = False
         self.note_quiet = note_quiet
+        self.prepare_page = prepare_page
+        self.renew_maintenance = renew_maintenance
         self._settled = {}
         self.revisions = None
         self._scan_stamp = None
@@ -391,6 +393,8 @@ class _ActivityDiscovery:
                 self._priority_refresh = True
             # 一页就是一步：大家共用的上级文件夹只看一次，同一个库只开一次。
             with step_looks.one_step(), sqlite_request_scope():
+                if str(step_real_path(owners_dir)) != self.key:
+                    raise ValueError(f"发现目录已换址，未使用旧登记表，请核对目录和上级链接后重新登记 {owners_dir}")
                 return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
 
     def _page(self, owners_dir, *, limit, after_cursor):
@@ -845,8 +849,13 @@ def discover_wake_pending_owner_page(
     resolve_owner_home / release_idle_owner_agents)看同一个目录,不会出现
     「旧位置发现、规范位置消费」的空转。
     """
+    # 这里只查登记表。规范路径在拿到页锁后与该页的目录核对一起验，不在全局锁里逐级读两遍。
     with _ACTIVITY_BINDING_LOCK:
-        activity = _ACTIVITY_BINDINGS.get(str(step_real_path(owners_dir)))
+        activity = _ACTIVITY_BINDINGS.get(os.fspath(owners_dir))
+    if activity is None:
+        canonical = str(step_real_path(owners_dir))
+        with _ACTIVITY_BINDING_LOCK:
+            activity = _ACTIVITY_BINDINGS.get(canonical)
     if activity is not None:
         try:
             provider = getattr(activity, "curator_config_provider", None)
@@ -902,8 +911,9 @@ def discover_owner_home_page(
     read = _OwnerDirectoryRead(owners)
     if read.status(providers_root) is None and read.status(owners / "local") is None:
         return OwnerHomeDiscoveryPage((), None, 0, incomplete=read.incomplete)
+    canonical = str(step_real_path(owners_dir))
     with _ACTIVITY_BINDING_LOCK:
-        activity = _ACTIVITY_BINDINGS.get(str(step_real_path(owners_dir)))
+        activity = _ACTIVITY_BINDINGS.get(canonical)
     with _owner_home_snapshot(providers_root) as projection:
         read.projection = projection
         signature = _owner_home_quick_signature(providers_root, read)
