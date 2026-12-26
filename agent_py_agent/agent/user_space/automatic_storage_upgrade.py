@@ -353,18 +353,16 @@ class AutomaticStorageUpgrade:
 
         policy_path = owner.joinpath(*RETENTION_POLICY_PARTS)
 
-        def may_delete():
-            return is_idle() and local_events_deletion_veto(*_load_policy(policy_path)) is None
-
         progress = self._store_progress
         proof = progress.get("proof")
-        if not may_delete():
+        # 每片各自取得删除许可，续页重新读策略。逐项检查只负责及时让出前台。
+        if not is_idle() or local_events_deletion_veto(*_load_policy(policy_path)) is not None:
             if proof:
                 proof.valid = False
             return None
         try:
             result = prune_expired_shadow_backups(
-                db, cursor=cursor, is_idle=may_delete, directory_page=directory_page,
+                db, cursor=cursor, is_idle=is_idle, directory_page=directory_page,
                 budget=_local_page_budget(),
             )
         except BlockingIOError:
