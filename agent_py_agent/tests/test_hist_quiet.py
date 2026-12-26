@@ -564,3 +564,44 @@ def test_runtime_projection_full_rotation(tmp_path, finished, threads, capsys):
             assert opens.call_count == 0 and calls.total() <= 2 * len(paths)
     finally:
         hints.close()
+
+
+# 函数用途: 只有上次已核实为空的库才能在冷起免读，坏页和外部进程的新唤醒都要回到真实查询。
+@HISTORY
+@OWNERS
+def test_cold_empty_wake_after_restart(tmp_path, relative, finished):
+    context, _, _ = context_for(tmp_path)
+    path = _history(tmp_path / "owners" / relative, finished)
+    context.paths = gateway_paths_from_root(tmp_path / "gateway")
+    context.paths.root.mkdir()
+    kept_files.enable_gateway_on_startup(context.paths.root)
+
+    # 函数用途: 每次都重建投影工位，并把本次实际进入的运行库查询记下来。
+    def boot():
+        hints = loops._OwnerWakeHints(context)
+        try:
+            with (patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=True),
+                  patch.object(RuntimeRepository, "runtime_wake_page", autospec=True,
+                               side_effect=RuntimeRepository.runtime_wake_page) as read):
+                key = _look(hints, path)
+            return read.call_count, hints._runtime_armed.get(key)
+        finally:
+            hints.close()
+
+    assert boot() == (1, None)
+    assert boot() == (0, None)
+    cache = context.paths.root / "projection_state/runtime_wake_empty.bin"
+    cache.write_bytes(b"truncated")
+    assert boot() == (1, None)
+    assert boot() == (0, None)
+    due = time.time() + 90
+    subprocess.run([sys.executable, "-I", "-c", """
+import sqlite3,sys
+conn = sqlite3.connect(sys.argv[1])
+with conn:
+    conn.execute("INSERT INTO wake_queue(wake_id,root_task_id,next_due_at,created_at,updated_at)"
+                 " VALUES('soon','task-1',?,1,1)", (float(sys.argv[2]),))
+conn.close()
+""", str(path), str(due)], check=True)
+    assert boot() == (1, due)
+    assert boot() == (1, due)

@@ -3302,6 +3302,7 @@ class _OwnerWakeHints:
     def __init__(self, context):
         from ..agent.runtime_db.input_lifecycle import add_wake_listener
         from ..agent.scheduler.watchdog import GatewayPickupWindow
+        from ..agent.user_space.storage_lane_proof import EmptyWakeProofs
 
         self.base = _gateway_agent_from_context(context)
         self.home = self.base.home_paths
@@ -3365,6 +3366,8 @@ class _OwnerWakeHints:
         self._runtime_notice_inflight = None
         self._runtime_armed = {}
         self._runtime_verified = OrderedDict()
+        self._runtime_empty = EmptyWakeProofs(gw_root, _GATEWAY_VIEW_MARKS_MAX_COUNT)
+        self._runtime_control = getattr(context, "background_shutdown", None)
         self._due_work_limit = _positive_int_config(
             self.base, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT,
         )
@@ -3427,6 +3430,8 @@ class _OwnerWakeHints:
         for worker in workers:
             if worker is not None:
                 worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        if workers[0] is None or not workers[0].is_alive():
+            self._flush_empty_wakes()
         self.discovery.close()
         self.timer.stop(2)
         for event in self.events.values():
@@ -3742,6 +3747,21 @@ class _OwnerWakeHints:
 
     _runtime_source_version = staticmethod(_runtime_file_version)
 
+    # 函数用途: 只在原后台提交门内合写空户摘要；交接或存储故障时放弃本页，不延后任何唤醒。
+    def _flush_empty_wakes(self):
+        book = self._runtime_empty
+        if not book.pending:
+            return
+        try:
+            _commit_gateway_background(self._runtime_control, book.flush, owner="local/main",
+                                       watermark="runtime_wake_empty")
+        except BackgroundCommitRefused:
+            # keep: 交接期间没有落盘权，下次启动重新查这一页即可。
+            book.pending.clear()
+        except (OSError, ValueError) as exc:
+            self._hint_failures += 1
+            _print_gateway_loop_error("runtime_wake.empty_write", str(book.root.joinpath(*book.parts)), exc)
+
     # 函数用途: 在原通知锁内记录本轮完整观察，用读视图的容量，避免活跃池轮转挤掉整轮冷户。
     def _remember_runtime_proof(self, owner, proof):
         self._runtime_verified.pop(owner, None)
@@ -3773,13 +3793,25 @@ class _OwnerWakeHints:
         source_version = notice.source_version or version
         source_identity = source_version[0][:2] if source_version[0] is not None else None
         current_identity = version[0][:2] if version[0] is not None else None
+        # 只复用冷访查空的结果。写通知和续页始终问原库，跨启动仍由下方原入口清掉过期的期限。
+        empty_token = None
+        book = self._runtime_empty
+        if (not changed and proof is not None and current_identity is not None
+                and book.root is not None and os.name != "nt"):
+            if not book.loaded:
+                try:
+                    book.load()
+                except (OSError, ValueError) as exc:
+                    self._hint_failures += 1
+                    _print_gateway_loop_error("runtime_wake.empty_read", str(book.root.joinpath(*book.parts)), exc)
+            empty_token = book.token(owner, path, version)
 
         def is_current():
             with self._due_work_lock:
                 return not self._closed_event.is_set() and self._runtime_notice_inflight == (owner, revision)
 
         row, next_cursor = None, None
-        if current_identity is not None and source_identity == current_identity:
+        if current_identity is not None and source_identity == current_identity and empty_token not in book.known:
             repo = RuntimeRepository(path, read_only=True, existing_only=True)
             deadline = time.monotonic() + budget
             try:
@@ -3840,6 +3872,8 @@ class _OwnerWakeHints:
                 self._runtime_armed.pop(owner, None)
             else:
                 self._runtime_armed[owner] = due
+        if due is None and empty_token is not None and book.note(empty_token):
+            self._flush_empty_wakes()
 
     def refresh_scheduler(self, *, made_progress=False):
         # 全局最小值只重建一个提示，不全表取快照；原claim分页仍是唯一领取路径。

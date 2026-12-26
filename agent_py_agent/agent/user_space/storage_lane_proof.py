@@ -10,7 +10,8 @@ from collections import OrderedDict
 from pathlib import Path
 
 from ..common.keyed_heap import KeyedHeap
-from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
+from ..common.nofollow_fs import append_text_beneath, read_bytes_beneath, write_bytes_atomic_beneath
+from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
 from ..local_storage.cold_segment_engine import source_stamp
 
 # 完结时间不随命中续期。外部改写即使没有活动提示且元数据碰撞，也由每日限页复核接手。
@@ -28,6 +29,64 @@ _VERSION = "storage-lane-idle.v1"
 def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      allow_nan=False).encode()).hexdigest()
+
+
+class EmptyWakeProofs:
+    """单个网关的一份可丢提示。只存空库代次的摘要，不落路径、用户资料或到期时间。"""
+
+    parts = ("projection_state", "runtime_wake_empty.bin")
+
+    # 函数用途: 复用车道的冷户容量，只由唤醒投影工位使用，收尾在工位退出后。
+    def __init__(self, root, capacity):
+        self.root = root
+        self.capacity = capacity
+        self.known = OrderedDict()
+        self.pending = []
+        self.saved = 0
+        self.loaded = False
+        self.replace = False
+
+    # 函数用途: 首次冷访才取旧页，损坏或过大的提示不参与判断，由下一页覆盖重建。
+    def load(self):
+        self.loaded = True
+        self.replace = True
+        size = hashlib.sha256().digest_size
+        raw = read_bytes_beneath(self.root, self.parts, max_bytes=2 * self.capacity * size)
+        if raw:
+            if len(raw) % size:
+                raise ValueError(f"空唤醒代次文件尾部不完整，实有 {len(raw)} 字节，每条应为 {size} 字节")
+            self.saved = len(raw) // size
+            self.known = OrderedDict.fromkeys(raw[pos:pos + size] for pos in range(max(0, len(raw) - self.capacity * size), len(raw), size))
+        self.replace = False
+
+    # 函数用途: 绑定来源、用户和此版读取语义，旧版进程在库内或日志中写入都使原值失配。
+    @staticmethod
+    def token(owner, path, version):
+        from ..runtime_db.schema import RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION
+
+        return bytes.fromhex(_digest(("empty-wake.v1", RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION, owner, str(path), version)))
+
+    # 函数用途: 只记真正读完的空库，缓存有界，冷热替换时仍由原查询保证覆盖。
+    def note(self, token):
+        if token not in self.known:
+            self.known[token] = None
+            self.pending.append(token)
+            if len(self.known) > self.capacity:
+                self.known.popitem(last=False)
+        return len(self.pending) >= STORAGE_LANE_SLICE_ENTRIES
+
+    # 函数用途: 满一页才合写。文件满两代时原子保留最近一代，落盘失败不影响内存和实际唤醒。
+    def flush(self):
+        page, self.pending = self.pending, []
+        if self.replace or self.saved + len(page) > 2 * self.capacity:
+            write_bytes_atomic_beneath(self.root, self.parts, b"".join(self.known))
+            self.saved = len(self.known)
+            self.replace = False
+        else:
+            self.replace = True
+            append_text_beneath(self.root, self.parts, b"".join(page))
+            self.saved += len(page)
+            self.replace = False
 
 
 def _stamp(root, relative, parents, sources):
