@@ -2398,13 +2398,6 @@ def _retirement_links_present(home, root, read):
     before = read.stamp(directory, directory=True)
     if before is None:
         return False
-    # 发现车道已逐页查到末尾的全终态目录，不再由退席车道从第一页重读。
-    # 只认本户同一目录代次，读后与最终退席前仍通过 read 的见证核对。
-    if directory.is_relative_to(home):
-        coverage = _closed_links(home, directory, step_looks.entry(directory))
-        if (coverage is not None and coverage.complete and coverage.generation == before
-                and before == read.stamp(directory, directory=True)):
-            return False
     key = f"{directory}:link:*.json"
     if _DIRECTORY_SCAN_LOCK.acquire(blocking=False):
         try:
@@ -2415,6 +2408,11 @@ def _retirement_links_present(home, root, read):
                 and not cached.live_names
                 and time.monotonic() - cached.verified_at < _HISTORY_REVERIFY_SECONDS
                 and before == read.stamp(directory, directory=True)):
+            return False
+    # 只用原生目录的六元代次，混合库目录仍由原分页核实。核过回执和最终退席前都要现查。
+    if len(before) == 6 and directory.is_relative_to(home):
+        coverage = _closed_link_receipt(home, directory, before)
+        if coverage is not None and coverage.complete and before == read.stamp(directory, directory=True):
             return False
     incomplete = False
     with closing(read.names(directory)) as names:
@@ -5960,11 +5958,18 @@ def _link_receipt_error(home, receipt, exc):
 
 # 函数用途: 两代关联写者都在原目录内原子换名。刚改过、带链接或缺少完整目录证据时仍逐条核实。
 def _closed_links(home, directory, info):
-    if (os.name == "nt" or info is None or not S_ISDIR(info.st_mode)
-            or not cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns) + step_looks.looked_ago_ns())):
+    if info is None or not S_ISDIR(info.st_mode):
+        return None
+    return _closed_link_receipt(home, directory, _directory_metadata(info))
+
+
+def _closed_link_receipt(home, directory, generation):
+    if os.name == "nt" or not _directory_stamp_trusted(generation):
         return None
     relative = directory.relative_to(home)
-    if relative.parts[:3] != _TASK_DISCOVERY_WORKSPACE or _owner_directory_status(home, directory) is None:
+    if relative.parts[:3] != _TASK_DISCOVERY_WORKSPACE:
+        return None
+    if not step_looks.directory_without_links(directory) and _owner_directory_status(home, directory) is None:
         return None
     name = hashlib.sha256(os.fsencode(relative)).hexdigest()
     receipt = (*_OWNER_SCAN_RECEIPT_DIR, f"links-{name}.json")
@@ -5973,7 +5978,7 @@ def _closed_links(home, directory, info):
     except (OSError, ValueError, RecursionError) as exc:
         _link_receipt_error(home, receipt, exc)
         return None
-    coverage = _ClosedLinks(receipt, relative.parts, _directory_metadata(info), old)
+    coverage = _ClosedLinks(receipt, relative.parts, generation, old)
     if old and isinstance(old.get("cursor"), dict) and type(old.get("complete")) is bool:
         if old == coverage.payload(old["cursor"], old["complete"]):
             coverage.cursor, coverage.complete = old["cursor"], old["complete"]

@@ -295,24 +295,28 @@ def step_real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Pat
     return once(("real", os.fspath(target), strict), lambda: _look_up_real_path(target, strict))
 
 
+def directory_without_links(target: Path) -> bool:
+    """只用来确认本步的目录位置。操作文件时仍须自行验证。"""
+    # absent: 无 O_NOFOLLOW_ANY 的平台没有整条路径无链接的单次证明。
+    if target.anchor != "/" or ".." in target.parts or not hasattr(os, "O_NOFOLLOW_ANY"):
+        return False
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW_ANY)
+    except OSError:  # absent: 链接、缺失或打不开，均拿不到整条路径的证明，由调用方逐级检查。
+        return False
+    try:
+        _note_real(target)
+        return True
+    finally:
+        os.close(fd)
+
+
 def step_real_directory(path: str | os.PathLike[str]) -> Path:
     """分页时核对根地址。只有内核能拒绝整条路径上的链接时，才省去逐层解析。"""
     target = Path(path)
 
     def look():
-        # absent: 无 O_NOFOLLOW_ANY 的平台不能用末级检查代替解析整条路径。
-        if target.anchor == "/" and ".." not in target.parts and hasattr(os, "O_NOFOLLOW_ANY"):
-            try:
-                fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW_ANY)
-            except OSError:
-                # keep: 是链接、缺目录或不能打开时，仍按原路径给出规范地址或抛出原错误。
-                return _look_up_real_path(target, False)
-            try:
-                _note_real(target)
-                return target
-            finally:
-                os.close(fd)
-        return _look_up_real_path(target, False)
+        return target if directory_without_links(target) else _look_up_real_path(target, False)
 
     return once(("real", os.fspath(target), False), look)
 

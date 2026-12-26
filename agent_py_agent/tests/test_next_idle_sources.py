@@ -48,7 +48,20 @@ def test_retirement_accepts_complete_closed_links(tmp_path, monkeypatch, relativ
         result = visit()
     with capsys.disabled():
         print("retirement", relative, count, result, dict(calls), flush=True)
-    assert result is False and calls["scandir"] == 0 and calls.total() <= 16
+    assert result is False and calls["scandir"] == 0
+    if hasattr(os, "O_NOFOLLOW_ANY"):
+        assert calls.total() <= 9
+    # 保留原目录 inode 和原回执，只把上级换成链接。不能沿链接接受先前的终态。
+    parent = folder.parent.parent
+    displaced = parent.with_name("previous")
+    parent.rename(displaced)
+    parent.symlink_to(displaced, target_is_directory=True)
+    try:
+        with step_looks.one_step():
+            assert discovery._closed_links(home, folder, folder.lstat()) is None
+    finally:
+        parent.unlink()
+        displaced.rename(parent)
     # 原子替换注销整轮收据。未核到新行或身份损坏均不能判空。
     changed = folder / "srun_00000.json"
     temp = folder / "replacement"
