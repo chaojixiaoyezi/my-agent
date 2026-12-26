@@ -22,6 +22,7 @@ from .curator_due import (
     parse_time,
 )
 from .curator_models import MemoryCuratorState
+from .daily_index import daily_index_settled
 
 
 # 函数用途: 旧版仍可在已入库的目录旁发布文件，两个来源都要核对。
@@ -244,16 +245,17 @@ def _quiet_sources(home, state, config):
     if (not compacted or (revision and config.auto_promotion_policy != "manual_only"
                           and not ("retry" in cursor and cursor.get("scan_active") is False))
             or step_looks.names(memory / "curator/transactions", limit=1)
-            or step_looks.names(memory / "lessons", limit=1)
-            or step_looks.names(memory / "daily", limit=1)):
+            or step_looks.names(memory / "lessons", limit=1)):
         return False
     for file in ("long_term/memory.jsonl", "long_term/memory.jsonl.manifest.json"):
         info = step_looks.entry(memory / file)
         if info is not None and info.st_size:
             return False
     roots = tuple(_stores(home))
+    # 日记只剩检索投影要维护，整轮核对过又没人动过就不再为它建代理。
+    stores = [root.parent / "local_store/local.db" for root in roots]
     return (not _profile_pending(home, config) and _runtime_quiet(home, state, roots)
-            and _consumed(home, state, config, roots))
+            and daily_index_settled(memory / "daily", stores) and _consumed(home, state, config, roots))
 
 
 # 函数用途: 只为可核对的成功状态出具空日终依据，绝不把到时、没有租约或没有请求当作已消费。

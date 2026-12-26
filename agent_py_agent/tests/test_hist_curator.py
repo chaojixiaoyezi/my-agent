@@ -425,6 +425,79 @@ def test_idle_state_race_and_link(tmp_path, monkeypatch):
     assert costs[1] <= costs[0] + 2
 
 
+# 函数用途: 有旧日记的人没有新输入时直接签日终，不建代理。没核完、投影被删过、日记就地改过、
+#   多出一天或没有检索库时，都交回原维护。
+@pytest.mark.parametrize("owner", [MAIN, IM])
+def test_settled_diary_needs_no_agent(tmp_path, owner, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.memory_store.curator_dispatch import idle_window
+    from agent_py_agent.agent.memory_store.daily_index import DailyEventIndex
+    from agent_py_agent.tests.support.slice_clock import module_clock
+    from agent_py_agent.tests.test_hist_tidy import _daily_history
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    clock = datetime(2026, 12, 25, 23, 10, tzinfo=timezone.utc)
+    config, costs = MemoryCuratorConfig(), []
+    for count in (200, 2000):
+        location = resolve_owner_home(tmp_path / str(count), owner)
+        home = location.home_dir
+        rows = b"".join(b'{"event_id":"e-%d","event":"tool"}\n' % i for i in range(count))
+        _finished(home, clock, rows, count, daily=True)
+        store, daily, _ = _daily_history(home, count)
+
+        # 函数用途: 此刻能不能不建代理就签日终。
+        def quiet(home=home):
+            return idle_window(home, config, "UTC", clock.timestamp()) is not None
+
+        # 函数用途: 走到这一轮核对的末页。
+        def verify(store=store, daily=daily):
+            for _ in range(40):
+                report = DailyEventIndex(store, daily).maintain(max_rows=4096)
+                if report["prune_complete"] and report["backfill_complete"]:
+                    return
+            pytest.fail("日记核对没有走完")
+
+        # 函数用途: 旧版只删投影、不动日记目录，下一轮因此从头核对。
+        def forget(store=store):
+            assert store.delete_record(store.record_page("daily_event", limit=1)[0]["id"])
+
+        assert not quiet()
+        DailyEventIndex(store, daily).maintain(max_rows=1, max_shards=1)
+        assert not quiet()
+        # 坏的一天修好后续完这一轮，它比这一轮的开始新，还不能算核对过。
+        (daily / "2026-12-07.jsonl").write_text("", encoding="utf-8")
+        verify()
+        assert not quiet()
+        shard = daily / "2026-12-08.jsonl"
+        for change in ("projection", "edited", "day"):
+            if change == "projection":
+                forget()
+            elif change == "edited":
+                before = shard.stat()
+                shard.write_bytes(shard.read_bytes())
+                os.utime(shard, ns=(before.st_atime_ns, before.st_mtime_ns))
+            else:
+                (daily / "2026-12-20.jsonl").write_text("", encoding="utf-8")
+            assert not quiet(), change
+            if change != "projection":
+                forget()
+            verify()
+            assert quiet(), change
+        with _meter() as calls:
+            assert MemoryCuratorStateStore.settle_idle(
+                home, config=config, timezone_name="UTC", now=clock.timestamp(),
+                commit=lambda operation: operation()) is not None
+        assert not calls["writable"]
+        costs.append(calls.total())
+        assert json.loads(location.curator_state_json.read_text())["last_daily_finalize_date"] == "2026-12-25"
+        store.db_path.rename(store.db_path.with_name("gone.db"))
+        assert not quiet()
+    print("旧日记签日终", owner.provider, costs)
+    assert costs[1] <= costs[0] + 2
+
+
 # 函数用途: 真实登记、消费、游标和额度路径在两档历史后都能提交，重启不能再消费同一条消息。
 def test_new_item_consumed_once(tmp_path, monkeypatch):
     measures = []

@@ -131,6 +131,19 @@ LOCAL_STORE_VACUUM_CONVERT_MAX_BYTES = 512 * 1024 * 1024
 LOCAL_STORE_VACUUM_MIN_FREE_DISK_BYTES = 1024 * 1024 * 1024
 
 
+# 函数用途: 库里留下的日记核对进度和改动计数。三个计数触发器缺一个就作不了证，答没有。
+def installed_daily_index(conn):
+    state = dict(conn.execute(
+        "SELECT key,value FROM metadata WHERE key IN ('daily_index_epoch','daily_index_progress')"
+    ))
+    epoch = state.get("daily_index_epoch")
+    if (isinstance(epoch, str) and epoch.isdecimal() and len(epoch) <= 19
+            and conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN "
+                             "('daily_index_add','daily_index_change','daily_index_remove')").fetchone()[0] == 3):
+        return state.get("daily_index_progress"), int(epoch)
+    return None
+
+
 # LLM: 维护器通过 schema 提供的连接访问当前库，不缓存其它用户数据；显式 reset 保持旧契约。
 # LLM: C仅rebuild与prune_events固定叶闭合，其它维护writer仍各守原真实链；事件只删本批实际DB删除的ID。
 # 类用途: 管理全文索引与有界事件维护，保同库事务、恢复账本和JSONL独有记录。
@@ -545,25 +558,14 @@ class LocalStoreMaintenanceMixin:
 
     # 函数用途: 读本库日记核对进度。由原记录事务标记变动，旧版改写和删除也会使完成证明失效。
     def daily_index_progress(self):
-        # 函数用途: 并发首次接管时，拿到写权后再核一次，不能抹掉别人已经提交的进度。
-        def installed(conn):
-            state = dict(conn.execute(
-                "SELECT key,value FROM metadata WHERE key IN ('daily_index_epoch','daily_index_progress')"
-            ))
-            epoch = state.get("daily_index_epoch")
-            if (isinstance(epoch, str) and epoch.isdecimal() and len(epoch) <= 19
-                    and conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN "
-                                     "('daily_index_add','daily_index_change','daily_index_remove')").fetchone()[0] == 3):
-                return state.get("daily_index_progress"), int(epoch)
-            return None
-
         with self._connection() as conn:
-            current = installed(conn)
+            current = installed_daily_index(conn)
             if current is not None:
                 return current
             # 缺失任一触发器就重核本库，不把安装前的进度当成已覆盖。
             conn.execute("BEGIN IMMEDIATE")
-            current = installed(conn)
+            # 并发首次接管时，拿到写权后再核一次，不能抹掉别人已经提交的进度。
+            current = installed_daily_index(conn)
             if current is not None:
                 conn.rollback()
                 return current

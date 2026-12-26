@@ -482,7 +482,7 @@ def test_idle_round_at_gateway_scale(tmp_path, monkeypatch, count):
         # 函数用途: 整轮只推进一次时钟，不在各页之间模拟用户写入。
         def lap():
             nonlocal shift
-            shift += 121
+            shift += max(121, probe.next_sweep_at - clock.monotonic())
             cursor, seen = None, 0
             for number in range(1, 2 * len(owners)):
                 page = discovery.discover_wake_pending_owner_page(hints.home.owners_dir, limit=16, after_cursor=cursor)
@@ -525,7 +525,7 @@ def test_idle_round_at_gateway_scale(tmp_path, monkeypatch, count):
         new = bucket / "z-new" / "agents/returning"
         new.mkdir(parents=True)
         (new / "state.json").write_text('{"run_id":"returning","status":"DONE","runtime_closeout_pending":true}')
-        shift += 121
+        shift += max(121, probe.next_sweep_at - clock.monotonic())
         cursor = None
         for _ in range(pages + 1):
             page = discovery.discover_wake_pending_owner_page(hints.home.owners_dir, limit=16, after_cursor=cursor)

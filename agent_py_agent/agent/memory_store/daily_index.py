@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.bounded_walk import directory_page
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.cleanup_calendar import DAY_SECONDS
@@ -28,7 +29,10 @@ from ..common.nofollow_fs import (
     read_bytes_snapshot_beneath,
     read_tail_snapshot_beneath,
 )
+from ..common.settled_files import settled_answer
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
+from ..io.readonly_sqlite import readonly_sqlite_connection
+from ..local_storage.maintenance import installed_daily_index
 from ..local_storage.records import LocalRecordInput
 from .daily import (
     DailyMemoryEvent,
@@ -234,6 +238,44 @@ def _daily_progress(raw, root):
     except (TypeError, ValueError, KeyError, AttributeError, RecursionError) as exc:
         _LOGGER.warning("DAILY_INDEX_PROGRESS_INVALID path=%s error=%s，重新核对日记", root, exc)
         return None
+
+
+# 函数用途: 这个检索库上一次整轮核对日记的结论。没记过日记答 None，还没走完或之后改过投影答空。
+def _finished_round(database: Path, daily_dir: Path):
+    # 函数用途: 只读一次，不建库、不补触发器。
+    def look():
+        with readonly_sqlite_connection(database, blocking=False, stable_wal_snapshot=True) as conn:
+            installed = installed_daily_index(conn)
+        if installed is None or installed[0] is None:
+            return None
+        progress = _daily_progress(installed[0], daily_dir)
+        if (progress is None or progress["epoch"] != installed[1] or progress["deferred"]
+                or progress["prune"] is not None or progress["backfill"] is not None):
+            return ()
+        return progress["stamp"], progress["started"]
+
+    return settled_answer(f"daily.index:{database}", (database, f"{database}-wal"), look)
+
+
+# LLM: 只给没有新输入的人省掉整套策展用，不写库也不建库。目录换代、投影被改、续点没走完、有读不出的日期、
+#   原件在上次整轮核对开始之后动过，都答否，仍由原维护重做。
+# 函数用途: 日记和它的检索投影上次已经整轮核对完，之后谁都没有动过。
+def daily_index_settled(daily_dir: Path, databases: Iterable[Path]) -> bool:
+    names = step_looks.names(daily_dir, limit=STORAGE_LANE_SLICE_ENTRIES)
+    if not names:
+        return True
+    if len(names) > STORAGE_LANE_SLICE_ENTRIES:
+        return False
+    rounds = [_finished_round(path, daily_dir) for path in databases if step_looks.entry(path) is not None]
+    rounds = [item for item in rounds if item is not None]
+    if not rounds or not all(rounds):
+        return False
+    generation, days = _daily_generation(daily_dir), [step_looks.entry(daily_dir / name) for name in names if name.endswith(_SHARD_SUFFIX)]
+    if generation is None or any(info is None or not stat.S_ISREG(info.st_mode) for info in days):
+        return False
+    # 就地改写不换目录代次，元数据时间也退不回去，据此认出手工改过的日记。
+    changed = max((max(info.st_mtime, info.st_ctime) for info in days), default=0.0)
+    return all(stamp == generation and changed < started for stamp, started in rounds)
 
 
 # 函数用途: 只列举在途页的摘要，不把全部历史或日记正文装进进度行。
