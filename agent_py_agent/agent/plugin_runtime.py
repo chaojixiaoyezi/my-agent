@@ -1294,9 +1294,7 @@ class PluginMCPClient(MCPStdioClient):
         scope = asdict(self.activation_ref.scope)
         store = ProcessSessionStore(process_session_store_root(owner.home_dir, owner.home_dir))
         with store.transaction() as transaction:
-            records, errors = transaction.list_records()
-            if errors:
-                raise ValueError("插件原资源目录不可读")
+            records = transaction.activation_records(scope)
 
         unsettled = False
         updates = {}
@@ -1332,10 +1330,7 @@ class PluginMCPClient(MCPStdioClient):
         if updates:
             try:
                 with store.transaction() as transaction:
-                    current_records, errors = transaction.list_records()
-                    if errors:
-                        raise ValueError("插件原资源目录不可读")
-                    for current in current_records:
+                    for current in transaction.activation_records(scope):
                         if not _plugin_resource_unsettled(current, scope):
                             continue
                         update = updates.get(current["session_id"])

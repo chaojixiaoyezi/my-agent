@@ -122,7 +122,7 @@ def _token_ledger_path(root: str | Path, session_id: str) -> Path:
 
 def _first_runtime_token_total(conn, root_key: str, session_id: str, turn_id: str):
     return conn.execute(
-        "SELECT turn_total FROM tok_turns "
+        "SELECT turn_total FROM tok_turns INDEXED BY idx_tok_turns_by_id "
         "WHERE root_key = ? AND session_id = ? AND turn_id = ? ORDER BY ordinal LIMIT 1",
         (root_key, session_id, turn_id),
     ).fetchone()

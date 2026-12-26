@@ -397,6 +397,12 @@ def _terminal_outbox_clear(record: dict[str, object]) -> bool:
 
 
 def _cache_record(record: dict[str, object]) -> _CachedProcessRecord:
+    # 命令终态、通知结清，都不能证明插件的停止请求已经核销。
+    if record.get("activation_scope") and record["stop_requested"]:
+        termination = record.get("termination")
+        cleanup = termination.get("cleanup") if isinstance(termination, dict) else None
+        if not isinstance(cleanup, dict) or cleanup.get("confirmed") is not True:
+            return record
     if _terminal_outbox_clear(record) and not _completion_pending(record):
         return "settled"
     return record
@@ -608,6 +614,42 @@ class ProcessSessionTransaction:
     def _require_active(self) -> None:
         if not self.active:
             raise RuntimeError("managed process transaction is no longer active")
+
+    # 函数用途: 在原目录锁内用已核验的列表定位本激活可能欠清理的记录，逐个重读后再交给调用者。
+    def activation_records(self, scope: dict) -> list[dict[str, object]]:
+        self._require_active()
+        hit = _lookup_process_records_projection(self.root)
+        if hit is None or hit.errors:
+            before = settled_process_folder_stamp(self.root)
+            # 目录变化时核对逐文件指纹。待通知读口的免核 inode 不能证明插件已退出。
+            listing = ProcessSessionTransaction(self.root)
+            listing.reuse_listed_records = True
+            listing._list_active_only = True
+            records, errors = listing.list_records()
+            if errors:
+                raise ValueError("插件原资源目录不可读")
+            if before is not None:
+                _store_process_records_projection(
+                    self.root, before, records, errors, omitted_settled=listing.listed_omitted_settled,
+                )
+        else:
+            records = hit.records
+        result = []
+        for record in records:
+            if record.get("activation_scope") != scope:
+                continue
+            session_id = record["session_id"]
+            try:
+                _listed_metadata(self.root, f"{session_id}.json", None)
+                current = read_process_record(self.root, session_id)
+            except (OSError, ValueError, TypeError) as exc:
+                raise ValueError("插件原资源目录不可读") from exc
+            if current is None or current.get("activation_scope") != scope:
+                raise ValueError("插件原资源记录已变化")
+            if current.get("termination") is not None and not isinstance(current["termination"], dict):
+                raise ValueError(f"插件原资源清理凭证格式无效，未准入。请核对 {session_id}.json 的 termination 对象")
+            result.append(current)
+        return result
 
     # LLM: 损坏与缺失不合并；这里抛出读取错误，让更高层决定是否能执行副作用。
     # 函数用途: 读取锁内最新记录，用于启动准入、交接和精确终态更新。

@@ -327,7 +327,7 @@ class PathAccessPolicy:
                 home = None
         else:
             home = _current_user_home()
-        roots = tuple(_resolve_normalized_root(item, memo) for item in (dangerous_roots or DEFAULT_DANGEROUS_PATH_ROOTS))
+        roots = _resolve_dangerous_roots(dangerous_roots or DEFAULT_DANGEROUS_PATH_ROOTS, memo)
         scope = _resolve_normalized_root(owner_scope_root, memo) if owner_scope_root else None
         # 当前用户 home 的整根放行只属于无 owner scope 的本地管理员：root 部署时否则会误伤
         # /root/my-agent-src。远程 owner 必须保留 /root 等宿主 home 危险根；它自己的数据目录会先经
@@ -856,12 +856,56 @@ def _resolve_root_path(raw: Path, _memo: dict[str, Path] | None = None) -> Path:
     return resolved
 
 
+# 函数用途: 先按展开后的名字去重，同一目录只核对一次。只复用普通名字的类型，链接目标每次现查。
+def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) -> tuple[Path, ...]:
+    paths: dict[str, Path] = {}
+    for value in values:
+        text = os.path.expandvars(str(value or "").strip())
+        if text:
+            try:
+                raw = Path(text).expanduser()
+            # absent: 无法展开的用户主目录沿用原有无有效根语义。
+            except (OSError, RuntimeError, ValueError):
+                continue
+            paths[str(raw)] = raw
+
+    # 独立插件 SDK 只携带本文件；宿主已加载目录核验模块时才可借用它的可信目录戳。
+    settled = sys.modules.get(f"{__package__}.common.settled_files")
+    if settled is not None and "kinds_now" in vars(settled) and os.name == "posix":
+        groups: dict[Path, list[Path]] = {}
+        for raw in paths.values():
+            if raw.anchor == "/" and raw.name and ".." not in raw.parts:
+                groups.setdefault(raw.parent, []).append(raw)
+        for parent, members in groups.items():
+            try:
+                folder = _resolve_root_path(parent, memo) if parent.name else parent
+                kind, modes = settled.kinds_now(str(folder), tuple(p.name for p in members))
+            # keep: 整组无法核对时保留每个声明，下面逐个解析。
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if kind == stat.S_IFDIR:
+                for raw, mode in zip(members, modes, strict=True):
+                    if mode != stat.S_IFLNK:
+                        memo[str(raw)] = folder / raw.name
+    result = []
+    for key, raw in paths.items():
+        try:
+            result.append(memo[key] if key in memo else _resolve_root_path(raw, memo))
+        # absent: 当前声明没有可解析的位置，其他声明继续有效。
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return tuple(result)
+
+
 def _resolve_normalized_root(value: object, memo: dict[str, Path] | None = None) -> Path | None:
     text = os.path.expandvars(str(value or "").strip())
     if not text:
         return None
     try:
-        return _resolve_root_path(Path(text).expanduser(), memo)
+        raw = Path(text).expanduser()
+        if memo is not None and str(raw) in memo:
+            return memo[str(raw)]
+        return _resolve_root_path(raw, memo)
     except (OSError, RuntimeError, ValueError):
         return None
 

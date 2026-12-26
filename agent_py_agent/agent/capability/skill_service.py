@@ -337,6 +337,7 @@ class SkillsService:
         from .skill_learning_versions import (
             freeze_learned_snapshot,
             invalidate_learning_state_cache,
+            learning_catalog_projection,
             learning_recommendation_projection,
             learning_state_fingerprint,
         )
@@ -349,6 +350,7 @@ class SkillsService:
             and skill_learning_versions.learning_recommendation_projection is _DEFAULT_LEARNING_PROJECTION
             and _path_stat_signature is _DEFAULT_PATH_STAT_SIGNATURE
         )
+        verified_stats = {}
         if (
             not force_reload
             and default_learning_hooks
@@ -357,16 +359,17 @@ class SkillsService:
         ):
             learning_state = ""
             selection_digest = ""
+        elif default_learning_hooks:
+            learning_state, selection_digest, verified_stats = learning_catalog_projection(
+                self.home_paths, recommended_limit=limit, explore_percent=explore,
+            )
         else:
             learning_state = learning_state_fingerprint(self.home_paths)
-            if default_learning_hooks and learning_state in ("", "learning-state-unavailable"):
-                selection_digest = learning_state
-            else:
-                selection_digest = learning_recommendation_projection(
-                    self.home_paths,
-                    recommended_limit=limit,
-                    explore_percent=explore,
-                )
+            selection_digest = learning_recommendation_projection(
+                self.home_paths,
+                recommended_limit=limit,
+                explore_percent=explore,
+            )
         policy_pair = (limit, explore)
         with self._lock:
             # 托管发布/语义变更只失效当前 owner 私有状态；绝不联动驱逐跨 owner 的共享/builtin 进程缓存。
@@ -392,6 +395,7 @@ class SkillsService:
             validate_roots=validate_roots,
             validate_private_roots=turn_entry,
             known_missing=known_missing,
+            verified_stats=verified_stats,
         )
         packages, package_errors = self._packages()
         discovery_errors.extend(package_errors)
@@ -530,6 +534,7 @@ class SkillsService:
         validate_roots: bool = False,
         validate_private_roots: bool = False,
         known_missing: frozenset[Path] = frozenset(),
+        verified_stats: dict[str, tuple] | None = None,
     ):
         generations = getattr(self.home_paths, 'immutable_skill_root_generations', {})
         generations = generations if isinstance(generations, dict) else {}
@@ -571,6 +576,7 @@ class SkillsService:
                     or (public_stale and root.source in {"builtin", "shared"})
                     or (validate_private_roots and root.source in {"workspace", "owner"})
                 ),
+                **({"verified_stats": verified_stats} if verified_stats and root.source == "owner" else {}),
             )
         signature = hashlib.sha256(b"".join(parts.values())).hexdigest()
         with self._lock:
@@ -803,7 +809,8 @@ class SkillsService:
 
 # 来源和真实存在的路径参与身份；缺失根为空分量，不能让工作区名称挤占内容缓存。
 # 函数用途: 计算单个根在根集合签名里的分量，供整组签名与按根复用共用。
-def _root_signature_part(root: SkillRoot, generations: dict, tree_cache: dict | None, *, validate: bool = False) -> bytes:
+def _root_signature_part(root: SkillRoot, generations: dict, tree_cache: dict | None, *, validate: bool = False,
+                         verified_stats: dict[str, tuple] | None = None) -> bytes:
     head = repr((str(root.path), root.source)).encode()
     generation = generations.get(str(root.path)) if root.source in {'builtin', 'shared'} else None
     if isinstance(generation, str) and generation:
@@ -811,7 +818,8 @@ def _root_signature_part(root: SkillRoot, generations: dict, tree_cache: dict | 
         return head + repr(('immutable-release', generation, _path_stat_signature(root.path))).encode()
     private = tree_cache if root.source != "builtin" else None
     path_limit = _PROCESS_ROOT_CACHE_MAX_PATHS if root.source in _PUBLIC_SKILL_SOURCES else None
-    state = _skill_tree_state(root.path, builtin=root.source == "builtin", cache=private, validate=validate, path_limit=path_limit)
+    state = _skill_tree_state(root.path, builtin=root.source == "builtin", cache=private, validate=validate,
+                              path_limit=path_limit, verified_stats=verified_stats)
     return head + state.digest.encode() if state.digest else b""
 
 
@@ -841,6 +849,7 @@ def _path_stat_signature(path: Path) -> tuple:
 # 在 Skill 目录之外均按发现同一深度与隐藏目录边界遍历；公开根传 path_limit 与受管遍历对齐，私有根不做路径截断；Skill 目录内均完整列名。
 def _skill_tree_state(
     path: Path, *, builtin: bool = False, cache: dict | None = None, validate: bool = False, path_limit: int | None = None,
+    verified_stats: dict[str, tuple] | None = None,
 ) -> _SkillTreeState:
     first = _path_stat_signature(path)
     now = time.monotonic()
@@ -858,8 +867,10 @@ def _skill_tree_state(
             cached = _PROCESS_BUILTIN_ROOT_CACHE.get(key) if builtin and key is not None else None
     if cached is not None and not validate and (builtin or 0 <= now - cached.validated_at < CACHE_TRUST_AGE_SECONDS):
         return cached
+    # 只复用当前快照已核准的常规文件。重列目录时仍按原口径前后复核。
     if (cached is not None and (builtin or cached.settled)
-            and all(_path_stat_signature(Path(row[0])) == row for row in cached.stats[1:])):
+            and all((verified_stats[row[0]] if verified_stats and row[0] in verified_stats
+                     else _path_stat_signature(Path(row[0]))) == row for row in cached.stats[1:])):
         state = replace(cached, validated_at=now)
     else:
         scanned = None

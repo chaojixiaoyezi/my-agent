@@ -333,7 +333,7 @@ def _update_locked_kept_row(path, updater):
 def _binding_version_token(path: Path) -> tuple[int, int, int, int] | int | None:
     if kept_files.active_ref(path) is not None:
         try:
-            return kept_files.stat(path).revision
+            return kept_files.lookup_version(path)
         except FileNotFoundError:  # absent: kept binding index not yet created
             return None
     return _private_regular_file_fingerprint(path)
@@ -2095,7 +2095,7 @@ class ThreadStore:
         is_kept = kept_read_active(path)
         if is_kept:
             try:
-                before: tuple[int, int, int, int] | int | None = kept_files.stat(path).revision
+                before: tuple[int, int, int, int] | int | None = kept_files.lookup_version(path)
             except FileNotFoundError:  # absent: kept binding index row not created yet
                 before = 0
         else:
@@ -2114,7 +2114,7 @@ class ThreadStore:
         thread_id = str(mapping.get(entry_key) or "") if error is None else ""
         if is_kept:
             try:
-                after: tuple[int, int, int, int] | int | None = kept_files.stat(path).revision
+                after: tuple[int, int, int, int] | int | None = kept_files.lookup_version(path)
             except FileNotFoundError:  # absent: kept binding index row still absent after read
                 after = 0
         else:
