@@ -279,6 +279,8 @@ class MemoryCuratorState:
     compact_wake_generation: int = 0
     # 仅一条可丢弃的调度回执；不是成功游标、任务或租约。
     dispatch_retry: dict = field(default_factory=dict)
+    # 原线程发现完整走过一轮且没有可消费消息时的来源身份。旧版丢弃它只需重新核对。
+    checked_threads: str = ""
 
     # LLM: 空对象=首次初始化(允许); 非空但无任何已知字段=纯未知字段
     # fail-closed(seq1625 P0 遗留: {"not":"a state"} 不得静默复用默认 state);
@@ -297,6 +299,10 @@ class MemoryCuratorState:
             )
         if not _valid_dispatch_retry(filtered.get("dispatch_retry")):
             filtered.pop("dispatch_retry", None)  # 坏提示只触发重探，不丢弃权威游标。
+        checked = filtered.get("checked_threads")
+        if (not isinstance(checked, str) or len(checked) != 32
+                or any(char not in "0123456789abcdef" for char in checked)):
+            filtered.pop("checked_threads", None)
         if "conflict_pin_ids" in filtered:
             # 置顶只是加速线索：坏值按规则清洗，不让它拖垮整份游标权威。
             filtered["conflict_pin_ids"] = merge_conflict_pins((), add=filtered["conflict_pin_ids"])

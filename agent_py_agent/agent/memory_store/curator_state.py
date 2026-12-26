@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import socket
+import sqlite3
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -73,6 +74,7 @@ class CuratorSuccessCommit:
     committed_at: str = ""
     retain_lease: bool = False
     pending_local_dates: list[dict[str, object]] | None = None
+    checked_threads: str = ""
 
 
 # LLM: 只携带领取参数，不携带旧 state；整批恢复方必须持规范 state 锁再调用锁内领取。
@@ -129,6 +131,39 @@ class MemoryCuratorStateStore:
             )
             self._write_unlocked(updated)
             return updated
+
+    # 函数用途: 复用权威状态锁签收空日终。新请求和租约优先，不写提取游标、运行时间或额度。
+    @classmethod
+    def settle_idle(cls, home, *, config, timezone_name, now, commit):
+        from .curator_dispatch import idle_window, policy_enabled
+
+        try:
+            window = idle_window(home, config, timezone_name, now)
+            if window is None:
+                return None
+            expected, date, deadline = window
+            if not date:
+                return deadline
+            path = home / "memory/curator/state.json"
+
+            # 函数用途: 对照本次看到的完整状态，避免后到的空检查覆盖任何一代成功或失败。
+            def advance():
+                if path.resolve(strict=True) != path:
+                    return False
+                with locked_json_path(path):
+                    if path.resolve(strict=True) != path or path.stat().st_nlink != 1:
+                        return False
+                    store = cls(path)
+                    current = store.restart_lease_snapshot()
+                    if current != expected or not policy_enabled(home):
+                        return False
+                    store._write_unlocked(replace(current, last_daily_finalize_date=date))
+                    return True
+
+            return deadline if commit(advance) else None
+        # keep: 出错时不推进调度期限，仍由原策展服务处理损坏和恢复。
+        except (CuratorStateCorruptError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            return None
 
     def defer_dispatch(self, expected, *, revision, config, now):
         """在原状态锁内签收未准入的那一代，不能覆盖后来到达的请求、租约或成功。"""
@@ -600,7 +635,8 @@ def curator_source_revision(home, state=None):
     try:
         owner = _model_catalog_owner(home)
         return dispatch_stamp(Path(home), state, model_catalog_generation(owner) if owner is not None else "")
-    except (OSError, ValueError):
+    # keep: 读不出来源版本时不延长退避，仍由原入口核实。
+    except (OSError, ValueError, sqlite3.Error):
         return ""
 
 
@@ -825,6 +861,7 @@ def build_success_state(
         ),
         per_thread_cursors=cursors,
         last_success_at=committed_at,
+        checked_threads=commit.checked_threads,
         last_failure_code="",
         dispatch_retry={},
         consecutive_failures=0,

@@ -7978,6 +7978,60 @@ def _curator_candidates(
     return candidates
 
 
+# 函数用途: 在原预热工位核对已消费来源。只延长冷用户的原票，新活动和发现的新版本可随时换票。
+def _settle_quiet_curator(supervisor, kind, candidate, ticket):
+    from ..agent.memory_api import MemoryCuratorStateStore, _owner_home_skill_learning_state
+
+    agent = getattr(supervisor, "_base_agent", None) if kind == "owner" else candidate
+    curator = getattr(agent, "memory_curator", None)
+    effective = getattr(curator, "_effective_config", None)
+    if (not isinstance(getattr(curator, "state_store", None), MemoryCuratorStateStore)
+            or not callable(effective) or not getattr(agent, "home_paths", None)
+            or not getattr(agent.config, "memory_curator_enabled", True)
+            or _startup_grace_active(supervisor)):
+        return False
+    if kind == "owner":
+        if not isinstance(candidate, OwnerIdentity):
+            return False
+        owner = resolve_owner_home(agent.home_paths.root, candidate)
+        home, owner_id = owner.home_dir, owner.owner_id
+    else:
+        home = getattr(agent.home_paths, "owner_home_dir", None)
+        if not home or curator.state_store.path != Path(home) / "memory/curator/state.json":
+            return False
+        home, owner_id = Path(home), getattr(agent, "owner_id", "local/main")
+        if not _agent_memory_enabled(agent) or _skill_learning_pending(agent):
+            return False
+    if (getattr(agent.config, "enable_self_learning", False)
+            and (home / "data/skill_learning").is_dir()
+            and _owner_home_skill_learning_state(home) != "not_due"):
+        return False
+
+    # 函数用途: 保持账号复核、停机门和调度工位的提交顺序，退出后不再签收。
+    def commit(operation):
+        # 函数用途: 注销或替换的本地账号不补建目录。
+        def apply():
+            with owner_maintenance_target(home) as current:
+                return current and operation()
+
+        return _commit_gateway_background(getattr(supervisor, "_shutdown_control", None), apply,
+                                          owner=owner_id, watermark="curator_empty_day")
+
+    now = time.time()
+    deadline = MemoryCuratorStateStore.settle_idle(
+        home, config=effective(), timezone_name=getattr(agent.config, "timezone", ""),
+        now=now, commit=commit)
+    if deadline is None:
+        return False
+    if ticket and kind == "owner":
+        with changing_loop_tables():
+            supervisor._registry.defer_curator(*ticket, time.monotonic() + deadline - now)
+    else:
+        # 常驻用户还接收非发现层的直接写入，按原拍重核。
+        _ack_curator_candidate(supervisor, candidate, retry=True)
+    return True
+
+
 # LLM: 复用原 pool.peek/get/acquire_pinned；unknown 不缓存为无活，失败隔离到准确 owner，不造第二逐出器。
 # 函数用途: 先查磁盘再物化冷 owner 并持有 pin 直到提交结束，启动保护期仅允许紧急策展冷构建。
 def _resolve_curator_candidate(
@@ -8375,6 +8429,8 @@ def _warm_and_submit_curator(
         observe = getattr(shutdown_control, "observe", None)
         scope = observe(None) if callable(observe) else nullcontext()
         with scope:
+            if _settle_quiet_curator(supervisor, kind, candidate, ticket):
+                return
             _curator_async_warmup_local.active = True
             _curator_async_warmup_local.not_due = False
             try:
@@ -8616,6 +8672,9 @@ def _consider_curator_candidate(supervisor, kind, candidate, soft_agent_ids, poo
         if running:
             _ack_curator_candidate(supervisor, candidate, retry=True)
             return 0
+    token = getattr(supervisor, "_curator_tokens", {}).get(id(candidate))
+    if _settle_quiet_curator(supervisor, kind, candidate, token):
+        return 0
     agent, is_soft = _resolve_curator_candidate(kind, candidate, pool, supervisor=supervisor)
     if agent is None:
         _ack_curator_candidate(supervisor, candidate, retry=True)
