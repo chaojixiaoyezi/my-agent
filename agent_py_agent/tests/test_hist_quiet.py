@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from unittest.mock import patch
@@ -13,14 +14,21 @@ from unittest.mock import patch
 import pytest
 
 from agent_py_agent.agent import owner_activity_index
+from agent_py_agent.agent.conversation import ConversationStore
+from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import automatic_storage_upgrade as upgrade
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id, resolve_owner_home_location
+from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_s2w4_due_wakeup import context_for
 
+KEPT_VIEW = False
 HISTORY = pytest.mark.parametrize("finished", [5000, 50000])
 OWNERS = pytest.mark.parametrize("relative", ["local/main", "providers/feishu/users/person"])
 
@@ -100,9 +108,6 @@ def test_wake_proof_outlives_live_pool(tmp_path, relative, finished):
     other = tmp_path / "owners/providers/feishu/users/other/runtime.db"
     hints = loops._OwnerWakeHints(context)
     try:
-        with patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=False):
-            recent = _look(hints, path)
-            assert recent not in hints._runtime_verified
         with patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=True):
             key = _look(hints, path)
             _look(hints, other)
@@ -125,6 +130,54 @@ conn.close()
 """, str(path), str(due)], check=True)
             _look(hints, path)
             assert hints.index.row(key)["next_wake_at"] == due
+        with patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=False):
+            recent = _look(hints, path)
+            assert recent not in hints._runtime_verified
         assert counts == (0, 2)
     finally:
         hints.close()
+
+
+# 函数用途: 真名单和运行库稳定后，冷访不建会话库、不查表结构，发布失败或库有变化则重新核对。
+@OWNERS
+@HISTORY
+@pytest.mark.parametrize("has_tasks", [False, True])
+def test_view_rotation_quiet_until_publication(tmp_path, relative, finished, has_tasks):
+    identity = owner_identity_from_owner_id(relative)
+    owner = resolve_owner_home_location(tmp_path, identity)
+    home = owner.owner_home_dir
+    _history(home, finished)
+    context, _, _ = context_for(tmp_path)
+    context.agent.home_paths.owner_id = relative
+    store = ConversationStore(runtime_paths_for_agent(None, home, owner)["conversation_workspace"])
+    if relative == "local/main":
+        context.agent.conversation_store = store
+    stop = threading.Event()
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    views = loops._GatewayViewMaintenance(context, paths)
+    try:
+        if has_tasks:
+            store.session_tasks.create(SessionTaskDraft("source", "target", "first"))
+        with patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=True):
+            assert any(views._visit(identity, stop) for _ in range(8))
+            kept_files.close_connections(home, scope="user")
+            assert any(views._visit(identity, stop) for _ in range(8))
+            with (patch.object(os, "stat", wraps=os.stat) as stats,
+                  patch.object(os, "lstat", wraps=os.lstat) as links,
+                  patch.object(sqlite3, "connect", wraps=sqlite3.connect) as opens,
+                  patch.object(RuntimeRepository, "_init_runtime_schema", autospec=True,
+                               side_effect=RuntimeRepository._init_runtime_schema) as installs):
+                assert views._visit(identity, stop)
+            counts = (opens.call_count, installs.call_count, stats.call_count + links.call_count)
+            store.session_tasks.create(SessionTaskDraft("source", "target", "second"))
+            assert not views._visit(identity, stop)
+            assert any(views._visit(identity, stop) for _ in range(8))
+            kept_files.close_connections(home, scope="user")
+            restarted = loops._GatewayViewMaintenance(context, paths)
+            with patch.object(RuntimeRepository, "_init_runtime_schema", autospec=True,
+                               side_effect=RuntimeRepository._init_runtime_schema) as installs:
+                assert any(restarted._visit(identity, stop) for _ in range(8))
+            assert counts == (0, 0, 2)
+            assert not installs.called
+    finally:
+        kept_files.close_connections(home, scope="user")

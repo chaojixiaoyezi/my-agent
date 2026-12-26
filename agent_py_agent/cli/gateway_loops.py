@@ -1052,8 +1052,8 @@ class _GatewayViewMaintenance:
         self._discovered_cycle: int | None = None
         self._discovered_seen = 0
         self._view_marks: OrderedDict[Path, tuple] = OrderedDict()
-        # 名单在库里而且已经齐全的人。
-        self._kept_lists: OrderedDict[OwnerIdentity, None] = OrderedDict()
+        # 写穿的名单不必接收入站提示。另有放稳的主库和日志指纹时，连冷访也不必开库。
+        self._kept_lists: OrderedDict[OwnerIdentity, tuple | None] = OrderedDict()
         self._owner_retry: OrderedDict[OwnerIdentity, float] = OrderedDict()
         self._retry_first = True
         self._failed_roots = deque(maxlen=_GATEWAY_VIEW_MARKS_MAX_COUNT)
@@ -1147,6 +1147,7 @@ class _GatewayViewMaintenance:
             if identity is not None:
                 self._failure_turn = False
                 self._owner_pause(False)
+                self._kept_lists.pop(identity, None)
                 self._visit(identity, stop_event)
                 self._owner_next = now + _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
                 return
@@ -1234,6 +1235,14 @@ class _GatewayViewMaintenance:
         try:
             require_managed_owner_generation("request_admission")
             base_store = getattr(self.agent, "conversation_store", None)
+            proof = self._kept_lists.pop(identity, None)
+            if proof is not None and not stop_event.is_set():
+                root, database, version = proof
+                same_store = identity != self._base_identity or base_store is None or base_store.storage.root == root
+                if same_store and root in self._view_marks and _runtime_file_version(database) == version:
+                    self._kept_lists[identity] = proof
+                    self._view_marks.move_to_end(root)
+                    return True
             if identity == self._base_identity and base_store is not None:
                 return self._refresh_store(base_store, self.home.owner_id, stop_event, identity=identity)
             owner = resolve_owner_home_location(self.home.root, identity)
@@ -1246,6 +1255,25 @@ class _GatewayViewMaintenance:
         except Exception as exc:
             _print_gateway_loop_error("gateway_read_views.owner", identity.owner_id, exc)
             return False
+
+    # 函数用途: 从原名单的持久完成标记核实冷库。旧名单、未收完的删除标记和缺页仍交给原维护片。
+    @staticmethod
+    def _finished_view(store, owner_root):
+        from ..agent.user_space import kept_files
+
+        with kept_files.readonly_snapshot(owner_root) as conn:
+            if conn is None or kept_files.active_dir(store.storage.session_tasks_dir) is None:
+                return NotImplemented
+            index = store.session_tasks._list_index()
+            # 维护先于第一条任务时可以已有完整空页，但还没有写者安装的名单标记。
+            if index._has_older_list():
+                return NotImplemented
+            finished = index._rt_finished_page()
+            if finished is None:
+                return NotImplemented
+            # 退出只读快照后仍由 active_dir 接管回退期间写入的旧件。让它复用本次已见的启用标记。
+            kept_files._note_marked_families(conn, owner_root, "user")
+            return finished
 
     # LLM: S4-5c：空载证明 = 本步实际跑过的每一片都返回 coverage=complete 的结果，且 (coverage, generation,
     #   publication_position) 与上次访问同一 owner 时相同、没被要求停止。片失败、提交被拒、忙锁（原本就被吞掉）记 None，
@@ -1274,8 +1302,22 @@ class _GatewayViewMaintenance:
                 _print_gateway_loop_error("gateway_read_views.owner_index", owner, exc)
             results.append(None)
 
-        refresh_owner_conversation_views(store, config=self.config, run_slice=run_slice,
-                                         stop_requested=stop_event.is_set)
+        proof = None
+        if identity is not None and not stop_event.is_set():
+            target = kept_files.resolve_kept_dir_ref(store.storage.session_tasks_dir)
+            if target is not None:
+                database = kept_files.db_path_for_root(target.root, "user")
+                version = _runtime_file_version(database)
+                if version[0] is not None:
+                    stable = _runtime_version_settled(version)
+                    run_slice(lambda: self._finished_view(store, target.root))
+                    if results == [NotImplemented]:
+                        results.clear()
+                    elif stable:
+                        proof = store.storage.root, database, version
+        if not results:
+            refresh_owner_conversation_views(store, config=self.config, run_slice=run_slice,
+                                             stop_requested=stop_event.is_set)
         marks = tuple((result.get("coverage"), result.get("generation"), result.get("publication_position"))
                       if isinstance(result, dict) else None for result in results)
         # 标记属于实际库根。同名 owner 仍各自取证，超容量时只淘汰最久未访问的库。
@@ -1290,7 +1332,7 @@ class _GatewayViewMaintenance:
             # 任务和名单在同一个事务里写进库，他再说话名单也不会落后，不用每句话都来看一趟；轮转照旧会来，发布失败也照旧马上叫醒。
             self._kept_lists.pop(identity, None)
             if settled and kept_files.active_dir(store.storage.session_tasks_dir) is not None:
-                self._kept_lists[identity] = None
+                self._kept_lists[identity] = proof
                 if len(self._kept_lists) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
                     self._kept_lists.popitem(last=False)
         return settled
