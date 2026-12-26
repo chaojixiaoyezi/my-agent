@@ -241,7 +241,10 @@ def test_persona_render_calls(homes, monkeypatch):
 
 # 函数用途: 工作区、读写声明和子目录有重合，去重时保留首次出现顺序、相对路径及链接语义。
 def test_workspace_root_calls(homes, monkeypatch):
-    from agent_py_agent.agent.tooling.registry_invoke import RegistryToolInvokeRequest, _workspace_roots_for_invocation
+    from agent_py_agent.agent.tooling.registry_invoke import (
+        RegistryToolInvokeRequest,
+        _workspace_roots_for_invocation,
+    )
 
     totals = []
     for home in homes:
@@ -477,3 +480,33 @@ def test_active_source_calls(homes, monkeypatch):
                 source.require_active_permission(metadata)
             assert denied.value.code == "AGENTS_SOURCE_IDENTITY_CHANGED"
     _bounded("默认来源重复消费", totals, 68)
+
+
+# 函数用途: 授权根去重不能改变声明顺序，owner 内部、宿主目录和其他人的目录均不能变成墙外授权。
+def test_external_grant_calls(homes, monkeypatch):
+    from agent_py_agent.agent.path_access_policy import granted_external_work_roots
+
+    totals = []
+    for home in homes:
+        monkeypatch.setenv("HOME", str(home.root.parent))
+        owner = home.owner_home_dir
+        first, second = (home.root.parent / name for name in ("external-one", "external-two"))
+        first.mkdir()
+        second.mkdir()
+        roots = [str(first), str(owner), str(home.owner_workspace_dir), str(second), str(home.root)]
+        boundary = {"allowed_write_roots": roots, "product_write_roots": [*roots, str(first)]}
+        peer = home.root / "owners/local/another"
+        boundary["allowed_write_roots"].append(str(peer))
+        with step_looks.one_step(), _count_calls(monkeypatch) as calls:
+            assert granted_external_work_roots(boundary, owner) == (first, second)
+            print(home.owner_id, "授权根", calls)
+            totals.append(calls.total())
+        saved = first.rename(first.with_name("original"))
+        first.symlink_to(peer, target_is_directory=True)
+        with step_looks.one_step():
+            assert granted_external_work_roots(boundary, owner) == (second,)
+            assert granted_external_work_roots(boundary, "") == ()
+            owner_alias = home.root.parent / "owner-alias"
+            owner_alias.symlink_to(owner, target_is_directory=True)
+            assert granted_external_work_roots({"allowed_write_roots": [owner_alias, saved]}, owner_alias) == (saved,)
+    _bounded("墙外授权目录", totals, 40)
