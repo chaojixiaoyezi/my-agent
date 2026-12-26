@@ -305,7 +305,11 @@ class StorageTombstones:
         records = list(self._load_legacy().values())
         if admission is not None:
             size = self.index.path.stat().st_size if self.index.path.exists() else 0
-            admission.check([OwnerQuotaChange(self.index.path, size + 65536 + sum(len(r.to_json().encode()) * 3 for r in records))])
+            # 大目录会在两次准入之间结算。索引和标记本阶段一起写，旧账替换前不能抵扣峰值。
+            admission.check([
+                OwnerQuotaChange(self.index.path, size + 65536 + sum(len(r.to_json().encode()) * 3 for r in records)),
+                OwnerQuotaChange(self.path, 4096, append=True),
+            ])
         identity = self._legacy_source_identity(body, records)
         state = self.index.migrate_step(records, source_identity=identity, commit=commit)
         while not state["complete"]:
