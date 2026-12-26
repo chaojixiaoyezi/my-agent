@@ -78,6 +78,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "RunPackKeep": ("run_dir_pack", "RunPackKeep"),
     "RunPackSession": ("run_dir_pack", "RunPackSession"),
     "pack_run_directory": ("run_dir_pack", "pack_run_directory"),
+    "packed_runs_present": ("run_dir_pack", "_stream_present"),
     "packed_run_state_paths": ("run_dir_pack", "packed_run_state_paths"),
     "packed_run_tool_output_index_paths": ("run_dir_pack", "packed_run_tool_output_index_paths"),
     "project_packed_tool_indexes": ("run_dir_pack", "project_packed_tool_indexes"),

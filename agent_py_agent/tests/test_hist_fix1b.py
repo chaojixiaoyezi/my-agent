@@ -1,6 +1,7 @@
 """第二段回归。用相同待办核验两种用户和十倍历史的工作量。"""
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import time
@@ -8,8 +9,9 @@ import time
 import pytest
 
 from agent_py_agent.agent.assets import usage_store as usage
+from agent_py_agent.tests import test_hist_fix1 as first
 from agent_py_agent.tests import test_hist_usage as history
-from agent_py_agent.tests.test_hist_memory import _file_calls
+from agent_py_agent.tests.test_hist_memory import _file_calls, _publish
 
 
 # 函数用途: 在其他进程写入异常结束时间，验证翻页、保留错误原因和正常过期清理。
@@ -42,4 +44,56 @@ with sqlite3.connect(sys.argv[1]) as db:
             assert not any("SCAN " in plan or "TEMP B-TREE" in plan for plan in plans)
     print(provider, "结束时间与清理", costs, states)
     assert states == [[(end, "error", "invalid_ended_at") for end in (-1, 0, "bad")]] * 2
+    assert costs[1] <= costs[0] + 4
+
+
+# 函数用途: 重新开账读取覆盖、可见调用和去重后的指纹次数。
+def _account(root, task):
+    with usage.usage_connection(root) as db:
+        row = db.execute("SELECT coverage,tool_calls FROM usage_rounds WHERE run_id=?", (task,)).fetchone()
+        seen = db.execute("SELECT count(*) FROM usage_invocations WHERE run_id=?", (task,)).fetchone()[0]
+        recorded = db.execute("SELECT sum(count) FROM run_asset_usage WHERE run_id=? AND kind='fingerprint'",
+                              (task,)).fetchone()[0]
+        return (*row, seen, recorded)
+
+
+# 函数用途: 公共记录先到，旧目录的绑定晚到。跨拍换掉一条公共记录，另一条在两个来源重复出现。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_partial_sources(tmp_path, provider):
+    now = time.time()
+    costs, states = [], []
+    for count in (5000, 50000):
+        home = history._home(tmp_path / str(count), provider)
+        root = home.owner_home_dir
+        history._seed_usage(home, count, now)
+        task = history._pending(root, 50001, now, "echo previous_command_123")["run_id"]
+        folder = root / "tasks/2024-01-01/历史任务"
+        owner = home.owner_id or "local/main"
+        first._tool_record(root, folder, task, owner, now)
+        public = root / "blobs/tool_outputs/index.jsonl"
+        original = public.read_text()
+        anonymous = json.loads(original)
+        del anonymous["call_id"]
+        unnamed = json.dumps(anonymous) + "\n"
+        public.write_text(original + json.dumps(dict(json.loads(original), call_id="rotated")) + "\n" + unnamed * 2)
+        index = folder / "work/blobs/tool_outputs/index.jsonl"
+        row = json.loads(index.read_text().splitlines()[-1])
+        row["call_id"] = "later"
+        index.write_text("{broken\n" + original + unnamed + json.dumps(row) + "\n")
+        with _file_calls() as calls:
+            start = usage.run_owner_usage_maintenance(home, now=now, max_rounds=1)
+        costs.append(len(calls))
+        snapshot = _account(root, task)
+        usage.run_owner_usage_maintenance(home, now=now + 1, max_rounds=1)
+        assert snapshot == _account(root, task)
+        with usage.usage_connection(root) as db:
+            assert "previous_command_123" not in str(usage._state(db, "lookup_retry:" + task, {}))
+        _publish(public, "")
+        _publish(home.global_index_active_tasks_jsonl, json.dumps({
+            "task_id": task, "owner_id": owner, "task_path": str(folder)}) + "\n")
+        settled = usage.run_owner_usage_maintenance(home, now=now + 2, max_rounds=1)
+        again = usage.run_owner_usage_maintenance(home, now=now + 3)
+        states.append((start["partial"], snapshot, settled["partial"], _account(root, task), again["calls"]))
+    print(provider, "轮次来源", costs, states)
+    assert states == [(True, ("pending", 4, 4, 4), False, ("complete", 5, 5, 5), 0)] * 2
     assert costs[1] <= costs[0] + 4
