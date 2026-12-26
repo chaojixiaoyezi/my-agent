@@ -13,12 +13,13 @@ import time
 from collections import OrderedDict
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
+from ..common.bounded_walk import directory_page
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.nofollow_fs import (
     NoFollowPathError,
@@ -29,13 +30,14 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
 )
 from ..tooling.process_registry import process_registry
+from ..tooling.process_scope import ProcessAccessScope
 from ..tooling.process_session_records import (
     RetiredProcessRecord,
     is_retired_process_record,
     validate_process_record,
     validate_session_id,
 )
-from ..tooling.process_session_store import process_session_store_root
+from ..tooling.process_session_store import process_observation_ids, process_session_store_root
 from .background_process_owner import canonical_observation_owner_id
 from .process_events import _managed_instance_still_live
 
@@ -96,6 +98,35 @@ class _DirectoryCacheEntry:
     cached_at: float
     dir_stat_key: tuple[int, ...]
     record_names: tuple[str, ...]
+    active_names: tuple[str, ...] | None = None
+
+
+@dataclass
+class _HistoryCoverage:
+    complete: bool = True
+    errors: list[dict] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _WatchPage:
+    thread_id: str
+    limit: int
+    scopes: tuple[ProcessAccessScope, ...]
+    coverage: _HistoryCoverage
+
+
+@dataclass(frozen=True)
+class _HistoryPage:
+    stamp: tuple[int, ...]
+    ids: tuple[str, ...]
+    limit: int
+    names: tuple[str, ...]
+    position: int
+    cursor: dict | None
+    incomplete: bool
+
+
+_Selection = tuple[ProcessAccessScope, ...] | _WatchPage | None
 
 
 _DIRECTORY_CACHE: OrderedDict[tuple[str, str], _DirectoryCacheEntry] = OrderedDict()
@@ -137,7 +168,8 @@ class BackgroundProcessSummary:
 # LLM: 显式owner上下文每次在缓存前回验；缓存接受条件只依赖home的唯一规范身份，拒绝在静态/动态出口均保留双字段。
 # 函数用途: 返回本范围进程及结构化诊断，让真实owner错配能触发消费端清帧。
 def list_background_processes(owner_home: Path, *, thread_id: str | None = None, active_only: bool = False,
-                              expected_owner_id: str | None = None) -> dict[str, object]:
+                              expected_owner_id: str | None = None,
+                              thread_ids: frozenset[str] | None = None, watch_limit: int | None = None) -> dict[str, object]:
     home = Path(owner_home).expanduser().absolute()
     try:
         resolved_home_path: Path | None = home.resolve()
@@ -147,11 +179,15 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
     items, errors, unrelated_errors = [], [], []
     if expected_owner_id is not None and (type(expected_owner_id) is not str or not expected_owner_id
             or canonical_observation_owner_id(home, resolved=resolved_home_path) != expected_owner_id):
-        return {"items": [], "active_count": 0, "total": 0, "projection_ok": False,
+        return {"items": [], "active_count": 0, "active_count_is_minimum": True, "total": 0, "projection_ok": False,
                 "errors": [{"error_code": "OWNER_MISMATCH", "reason_code": "OWNER_MISMATCH"}],
                 "unrelated_errors": [], "unscoped_error_count": 0}
     now = time.time()
-    for root, snapshot in _owner_session_snapshots(home, active_only=active_only, resolved_home=resolved_home):
+    threads = frozenset((thread_id,)) if thread_id else thread_ids
+    history = _HistoryCoverage()
+    for root, snapshot in _owner_session_snapshots(
+        home, active_only=active_only, resolved_home=resolved_home, threads=threads, watch_limit=watch_limit, history=history,
+    ):
         if snapshot.error:
             destination = unrelated_errors if _unrelated_error(snapshot, home, thread_id, now, resolved_home=resolved_home) else errors
             diagnostic = {"session_id": snapshot.session_id, "error": snapshot.error}
@@ -166,7 +202,7 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
         try:
             payload = snapshot.payload
             record_thread = snapshot.thread_id if snapshot.thread_id is not None else _record_thread_id(payload)
-            if thread_id and record_thread != thread_id:
+            if threads is not None and record_thread not in threads:
                 continue
             # 概要只需一层归属字段副本；不把缓存中的可写 scope 字典交给概要消费者。
             summary_payload = dict(payload)
@@ -185,7 +221,11 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
             destination.append(diagnostic)
     active = [item for item in items if item["alive"] or item["wake_pending"]]
     selected = active if active_only else items
+    if watch_limit is not None:
+        selected = sorted(selected, key=lambda row: not (row["alive"] or row["wake_pending"]))[:watch_limit]
     return {"items": deepcopy(selected) if selected else [], "active_count": len(active),
+            "active_count_is_minimum": bool(errors),
+            **({"history_complete": history.complete, "history_errors": history.errors} if watch_limit is not None else {}),
             "total": len(items), "errors": errors, "projection_ok": not errors,
             "unrelated_errors": unrelated_errors, "unscoped_error_count": len(unrelated_errors)}
 
@@ -204,8 +244,8 @@ def _lookup_directory_cache(key):
         return entry
 
 
-def _store_directory_cache(key, verified_at, stat_key, names):
-    entry = _DirectoryCacheEntry(verified_at, stat_key, tuple(names))
+def _store_directory_cache(key, verified_at, stat_key, names, active_names=None):
+    entry = _DirectoryCacheEntry(verified_at, stat_key, tuple(names), active_names)
     limit = cache_capacity.owners_scaled(_PROCESS_VIEW_DIR_CACHE_MAX_ENTRIES)
     with _DIRECTORY_CACHE_LOCK:
         _DIRECTORY_CACHE[key] = entry
@@ -235,27 +275,68 @@ def _directory_stat_key(root: Path) -> tuple[int, ...]:
     metadata = root.lstat() if _supports_dir_fd() else _portable_directory(root, (), create=False).lstat()
     if not stat.S_ISDIR(metadata.st_mode):
         raise NoFollowPathError("process record root is not a directory")
-    return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size
+    return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size, metadata.st_ctime_ns
 
 
 # LLM: 目录错误与同名坏文件不得去重；仅有效记录按原优先级保留首项，错误保留真实errno，不将未知错误解释为瞬态。
 # 函数用途: 遍历本owner的快照，保留全部只读错误并去重成功展示项。
-def _owner_session_snapshots(home: Path, *, active_only: bool = False, resolved_home: str | None = None):
+def _owner_session_snapshots(home: Path, *, active_only: bool = False, resolved_home: str | None = None,
+                             threads: frozenset[str] | None = None, watch_limit: int | None = None,
+                             history: _HistoryCoverage):
     seen = set()
-    for root in _session_directories(home, active_only=active_only):
+    if watch_limit is not None and (not threads or len(threads) != 1 or active_only or not 0 < watch_limit <= 128):
+        raise ValueError("观察页需要一个会话，页大小应为 1 至 128")
+    roots = _session_directories(home, active_only=active_only or watch_limit is not None)
+    scopes = None
+    if (active_only or watch_limit is not None) and threads:
+        owner = canonical_observation_owner_id(home, resolved=Path(resolved_home) if resolved_home else None)
+        # 旧记录可以缺 owner_id，显式空 home 则必须报错。取回两类候选后仍按原读口核验。
+        scopes = tuple(ProcessAccessScope(identity, thread, path)
+                       for thread in threads for identity in (owner, "") for path in (str(home), "")) if owner else ()
+
+    # 函数用途: 所有根的活项优先，面板仍有空位时才按原目录顺序补一页历史。
+    def selections():
+        for root in roots:
+            yield root, scopes if root == roots[0] or scopes is None else ()
+        if watch_limit is not None:
+            for root in _session_directories(home):
+                if len(seen) >= watch_limit:
+                    history.complete = False
+                    break
+                yield root, _WatchPage(next(iter(threads)), watch_limit - len(seen),
+                                       scopes if root == roots[0] else (), history)
+
+    for root, selection in selections():
         try:
-            snapshots = _directory_snapshots(root, home, resolved_home=resolved_home)
+            snapshots = _directory_snapshots(root, home, resolved_home=resolved_home, scopes=selection)
         except (OSError, TypeError, ValueError) as exc:
             snapshots = (_SessionSnapshot(str(root), error=type(exc).__name__,
                 error_errno=exc.errno if isinstance(exc, OSError) else None),)
         for snapshot in snapshots:
+            if isinstance(selection, _WatchPage) and snapshot.error and not _history_access_denied(snapshot):
+                history.complete = False
+                history.errors.append({"session_id": snapshot.session_id, "error": snapshot.error,
+                                       "error_code": snapshot.error_code})
+                continue
             if snapshot.payload is None and not snapshot.error:
                 continue
             if not snapshot.error and snapshot.session_id in seen:
                 continue
             if not snapshot.error:
+                if watch_limit is not None and (snapshot.thread_id not in threads or
+                        not isinstance(selection, _WatchPage) and not _may_be_active(snapshot.payload)):
+                    continue
                 seen.add(snapshot.session_id)
             yield root, snapshot
+
+
+# 函数用途: 与概要的唤醒条件保持一致，不能凭终态过滤仍欠通知的自然退出。
+def _may_be_active(payload: dict) -> bool:
+    status = str(payload.get("status") or "unknown")
+    return status not in _TERMINAL or (
+        status == "exited" and bool(payload.get("completion_target"))
+        and not payload.get("completion_notice_id") and not payload.get("stop_requested")
+    )
 
 
 # LLM: 最多收集4096个候选名；第4097个即失败关闭，避免扫描时先构造无界名字列表或超大快照。
@@ -283,11 +364,12 @@ def _directory_projection_error(root, key, code, *, failure: OSError | None = No
 
 # LLM: 换代及准确瞬态异常共用四次完整尝试；权限优先立即失败，未知错误透传，不拿旧帧冒充稳定扫描。
 # 函数用途: 在扫描边界竞争时最多退避重试三次，耗尽统一报告目录读取期间换代。
-def _directory_snapshots(root: Path, home: Path, *, resolved_home: str | None = None) -> tuple[_SessionSnapshot, ...]:
+def _directory_snapshots(root: Path, home: Path, *, resolved_home: str | None = None,
+                         scopes: _Selection = None) -> tuple[_SessionSnapshot, ...]:
     for attempt in range(_MAX_SCAN_ATTEMPT_COUNT):
         try:
             snapshots = _directory_snapshot_attempt(
-                root, home, allow_initial_missing=attempt == 0, resolved_home=resolved_home,
+                root, home, allow_initial_missing=attempt == 0, resolved_home=resolved_home, scopes=scopes,
             )
         except OSError as exc:
             denied = isinstance(exc, PermissionError) or exc.errno in _PERMISSION_SCAN_ERRNOS
@@ -310,6 +392,7 @@ def _directory_snapshots(root: Path, home: Path, *, resolved_home: str | None = 
 # 名单缓存不受目录粗时间窗限制；每个文件仍独立核验指纹、可信窗口及原复核期限。
 def _directory_snapshot_attempt(
     root: Path, home: Path, *, allow_initial_missing: bool = True, resolved_home: str | None = None,
+    scopes: _Selection = None,
 ) -> tuple[_SessionSnapshot, ...]:
     try:
         before = _directory_stat_key(root)
@@ -319,20 +402,101 @@ def _directory_snapshot_attempt(
         return ()
     descriptor = open_directory_beneath(root, ()) if _supports_dir_fd() else None
     try:
-        return _read_directory_snapshot(root, home, before, descriptor, resolved_home=resolved_home)
+        return _read_directory_snapshot(root, home, before, descriptor, resolved_home=resolved_home, scopes=scopes)
     finally:
         if descriptor is not None:
             os.close(descriptor)
 
 
+# 函数用途: 权限、归属和链接拒绝仍交给原观察入口，不能当作普通坏项跳过后推进页码。
+def _history_access_denied(snapshot):
+    return (snapshot.error_code in {"OWNER_MISMATCH", "PERMISSION_DENIED"}
+            or snapshot.error in {"PermissionError", "NoFollowPathError"}
+            or snapshot.error_errno in _PERMISSION_SCAN_ERRNOS)
+
+
+# 函数用途: 未建会话索引的历史沿原目录游标分批取名，换代后先看新到项和前页已显示项。
+def _history_names(root, cursor, previous):
+    entries, resume, complete = directory_page(root, (), cursor, _MAX_DIRECTORY_RECORDS_COUNT, require_dir_fd=False)
+    names = sorted(name[:-5] for name in entries if name.startswith("bg-") and name.endswith(".json"))
+    if previous is not None:
+        known, shown = set(previous.names), set(previous.ids)
+        names.sort(key=lambda sid: (sid in known, sid not in shown))
+    return tuple(names), None if complete else resume
+
+
+# 函数用途: 目录代次只证明名单未变。已选编号仍核单文件，未满一页才从续点核对更多归属。
+def _history_page(root, home, before, dir_fd, page, trusted):
+    cache_key = f"page\0{home}\0{root}\0{page.thread_id}"
+    cached = _FILE_CACHE.get(cache_key)
+    hit = trusted and cached is not None and cached.stamp == before and cached.limit >= page.limit
+    if hit:
+        names, position, cursor = cached.names, cached.position, cached.cursor
+        selected = cached.ids[:page.limit]
+        incomplete = cached.incomplete
+    else:
+        names = process_observation_ids(root, page.scopes, page.limit + 1, section="finished") if page.scopes else None
+        cursor = None
+        if names is None:
+            names, cursor = _history_names(root, {}, cached)
+        position, selected, incomplete = 0, (), False
+    if hit and position == len(names) and cursor is not None and len(selected) < page.limit:
+        names, cursor = _history_names(root, cursor, None)
+        position = 0
+    end = min(len(names), position + page.limit - len(selected))
+    rows = []
+    for sid in (*selected, *names[position:end]):
+        snapshot = _file_snapshot(root, sid, home, dir_fd=dir_fd)
+        if snapshot.error:
+            # 已显示项可能只坏了这一拍。保留其编号，下拍沿原单文件入口核实修复。
+            if sid not in selected:
+                incomplete = True
+            rows.append(snapshot)
+        elif snapshot.thread_id == page.thread_id and not _may_be_active(snapshot.payload):
+            rows.append(snapshot)
+    if incomplete or end < len(names) or cursor is not None or (hit and len(cached.ids) > page.limit):
+        page.coverage.complete = False
+    if (trusted and _directory_stat_key(root) == before and (not hit or len(cached.ids) <= page.limit)
+            and not any(_history_access_denied(row) for row in rows)):
+        ids = tuple(row.session_id for row in rows if not row.error or row.session_id in selected)
+        if not hit or end != cached.position or ids != cached.ids or cursor is not cached.cursor:
+            # 活动数增多会挤压历史页。候选仍来自原页宽，缩窄时也要记下已经查到的位置。
+            value = _HistoryPage(before, ids, cached.limit if hit else page.limit, names, end, cursor, incomplete)
+            size = (sys.getsizeof(cache_key) + sys.getsizeof(value) + sys.getsizeof(vars(value))
+                    + sys.getsizeof(ids) + sum(map(sys.getsizeof, ids))
+                    + sys.getsizeof(names) + sum(map(sys.getsizeof, names))
+                    + sys.getsizeof(cursor) + (len(json.dumps(cursor)) if cursor else 0))
+            _FILE_CACHE.put(cache_key, value, size)
+    return tuple(rows)
+
+
+# 函数用途: 已绑定会话先读相应索引，老目录在完整核验后只复用可信的活动名单。
 def _read_directory_snapshot(
     root: Path, home: Path, before: tuple[int, ...], dir_fd: int | None, *, resolved_home: str | None = None,
+    scopes: _Selection = None,
 ):
     now = time.monotonic()
     key = (resolved_home if resolved_home is not None else str(home.resolve()), str(root.resolve()))
     entry = _lookup_directory_cache(key)
+    trusted = cache_entry_trustworthy(before[2])
+    if scopes is not None:
+        if isinstance(scopes, _WatchPage):
+            snapshots = _history_page(root, home, before, dir_fd, scopes, trusted)
+        else:
+            selected = process_observation_ids(root, scopes, _MAX_DIRECTORY_RECORDS_COUNT, section="active") if scopes else None
+            if (selected is None and trusted and entry is not None and entry.dir_stat_key == before
+                    and entry.active_names is not None):
+                selected = entry.active_names
+            snapshots = (tuple(_file_snapshot(root, sid, home, dir_fd=dir_fd) for sid in selected)
+                         if selected is not None else None)
+        if snapshots is not None:
+            if (_directory_stat_key(root) != before
+                    or dir_fd is not None and not os.path.samestat(os.fstat(dir_fd), root.lstat())):
+                return _directory_projection_error(root, key, "DIRECTORY_CHANGED_DURING_READ")
+            return snapshots
     expired = entry is not None and not 0 <= now - entry.cached_at < _CACHE_RECHECK_SECONDS
-    if entry is not None and entry.dir_stat_key == before and not expired:
+    if (entry is not None and entry.dir_stat_key == before and not expired
+            and (not trusted or entry.active_names is not None)):
         names = entry.record_names
     else:
         names = _directory_record_names(root)
@@ -360,7 +524,12 @@ def _read_directory_snapshot(
         return _directory_projection_error(root, key, code)
     observed_at = entry.cached_at if entry is not None and not expired else now
     verified_at = min(observed_at, min((item.verified_at for item in snapshots), default=observed_at))
-    _store_directory_cache(key, verified_at, before, names)
+    active_names = None
+    if trusted:
+        # 老布局没有写者索引。只记仍可能变化的名字，坏记录也继续检查，探活不进缓存。
+        active_names = tuple(item.session_id for item in snapshots
+                             if item.error or item.payload and _may_be_active(item.payload))
+    _store_directory_cache(key, verified_at, before, names, active_names)
     return snapshots
 
 
@@ -752,6 +921,8 @@ def background_watch_rows(value: object) -> tuple[dict, ...]:
         if sid in seen:
             continue
         row = {key: raw[key] for key in fields if key in raw and isinstance(raw[key], (str, int, float, bool, type(None)))}
+        if raw.get("history_incomplete") is True:
+            row["history_incomplete"] = True
         tail = raw.get("log_tail")
         row["log_tail"] = "\n".join(str(line) for line in tail[-80:])[-_PROCESS_LOG_TAIL_BYTES:].splitlines() if isinstance(tail, (list, tuple)) else []
         rows.append(row)
@@ -764,6 +935,8 @@ def background_watch_rows(value: object) -> tuple[dict, ...]:
 def background_watch_text(rows: tuple[dict, ...], selected: str, *, active_count: int | None = None) -> tuple[str, ...]:
     active = active_count if active_count is not None else sum(row.get("alive") is True or row.get("wake_pending") is True for row in rows)
     lines = [f"⚡ 后台驻留监控（后台进程 {active} 个运行中） · Ctrl+G / Esc 返回", "当前可见范围 · 只读观察 · 结束或异常时由宿主原通知链唤醒主代理"]
+    if not rows or rows[0].get("history_incomplete") is True:
+        lines.append("仅显示本会话当前页，历史记录可能不完整。")
     for row in rows:
         sid = str(row["session_id"])
         chosen = selected == f"bg:{sid}"

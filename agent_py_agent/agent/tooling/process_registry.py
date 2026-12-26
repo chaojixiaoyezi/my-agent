@@ -35,6 +35,7 @@ from .process_session_records import (
     PROCESS_TERMINAL_STATUSES,
 )
 from .process_session_store import (
+    ProcessPruneSweep,
     ProcessSessionStore,
     process_session_error_report,
 )
@@ -807,8 +808,8 @@ class ProcessRegistry:
     # LLM: 枚举先刷新权威；业务范围显式排除共享激活，redo 故障不能回退到旧成功视图。
     #   每次枚举顺带非阻塞reap待退出host，即使原会话已经被移除或已发完成通知。
     # 函数用途: 列出当前范围的后台会话，并单列损坏或恢复错误。
-    def list_report(self, access_scope: ProcessAccessScope | None = None,
-                    store_root: str | Path | None = None) -> tuple[list[dict[str, Any]], list[dict[str, object]]]:
+    def list_report(self, access_scope: ProcessAccessScope | None = None, store_root: str | Path | None = None,
+                    *, active_task_id: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, object]]]:
         self._drain_pending_reap()
         if store_root:
             roots = (str(Path(store_root).expanduser().resolve(strict=False)),)
@@ -818,7 +819,12 @@ class ProcessRegistry:
         errors = []
         records = []
         for root in roots:
-            payloads, read_errors = ProcessSessionStore(root).list_records()
+            store = ProcessSessionStore(root)
+            if active_task_id is None:
+                payloads, read_errors = store.list_records()
+            else:
+                active = store.active_task_records(active_task_id)
+                payloads, read_errors = active.records, active.load_errors
             errors.extend(read_errors)
             for payload in payloads:
                 record = BackgroundProcess.from_record(payload, store_root=Path(root))
@@ -953,7 +959,7 @@ class ProcessRegistry:
         finished.sort(key=lambda item: item[1].finished_at or item[1].started_at)
         for key, _record in finished[:max(0, len(finished) - _MAX_FINISHED_COUNT)]:
             self._discard_cached(key)
-        ProcessSessionStore(store_root).prune_finished(_MAX_FINISHED_COUNT)
+        ProcessSessionStore(store_root).prune_finished(_MAX_FINISHED_COUNT, due=ProcessPruneSweep())
 
     # LLM: 精确 session/目录或唯一同名缓存才可撤下；沿原有界句柄回收，不写权威或发信号。
     # 函数用途: 忘记已到期测试会话，保留其它共享资源的无 root 查询能力。
