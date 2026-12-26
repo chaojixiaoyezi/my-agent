@@ -9,6 +9,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
+from ..common.cleanup_calendar import DAY_SECONDS
 from ..common.keyed_heap import KeyedHeap
 from ..common.nofollow_fs import append_text_beneath, read_bytes_beneath, write_bytes_atomic_beneath
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
@@ -173,6 +174,47 @@ class StorageObservation:
                 self.valid = False
             elif self.due is None or deadline < self.due:
                 self.due = deadline
+
+
+class StorageRechecks:
+    """只有本车道持有。预约按截止时刻取，停滞起点在复查期间仍保留。"""
+
+    # 函数用途: 复用原车道的容量和基础间隔。
+    def __init__(self, capacity, interval):
+        self.capacity = capacity
+        self.interval = interval
+        self.since = OrderedDict()
+        self.due = KeyedHeap()
+
+    # 函数用途: 冷页不能把未到期的复查提前。
+    def __contains__(self, owner):
+        return owner in self.due
+
+    # 函数用途: 返回需要重访的人数，不数已交办的。
+    def __len__(self):
+        return len(self.due)
+
+    # 函数用途: 有新活动、实际推进或确认完成，清掉旧预约和停滞起点。
+    def forget(self, owner):
+        self.since.pop(owner, None)
+        self.due.discard(owner)
+
+    # 函数用途: 原地停留越久，复查越稀。容量溢出仍由冷盘页覆盖。
+    def later(self, owner):
+        now = time.monotonic()
+        waited = now - self.since.setdefault(owner, now)
+        self.since.move_to_end(owner)
+        self.due.put(owner, now + max(self.interval, min(DAY_SECONDS, waited / 4)))
+        if len(self.since) > self.capacity:
+            self.forget(next(iter(self.since)))
+
+    # 函数用途: 只交出到期的一个人，复查后再决定是否继续等待。
+    def take_due(self, now):
+        if not self.due or self.due.first()[0] > now:
+            return None
+        owner = self.due.first()[1]
+        self.due.discard(owner)
+        return owner
 
 
 class StorageLaneProofs:

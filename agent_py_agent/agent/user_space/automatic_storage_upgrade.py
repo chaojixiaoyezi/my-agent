@@ -14,7 +14,7 @@ from ..common.step_looks import one_step, step_real_path
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
 from ..settings.defaults import config_value_or_default
 from .directory_paging import directory_page
-from .storage_lane_proof import StorageLaneProofs
+from .storage_lane_proof import StorageLaneProofs, StorageRechecks
 from .storage_lanes import StorageLaneBudget
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,7 +60,7 @@ class AutomaticStorageUpgrade:
         self._store_progress = {}
         self._pass_finished = False
         self._proofs = StorageLaneProofs("upgrade")
-        self._retry = OrderedDict()
+        self._retry = StorageRechecks(self._proofs.max_owners, self.idle_seconds)
         self._steady = False
         self._candidates = None
         # 确认过有索引的运行库，按文件本身记：索引建好就一直在，换了整份文件（压缩、修复）才要再看。
@@ -112,29 +112,29 @@ class AutomaticStorageUpgrade:
             if owner is None:
                 break
             selected[owner] = None
+        for owner in selected:
+            self._retry.forget(owner)
         # 仍用原发现器；小批复核来源代次，不再按 owner 总数构建一轮。这几个人的上级文件夹是同一批，只看一次。
         with one_step():
             for _ in range(_STORAGE_UPGRADE_COLD_COUNT):
                 owner = self._discover()
                 if owner is None:
                     break
-                selected[owner] = None
+                if owner not in self._retry:
+                    selected[owner] = None
                 if self._pass_finished:
                     self._pass_finished = False
                     break
         # 只续本轮开始前的积压；本轮又延期的条目不得立即进入忙循环。
         now = time.monotonic()
         for owner in selected:
-            self._retry.pop(owner, None)
+            if not self._proofs.looked_recently(owner, self._policy(owner)):
+                yield owner
+        while (owner := self._retry.take_due(now)) is not None:
             yield owner
-        while self._retry and next(iter(self._retry.values())) <= now:
-            yield self._retry.popitem(last=False)[0]
 
     def _later(self, owner):
-        self._retry[owner] = time.monotonic() + self.idle_seconds
-        self._retry.move_to_end(owner)
-        if len(self._retry) > self._proofs.max_owners:
-            self._retry.popitem(last=False)
+        self._retry.later(owner)
 
     def _discover(self):
         from ..owner_wake_discovery import discover_owner_home_page
@@ -193,6 +193,7 @@ class AutomaticStorageUpgrade:
                     policy = self._policy(owner)
                     proof = None if self._proofs.looked_recently(owner, policy) else self._proofs.begin(owner, policy)
                     if proof is None:
+                        self._retry.forget(owner)
                         self._current_owner = None
                         if not self._steady and stop_event.wait(min(self.idle_seconds, STORAGE_LANE_SLICE_MS / 1000)):
                             return
@@ -212,6 +213,8 @@ class AutomaticStorageUpgrade:
                     durable = self._store_progress.get("has_store") or proof.sources.get("runtime.db") is not None
                     if not self._proofs.finish(proof, self._policy(owner), durable=durable):
                         self._later(owner)
+                    else:
+                        self._retry.forget(owner)
                     self._current_owner = None
                     self._store_progress.clear()
                     if not self._pass_finished and stop_event.wait(min(self.idle_seconds, STORAGE_LANE_SLICE_MS / 1000)):

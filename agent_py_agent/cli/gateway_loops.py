@@ -4546,7 +4546,7 @@ class _GatewayStorageMigrationController:
     """READY 后在同一车道推进 owner 归档、老文件合包及 Gateway 自身终态。"""
 
     def __init__(self, context: GatewayRunContext) -> None:
-        from ..agent.user_space.storage_lane_proof import StorageLaneProofs
+        from ..agent.user_space.storage_lane_proof import StorageLaneProofs, StorageRechecks
         from ..agent.user_space.storage_migration import storage_migration_slice_budget
 
         agent = _gateway_agent_from_context(context)
@@ -4587,7 +4587,7 @@ class _GatewayStorageMigrationController:
         self._audit_day = self._period_cache[0] if self._budget else None
         self._rollover = False
         self._backlog = OrderedDict()
-        self._retry = OrderedDict()
+        self._retry = StorageRechecks(_GATEWAY_VIEW_MARKS_MAX_COUNT, self._idle_seconds)
         self._looked_at: OrderedDict[Path, float] = OrderedDict()
         self._select_turn = 0
         self._incomplete = False
@@ -4788,14 +4788,16 @@ class _GatewayStorageMigrationController:
         if not self._steady:
             self._visited += 1
         self._backlog.pop(self._owner, None)
-        self._retry.pop(self._owner, None)
-        if self._advanced or self._incomplete:
-            pending = self._backlog if self._advanced else self._retry
-            pending[self._owner] = time.monotonic() + self._idle_seconds
-            if len(pending) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+        if self._advanced:
+            self._retry.forget(self._owner)
+            self._backlog[self._owner] = time.monotonic() + self._idle_seconds
+            if len(self._backlog) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
                 # 队列只记调度提示；溢出的 owner 仍在独立冷盘游标覆盖范围内。
-                pending.popitem(last=False)
+                self._backlog.popitem(last=False)
+        elif self._incomplete:
+            self._retry.later(self._owner)
         else:
+            self._retry.forget(self._owner)
             self._looked_at[self._owner] = time.monotonic()
             self._looked_at.move_to_end(self._owner)
             if len(self._looked_at) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
@@ -4848,15 +4850,16 @@ class _GatewayStorageMigrationController:
                 due = self._proofs.take_due()
                 if due is None:
                     break
+                self._retry.forget(due)
                 self._audit[due] = None
             # 空的准备页不能当成已完成。保留续点，下一次只再推进一页。
             preparing = not page.targets and page.next_cursor is not None
             if self._base_home is not None and self._audit_base_due and not preparing:
-                if not self._looked_recently(self._base_home, now):
+                if self._base_home not in self._retry and not self._looked_recently(self._base_home, now):
                     self._audit[self._base_home] = None
                 self._audit_base_due = False
             for home in (Path(item.home_dir) for item in page.targets):
-                if home != self._base_home and not self._looked_recently(home, now):
+                if home != self._base_home and home not in self._retry and not self._looked_recently(home, now):
                     self._audit[home] = None
             if self._audit_cursor is None:
                 self._audit_base_due = True
@@ -4877,12 +4880,13 @@ class _GatewayStorageMigrationController:
                     except (OSError, RuntimeError, ValueError):
                         # 提示不是授权。规范路径与配置根无法相互复核时跳过，不能退回别的 owner。
                         continue
+                    self._retry.forget(candidate)
                     if self._looked_recently(candidate, now):
                         continue  # 不用记下来：到时间后的下一轮巡查会看到他
             elif turn == 1 and self._backlog:
                 candidate = self._backlog.popitem(last=False)[0]
-            elif turn == 2 and self._retry and next(iter(self._retry.values())) <= now:
-                candidate = self._retry.popitem(last=False)[0]
+            elif turn == 2:
+                candidate = self._retry.take_due(now)
             elif turn == 3 and self._audit:
                 candidate = self._audit.popitem(last=False)[0]
             if candidate is not None and is_real_directory_within(owners.parent, candidate):
@@ -5064,6 +5068,9 @@ class _GatewayStorageMigrationController:
             self._legacy_settled = self._quiet_slot or (
                 clean and receipt.get("complete") is True and sweep is not None and sweep.valid
                 and sweep.cursor is None and not receipt.get("unlinked"))
+            if partial_scan and sweep is not None and sweep.valid and sweep.cursor is not None:
+                # 实际读完一页的合包下一轮按原间隔续上，不把它算成原地停滞。
+                self._retry.forget(self._owner)
             self._advanced |= packed_or_unlinked and not self._legacy_settled
             if sweep is not None:
                 if self._legacy_settled:

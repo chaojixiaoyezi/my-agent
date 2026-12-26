@@ -145,3 +145,77 @@ def test_retention_page_keeps_completed_lanes(paths):
         assert (len(ran & {"runtime_history", "local_events"}), pack.call_count) == (0, 0)
     next_day = work.run_owner_storage_maintenance_slice(paths, previous, retention, now=now + 86400, state_locked=True)
     assert {"runtime_history", "local_events"} <= set(next_day["preservation_lanes"]["ran"])
+
+
+# 函数用途: 两条真实调度路径共用同一个登记表，冷页每轮都能发现本人。
+@pytest.fixture
+def stores(paths, monkeypatch):
+    from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space.automatic_storage_upgrade import AutomaticStorageUpgrade
+    from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id
+    from agent_py_agent.cli import gateway_loops as loops
+
+    home = paths.owner_home_dir
+    registry = ActiveOwnerRegistry(max_owners=64)
+    config = AgentConfig(storage_migration_cpu_budget_percent=100, owner_maintenance_scan_interval_seconds=60)
+    agent = SimpleNamespace(config=config, home_paths=paths, _active_owner_registry=registry)
+    upgrade = AutomaticStorageUpgrade(agent, paths.owners_dir, home, 60)
+    migration = loops._GatewayStorageMigrationController(SimpleNamespace(agent=agent))
+    page = SimpleNamespace(targets=[SimpleNamespace(home_dir=home)], next_cursor=None)
+    monkeypatch.setattr(loops, "discover_owner_home_page", lambda owners, limit, after_cursor: page)
+    monkeypatch.setattr(upgrade, "_discover", lambda: home)
+    migration._steady = upgrade._steady = True
+    return home, upgrade, migration, registry, owner_identity_from_owner_id(paths.owner_id)
+
+
+# 函数用途: 同一个人每轮都在冷发现页，也不能打断未转换的退避；有新活动立即重新交办。
+def test_storage_stalled(stores, product_clock, capsys):
+    home, upgrade, migration, registry, identity = stores
+    checks = [[], []]
+    for i in range(120):
+        for owner in upgrade._steady_owners():
+            assert owner == home
+            checks[0].append(i)
+            upgrade._later(home)
+        migration._owner = migration._next_steady_owner()
+        if migration._owner is not None:
+            assert migration._owner == home
+            checks[1].append(i)
+            migration._incomplete = True
+            migration._finish_owner()
+        product_clock.now += 60
+    with capsys.disabled():
+        print("storage stalled", tuple(map(len, checks)))
+    registry.note_completed_turn(identity)
+    assert list(upgrade._steady_owners()) == [home]
+    assert migration._next_steady_owner() == home
+    for visits in checks:
+        assert 2 <= len(visits) <= 24
+        assert visits[-1] - visits[-2] > visits[1] - visits[0]
+
+
+# 函数用途: 升级完结后冷页不再交办。外部进程写入后，重启要重新拿到这个人。
+def test_storage_current(stores):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.user_space.storage_lane_proof import StorageLaneProofs
+
+    home, upgrade, migration, registry, identity = stores
+    policy = upgrade._policy(home)
+    proof = upgrade._proofs.begin(home, policy)
+    proof.database(home / "runtime.db")
+    assert upgrade._proofs.finish(proof, policy)
+    migration._owner = home
+    migration._finish_owner()
+    registry.note_completed_turn(identity)
+    checks = sum(len(list(upgrade._steady_owners())) for _ in range(12))
+    assert migration._next_steady_owner() is None
+    assert StorageLaneProofs("upgrade").begin(home, policy) is None
+    subprocess.run([sys.executable, "-I", "-c",
+                    "import sqlite3,sys\nwith sqlite3.connect(sys.argv[1]) as db:\n"
+                    " db.execute(\"UPDATE task_runs SET closed_at=0 WHERE task_run_id='r1'\")",
+                    str(home / "runtime.db")], check=True)
+    assert StorageLaneProofs("upgrade").begin(home, policy) is not None
+    assert checks == 0
