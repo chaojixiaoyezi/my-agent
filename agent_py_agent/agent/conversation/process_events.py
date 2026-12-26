@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
+from ..common.nofollow_fs import _supports_dir_fd, open_verified_nofollow_directory
 from ..common.process_identity import kernel_terminated, process_birth, store_birth
 from ..contracts.diagnostics import DIAGNOSTIC_DETAILS_MAX_BYTES, redact_diagnostic_text
 from ..tooling import process_registry as _registry_module
@@ -200,6 +201,30 @@ def _agent_process_root(agent: object) -> Path | None:
     return resolved
 
 
+# 函数用途: 调度期间复用同一目录的存储对象，每拍仍核实目录没有被换成链接，不常驻句柄。
+def _completion_store(agent, root: Path) -> ProcessSessionStore | None:
+    # absent: 本调度实例第一次收割时还没绑定进程目录。
+    authority = getattr(agent, "_process_completion_store", None)
+    try:
+        if authority is None or authority.root != root:
+            if not process_root_has_sessions(root):
+                return None
+            authority = ProcessSessionStore(root)
+            if authority.root != root:
+                raise OSError("后台命令目录含链接")
+            agent._process_completion_store = authority
+        elif _supports_dir_fd():
+            os.close(open_verified_nofollow_directory(root))
+        elif root.is_symlink() or root.resolve(strict=True) != root:
+            raise OSError("后台命令目录含链接")
+    # keep: 目录不可核实时不读取任何命令或写回回执，原目录恢复后重新核对。
+    except OSError as exc:
+        agent._process_completion_store = None
+        _LOG.warning("PROCESS_COMPLETION_ROOT_DEFERRED path=%s error=%s next_action=check_process_directory", root, exc)
+        return None
+    return authority
+
+
 # LLM: 宿主周期检查与前台安全点共用同一实现；投影仅提供初步目录内容，发通知前仍核原status/target并持久去重，不缓存通知结论。
 # 仅任务的自然exited可唤醒；持久unknown不可再转终态，直接跳过；其余轻量刷新后重读原ID与收件身份。
 # 查询仅拷贝候选，末尾有界TTL不影响仍pending的wake读取；通知关闭时仍可做安全历史维护。
@@ -209,12 +234,15 @@ def reconcile_process_completions(agent: object, *, deadline: float | None = Non
     root = _agent_process_root(agent)
     if store is None or root is None:
         return 0
+    enabled = getattr(getattr(agent, "config", None), "background_process_notifications", True)
+    if deadline is not None:
+        authority = _completion_store(agent, root)
+        if authority is None:
+            return 0
+        return _reconcile_process_completions_slice(agent, store, authority, enabled=enabled, deadline=deadline)
     if ProcessSessionStore is _DEFAULT_PROCESS_SESSION_STORE and not process_root_has_sessions(root):
         return 0
     authority = ProcessSessionStore(root)
-    enabled = getattr(getattr(agent, "config", None), "background_process_notifications", True)
-    if deadline is not None:
-        return _reconcile_process_completions_slice(agent, store, authority, enabled=enabled, deadline=deadline)
     if not enabled:
         _prune_consumed_process_records(store, authority)
         return 0
@@ -386,7 +414,7 @@ def _reconcile_process_record(store, authority, payload, *, root, deadline=None)
             if not lock.acquire(blocking=False):
                 return 0  # 这条进程仍在同一活跃目录，下轮再次核实。
             try:
-                summary = _process_completion_status(session_id, root, payload=payload)
+                summary = _process_completion_status(session_id, authority, payload=payload)
             finally:
                 lock.release()
             if time.monotonic() >= deadline:
@@ -420,10 +448,11 @@ def _reconcile_process_record(store, authority, payload, *, root, deadline=None)
 # 函数用途: 取得通知所需的最新状态，不为后台巡检打开日志或对存活受管进程高频拉起 ps；归属校验和最终回执仍由原收割循环负责。
 def _process_completion_status(
     session_id: str,
-    root: Path,
+    source: Path | ProcessSessionStore,
     *,
     payload: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
+    root = source if isinstance(source, Path) else source.root
     status = process_registry.status
     if (type(process_registry) is ProcessRegistry
             and getattr(status, "__func__", None) is _PROCESS_REGISTRY_STATUS
@@ -436,7 +465,7 @@ def _process_completion_status(
         ):
             recorded_status = str(payload.get("status") or "running")
             if recorded_status not in PROCESS_TERMINAL_STATUSES and _managed_instance_still_live(
-                session_id, root, payload
+                session_id, source, payload
             ):
                 return {"status": recorded_status}
         record = process_registry.get(session_id, store_root=root)
@@ -448,10 +477,10 @@ def _process_completion_status(
 # 函数用途: 判断原受管实例仍存活，复用已核出生等价但不把缓存当当前存活证据。
 def _managed_instance_still_live(
     session_id: str,
-    root: Path,
+    source: Path | ProcessSessionStore,
     payload: dict[str, object],
 ) -> bool:
-    normalized_root = str(root.expanduser().resolve(strict=False))
+    normalized_root = str(source.expanduser().resolve(strict=False) if isinstance(source, Path) else source.root)
     with process_registry._lock:
         cached = process_registry._processes.get((normalized_root, session_id))
         local_process = cached.process if cached is not None else None

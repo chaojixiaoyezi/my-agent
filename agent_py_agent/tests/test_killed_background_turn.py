@@ -1,6 +1,7 @@
 """后台一步跑到一半网关被强杀：重启后账上说得清的自己接着做完，说不清的留着等本人，不重复做。"""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import pytest
 
 from agent_py_agent.agent.conversation import killed_turns
 from agent_py_agent.agent.conversation.goal_runtime import raise_goal_continuation_wake
+from agent_py_agent.agent.conversation.models import MessageLogEntry
 from agent_py_agent.agent.conversation.runtime import killed_step_carry
 from agent_py_agent.cli.gateway_loops import (
     _check_what_the_last_process_left,
@@ -19,14 +21,17 @@ from agent_py_agent.cli.gateway_loops import (
 )
 from agent_py_agent.cli.gateway_process import _recover_gateway_stale_attempts
 from agent_py_agent.tests import test_scheduled_round_after_sudden_death as lives
+from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
 
 FINISHED = "subagent_runner_finished"
 GOAL = "thread_goal_continue"
 
 
+# 原生历史和公开答复都是 assistant，前者写入时还没有可以重投的答复。
 _CLOSING = {"task_closed": ("tasks", "update_status", lambda request: request["status"] == "completed"),
+            "native_kept": ("messages", "append_once", lambda row: row["metadata"]["assistant_part_id"] == "native"),
             "answer_kept": ("wakes", "cache_delivery", lambda _wake: True),
-            "answer_in_the_conversation": ("messages", "append_once", lambda request: request["role"] == "assistant")}
+            "answer_in_the_conversation": ("messages", "append_once", lambda row: row["metadata"]["assistant_part_id"] == "final")}
 
 
 def _die_after(case, part, name, this_one):
@@ -95,13 +100,57 @@ def test_a_killed_background_step_is_done_after_the_start(tmp_path, clean, momen
 def test_a_step_killed_while_closing_still_gives_its_answer_once(tmp_path, moment):
     _die(tmp_path, moment, FINISHED)
     case = lives._open(tmp_path, "重新汇总一遍")
+    thread = case.store.tasks.load("task-bg").thread_id
+    before = [message for message in case.store.messages.recent(thread) if message.role == "assistant"]
+    if moment == "native_kept":
+        assert [(m.metadata["assistant_part_id"], m.content) for m in before] == [("native", "")]
+    if moment == "answer_in_the_conversation":
+        assert [m.content for m in before if m.metadata["assistant_part_id"] == "final"] == [lives.ANSWER]
     _check_what_the_last_process_left(case.agent)
     _later(case)
-    thread = case.store.tasks.load("task-bg").thread_id
+    needs_answer = moment in {"task_closed", "native_kept"}
     said = [message.content for message in case.store.messages.recent(thread) if message.role == "assistant" and message.content]
-    assert said == ["重新汇总一遍" if moment == "task_closed" else lives.ANSWER]
-    assert len(case.model.seen) == (moment == "task_closed") and not case.store.wakes.pending()
+    assert said == ["重新汇总一遍" if needs_answer else lives.ANSWER]
+    assert lives._sent(case) == ([] if moment == "answer_in_the_conversation" else said)
+    assert len(case.model.seen) == int(needs_answer) and not case.store.wakes.pending()
     assert case.store.tasks.load("task-bg").status == "completed"
+
+
+@pytest.mark.parametrize("count", [200, 2000])
+@pytest.mark.parametrize("answered", [True, False])
+# 函数用途: 旧版写入的答复已在最近消息之外时不能重发，同样被挤出窗口的空记录仍需补答。
+def test_summary_outside_recent_messages(tmp_path, count, answered):
+    _die(tmp_path, "native_kept", FINISHED)
+    case = lives._open(tmp_path, "重新汇总一遍")
+    store = case.store
+    wake, = store.wakes.pending()
+    thread = wake.thread_id
+    if answered:
+        store.messages.append_once({
+            "thread_id": thread, "role": "assistant", "channel": "feishu", "content": lives.ANSWER,
+            "metadata": {"task_id": wake.root_task_id, "assistant_part_id": "final"},
+        }, dedupe_key=f"owner_delivery:background-wake:{wake.wake_signal_id}")
+    # 旧写端只追加规范行，不更新当前进程的索引。
+    path = store.storage.message_path(thread)
+    with path.open("a", encoding="utf-8") as out:
+        for index in range(count):
+            row = MessageLogEntry(message_id=f"msg-{index}", thread_id=thread, role="user",
+                                  content="后续消息", channel="feishu", created_at=time.time())
+            out.write(json.dumps(row.to_dict()) + "\n")
+    assert all(m.role == "user" for m in store.messages.recent(thread))
+    with _count_owner_fs_calls(case.agent.home_paths.owner_home_dir) as calls:
+        _check_what_the_last_process_left(case.agent)
+    assert store.tasks.load("task-bg").status == ("completed" if answered else "active")
+    assert calls.count(f"open:{path}") <= 5, calls
+    # 核对旧投递只读，不能为每页消息开库重建写入索引。
+    connects = sum(call.startswith("sqlite3.connect:") for call in calls)
+    assert connects <= 24, (connects, len(calls))
+    _later(case)
+    assert not store.wakes.pending() and len(case.model.seen) == int(not answered)
+    assert lives._sent(case) == ([] if answered else ["重新汇总一遍"])
+    replies = [m.content for m in store.messages.recent(thread, limit=0)
+               if m.metadata.get("assistant_part_id") == "final"]
+    assert replies == [lives.ANSWER if answered else "重新汇总一遍"]
 
 
 def test_a_step_that_might_be_done_twice_waits_for_the_person(tmp_path):
@@ -247,14 +296,19 @@ def test_records_that_are_gone_when_the_next_step_starts_are_named(tmp_path):
     assert later.unreadable_sources == ({"source": "killed_step", "error_type": "records_missing"},)
 
 
-def test_a_stopped_step_is_not_taken_up_again(tmp_path):
-    _die(tmp_path, "thinking", "test")
+@pytest.mark.parametrize("moment, reason", [("thinking", "test"), ("native_kept", FINISHED)])
+def test_a_stopped_step_is_not_taken_up_again(tmp_path, moment, reason):
+    _die(tmp_path, moment, reason)
     case = lives._open(tmp_path, lives.ANSWER)
     repo = case.agent.subagents.runtime_db
     attempt = repo.main_agent_run_for_task("task-bg")["current_attempt_id"]
     with repo.transaction() as conn:
         conn.execute("INSERT INTO thread_stop_fences(attempt_id, thread_id, stop_id) VALUES(?, 'thread', 'stop')", (attempt,))
-    _cleanup_runtime_repositories([case.agent])
+    if moment == "native_kept":
+        _check_what_the_last_process_left(case.agent)
+        assert case.store.tasks.load("task-bg").status == "completed"
+    else:
+        _cleanup_runtime_repositories([case.agent])
     _later(case)
     assert case.model.seen == []
 

@@ -230,7 +230,11 @@ def _sealed_before(name: str, floor: float) -> bool:
 #   日期目录取轮次起止日，前后各宽一天：开工前后跨零点、改时区都落在里面。
 # 函数用途: 列出一批轮次的工具行可能在的索引文件，总索引在前。
 def _round_index_paths(owner_home: Path, rounds) -> tuple[Path, ...]:
-    from ..common.tool_output_paths import check_tool_output_index_deadline, tool_output_index_paths_for_lookup, tool_output_root
+    from ..common.tool_output_paths import (
+        check_tool_output_index_deadline,
+        tool_output_index_paths_for_lookup,
+        tool_output_root,
+    )
 
     check_tool_output_index_deadline()
     runs, own = owner_home / "runs", []
