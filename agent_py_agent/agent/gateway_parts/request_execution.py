@@ -1064,6 +1064,9 @@ def _run_gateway_turn_with_conversation_compact_steps(
                 return (yield from context.agent.run_steps(prompt, params=run_params))
             return context.agent.run(prompt, params=run_params)
 
+    recorded = _recorded_final_result(context, conversation, prompt)
+    if recorded is not None:
+        return recorded, conversation
     request = context.request
     current = conversation
     carried_archive_tool_calls = _gateway_recovered_active_turn_tool_calls(context)
@@ -1373,6 +1376,28 @@ def verify_interrupted_writes(context, conversation, repo, binding, facts) -> li
                 ))):
             raise InterruptedError("原请求已停止或换代，不能接管。")
         return confirm_publications(repo, binding, agent.home_paths.owner_id, conversation.thread_id, facts, check)
+
+
+# LLM: 一个请求在会话里只有一条"已完成的最终回答"，它写进会话就是这一轮的结论，运行库此前已经收尾，只差写终态。断在这中间时
+#   直接拿它收尾，不再调模型、不重做工具：重跑出来的第二份回答进不了会话（history_ledger.matches），用户重开窗口就看不到。
+#   子代理的结果照常另起一条回来。最近的消息里找不到就按原路重跑。
+# 函数用途: 重启后接手的回合，取回上次已经写进会话的最终回答；没有就返回 None。
+def _recorded_final_result(context, conversation, prompt):
+    from ..core import AgentRunResult
+
+    if not (conversation.thread_id
+            and request_binding.gateway_request_is_active_turn_recovery(context.request, context.request_id)):
+        return None
+    for row in reversed(context.agent.conversation_store.messages.recent(conversation.thread_id)):
+        facts = row.metadata
+        if (row.role == "assistant" and facts.get("gateway_request_id") == context.request_id
+                and facts.get("assistant_part_id") == "final" and facts.get("turn_end_reason") == "completed"):
+            return AgentRunResult(
+                prompt, row.content, "host", 0, runtime_source="gateway_recorded_answer",
+                delivery_artifacts=facts.get("delivery_artifacts"),
+                operation_verification=facts.get("operation_verification"),
+            )
+    return None
 
 
 def _explain_missing_receipt_steps(context, conversation, prompt, *, park):
