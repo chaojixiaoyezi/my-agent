@@ -160,7 +160,7 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
     items, errors, unrelated_errors = [], [], []
     if expected_owner_id is not None and (type(expected_owner_id) is not str or not expected_owner_id
             or canonical_observation_owner_id(home, resolved=resolved_home_path) != expected_owner_id):
-        return {"items": [], "active_count": 0, "total": 0, "projection_ok": False,
+        return {"items": [], "active_count": 0, "active_count_is_minimum": True, "total": 0, "projection_ok": False,
                 "errors": [{"error_code": "OWNER_MISMATCH", "reason_code": "OWNER_MISMATCH"}],
                 "unrelated_errors": [], "unscoped_error_count": 0}
     now = time.time()
@@ -204,6 +204,7 @@ def list_background_processes(owner_home: Path, *, thread_id: str | None = None,
     if watch_limit is not None:
         selected = sorted(selected, key=lambda row: not (row["alive"] or row["wake_pending"]))[:watch_limit]
     return {"items": deepcopy(selected) if selected else [], "active_count": len(active),
+            "active_count_is_minimum": bool(errors),
             "total": len(items), "errors": errors, "projection_ok": not errors,
             "unrelated_errors": unrelated_errors, "unscoped_error_count": len(unrelated_errors)}
 
@@ -253,7 +254,7 @@ def _directory_stat_key(root: Path) -> tuple[int, ...]:
     metadata = root.lstat() if _supports_dir_fd() else _portable_directory(root, (), create=False).lstat()
     if not stat.S_ISDIR(metadata.st_mode):
         raise NoFollowPathError("process record root is not a directory")
-    return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size
+    return metadata.st_dev, metadata.st_ino, metadata.st_mtime_ns, metadata.st_size, metadata.st_ctime_ns
 
 
 # LLM: 目录错误与同名坏文件不得去重；仅有效记录按原优先级保留首项，错误保留真实errno，不将未知错误解释为瞬态。
@@ -267,7 +268,9 @@ def _owner_session_snapshots(home: Path, *, active_only: bool = False, resolved_
     scopes = None
     if (active_only or watch_limit is not None) and threads:
         owner = canonical_observation_owner_id(home, resolved=Path(resolved_home) if resolved_home else None)
-        scopes = tuple(ProcessAccessScope(owner, thread, str(home)) for thread in threads) if owner else ()
+        # 旧记录可以缺 owner_id，显式空 home 则必须报错。取回两类候选后仍按原读口核验。
+        scopes = tuple(ProcessAccessScope(identity, thread, path)
+                       for thread in threads for identity in (owner, "") for path in (str(home), "")) if owner else ()
 
     # 函数用途: 所有根的活项优先，面板仍有空位时才按原目录顺序补一页历史。
     def selections():
@@ -300,8 +303,9 @@ def _owner_session_snapshots(home: Path, *, active_only: bool = False, resolved_
 
 # 函数用途: 与概要的唤醒条件保持一致，不能凭终态过滤仍欠通知的自然退出。
 def _may_be_active(payload: dict) -> bool:
-    return payload.get("status") not in _TERMINAL or (
-        payload.get("status") == "exited" and bool(payload.get("completion_target"))
+    status = str(payload.get("status") or "unknown")
+    return status not in _TERMINAL or (
+        status == "exited" and bool(payload.get("completion_target"))
         and not payload.get("completion_notice_id") and not payload.get("stop_requested")
     )
 
@@ -390,9 +394,7 @@ def _history_page(root, home, before, dir_fd, page, trusted, key):
     rows = []
     for sid in ids:
         snapshot = _file_snapshot(root, sid, home, dir_fd=dir_fd)
-        if snapshot.error:
-            rows.append(snapshot)
-        elif snapshot.thread_id == page.thread_id and not _may_be_active(snapshot.payload):
+        if snapshot.error or snapshot.thread_id == page.thread_id and not _may_be_active(snapshot.payload):
             rows.append(snapshot)
         if len(rows) == page.limit:
             break
@@ -403,6 +405,7 @@ def _history_page(root, home, before, dir_fd, page, trusted, key):
     return result
 
 
+# 函数用途: 已绑定会话先读相应索引，老目录在完整核验后只复用可信的活动名单。
 def _read_directory_snapshot(
     root: Path, home: Path, before: tuple[int, ...], dir_fd: int | None, *, resolved_home: str | None = None,
     scopes: _Selection = None,
@@ -427,7 +430,8 @@ def _read_directory_snapshot(
                 return _directory_projection_error(root, key, "DIRECTORY_CHANGED_DURING_READ")
             return snapshots
     expired = entry is not None and not 0 <= now - entry.cached_at < _CACHE_RECHECK_SECONDS
-    if entry is not None and entry.dir_stat_key == before and not expired:
+    if (entry is not None and entry.dir_stat_key == before and not expired
+            and (not trusted or entry.active_names is not None)):
         names = entry.record_names
     else:
         names = _directory_record_names(root)

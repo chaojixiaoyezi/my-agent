@@ -433,6 +433,7 @@ def process_observation_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], 
     keys = {process_list_scope_key(asdict(scope)) for scope in scopes}
     stamp = _process_list_stamp(root)
     selected = set()
+    finished = []
     try:
         _raise_if_process_redo_pending(root)
         with _read_process_list_db(root) as db:
@@ -442,8 +443,8 @@ def process_observation_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], 
                 return None
             for key in keys:
                 if section == "finished":
-                    selected.update(row[0] for row in db.execute(
-                        "SELECT session_id FROM sessions WHERE scope=? AND terminal=1 "
+                    finished.extend(db.execute(
+                        "SELECT started_desc,session_id FROM sessions WHERE scope=? AND terminal=1 "
                         "ORDER BY started_desc, session_id LIMIT ?", (key, limit),
                     ))
                     continue
@@ -456,10 +457,10 @@ def process_observation_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], 
             # 从待通知表出发，避免按会话反查该会话的全部历史终态。
             pending = db.execute(
                 "SELECT c.session_id,s.scope FROM completion_tasks c LEFT JOIN sessions s USING(session_id) "
-                "WHERE s.terminal=1 OR s.terminal IS NULL"
+                "WHERE s.terminal=1 OR s.terminal IS NULL LIMIT ?", (limit + 1,),
             ) if section == "active" else ()
-            for sid, scope in pending:
-                if scope is None:
+            for position, (sid, scope) in enumerate(pending):
+                if scope is None or position >= limit:
                     return None
                 if scope in keys:
                     selected.add(sid)
@@ -467,6 +468,8 @@ def process_observation_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], 
                         return None
         _raise_if_process_redo_pending(root)
         if stamp == _process_list_stamp(root):
+            if section == "finished":
+                return tuple(validate_session_id(sid) for _, sid in sorted(finished)[:limit])
             return tuple(sorted(validate_session_id(sid) for sid in selected))
     # absent: 旧目录、构建中或不可核验的投影没有可用名单，交回原只读观察口诊断。
     except (OSError, ProcessSessionRedoPending, ValueError, sqlite3.Error):
