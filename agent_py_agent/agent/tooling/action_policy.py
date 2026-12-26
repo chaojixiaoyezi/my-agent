@@ -164,7 +164,7 @@ class ActionPolicy:
             return early
         assert runtime is not None
 
-        schema_decision = _schema_decision(call, runtime)
+        schema_decision = _schema_decision(call, runtime, snapshot)
         if schema_decision is not None:
             return schema_decision
 
@@ -307,7 +307,7 @@ def _runtime_for_call(
 
 # LLM: 用冻结 schema 校验原生调用，只归一化无歧义类型；拒绝时返回公开参数名而不泄露参数值或宿主字段。
 # 函数用途: 执行前检查参数并给出修正线索，不静默丢弃模型填错的字段，也不把错误参数送进 handler。
-def _schema_decision(call: ToolCall, runtime: ToolRuntime) -> ActionDecision | None:
+def _schema_decision(call: ToolCall, runtime: ToolRuntime, snapshot: ToolRuntimeSnapshot) -> ActionDecision | None:
     # Host-only values are injected after the provider call and are deliberately
     # absent from the model-visible schema.  Validate the exact provider-owned
     # subset here; the executor separately rejects any model attempt to supply an
@@ -349,6 +349,12 @@ def _schema_decision(call: ToolCall, runtime: ToolRuntime) -> ActionDecision | N
     elif runtime.model_spec.hints.schema_error_hint:
         # 校验先于工具执行，工具自身的拒绝提示到不了这里。只补下一步，不改变裁决。
         evidence["next_action"] = runtime.model_spec.hints.schema_error_hint
+    # 不把原参数里的凭据、命令或写入正文拼回提示，只引导读取同一快照上的公开声明。
+    from .schema_detail import schema_detail_can_read, schema_detail_hint
+
+    if runtime.exposure.model_visible and schema_detail_can_read(snapshot):
+        advice = evidence.get("next_action") or "本次未执行。按报错字段修正参数，勿原样重试。"
+        evidence["next_action"] = advice + schema_detail_hint(runtime.model_spec.name)
     conflict = next(
         (
             row.get("details")
