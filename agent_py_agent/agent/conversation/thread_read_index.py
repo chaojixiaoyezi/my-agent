@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
+from ..common.opaque_id import is_opaque_id
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.schema import one_read_snapshot
 from .session_list_index import (
     SessionListIndex,
+    _REBUILD_BATCH,
     _is_readonly_fallback_sqlite_error,
     _record_probe_repair_hints,
     _resolve_root_path,
@@ -31,6 +34,34 @@ def _workspace(value):
     if not value:
         return ""
     return str(_resolve_root_path(Path(value).expanduser(), strict=False))
+
+
+# 函数用途: 同一活动时间沿旧目录的正序，跨时间倒序。等时组也按索引分批读，不让同分行撑大排序。
+def _activity_rows(threads, conn, scope):
+    source, args = ((" FROM threadlist_entries WHERE conv_scope=? AND ", (scope,)) if scope is not None
+                    else (" FROM entries WHERE ", ()))
+    top = "SELECT sort_at,path" + source
+    order = " ORDER BY sort_at DESC,path DESC LIMIT 1"
+    head = conn.execute(top + "1" + order, args).fetchone()
+    # 库里排首位的会话再次发言，索引时间允许滞后。先核这一条，避免旧时间同分时被截到下一页。
+    first = head[1] if head is not None and scope is not None else None
+    if first is not None and first.endswith(".json") and is_opaque_id(first[:-5], kind="thread_id"):
+        leading = threads.load_report(first[:-5])
+        advanced = leading[0] is not None and leading[0].updated_at > head[0]
+        if advanced:
+            yield leading
+    while head is not None:
+        stamp = head[0]
+        cursor = conn.execute("SELECT path" + source + "sort_at=? ORDER BY path", (*args, stamp))
+        while paths := cursor.fetchmany(_REBUILD_BATCH):
+            for (name,) in paths:
+                if not name.endswith(".json") or not is_opaque_id(name[:-5], kind="thread_id"):
+                    continue
+                if name != first:
+                    yield threads.load_report(name[:-5])
+                elif not advanced:
+                    yield leading
+        head = conn.execute(top + "sort_at<?" + order, (*args, stamp)).fetchone()
 
 
 class ThreadReadIndex(SessionListIndex):
@@ -82,6 +113,49 @@ class ThreadReadIndex(SessionListIndex):
 
     def _filter_field(self):
         return "workspace_root"
+
+    # 函数用途: 名单和会话共用一个只读快照。旧库未接手或投影没追上时，不能拿半张名单报完整结果。
+    @contextmanager
+    def _tool_snapshot(self):
+        from ..user_space import kept_files
+
+        if self._rt_active():
+            target = self._rt_info
+            kept_files.active_dir(self.root)
+            with kept_files.readonly_snapshot(target.owner_root) as conn:
+                if (conn is not None and self._rt_meta(conn, "complete") == "1"
+                        and self._rt_meta(conn, "directory") == self._rt_kept_dir_stamp(conn)):
+                    yield conn, target.conv_scope
+                else:
+                    yield None
+            return
+        with self._connection(read_only=True) as conn:
+            if conn is not None:
+                ready, changed = self._readonly_index_ready(conn)
+                if changed:
+                    _record_probe_repair_hints(self.path, changed)
+                if ready:
+                    yield conn, None
+                    return
+        yield None
+
+    # 函数用途: 按索引取候选，仍从规范记录核对归属、内部会话和继任发表，凑足可见条数即停。
+    def visible_report(self, *, limit, include):
+        with self._tool_snapshot() as source:
+            if source is None:
+                rows, errors = self.threads.list_report(limit=0)
+                rows.sort(key=lambda row: row.updated_at, reverse=True)
+                return [row for row in rows if include(row)][:limit], errors
+            conn, scope = source
+            result, errors = [], []
+            for thread, error in _activity_rows(self.threads, conn, scope):
+                if error:
+                    errors.append(error)
+                if thread is not None and include(thread):
+                    result.append(thread)
+                    if len(result) == limit:
+                        break
+            return result, errors
 
     @staticmethod
     def _partial_error() -> dict[str, object]:

@@ -1297,6 +1297,10 @@ class ThreadStore:
             return _workspace_thread_report(self, limit=limit, workspace_dir=workspace_dir)
         return self._get_read_index().report(limit=limit, workspace_dir=workspace_dir)
 
+    # 函数用途: 最近会话按调用方原有的可见性判定补齐，返回本次检查到的读取错误。
+    def visible_report(self, *, limit: int, include: Callable[[ConversationThread], bool]):
+        return self._get_read_index().visible_report(limit=limit, include=include)
+
     def page_report(self, *, cursor: dict | None = None, limit: int = 16, budget):
         """后台只分页发现规范ID；正文由同一Store的快照读口在剩余预算读取。"""
         state = dict(cursor or {})
