@@ -2665,17 +2665,21 @@ def _legacy_empty_proof(root, family, current):
         return None, set()
 
 
-# 函数用途: 全部目录检查完只提交一次，正在写时并入原事务，不为每个目录单独开库。
+# 函数用途: 只在已经拿到写权的事务中顺带留证。普通读取沿用进程内已检查标记。
 def _save_legacy_empty_proof(root, family, digest, entries):
+    conn = open_transaction(db_path_for_root(root, family.scope))
+    if conn is None or not conn.in_transaction:
+        return
     try:
-        with transaction(root, scope=family.scope, durable=False, wait_ms=0) as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS kept_legacy_empty("
-                         "family TEXT PRIMARY KEY,digest BLOB NOT NULL,entries BLOB NOT NULL)")
-            conn.execute("INSERT INTO kept_legacy_empty(family,digest,entries) VALUES(?,?,?) "
-                         "ON CONFLICT(family) DO UPDATE SET digest=excluded.digest,entries=excluded.entries",
-                         (family.name, digest, entries))
+        conn.execute("CREATE TABLE IF NOT EXISTS kept_legacy_empty("
+                     "family TEXT PRIMARY KEY,digest BLOB NOT NULL,entries BLOB NOT NULL)")
+        conn.execute("INSERT INTO kept_legacy_empty(family,digest,entries) VALUES(?,?,?) "
+                     "ON CONFLICT(family) DO UPDATE SET digest=excluded.digest,entries=excluded.entries",
+                     (family.name, digest, entries))
     # keep: 仅省下次逐层枚举用的证明没有写成，下一次仍会核对旧目录。
     except (OSError, sqlite3.Error) as exc:
+        if isinstance(exc, sqlite3.Error):
+            note_if_undone(db_path_for_root(root, family.scope), conn, exc)
         _LOGGER.warning("旧目录证明未保存 root=%s family=%s error=%s", root, family.name, exc)
 
 
@@ -3337,7 +3341,7 @@ def switch_family(
                 after_commit(root, _mark_already_committed, scope=family.scope)
             else:
                 older = OlderFiles()
-                imported = _insert_switched_family_rows(conn, family, _scan_family_legacy_files(root, family), older)
+                imported = _insert_switched_family_rows(conn, family, _scan_reappeared_legacy_files(root, family), older)
                 if _crash_hook is not None:
                     _crash_hook("after_import")
                 switched_ns = time.time_ns()
