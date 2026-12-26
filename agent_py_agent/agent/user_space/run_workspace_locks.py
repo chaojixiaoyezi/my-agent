@@ -250,6 +250,15 @@ def _settle(root, parts, cutoff, deadline, ports, busy, packer=None):
     try:
         with ExitStack() as stack:
             run = _Run(root, parts, cutoff, stack, ports, busy)
+            work = run.directory(("work",))
+            state = _info(work, "state.json") if work is not None else None
+            if state is not None and _regular(state) and state.st_size == 0:
+                from .run_workspace import repair_empty_workspace_state
+
+                path = root.joinpath(*parts, "work", "state.json")
+                if repair_empty_workspace_state(path, root.joinpath(*parts[:-3])):
+                    return 0, "state_rebuilt", None
+                return 0, "state_unverified", None
             if packer is not None:
                 # The same pinned run folder: the pack reads the mark and the state through it.
                 packed = packer(run, busy)
@@ -262,7 +271,8 @@ def _settle(root, parts, cutoff, deadline, ports, busy, packer=None):
         return 0, str(exc) or "recent_or_changed", None
     except PackBudgetSpent:
         raise _Yield from None
-    except (OSError, NoFollowPathError, ValueError, sqlite3.Error):
+    except (OSError, NoFollowPathError, ValueError, sqlite3.Error, OverflowError, RecursionError):
+        # keep: 本项来源或结束时间不可核实，记录原因并保留原目录。
         # Nothing of the run was retired: a pack that failed before its rename leaves the whole folder in place.
         if time.monotonic() + _FINISH_RESERVE >= deadline:
             raise _Yield from None

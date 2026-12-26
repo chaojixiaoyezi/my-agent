@@ -1671,7 +1671,7 @@ class RuntimeRepository(
         """仅按运行编号点查原树和当前代次，不把同一会话或任务下的其他运行当作它。"""
         with self._read_leaf() as conn:
             rows = conn.execute(
-                """SELECT t.owner_id,t.thread_id,t.goal,a.created_at,a.parent_agent_run_id,
+                """SELECT t.owner_id,t.thread_id,t.conversation_task_id,t.goal,a.created_at,a.parent_agent_run_id,
                           a.status,b.status AS attempt_status,b.ended_at
                    FROM agent_runs a
                    LEFT JOIN task_runs r ON r.task_run_id=a.task_run_id

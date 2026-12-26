@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import stat
 import time
 from dataclasses import dataclass, replace
@@ -20,7 +21,12 @@ from ..common.json_io import (
     write_private_text_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import BinaryFileSnapshot, ensure_private_dir, read_bytes_snapshot_beneath
+from ..common.nofollow_fs import (
+    BinaryFileSnapshot,
+    ensure_private_dir,
+    read_bytes_snapshot_beneath,
+    read_tail_snapshot_beneath,
+)
 from ..contracts.state_machine import REGISTERED_STATES, VERIFICATION_STATES
 from .home_layout import task_workspace_path
 from .task_title import (
@@ -217,6 +223,12 @@ def finish_run_workspace(request: FinishRunWorkspaceRequest) -> RunWorkspacePath
     changed = False
     with locked_json_path(paths.state_json):
         current = _read_json_object(paths.state_json)
+        if not current and empty_workspace_state(paths.state_json):
+            # 目录可以被下一次运行接管，不能沿用取锁前的身份。
+            identity = _workspace_identity(paths.root)
+            if not _finish_identity_matches(identity, request):
+                return None
+            current = _initial_state(identity)
         if not current or not _finish_state_identity_matches(current, request):
             return None
         if (
@@ -424,10 +436,14 @@ def _workspace_identity_payload(request: EnsureRunWorkspaceRequest, paths: RunWo
 # projection writers. Human-readable activation/finish times remain in their dedicated ISO fields.
 # 函数用途: 创建主任务运行状态；updated_at 固定为浮点时间，避免子代理写入时来回变类型。
 def _task_state_payload(request: EnsureRunWorkspaceRequest) -> dict[str, object]:
-    run_id = str(request.run_id or request.request_id or request.task_id or "").strip()
+    return _initial_state(_identity_values(request))
+
+
+def _initial_state(identity: dict) -> dict[str, object]:
+    run_id = str(identity.get("run_id") or identity.get("request_id") or identity.get("task_id") or "").strip()
     return {
         "version": 1,
-        "task_id": request.task_id or run_id,
+        "task_id": identity.get("task_id") or run_id,
         "primary_run_id": run_id,
         "status": "RUNNING",
         "verification_status": "",
@@ -440,6 +456,112 @@ def _task_state_payload(request: EnsureRunWorkspaceRequest) -> dict[str, object]
         "child_run_ids": [],
         "updated_at": time.time(),
     }
+
+
+def empty_workspace_state(path: Path, *, missing_ok: bool = False) -> bool:
+    if path.name != "state.json" or path.parent.name != "work":
+        return False
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 只有已经恢复过打包件的激活入口允许新建状态
+        return missing_ok
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0
+
+
+def _empty_workspace_identity(path: Path, owner: Path) -> dict:
+    from .run_workspace_locks import _STATE_MAX_BYTES
+
+    root = path.parent.parent
+    if owner not in root.parents or not empty_workspace_state(path):
+        return {}
+    source = read_bytes_snapshot_beneath(owner, path.with_name("run_workspace.json").relative_to(owner).parts,
+                                         max_bytes=_STATE_MAX_BYTES)
+    if source is None:
+        return {}
+    identity = json.loads(source.content)
+    if (not isinstance(identity, dict) or identity.get("schema_version") != "run_workspace.v1"
+            or identity.get("task_root") != str(root) or identity.get("owner_home") != str(owner)
+            or not all(isinstance(identity.get(key, ""), str) for key in ("task_id", "run_id", "request_id"))
+            or not any(identity.get(key, "").strip() for key in ("task_id", "run_id", "request_id"))):
+        return {}
+    return identity
+
+
+def unwritten_workspace_state(path: Path, *, owner: Path | None = None) -> dict:
+    """只从当前目录的冻结身份重建初态。没有终态证据时继续保护本次运行。"""
+    owner = owner or workspace_pin_owner(path)
+    identity = _empty_workspace_identity(path, owner) if owner is not None else {}
+    return _initial_state(identity) if identity else {}
+
+
+def _last_finish(path, owner, identity):
+    from .run_workspace_locks import _STATE_MAX_BYTES
+
+    timeline = read_tail_snapshot_beneath(
+        owner, path.with_name("timeline.jsonl").relative_to(owner).parts, max_bytes=_STATE_MAX_BYTES,
+    )
+    if timeline is None:
+        return None
+    lines = timeline.content.splitlines()
+    if timeline.stat.st_size > len(timeline.content):
+        lines = lines[1:]
+    for line in reversed(lines):
+        event = json.loads(line)
+        if not isinstance(event, dict):
+            raise ValueError(f"运行时间线记录应为对象 {path.with_name('timeline.jsonl')}")
+        if event.get("event_type") == "run_workspace_saved":
+            break
+        if event.get("event_type") != "run_workspace_finished":
+            continue
+        if (all(event.get(key) == identity.get(key) for key in ("run_id", "request_id", "task_id"))
+                and isinstance(event.get("status"), str) and event["status"] in _RUN_WORKSPACE_FINISH_STATUSES
+                and isinstance(event.get("created_at"), str) and event["created_at"]
+                and isinstance(event.get("verification_status"), str)
+                and event["verification_status"] in VERIFICATION_STATES):
+            return event
+        break
+    return None
+
+
+def _run_finish(owner, identity):
+    """普通会话可能没有结束事件，只认同户同任务的这次运行和当前尝试同时收口。"""
+    from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
+    from ..runtime_db.repository import RuntimeRepository
+
+    db = owner / "runtime.db"
+    if not all(identity.get(k) for k in ("run_id", "owner_id", "task_id")) or db.is_symlink() or not db.is_file():
+        return None
+    row = RuntimeRepository(db, read_only=True, existing_only=True).task_link_run(identity["run_id"])
+    if (row is None or row["owner_id"] != identity["owner_id"] or row["conversation_task_id"] != identity["task_id"]
+            or row["status"] not in AGENT_RUN_TERMINAL_STATUSES or row["attempt_status"] != row["status"]
+            or not isinstance(row["ended_at"], (float, int)) or not row["ended_at"]):
+        return None
+    return {"status": row["status"].upper(), "verification_status": "UNVERIFIED",
+            "created_at": datetime.fromtimestamp(row["ended_at"], timezone.utc).isoformat()}
+
+
+def repair_empty_workspace_state(path: Path, owner: Path) -> bool:
+    """沿原状态写门恢复投影，只有同次运行的结束证明能补终态。"""
+    with locked_json_path(path, blocking=False):
+        identity = _empty_workspace_identity(path, owner)
+        if not identity:
+            return False
+        state = _initial_state(identity)
+        event = _last_finish(path, owner, identity) or _run_finish(owner, identity)
+        if event is not None:
+            request = FinishRunWorkspaceRequest(
+                root=path.parent.parent, task_id=identity.get("task_id"), request_id=identity.get("request_id"),
+                run_id=identity.get("run_id"), runtime_status=event.get("runtime_status", ""),
+                runtime_reason=event.get("runtime_reason", ""), runtime_source=event.get("runtime_source", ""),
+            )
+            terminal = _RunWorkspaceTerminal(event["status"], event["verification_status"],
+                                             state["primary_run_id"], event["created_at"], time.time())
+            state = _finished_state_payload(state, request, terminal)
+        with workspace_pin_publication(path):
+            write_private_json_file_atomic_unlocked(path, state, durable=False)
+        logging.getLogger(__name__).warning("RUN_WORKSPACE_STATE_REBUILT path=%s run=%s status=%s",
+                                             path, state["primary_run_id"], state["status"])
+        return True
 
 
 def _artifact_manifest_payload(request: EnsureRunWorkspaceRequest) -> dict[str, object]:
@@ -728,10 +850,10 @@ def _activate_task_state(
 
     incoming = _task_state_payload(request)
     with locked_json_path(path):
-        if not path.exists():
+        if empty_workspace_state(path, missing_ok=True):
             with workspace_pin_publication(path):
-                # 断电后只剩空文件的话，激活不敢覆盖它，这个人以后每轮整理也都停在它上面，所以首写照样等落盘。
-                write_private_json_file_atomic_unlocked(path, incoming)
+                # 冻结身份已经落盘，初态可重建，不让每句话再等一次同步。
+                write_private_json_file_atomic_unlocked(path, incoming, durable=False)
             return
         current = _read_json_object(path)
         if not current:

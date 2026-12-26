@@ -6298,6 +6298,10 @@ def _read_state(
 ) -> dict[str, Any] | None:
     report = read_json_object_report(path, context="memory_retention.state")
     if report.load_error is not None or not report.payload:
+        from ..user_space.run_workspace import empty_workspace_state
+
+        if empty_workspace_state(path):
+            return None  # 未写状态没有回收资格，引用扫描另核冻结身份。
         errors.append(_state_error(code, path))
         return None
     return report.payload
@@ -6860,7 +6864,10 @@ def _pin_rows(path: Path, *, required: bool = False, jsonl: bool | None = None):
         reader = io.BufferedReader(verifier) if verifier is not None else raw
         with io.TextIOWrapper(reader, encoding="utf-8") as source:
             is_jsonl = jsonl if jsonl is not None else path.suffix == ".jsonl"
-            rows = (json.loads(line) for line in source if line.strip()) if is_jsonl else (json.load(source),)
+            if not is_jsonl and before.st_size == 0:
+                rows = (_unwritten_task_pin(path),)
+            else:
+                rows = (json.loads(line) for line in source if line.strip()) if is_jsonl else (json.load(source),)
             for row in rows:
                 if not isinstance(row, dict):
                     raise ValueError("pin source contains non-object rows")
@@ -6877,11 +6884,23 @@ def _pin_rows(path: Path, *, required: bool = False, jsonl: bool | None = None):
     watch_pin_source(path)
 
 
+def _unwritten_task_pin(path: Path) -> dict:
+    from ..user_space.run_workspace import unwritten_workspace_state
+
+    state = unwritten_workspace_state(path)
+    if not state:
+        raise ValueError(f"空状态无法核实运行身份 {path}")
+    # 预览不写盘，只保护这一棵。实际修复由运行目录维护页负责。
+    return state
+
+
 # LLM: JSON对象入口完整耗尽读取器以核对首末FD和路径，不允许未验证首行充当权威状态。
 # 函数用途: 读取唯一pin状态对象，缺失或多对象拒绝。
 def _pin_object(path: Path) -> dict[str, Any]:
     contents = reference_pins._SOURCE_CONTENTS.get()
     buffered = contents.get("object_input") if contents is not None else None
+    if buffered is not None and buffered[0] == path and buffered[1] == b"":
+        return _unwritten_task_pin(path)
     rows = ([json.loads(buffered[1].decode("utf-8"))] if buffered is not None and buffered[0] == path
             else list(_pin_rows(path, required=True)))
     if len(rows) != 1 or not isinstance(rows[0], dict):

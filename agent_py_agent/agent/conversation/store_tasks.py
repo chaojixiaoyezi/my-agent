@@ -515,7 +515,11 @@ def sync_task_workspace_status(
     # 函数用途: 只在当前任务投影尚未一致时更新状态，保留其它任务和已一致记录。
     def updater(data: dict[str, Any]) -> dict[str, Any]:
         if not data:
-            raise DataCorruptionError(f"task workspace state is unreadable: {link.task_id}")
+            from ..user_space.run_workspace import unwritten_workspace_state
+
+            data = unwritten_workspace_state(state_path, owner=Path(owner_path))
+            if data.get("task_id") != link.task_id:
+                raise DataCorruptionError(f"任务状态不可读或冻结身份不符 task={link.task_id} path={state_path}")
         state_task_id = str(data.get("task_id") or "").strip()
         if state_task_id and state_task_id != link.task_id:
             return data
