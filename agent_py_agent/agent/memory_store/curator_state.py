@@ -131,6 +131,39 @@ class MemoryCuratorStateStore:
             self._write_unlocked(updated)
             return updated
 
+    # 函数用途: 复用权威状态锁签收空日终。新请求和租约优先，不写提取游标、运行时间或额度。
+    @classmethod
+    def settle_idle(cls, home, *, config, timezone_name, now, commit):
+        from .curator_idle import idle_window, policy_enabled
+
+        try:
+            window = idle_window(home, config, timezone_name, now)
+            if window is None:
+                return None
+            expected, date, deadline = window
+            if not date:
+                return deadline
+            path = home / "memory/curator/state.json"
+
+            # 函数用途: 对照本次看到的完整状态，避免后到的空检查覆盖任何一代成功或失败。
+            def advance():
+                if path.resolve(strict=True) != path:
+                    return False
+                with locked_json_path(path):
+                    if path.resolve(strict=True) != path or path.stat().st_nlink != 1:
+                        return False
+                    store = cls(path)
+                    current = store.restart_lease_snapshot()
+                    if current != expected or not policy_enabled(home):
+                        return False
+                    store._write_unlocked(replace(current, last_daily_finalize_date=date))
+                    return True
+
+            return deadline if commit(advance) else None
+        except (CuratorStateCorruptError, OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            # keep: 出错时不推进调度期限，仍由原策展服务处理损坏和恢复。
+            return None
+
     def defer_dispatch(self, expected, *, revision, config, now):
         """在原状态锁内签收未准入的那一代，不能覆盖后来到达的请求、租约或成功。"""
         if not revision or not expected.pending_reasons or expected.active_lease:
