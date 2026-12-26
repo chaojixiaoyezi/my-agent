@@ -13,6 +13,7 @@ returns scoped references that compact/resume/debug flows can follow.
 
 import json
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from ..common.tool_index_stream import (
 from ..common.tool_index_stream import (
     tool_index_prescreen_pattern as _tool_ref_prescreen_pattern,
 )
+from ..common.tool_output_paths import tool_output_index_paths_for_tasks
 from ..user_space.tool_output_index import (
     iter_prescreened_tool_index_lines,
     tool_output_index_paths_for_lookup,
@@ -236,9 +238,8 @@ def _limited(records: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
     return records[:limit] if limit > 0 else records
 
 
-# LLM: curator 批次级读取——一次 glob、一次顺序扫描全部工具输出索引，为每个 run 收集有界匹配行；
-#   与 query_memory_control_plane 的 tool_outputs 语义逐条等价：同一文件顺序、同一行序、同一
-#   _record_value/_matches_scope 匹配、同一"前 N 条"截断。区别只在"每个 run 各扫一遍"变成"全批扫一遍"。
+# LLM: 有任务范围时只补这批事件的提示；仅凭运行编号查询的读者仍查全部历史。
+#   两种范围都按同一文件顺序、行序和 _record_value/_matches_scope 匹配，每个运行只取前 N 条。
 #   读取失败（OSError/UnicodeDecodeError）与旧路径一样向上抛出：旧路径每个 run 的独立查询都会在同一个
 #   坏文件处失败，所以这里抛出即代表"每个 run 各得一条同类型读取错误"。
 #   错误合同（mc4-1302，3a 已接受的有意变化）：本读取器只依赖工具输出索引，不再整读
@@ -251,6 +252,7 @@ def query_tool_output_refs_for_runs(
     *,
     run_ids: tuple[str, ...],
     limit_per_run: int,
+    tasks: Collection[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     workspace = Path(root)
     collected: dict[str, list[dict[str, Any]]] = {run_id: [] for run_id in run_ids}
@@ -259,7 +261,9 @@ def query_tool_output_refs_for_runs(
         for run_id in run_ids
     }
     prescreen = _tool_ref_prescreen_pattern(run_ids)
-    for path in tool_output_index_paths_for_lookup(workspace):
+    paths = (tool_output_index_paths_for_lookup(workspace) if tasks is None
+             else tool_output_index_paths_for_tasks(workspace, tasks))
+    for path in paths:
         _collect_tool_output_rows(path, collected, options_by_run, prescreen)
     return {"ok": True, "tool_outputs_by_run": collected}
 

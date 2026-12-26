@@ -9,13 +9,16 @@ import codecs
 import json
 import os
 import re
+import stat
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
+from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Lock
 
+from .home_paths import owner_run_storage_key
 from .nofollow_fs import open_readonly_file_beneath
 from .step_looks import step_real_path
 
@@ -221,8 +224,11 @@ def _resume_sealed_manifest(handle):
 
 
 def _historical_tool_output_groups(owner):
+    owner = owner.resolve(strict=False)
     for namespace in ("runs", "tasks"):
         try:
+            if not (owner / namespace).resolve(strict=False).is_relative_to(owner):
+                continue
             groups = os.scandir(owner / namespace)
         except OSError:
             continue
@@ -234,17 +240,45 @@ def _historical_tool_output_groups(owner):
                     yield None
 
 
+# 函数用途: 日期目录已经核实，只检查剩余几层。户内别名仍按规范目录去重。
+def _historical_output_directory(owner, day, attempt):
+    root = day / attempt.name
+    directory = tool_output_root(root / "work")
+    if os.name == "nt" or attempt.is_symlink():
+        directory = directory.resolve(strict=False)
+    else:
+        for path in (root / "work", directory.parent, directory):
+            try:
+                mode = os.lstat(path).st_mode
+            # absent: 尚未发表的索引仍保留路径，后续查询可以看到新文件
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(mode):
+                directory = directory.resolve(strict=False)
+                break
+    if not directory.is_relative_to(owner):
+        return None
+    leaf = directory / "index.jsonl"
+    if leaf.is_symlink() and not leaf.resolve(strict=False).is_relative_to(owner):
+        return None
+    return attempt.name, str(directory)
+
+
+# 函数用途: 每个日期组只解析一次公共前缀，不随运行数反复检查到文件系统根。
 def _historical_group_roots(group):
     try:
-        attempts = os.scandir(group)
+        owner = group.parent.parent.resolve(strict=False)
+        day = group.resolve(strict=False)
+        if not day.is_relative_to(owner):
+            return
+        attempts = os.scandir(day)
     except OSError:
         return
     with attempts:
         for attempt in attempts:
-            directory = Path(attempt.path) / "work" / "blobs" / "tool_outputs"
             try:
                 # 旧 run 的首次索引发布只改内部目录，日期组代次不会变。
-                yield (attempt.name, str(directory.resolve(strict=False))) if attempt.is_dir() else None
+                yield _historical_output_directory(owner, day, attempt) if attempt.is_dir() else None
             except OSError:
                 yield None
 
@@ -409,6 +443,30 @@ def tool_output_root(root: str | Path) -> Path:
     return Path(root) / "blobs" / "tool_outputs"
 
 
+# 函数用途: 沿任务本地日前后各一天定位索引，保留尚无散件的规范路径供归档读取器查包。
+def tool_output_index_paths_for_tasks(root, tasks) -> tuple[Path, ...]:
+    owner = Path(root).expanduser().resolve(strict=False)
+    primary = tool_output_root(owner)
+    paths = []
+    if primary.resolve(strict=False).is_relative_to(owner):
+        paths.extend(tool_output_index_paths_for_lookup(owner, include_history=False))
+    indexes = set()
+    for task_id, created_at in tasks:
+        try:
+            day = datetime.fromisoformat(created_at).astimezone().date()
+            key = owner_run_storage_key(task_id)
+            dates = (day - timedelta(days=1), day, day + timedelta(days=1))
+        # absent: 坏时间或不可编码的任务编号不能定位目录，只查本户公共索引
+        except (ValueError, OSError, OverflowError):
+            continue
+        for date in dates:
+            folder = owner / "runs" / date.isoformat() / key
+            indexes.add(tool_output_root(folder / "work") / "index.jsonl")
+    paths.extend(sorted(indexes))
+    return tuple(dict.fromkeys(resolved for path in paths
+                               if (resolved := path.resolve(strict=False)).is_relative_to(owner)))
+
+
 # LLM: Callers scan metadata-only JSONL indexes, never artifact bodies, when verifying refs.
 #   隐式历史查找把 owner 主索引的封存段（清单登记、旧到新）排在主索引前，读者无需改动即可看到冷行；
 #   显式来源（回合标记/自动 Compact 窗口）只含原 index.jsonl，不展开封存段。
@@ -553,5 +611,6 @@ __all__ = [
     "read_tool_output_index_manifest",
     "sealed_tool_output_index_paths_in",
     "tool_output_index_paths_for_lookup",
+    "tool_output_index_paths_for_tasks",
     "tool_output_root",
 ]

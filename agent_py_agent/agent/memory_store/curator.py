@@ -860,7 +860,10 @@ class _CuratorLifecycleMixin:
         # archive-first及原quota→candidate顺序由唯一候选仓库负责，失败不得伪装成not_due。
         # 普通失败不改归档文件，只记维护欠账并节流；健康策展继续，未知执行仍原样上抛。
         check_maintenance_admission()
-        if _terminal_compaction_due(self):
+        # 旧账本分片只在下次策展入口续办，本拍随后的通用维护不再领第二片。
+        if _terminal_compaction_due(self) or (
+            isinstance(self.candidate_service, CandidateService) and self.candidate_service.terminal_compaction_pending
+        ):
             try:
                 self.candidate_service.compact_terminal_candidates(now=current)
             except BackgroundAdmissionClosed:
