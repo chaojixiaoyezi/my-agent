@@ -348,9 +348,14 @@ def make_record_sink(agent):
         }
         with _record_database(paths.owner_home_dir) as conn:
             columns = ','.join(payload)
-            conn.execute(f'INSERT OR IGNORE INTO llm_call_records ({columns}) VALUES '
-                         f'({",".join("?" for _ in payload)})', tuple(payload.values()))
-            _prune(conn, owner_id, max(0, int(getattr(config, 'llm_call_records_max_rows', 50000))))
+            inserted = conn.execute(f'INSERT OR IGNORE INTO llm_call_records ({columns}) VALUES '
+                                    f'({",".join("?" for _ in payload)})', tuple(payload.values()))
+            # 忽略重复回执时 lastrowid 仍可能指向上次写入。
+            if inserted.rowcount:
+                # absent: 沿用未声明保留行数的宿主配置默认值。
+                max_rows = max(0, int(getattr(config, 'llm_call_records_max_rows', 50000)))
+                if inserted.lastrowid % (max_rows // 100 + 1) == 0:
+                    _prune(conn, owner_id, max_rows)
 
     return record_sink
 
@@ -367,8 +372,8 @@ def _prune(conn, owner_id, max_rows):
         return
     while True:
         deleted = conn.execute(
-            'DELETE FROM llm_call_records WHERE owner_id=? AND record_id IN ('
-            'SELECT record_id FROM llm_call_records WHERE owner_id=? AND (created_at, record_id)<=(?,?) '
+            'DELETE FROM llm_call_records NOT INDEXED WHERE owner_id=? AND rowid IN ('
+            'SELECT rowid FROM llm_call_records WHERE owner_id=? AND (created_at, record_id)<=(?,?) '
             'ORDER BY created_at, record_id LIMIT ?)',
             (owner_id, owner_id, boundary['created_at'], boundary['record_id'], LLM_RECORDS_PRUNE_BATCH_ROWS),
         ).rowcount
