@@ -2953,6 +2953,36 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint="单条索引数据超过压缩片预算或来源未完整，候选未发布；检查准确行和来源覆盖，使用显式预算或恢复来源后重新预览。",
     ),
     _error_entry(
+        code="INDEX_DAY_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="无法核验当天的运行目录，本轮未复用该日的核对结果。请检查对应日期目录的权限和文件类型，恢复可读后再核对。",
+    ),
+    _error_entry(
+        code="INDEX_PACK_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="无法读取归档包中的运行记录，本页缺失的散件仍待确认。请核对原包与索引是否配套，恢复可读后再核对。",
+    ),
+    _error_entry(
+        code="INDEX_PROJECTION_BUSY",
+        category="storage",
+        action=RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        hint="工作区索引库正忙，本轮未确认进度。请等占用该库的事务结束，由下轮维护从原游标继续。",
+    ),
+    _error_entry(
+        code="INDEX_PROJECTION_REBUILT",
+        category="storage",
+        action=RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        hint="工作区派生索引损坏后已重建，本轮尚未核对完毕。请保留原始索引文件，待下轮维护继续核对。",
+    ),
+    _error_entry(
+        code="INDEX_PROJECTION_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="工作区索引库无法读写，本轮未确认进度。请按回执中的原因检查库目录权限和可用空间，恢复后再核对。",
+    ),
+    _error_entry(
         code="INDEX_ROW_EXCEEDS_SLICE",
         category="storage",
         action=RecoveryAction.REPORT_BLOCKER,
@@ -2975,6 +3005,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint="规范索引来源存在但无法读取，未当作空；检查错误类型及权限，修复来源可读性后沿原入口重建。",
     ),
     _error_entry(
+        code="INDEX_SOURCE_UNSAFE",
+        category="path",
+        action=RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        hint="共享索引来源未通过路径安全检查，已跳过该来源。请检查回执所指阶段的文件及父目录，移除链接风险并恢复规范位置的普通文件。",
+    ),
+    _error_entry(
         code="INDEX_TAIL_INCOMPLETE",
         category="storage",
         action=RecoveryAction.RETRY_AFTER_BACKOFF,
@@ -2994,10 +3030,22 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint="索引维护游标无效或不属当前来源，未应用该页；从空 cursor 重新预览，同一来源后续页原样使用返回值。",
     ),
     _error_entry(
+        code="INVALID_INDEX_ROW",
+        category="storage",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="索引行无法解析或字段不合法，已跳过该行并保留原文。请按回执中的阶段和字节偏移核对源记录，修复后再重建索引。",
+    ),
+    _error_entry(
         code="INVALID_OWNER_ID",
         category="authorization",
         action=RecoveryAction.REPAIR_TOOL_ARGUMENTS,
         hint="owner_id 不是合法规范身份，未跨 owner 维护；使用当前已认证 HomePaths.owner_id，勿使用任意路径或显示名。",
+    ),
+    _error_entry(
+        code="INVALID_SOURCE_STAMP",
+        category="state",
+        action=RecoveryAction.MANUAL_REVIEW,
+        hint="保存的索引来源指纹或位置无效，已放弃旧进度并从头核对该来源。请保留源文件，检查下一轮的核对回执。",
     ),
     _validation_repair_tool_arguments(
         code="LOG_CURSOR_INVALID",
