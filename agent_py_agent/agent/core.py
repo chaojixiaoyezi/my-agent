@@ -306,7 +306,7 @@ class _CuratorAuditReferences(CuratorToolReferenceSource):
     # 函数用途: 在通用读取器将事件归并成运行编号之前，给本批查询绑定任务与时间。
     def read(self, audit_events, *, limit_per_run):
         tasks = {(event.task_id, event.created_at) for event in audit_events
-                 if event.run_id and event.tool_call_id and event.task_id and event.created_at}
+                 if event.run_id and event.tool_call_id and event.task_id}
         source = CuratorToolReferenceSource(self.owner_root, partial(self.query, tasks=tasks))
         return source.read(audit_events, limit_per_run=limit_per_run)
 
@@ -318,8 +318,10 @@ def _query_curator_tool_references(
     limit: int,
     *,
     tasks=(),
+    conversation_root=None,
 ) -> dict[str, object]:
-    return query_tool_output_refs_for_runs(owner_root, run_ids=run_ids, limit_per_run=limit, tasks=tasks)
+    return query_tool_output_refs_for_runs(owner_root, run_ids=run_ids, limit_per_run=limit, tasks=tasks,
+                                           conversation_root=conversation_root)
 
 
 # LLM: 候选、正式记忆和人格从规范owner路径只装配一次；AGENTS来源共用同一实例，不覆盖主线Skill与媒体能力。
@@ -431,7 +433,7 @@ def _wire_memory_curator(agent: object, config: AgentConfig) -> None:
             ),
             tool_reference_source=_CuratorAuditReferences(
                 agent.home_paths.owner_home_dir,
-                query=_query_curator_tool_references,
+                query=partial(_query_curator_tool_references, conversation_root=agent.conversation_store.storage.root),
             ),
             promotion_callback=lambda candidate_id: agent.memory_promotion.promote(
                 candidate_id,
