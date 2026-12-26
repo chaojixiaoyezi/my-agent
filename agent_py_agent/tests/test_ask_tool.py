@@ -583,3 +583,62 @@ def test_document_key_calls(homes, monkeypatch):
             path.unlink()
             saved.rename(path)
     _bounded("人格文档键", totals, 8)
+
+
+# 函数用途: 技术续跑判断和操作核验消费同一次真实工具快照，下一次收口必须重新读取。
+def test_closeout_tool_calls(homes, monkeypatch):
+    from agent_py_agent.agent.agent_core._finalization_service import FinalizationService
+    from agent_py_agent.agent.agent_core._runtime_params import FinalizeContext
+    from agent_py_agent.agent.backends import ModelResponse
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    totals, counts = [], []
+    for home in homes:
+        monkeypatch.setenv("HOME", str(home.root.parent))
+        monkeypatch.setenv("MY_AGENT_HOME", str(home.root))
+        config = AgentConfig(model_backend="echo", my_agent_home=str(home.root),
+                             conversation_workspace=str(home.owner_home_dir / "conversations"),
+                             enable_self_learning=False, technical_cutoff_continuation_enabled=True)
+        if home.owner_id != "local/main":
+            config.my_agent_owner_provider = "feishu"
+            config.my_agent_owner_kind = "user"
+            config.my_agent_owner_id = "ou_ask"
+        agent = SimpleAgent(config, home.owner_workspace_dir)
+        assert agent.home_paths.owner_home_dir == home.owner_home_dir
+        store = agent.conversation_store
+        thread = store.threads.get_or_create({"canonical_user_id": home.owner_id, "owner_id": home.owner_id})
+        link = store.tasks.bind({"thread_id": thread.thread_id, "task_id": "closeout", "goal": "检查", "status": "active"})
+        registry = agent.tools
+        snapshot = registry.runtime_snapshot
+        snapshot()
+        snapshots = []
+
+        # 函数用途: 只数收口投影读取工具能力的实际文件操作，运行原策略和可用性检查。
+        def observe_snapshot():
+            with _count_calls(monkeypatch) as calls:
+                facts = snapshot()
+            snapshots.append(calls.total())
+            return facts
+
+        with monkeypatch.context() as watch:
+            watch.setattr(registry, "runtime_snapshot", observe_snapshot)
+            for turn in ("first", "next"):
+                ctx = FinalizeContext(
+                    user_prompt="检查", final_prompt="检查", final_response=ModelResponse(text="已检查", backend="echo"),
+                    memories=[], executed_tools=["read_file"], archive_tool_calls=[
+                        {"tool": "read_file", "parameters": {}, "ok": True, "handler_executed": True}],
+                    routed_context=SimpleNamespace(matches=[], required_read_paths=[], candidate_paths=[]),
+                    resume_context_result=None, runtime_injections=[], compression_snapshot_id="",
+                    compression_snapshot_path="", compression_applied=False, request_id=turn, run_id=turn,
+                    task_id=link.task_id, source="background_main_agent", do_save=False, attempt_id=turn,
+                    task_attributes={"conversation_thread_id": thread.thread_id, "conversation_task_id": link.task_id},
+                    recovery_task_refs=None, recovery_content_paths=None, recovery_next_actions=None)
+                with step_looks.one_step():
+                    result = FinalizationService(agent).finalize(ctx)
+                assert result.operation_verification["operation_count"] == 0
+        print(home.owner_id, "收口工具快照", snapshots)
+        totals.append(sum(snapshots))
+        counts.append(len(snapshots))
+    _bounded("两次收口", totals, 175)
+    assert counts == [2, 2]

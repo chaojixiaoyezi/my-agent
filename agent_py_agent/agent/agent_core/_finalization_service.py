@@ -7,7 +7,9 @@ import sqlite3
 import time as time_module
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
+from ..common import step_looks
 from ..common.logical_reference_ids import RUN_REQUEST_ID_PREFIX
 from ..conversation.task_state import conversation_task_completed
 from ..memory_archive import (
@@ -53,6 +55,27 @@ class BuildAgentRunResultParams:
     model_calls: dict[str, object]
 
 
+@dataclass(frozen=True)
+class _CloseoutFacts:
+    """只供收口时核对已经执行的操作。续跑判断和结果核验使用同一份能力声明，不接入工具派发。"""
+
+    agent: object
+    ctx: FinalizeContext
+
+    # 函数用途: 收口读取的配置、会话和用户身份仍以原宿主为准。
+    def __getattr__(self, name):
+        return getattr(self.agent, name)
+
+    # 函数用途: 同一执行尝试在这一步首次核验工具时才取快照，不改变共享注册表和现场权限门。
+    @property
+    def tools(self):
+        registry = getattr(self.agent, "tools", None)
+        if not self.ctx.attempt_id or not hasattr(registry, "runtime_snapshot"):
+            return registry
+        key = ("closeout tools", id(registry), self.ctx.run_id, self.ctx.task_id, self.ctx.attempt_id)
+        return SimpleNamespace(runtime_snapshot=lambda: step_looks.once(key, registry.runtime_snapshot))
+
+
 # LLM: 结果、归档、用量各走原事实源；修改收口顺序须同步运行失败和辅助调用测试。
 # 类用途: 汇总一次主代理运行的最终保存动作，不把费用显示当作业务完成依据。
 class FinalizationService:
@@ -68,7 +91,7 @@ class FinalizationService:
 
         commit_visible_response(ctx, ctx.final_response, boundary="terminal")
         from ..conversation.technical_continuation import record_closeout
-        cutoff_receipt = record_closeout(self._agent, ctx)
+        cutoff_receipt = record_closeout(_CloseoutFacts(self._agent, ctx), ctx)
         from ..conversation.required_user_action import defer_required_action_completion
         if _conversation_turn_is_terminal(ctx) and not defer_required_action_completion(self._agent, ctx):
             # 会话运行时 的普通 turn 以运行时最终响应事件结束；不解析“做完了”等自然语言，
@@ -363,7 +386,7 @@ class FinalizationService:
         ctx = params.ctx
         routed_context = ctx.routed_context
         operation_verification = build_operation_verification(
-            self._agent,
+            _CloseoutFacts(self._agent, ctx),
             ctx.archive_tool_calls,
         )
         model_calls = params.model_calls
