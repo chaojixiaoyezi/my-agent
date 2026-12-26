@@ -123,8 +123,8 @@ def test_empty_task_record_is_no_record(tmp_path, owner):
             again.tasks.load("first")
 
 
-# 函数用途: 归档的第一份清单写好时已经在盘上，以后的更新不再多等。
-def test_first_archive_list_reaches_the_disk(tmp_path, monkeypatch):
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_every_archive_revision_reaches_the_disk(tmp_path, monkeypatch, owner):
     synced = []
     sync = os.fsync
 
@@ -134,13 +134,17 @@ def test_first_archive_list_reaches_the_disk(tmp_path, monkeypatch):
         return sync(fd)
 
     monkeypatch.setattr(os, "fsync", note)
-    path = storage_migration.manifest_path(tmp_path)
-    storage_migration.update_manifest(tmp_path, lambda data: data["domains"].update(audit={"state": "detected"}))
-    assert path.stat().st_ino in synced
-    synced.clear()
-    storage_migration.update_manifest(tmp_path, lambda data: data["domains"].update(tools={"state": "detected"}))
-    assert not synced
-    assert set(storage_migration.read_manifest(tmp_path)["domains"]) == {"audit", "tools"}
+    root = tmp_path / "owners" / owner
+    path = storage_migration.manifest_path(root)
+    for revision, domain in enumerate(("audit", "tools", "history"), 1):
+        synced.clear()
+        storage_migration.update_manifest(
+            root, lambda data, name=domain: data["domains"].update({name: {"state": "detected"}}),
+        )
+        # 每次替换是新文件，文件和父目录都得等落盘。
+        assert {path.stat().st_ino, path.parent.stat().st_ino} <= set(synced), revision
+        assert storage_migration.read_manifest(root)["revision"] == revision
+    assert set(storage_migration.read_manifest(root)["domains"]) == {"audit", "tools", "history"}
 
 
 # 函数用途: 任务卡断电后是空的，编号从同目录的冻结身份里拿；两处都没有就不拿来续跑。
