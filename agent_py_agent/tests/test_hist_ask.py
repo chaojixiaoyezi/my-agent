@@ -433,3 +433,56 @@ def test_call_writer(tmp_path, monkeypatch, owner):
                        sum(sql.startswith("COMMIT") for sql in statements)))
     print("model open ddl commit", owner, counts)
     assert counts == [(0, 0, 3)] * 2
+
+
+# 函数用途: 十倍其他线程的恢复事件不应增加当前主轮和同线程子轮交接的查询成本。
+def test_pending_recovery(tmp_path):
+    import subprocess
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.runtime_mixin import _pending_foreground_recovery_attempts
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.tests.test_hist_question import _finished_runs, _runtime_db, _sql_work
+
+    counts = []
+    current = {"agent_run_id": "ar-2"}
+    params = SimpleNamespace(task_attributes={"conversation_thread_id": "thread-2"})
+    for n in (5_000, 50_000):
+        path = tmp_path / f"{n}.db"
+        with _runtime_db(path) as (_, conn):
+            _finished_runs(conn, n)
+            conn.execute("UPDATE tasks SET thread_id='thread-2' WHERE task_id IN ('task-3','task-4','task-5')")
+            conn.execute("UPDATE agent_runs SET parent_agent_run_id='ar-2' WHERE agent_run_id IN ('ar-3','ar-4','ar-5')")
+            conn.execute(
+                """INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,payload_json,created_at)
+                   SELECT 'e-'||rowid,'attempt_recovered',current_attempt_id,agent_run_id,
+                          json_object('operator','foreground-user-turn','recovery_target','child_agent_run',
+                          'thread_id',CASE WHEN rowid IN (3,4) THEN 'thread-2' ELSE 'thread-'||rowid END),created_at
+                   FROM agent_runs ORDER BY -rowid"""
+            )
+            conn.execute(
+                """INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,created_at)
+                   SELECT 'd-'||rowid,'foreground_recovery_notice_delivered',current_attempt_id,agent_run_id,created_at
+                   FROM agent_runs WHERE rowid NOT IN (2,3,5)"""
+            )
+            conn.commit()
+            view = SimpleNamespace(_runtime_connection=lambda: nullcontext(conn))
+            with _sql_work(conn) as work:
+                assert _pending_foreground_recovery_attempts(view, current, params) == ("at-3", "at-2")
+            counts.append(work[0])
+            conn.execute("UPDATE runtime_events SET payload_json='{' WHERE event_id='e-4'")
+            conn.commit()
+            subprocess.run([sys.executable, "-I", "-c", """
+import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect(sys.argv[1])) as conn, conn:
+    conn.execute("INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,created_at) "
+                 "VALUES('other','foreground_recovery_notice_delivered','at-3','ar-3',0)")
+""", str(path)], check=True)
+    print("foreground recovery", counts)
+    for n in (5_000, 50_000):
+        repo = RuntimeRepository(tmp_path / f"{n}.db")
+        assert _pending_foreground_recovery_attempts(repo, current, params) == ("at-2",)
+    assert counts[1] <= counts[0] + 15
