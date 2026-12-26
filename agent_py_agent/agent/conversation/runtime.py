@@ -3410,7 +3410,7 @@ def _scan_wake_reconcile(work, cursor):
     config = getattr(agent, "config", None)
     limit = _wake_reconcile_slice_setting(config, "retention_scan_slice_entries")
     if cursor is None:
-        work.queue.read_page(repo, limit)
+        limit = max(1, limit - work.queue.read_page(repo, limit))
     return unfinished_task_ids_slice(
         Path(owner_home),
         cursor=cursor,
@@ -5859,24 +5859,19 @@ class _BackgroundSchedulerTickMixin:
         tasks_dir = getattr(getattr(getattr(agent, "conversation_store", None), "storage", None), "tasks_dir", None)
         return agent, repo, owner_home, tasks_dir
 
-    # 函数用途: 旧任务可能没有运行库行，字条消费后仍需按原任务号复核，才能续排下一次目标唤醒。
+    # 函数用途: 冻结本轮时刻，所有续片共用同一份待核字条。
     def _wake_reconcile_start(self, context, now):
         from ..owner_wake_discovery import WakeReconcileQueue
 
         self._wake_reconcile_last_at = now
-        previous = self.__dict__.get("_wake_reconcile_open")
-        revisit = set(previous[1]) if previous is not None and previous[0] == context[2:] else set()
-        return _WakeReconcileWork(context, WakeReconcileQueue(now, revisit))
+        return _WakeReconcileWork(context, WakeReconcileQueue(now))
 
     # 函数用途: 两个调度入口共用完成条件，记录仍需按名复核的未结任务。
     def _wake_reconcile_result(self, work, receipt, now):
         # absent: 完整回执可以不带提前停止原因，此时不用安排下一拍重试。
         reason = getattr(receipt, "stop_reason", None)
-        work.queue.finish()
-        self._wake_reconcile_open = work.context[2:], work.queue.revisit
-        self._wake_reconcile_retry = reason in _WAKE_RECONCILE_RETRY_REASONS and not (
-            reason == "source_changed" and work.queue.sweep_key is not None
-        )
+        swept = work.queue.finish(work.context[2])
+        self._wake_reconcile_retry = reason in _WAKE_RECONCILE_RETRY_REASONS and not (swept and reason == "source_changed")
         if not receipt.complete:
             self._wake_reconcile_last_at = now
             if reason not in _WAKE_RECONCILE_PARTIAL_REASONS or not receipt.task_ids:

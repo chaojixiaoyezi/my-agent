@@ -286,12 +286,13 @@ def test_daily_repair_finishes_on_busy_home(tmp_path, monkeypatch, owner):
         assert {row["root_task_id"] for row in repo.list_pending_wakes()} == {"legacy"}
         _files(scheduler, "tomorrow", "active")
         assert not scheduler.gateway_ready_planning_incomplete()
-        [claimed] = repo.pop_due_wakes(now=1300)
+        [wake] = repo.list_pending_wakes()
+        [claimed] = repo.pop_due_wakes(now=wake["next_due_at"])
         assert repo.settle_runtime_wake(claimed)
         assert not repo.list_pending_wakes()
         rebuilt = _scheduler(home, owner)
         with _measure(monkeypatch, home) as (normal, _):
-            _round(rebuilt, 1301, True)
+            _round(rebuilt, wake["next_due_at"] + 1, True)
         assert {row["root_task_id"] for row in repo.list_pending_wakes()} == {"legacy"}
         with _measure(monkeypatch, home) as (daily, _):
             _round(rebuilt, 88000, True)
