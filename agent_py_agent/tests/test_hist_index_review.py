@@ -6,18 +6,22 @@ import subprocess
 import sys
 from collections import Counter
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.common.cleanup_calendar import DAY_SECONDS
-from agent_py_agent.agent.user_space import home_index_rebuild
+from agent_py_agent.agent.contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
+from agent_py_agent.agent.memory_archive.agent_run_workspace import _state_payload
+from agent_py_agent.agent.memory_archive.task_workspace import subagent_task_workspace_paths
+from agent_py_agent.agent.user_space import home_index_rebuild, home_indexes
 from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneBudget,
     StorageLaneRequest,
     validate_lane_receipt,
 )
-from agent_py_agent.tests.test_hist_index import _calls, _home, _references, _seed, _status
+from agent_py_agent.tests.test_hist_index import _calls, _home, _references, _seed, _state, _status
 from agent_py_agent.tests.test_m1_post_storm_quiet import BOTH
 
 
@@ -114,3 +118,122 @@ def test_weekly_check_after_only_deep_state_changed(tmp_path, kind, monkeypatch)
         assert max(daily) < old and min(daily) > 2
         assert active_reads >= 14
         assert "CANONICAL_INDEX_SOURCE_UNAVAILABLE" in errors
+
+
+# 函数用途: 用写端的工作区、状态、运行索引三个合同造数，覆盖有日期和默认两种任务根。
+def _helper(home, run_id, status, dated_root):
+    task_id = "parent" if dated_root else "standalone"
+    attrs = {"run_workspace": {"task_root": str(dated_root)}} if dated_root else {}
+    task = SimpleNamespace(id=run_id, root_id=task_id, parent_id="root-run", depth=1,
+                           status=status, attributes=attrs)
+    paths = subagent_task_workspace_paths(home.owner_home_dir / "workspace", task)
+    paths.agent_run.root.mkdir(parents=True)
+    path = paths.agent_run.state_json
+    path.write_text(json.dumps(_state_payload(task, task_id, 100)))
+    row = home_indexes._run_payload(home_indexes.RunIndexRef(
+        home.owner_id, run_id, task_id, paths.agent_run.root, status,
+    ))
+    return path, row
+
+
+# 函数用途: 在父任务的主运行旁登记各类已结束子运行，尾部保留一条可恢复的运行。
+def _seed_helpers(home, old):
+    home.global_index_dir.mkdir(parents=True)
+    parent, pair = _references(home, "parent", "2026-10-02", "done")
+    parent.parent.mkdir(parents=True)
+    _state(parent, "done")
+    home.global_index_active_tasks_jsonl.write_bytes(pair[0])
+    statuses = sorted(SUBAGENT_TERMINAL_STATUSES)
+    with home.global_index_active_runs_jsonl.open("wb") as stream:
+        stream.write(pair[1])
+        for n in range(old):
+            path, row = _helper(home, f"child-{n}", statuses[n % len(statuses)], parent.parents[1] if n % 2 else None)
+            stream.write((json.dumps(row) + "\n").encode())
+        active, row = _helper(home, "active", "RUNNING", parent.parents[1])
+        stream.write((json.dumps(row) + "\n").encode())
+    return parent, path, active
+
+
+# 函数用途: 使用手动核对的续点只预览或发布待查的子运行。
+def _manual(home, offset, apply, commit):
+    cursor = json.dumps(dict(owner=home.owner_id, phase=1, offset=offset))
+    return home_index_rebuild.reconcile_home_index_page(
+        home, owner_id=home.owner_id, apply=apply, cursor=cursor,
+        budget=StorageLaneBudget(1, 8192, None), commit_transition=commit,
+    )
+
+
+# 函数用途: 在提交门内让运行换代，拒绝旧投影。恢复正确身份后只发布这一条运行。
+def _check_helper_write_gate(home, parent):
+    path, row = _helper(home, "gate", "CANCELLED", parent.parents[1])
+    source = home.global_index_active_runs_jsonl
+    offset = source.stat().st_size
+    with source.open("ab") as stream:
+        stream.write((json.dumps(dict(row, status="RUNNING")) + "\n").encode())
+    before = source.read_bytes()
+    state = path.read_bytes()
+    assert _manual(home, offset, False, None)["repaired"] == 1
+    assert source.read_bytes() == before
+
+    # 函数用途: 模拟读状态和发布之间原路径换成另一代。
+    def changed(operation):
+        path.write_text(json.dumps(dict(json.loads(state), run_id="gone")))
+        return operation()
+
+    report = _manual(home, offset, True, changed)
+    assert report["protected"] == 1 and report["effect_outcome"] == "not_started"
+    assert source.read_bytes() == before
+    path.write_bytes(state)
+    assert _manual(home, offset, True, None)["effect_outcome"] == "applied"
+    assert json.loads(source.read_bytes()[len(before):])["status"] == "CANCELLED"
+
+
+# 函数用途: 同日只查未结束的运行，错户、错号、链接不能写回，坏行之后的正确原件仍能被发现。
+@BOTH
+def test_helpers_keep_their_own_state_and_only_publish_their_run(tmp_path, kind, monkeypatch):
+    monkeypatch.setattr(cache_freshness, "cache_entry_trustworthy", lambda ns: True)
+    results = []
+    for old in (210, 2100):
+        base = tmp_path / str(old)
+        home = _home(base, kind)
+        parent, target, active = _seed_helpers(home, old)
+        parent_before = parent.read_bytes()
+        tasks = home.global_index_active_tasks_jsonl
+        tasks_before = tasks.read_bytes()
+        runs = home.global_index_active_runs_jsonl
+        initial = _finish(home, 100)
+        _interrupted_publication(active, "TIMEOUT")
+        before = runs.stat().st_size
+        with _calls(base) as calls:
+            errors = _finish(_home(base, kind), 100)
+        appended = [json.loads(line) for line in runs.read_bytes()[before:].splitlines()]
+        repaired = [(r["run_id"], r["task_id"], r["run_path"], r["status"]) for r in appended]
+        print(kind, "helpers", old, "calls", sum(calls.values()), "initial/errors", len(initial), len(errors),
+              "changes", [(r[0], r[3]) for r in repaired])
+        results.append((sum(calls.values()), initial, errors, repaired, active, home, parent, parent_before,
+                        target, tasks_before))
+    assert results[1][0] <= results[0][0] + 12
+    for _, initial, errors, repaired, active, home, parent, parent_before, target, tasks_before in results:
+        assert not initial and not errors
+        assert repaired == [("active", "parent", str(active.parent), "TIMEOUT")]
+        assert not _finish(home, 100)
+        _check_helper_write_gate(home, parent)
+        runs = home.global_index_active_runs_jsonl
+        with runs.open("ab") as stream:
+            for field in ("owner_id", "task_id", "run_id", "root_task_id", "link"):
+                path, row = _helper(home, field, "FAILED", parent.parents[1])
+                if field == "link":
+                    path.rename(path.with_suffix(".original"))
+                    path.symlink_to(path.with_suffix(".original"))
+                else:
+                    path.write_text(json.dumps({**json.loads(path.read_bytes()), field: "other"}))
+                stream.write((json.dumps(dict(row, status="RUNNING")) + "\n").encode())
+        before = runs.stat().st_size
+        _interrupted_publication(target, "FAILED")
+        damaged = _finish(home, 107)
+        assert len(damaged) == 5
+        changed = json.loads(runs.read_bytes()[before:])
+        assert (changed["run_id"], changed["task_id"], changed["status"]) == (target.parent.name, "parent", "FAILED")
+        assert home.global_index_active_tasks_jsonl.read_bytes() == tasks_before
+        assert parent.read_bytes() == parent_before
+        assert not home.global_index_active_agents_jsonl.exists()

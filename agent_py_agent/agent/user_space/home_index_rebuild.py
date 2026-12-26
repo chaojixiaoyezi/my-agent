@@ -13,8 +13,14 @@ from typing import Any
 
 from ..common import cache_freshness
 from ..common.cleanup_calendar import DAY_SECONDS
-from ..common.json_io import read_json_object_report, runtime_error_report
-from ..common.nofollow_fs import ManagedFileReadLimitExceeded, read_bytes_beneath
+from ..common.json_io import locked_json_path, read_json_object_report, runtime_error_report
+from ..common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
+    read_bytes_beneath,
+    regular_file_exists_beneath,
+)
+from ..common.path_segments import safe_path_segment
+from ..contracts.protocol_status import SUBAGENT_TASK_STATUSES, SUBAGENT_TERMINAL_STATUSES
 from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_MS
 from . import home_indexes
 from .home_indexes import (
@@ -312,37 +318,81 @@ def _open_index_source(path):
         yield source, opened
 
 
-# 函数用途: 只认索引声明的本户工作区。相对路径和链接都不能把核查带到另一户。
-def _workspace_root(owner_root, phase, row):
-    root = Path(row["task_path"]) if phase == 0 else Path(row["run_path"]).parent
-    parts = root.relative_to(owner_root).parts
-    if not parts or ".." in parts or "\x00" in str(root):
+@dataclass(frozen=True)
+class _WorkspaceSource:
+    path: Path
+    helper: bool
+
+
+# 函数用途: 任务指向工作区，运行直接指向状态所在目录。按写端层级区分主运行和子运行。
+def _workspace_source(owner_root, phase, row):
+    directory = Path(row["task_path" if phase == 0 else "run_path"])
+    parts = directory.relative_to(owner_root).parts
+    if not parts or ".." in parts or "\x00" in str(directory):
         raise ValueError("invalid_workspace_path")
-    return root
+    if phase == 0:
+        return _WorkspaceSource(directory / "work" / "state.json", False)
+    helper = parts[-3:-1] == ("work", "agents")
+    if helper:
+        run_id = row["run_id"]
+        if (len(parts) < 4 or not isinstance(run_id, str) or not run_id
+                or directory.name != safe_path_segment(run_id, default="task", replacement="_")):
+            raise ValueError("invalid_helper_run_path")
+    elif len(parts) < 2 or directory.name != "work":
+        raise ValueError("invalid_primary_run_path")
+    return _WorkspaceSource(directory / "state.json", helper)
+
+
+# 函数用途: 复用子运行写者的状态锁。锁内原件必须与刚核验身份、状态的字节一致，只发布本次运行。
+def _publish_helper_run(home, path, expected, ref):
+    parts = path.relative_to(home.root).parts
+    if not regular_file_exists_beneath(home.root, parts):
+        return {"status": "protected", "code": "RUN_STATE_MISSING_OR_UNSAFE"}
+    with locked_json_path(path):
+        try:
+            current = read_bytes_beneath(home.root, parts, max_bytes=len(expected))
+        except ManagedFileReadLimitExceeded:
+            return {"status": "protected", "code": "RUN_STATE_GREW"}
+        if current != expected:
+            return {"status": "protected", "code": "RUN_STATE_CHANGED"}
+        home_indexes.register_run_ref(home, ref)
+        return {"status": "published"}
 
 
 # 函数用途: 手动对账和日维护共用身份、状态及写门。只为已一致的规范终态签收，发布的新行留给字节游标。
-def _check_workspace(scoped, phase, row, root, state_raw, budget, result, apply, commit_transition):
+def _check_workspace(scoped, phase, row, location, state_raw, budget, result, apply, commit_transition):
     from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
     from .home_indexes import publish_workspace_refs, workspace_index_statuses
 
     if state_raw is None:
-        raise FileNotFoundError(root / "work" / "state.json")
+        raise FileNotFoundError(location.path)
     result["bytes"] += len(state_raw)
     state = json.loads(state_raw)
     if (not isinstance(state, dict) or not state.get("task_id") or state["task_id"] != row.get("task_id")
             or (state.get("owner_id") and state["owner_id"] != scoped.owner_id)):
         raise ValueError("canonical_task_identity_mismatch")
-    run_id = str(state.get("primary_run_id") or state.get("run_id") or "")
-    if phase == 1 and row.get("run_id") != run_id:
-        result["protected"] += 1
-        return False
-    statuses = workspace_index_statuses(state, run_id)
-    desired = statuses[phase]
-    if desired == "unknown" or not run_id:
-        raise ValueError("canonical_status_or_run_unknown")
-    if str(row.get("status") or "").lower() == desired:
-        return all(value in AGENT_RUN_TERMINAL_STATUSES for value in statuses)
+    if location.helper:
+        run_id = row["run_id"]
+        if (not isinstance(state["task_id"], str) or state.get("run_id") != run_id
+                or ("root_task_id" in state and state["root_task_id"] != state["task_id"])
+                or ("owner_id" in state and state["owner_id"] != scoped.owner_id)):
+            raise ValueError("canonical_helper_identity_mismatch")
+        desired = state["status"]
+        if desired not in SUBAGENT_TASK_STATUSES:
+            raise ValueError("canonical_helper_status_unknown")
+        if row.get("status") == desired:
+            return desired in SUBAGENT_TERMINAL_STATUSES
+    else:
+        run_id = str(state.get("primary_run_id") or state.get("run_id") or "")
+        if phase == 1 and row.get("run_id") != run_id:
+            result["protected"] += 1
+            return False
+        statuses = workspace_index_statuses(state, run_id)
+        desired = statuses[phase]
+        if desired == "unknown" or not run_id:
+            raise ValueError("canonical_status_or_run_unknown")
+        if str(row.get("status") or "").lower() == desired:
+            return all(value in AGENT_RUN_TERMINAL_STATUSES for value in statuses)
     result["repaired"] += 1
     if apply:
         if budget.max_bytes is not None and result["bytes"] + len(state_raw) > budget.max_bytes:
@@ -352,8 +402,11 @@ def _check_workspace(scoped, phase, row, root, state_raw, budget, result, apply,
 
         # 函数用途: 持原状态锁重核运行代次后才发布，打包后缺少散件不重建目录。
         def operation():
+            if location.helper:
+                ref = RunIndexRef(scoped.owner_id, run_id, state["task_id"], location.path.parent, desired)
+                return _publish_helper_run(scoped, location.path, state_raw, ref)
             return publish_workspace_refs(
-                scoped, task_id=state["task_id"], run_id=run_id, root=root,
+                scoped, task_id=state["task_id"], run_id=run_id, root=location.path.parents[1],
                 title=str(state.get("task_name") or row.get("title") or state["task_id"]), max_bytes=len(state_raw),
             )
 
@@ -492,12 +545,12 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
                         if row.get('owner_id') != owner_id:
                             continue
                         result['items'] += 1
-                        root = _workspace_root(owner_root, phase, row)
+                        location = _workspace_source(owner_root, phase, row)
                         remaining = (budget.max_bytes - result['bytes']) if budget.max_bytes is not None else 8388608
                         state_raw = read_bytes_beneath(
-                            home.root, (*root.relative_to(home.root).parts, "work", "state.json"), max_bytes=remaining,
+                            home.root, location.path.relative_to(home.root).parts, max_bytes=remaining,
                         )
-                        _check_workspace(scoped, phase, row, root, state_raw, budget, result, apply, commit_transition)
+                        _check_workspace(scoped, phase, row, location, state_raw, budget, result, apply, commit_transition)
                     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
                         result['unknown'] += 1
                         if len(result['errors']) < 16:
@@ -549,16 +602,16 @@ def _prefix_anchor(source, position):
     return head + source.read(min(position, 128))
 
 
-# 函数用途: 只把规范日期层作为复用单位。其它本户路径仍逐日核实。
-def _workspace_day(owner_root, root):
-    parts = root.relative_to(owner_root).parts
+# 函数用途: 沿用原索引分组，子运行和无日期的工作区用周期复核，不把父任务时间当成子运行的代次。
+def _workspace_day(owner_root, location):
+    parts = location.path.parents[1].relative_to(owner_root).parts
     return "/".join(parts[:2]) if len(parts) == 3 and parts[0] in ("runs", "tasks") else "-"
 
 
 # 函数用途: 目录时间在粗时钟窗口内不能签收。日期已整组打包时改核父目录，散件重现便重新查。
 def _day_stamp(owner_root, day):
     if day == "-":
-        return ""
+        return json.dumps(("weekly", None))
     parts = Path(day).parts
     if len(parts) != 2 or parts[0] not in ("tasks", "runs") or ".." in parts:
         raise ValueError("invalid_workspace_day")
@@ -619,8 +672,8 @@ class _WorkspaceChecks:
         if not isinstance(owner, str) or not owner or not isinstance(entity, str) or not entity:
             raise ValueError("invalid_index_key")
         owner_root = self.home.root / "owners" / owner
-        root = _workspace_root(owner_root, phase, row)
-        day = _workspace_day(owner_root, root)
+        location = _workspace_source(owner_root, phase, row)
+        day = _workspace_day(owner_root, location)
         (owner + entity + day).encode()
         return (phase, generation, owner, entity, day, position, len(raw), raw)
 
@@ -723,10 +776,10 @@ class _WorkspaceChecks:
             if ref["owner_id"] != owner:
                 raise ValueError("owner_mismatch")
             key = ref["task_id" if phase == 0 else "run_id"].encode()
-            root = _workspace_root(self.owner_root, phase, ref)
-            if _workspace_day(self.owner_root, root) != day:
+            location = _workspace_source(self.owner_root, phase, ref)
+            if _workspace_day(self.owner_root, location) != day:
                 raise ValueError("day_mismatch")
-            path = root / "work" / "state.json"
+            path = location.path
             state_raw = read_bytes_beneath(self.home.root, path.relative_to(self.home.root).parts,
                                            max_bytes=remaining - length)
             if state_raw is None and day.startswith("runs/"):
@@ -743,7 +796,7 @@ class _WorkspaceChecks:
                 # 状态发布需要锁内重读一次。前片只剩零头时，原位置交给下片。
                 self.result["bytes"] += len(state_raw)
                 return False
-            done = _check_workspace(self.home, phase, ref, root, state_raw, self.budget, self.result,
+            done = _check_workspace(self.home, phase, ref, location, state_raw, self.budget, self.result,
                                     True, self.request.run_write)
         except ManagedFileReadLimitExceeded as exc:
             self.result["bytes"] += remaining - length
