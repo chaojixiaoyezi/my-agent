@@ -31,6 +31,7 @@ from ..memory_archive._storage_dates import _coerce_datetime, _date_key
 from .events import (
     EVENT_SEGMENT_MANIFEST_SCHEMA,
     _read_event_tail_line,
+    event_maintenance_expired,
     event_segment_manifest_path,
 )
 
@@ -45,6 +46,8 @@ EVENT_SEGMENT_QUARANTINE_DIRNAME = "quarantine"
 EVENT_SEGMENT_MANIFEST_MAX_BYTES = 64 * 1024
 # 段尾窗口字节数，与轮转判定封存日期时读取的尾窗一致。
 EVENT_SEGMENT_TAIL_WINDOW_BYTES = 64 * 1024
+# 按量证明的第一窗字节数（约六十行）；窗内全证完，下一窗才翻倍。
+EVENT_SEGMENT_FIRST_WINDOW_BYTES = 64 * 1024
 # 一条 IN 查询的参数个数，兼容 SQLite 默认变量上限（与现有前缀删除批次一致）。
 EVENT_SEGMENT_SQL_BATCH_COUNT = 900
 # 轮转只产生 "<UTC 日期>[.<序号>].jsonl"；其他名字不是本维护封存的，不碰也不阻塞。
@@ -54,6 +57,9 @@ _SEGMENT_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})(?:\.\d+)?\.jsonl")
 # 类用途: 段内容无法证明（坏行、缺换行）；调用方隔离该段。合法长行跨拍续读，不属于此类。
 class EventSegmentCorrupt(ValueError):
     """段内容无法证明（坏行、缺换行）；调用方隔离该段。"""
+
+    # 抛出前本拍已读的字节数，计入本拍预算。
+    scanned_bytes = 0
 
 
 # LLM: 普通（非协调者）本地事件维护在破坏性提交前复读策略被否决时抛出；携带结构化原因、可续游标与已提交计数。
@@ -731,13 +737,32 @@ def segment_cursor(cursor: object, segment: Path, info: os.stat_result, identity
     return resumed
 
 
+# LLM: 事件按先后封存、也按先后删除，还没证明的第一行通常就定了结论。先看一小窗，窗内全证完才看翻倍的下一窗；
+#   一上来就读满整拍预算，结论照样是“第一行还在用”，却把本拍读完，排在后面的收尾永远轮不到，本人的维护停不下来。
+# 函数用途: 在本拍的字节预算与期限内续证一个封存段，返回 (状态, 游标, 读取字节数)；状态见 _verify_segment_window。
+def verify_segment_absent(conn, segment: Path, manifest: dict, identity: str, cursor: object,
+                          max_bytes: int) -> tuple[str, dict, int]:
+    window, scanned = EVENT_SEGMENT_FIRST_WINDOW_BYTES, 0
+    while True:
+        try:
+            state, cursor, read = _verify_segment_window(
+                conn, segment, manifest, identity, cursor, min(window, max_bytes - scanned))
+        except EventSegmentCorrupt as error:
+            error.scanned_bytes += scanned
+            raise
+        scanned += read
+        if state != "partial" or scanned >= max_bytes or event_maintenance_expired():
+            return state, cursor, scanned
+        window *= 2
+
+
 # LLM: 只执行 SELECT；表里仍有的 ID 才算活。同一 DB 身份下行一旦删除不会再出现，所以已证明的前缀可以跨拍保留。
 #   R2-03/R2-04：本拍从行首读起仍读不完的行交给 _LongLineScan 续读（游标 line 记已读位置与解析状态），整行读完才
 #   取 event_id 查表；读完仍在表中的长行记下 (start, end, event_id)，之后每拍只查表不重读。
-# 函数用途: 逐行读一段 [offset, 预算) 的完整行并查表，返回 (状态, 游标, 读取字节数)。
+# 函数用途: 逐行读一窗 [offset, 窗口) 的完整行并查表，返回 (状态, 游标, 读取字节数)。
 #   状态：absent（整段证毕）、live（遇到仍在表中的 ID）、partial（预算用尽）、mismatch（文件已不是 manifest 描述的那份）。
-def verify_segment_absent(conn, segment: Path, manifest: dict, identity: str, cursor: object,
-                          max_bytes: int) -> tuple[str, dict, int]:
+def _verify_segment_window(conn, segment: Path, manifest: dict, identity: str, cursor: object,
+                           max_bytes: int) -> tuple[str, dict, int]:
     handle, info = open_segment(segment)
     with handle:
         if info.st_size != manifest["bytes"] or info.st_mtime_ns != manifest["mtime_ns"]:
@@ -807,17 +832,20 @@ def verify_segment_absent(conn, segment: Path, manifest: dict, identity: str, cu
     return "absent", position, scanned
 
 
+# LLM: 每查一个 ID 都是大表里的一次随机读。第一行还在用时只查它一个；前面都没了才逐批翻倍，直到一条查询的上限。
+# 函数用途: 返回第一个仍在表中的 ID 的位置，全都不在时返回 None。
 def _first_live_row(conn, identifiers: list[str]) -> int | None:
-    first = None
-    for offset in range(0, len(identifiers), EVENT_SEGMENT_SQL_BATCH_COUNT):
-        batch = identifiers[offset:offset + EVENT_SEGMENT_SQL_BATCH_COUNT]
+    offset, count = 0, 1
+    while offset < len(identifiers):
+        batch = identifiers[offset:offset + count]
         placeholders = ",".join("?" for _ in batch)
         present = {row[0] for row in conn.execute(
             f"SELECT event_id FROM events WHERE event_id IN ({placeholders})", batch)}
         if present:
-            first = offset + next(index for index, event_id in enumerate(batch) if event_id in present)
-            break
-    return first
+            return offset + next(index for index, event_id in enumerate(batch) if event_id in present)
+        offset += len(batch)
+        count = min(count * 2, EVENT_SEGMENT_SQL_BATCH_COUNT)
+    return None
 
 
 # LLM: 同文件系统内 rename，不复制、不改内容；manifest 随段一起移动；记录只含段名、原因和时间，不含事件正文。

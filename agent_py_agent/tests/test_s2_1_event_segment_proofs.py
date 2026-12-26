@@ -9,11 +9,16 @@ import time
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.local_storage import LocalStore, maintenance
 from agent_py_agent.agent.local_storage.event_segment_proofs import (
+    EVENT_SEGMENT_FIRST_WINDOW_BYTES,
     EVENT_SEGMENT_QUARANTINE_DIRNAME,
     EVENT_SEGMENT_VERIFY_KEY,
+    _first_live_row,
+    read_segment_manifest,
+    verify_segment_absent,
 )
 from agent_py_agent.agent.local_storage.events import (
     EVENTS_DB_IDENTITY_KEY,
+    event_maintenance_slice,
     event_segment_manifest_path,
     event_segments_dir,
     rotate_event_jsonl_if_due_unlocked,
@@ -163,6 +168,68 @@ def test_count_rule_resumes_by_byte_budget_and_reads_each_proven_line_once(tmp_p
     assert not segment.exists() and _meta(store, EVENT_SEGMENT_VERIFY_KEY) is None
     # 续读从活行处开始，只读剩下的 15 行（4 拍满预算 + 最后 3 行），已证明的前缀不再重读。
     assert total == 4 * budget + 3 * size
+
+
+# 封存段一律超过八兆，正好是一拍的读取预算。第一行还在用时曾照样读满八兆，本拍的收尾被记成“预算用尽”，
+#   这个人的维护于是一圈接一圈永远做不完；旧代码在这里八拍都不报完成。
+def test_lane_finishes_while_a_full_size_segment_is_still_live(tmp_path):
+    home = home_paths(tmp_path / "home")
+    store = LocalStore(home.owner_data_dir / "local_store" / "local.db", enable_fts=False)
+    now = time.time()
+    line = len(_line("e-00000", now, padding="p" * 1000))
+    lines = [_line(f"e-{index:05d}", now, padding="p" * 1000) for index in range(STORAGE_LANE_SLICE_BYTES // line + 1)]
+    segment = _seal(store, "2026-11-20.jsonl", lines)
+    _insert(store, [("e-00000", now)])
+    assert segment.stat().st_size > STORAGE_LANE_SLICE_BYTES
+    cursor, read, beats = {}, 0, 0
+    for _ in range(8):
+        result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, now=now, cursor=cursor)))
+        cursor, read, beats = result["cursor"], read + result["bytes"], beats + 1
+        if result["complete"]:
+            break
+    assert result["complete"] and not result["errors"] and segment.exists()
+    assert read <= beats * EVENT_SEGMENT_FIRST_WINDOW_BYTES
+    # 整段都不在用了：照旧几拍之内读完删除，窗口翻倍不多读一行。
+    _delete(store, ["e-00000"])
+    total = 0
+    for _ in range(8):
+        report = maintenance._expire_event_segments(store, STORAGE_LANE_SLICE_BYTES)
+        total += report["scanned_bytes"]
+        if report["removed_segments"]:
+            break
+    assert not segment.exists() and total <= sum(map(len, lines)) + 16 * line
+
+
+def test_first_live_row_is_found_without_looking_up_the_rest(tmp_path):
+    store = LocalStore(tmp_path / "local.db", enable_fts=False)
+    names = [f"e-{index:04d}" for index in range(2000)]
+    _insert(store, [(names[0], 1.0), (names[1999], 1.0)])
+    looked = []
+    with store._connection() as conn:
+        conn.set_trace_callback(looked.append)
+        assert _first_live_row(conn, names) == 0
+        assert [text.count("'") // 2 for text in looked] == [1]
+        assert _first_live_row(conn, names[1:]) == 1998
+        assert _first_live_row(conn, names[1:1999]) is None
+        conn.set_trace_callback(None)
+
+
+# 一拍到期就停在窗口之间，已证明的前缀照样留给下一拍。
+def test_proof_stops_between_windows_when_the_beat_is_over(tmp_path):
+    store = LocalStore(tmp_path / "local.db", enable_fts=False)
+    now = time.time()
+    lines = [_line(f"e-{index:04d}", now, padding="p" * 1000) for index in range(400)]
+    segment = _seal(store, "2026-11-20.jsonl", lines)
+    manifest = read_segment_manifest(segment)
+    with store._connection() as conn, event_maintenance_slice(time.monotonic() - 1):
+        state, cursor, read = verify_segment_absent(
+            conn, segment, manifest, _identity(store), None, STORAGE_LANE_SLICE_BYTES)
+    assert state == "partial" and read == EVENT_SEGMENT_FIRST_WINDOW_BYTES
+    assert 0 < cursor["offset"] <= read and cursor["lines"] == cursor["offset"] // len(lines[0])
+    with store._connection() as conn:
+        state, cursor, read = verify_segment_absent(
+            conn, segment, manifest, _identity(store), cursor, STORAGE_LANE_SLICE_BYTES)
+    assert state == "absent" and cursor["lines"] == len(lines)
 
 
 def test_missing_or_foreign_identity_manifest_is_age_only_and_does_not_block_later_segments(tmp_path):

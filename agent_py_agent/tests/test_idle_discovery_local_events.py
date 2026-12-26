@@ -58,7 +58,8 @@ def test_real_capacity_returns_to_ordinary_cadence(tmp_path, monkeypatch):
 
         now = discovery.time.time() + 61
         later = discovery.time.monotonic() + 61
-        clock = SimpleNamespace(time=lambda: now, monotonic=lambda: later, perf_counter=discovery.time.perf_counter)
+        clock = SimpleNamespace(time=lambda: now, time_ns=lambda: int(now * 1e9),
+                                monotonic=lambda: later, perf_counter=discovery.time.perf_counter)
         monkeypatch.setattr(discovery, "time", clock)
         assert support._collect(hints) == (1, [homes[-1].name])
 
