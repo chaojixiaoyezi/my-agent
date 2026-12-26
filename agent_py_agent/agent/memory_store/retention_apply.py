@@ -210,12 +210,21 @@ def execute_retention_plan(
         results.append(result)
     from .retention_scan import retain_execution_actions
 
+    repairs = plan.workspace_repairs
+    if repairs:
+        plan = replace(plan, workspace_repairs=())
     scan_cursor, pending_execution = retain_execution_actions(home, plan, results,
         roots=allowed_external_roots, config=config)
     scan_partial |= pending_execution
     # 双轨审查 D-P1-6：法律保留或策略变化让执行停下后，tmp/cache 的空目录清扫同样不做。直接路径没有逐步短门，
     #   每次 rmdir 前重查一次策略，变了就停在原处，本轮记 partial、下一片重新规划；短门路径由各步原 transition 核权。
     direct_check = None if commit_transition is not None else partial(_policy_unchanged, home, plan)
+    for path, task_id, run_id in repairs:
+        if stopped or (direct_check is not None and not direct_check()):
+            stopped = True
+            break
+        _commit_step(partial(_repair_seen_state, Path(home.owner_home_dir), path, task_id, run_id, errors),
+                     commit_transition)
     if not stopped and not plan.scan_partial:
         for root in (home.owner_tmp_dir, home.owner_cache_dir):
             _prune_empty_ephemeral_dirs(Path(root), now=now.timestamp(), commit_transition=commit_transition,
@@ -241,6 +250,20 @@ def execute_retention_plan(
     )
     _commit_step(lambda: _append_retention_audit(home, report=report, now=now), audit_transition)
     return report
+
+
+def _repair_seen_state(owner, path, task_id, run_id, errors):
+    from ..common.json_io import workspace_pin_owner
+    from ..user_space.run_workspace import repair_empty_workspace_state
+
+    if workspace_pin_owner(path) != owner:
+        return
+    try:
+        repair_empty_workspace_state(path, owner, task_id=task_id, empty_run_id=run_id)
+    # keep: 单项原件不可核实或正被占用，留下路径和错误，交给下一轮维护。
+    except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError, RecursionError) as exc:
+        errors.append(MemoryRetentionError("MEMORY_RETENTION_STATE_REPAIR_FAILED", str(path),
+                                           f"{type(exc).__name__}: {exc}"))
 
 
 # LLM: 只lstat不跟随链接，任何读取失败按未知（None）处理，绝不据此扩大登记；仅供删除成功后的差分登记。

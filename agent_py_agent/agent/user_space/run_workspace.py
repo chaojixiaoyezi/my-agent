@@ -497,14 +497,14 @@ def _empty_workspace_identity(path: Path, owner: Path, *, missing_ok: bool = Fal
             or not all(isinstance(identity.get(key, ""), str) for key in ("task_id", "run_id", "request_id"))
             or not any(identity.get(key, "").strip() for key in ("task_id", "run_id", "request_id"))):
         return {}
-    if not path.exists():
-        scope = extract_user_owner_root(root.parts)
-        if not identity.get("run_id", "").strip() or not identity.get("task_id", "").strip():
+    missing = not path.exists()
+    if missing and (not identity.get("run_id", "").strip() or not identity.get("task_id", "").strip()):
+        return {}
+    scope = extract_user_owner_root(root.parts)
+    if scope and (missing or identity.get("owner_id")):
+        boundary = next(parent for parent in scope[0].parents if parent.name == "owners")
+        if scope[0] != owner or identity.get("owner_id") != owner.relative_to(boundary).as_posix():
             return {}
-        if scope:
-            boundary = next(parent for parent in scope[0].parents if parent.name == "owners")
-            if scope[0] != owner or identity.get("owner_id") != owner.relative_to(boundary).as_posix():
-                return {}
     return identity
 
 
@@ -561,15 +561,18 @@ def _run_finish(owner, identity):
             "created_at": datetime.fromtimestamp(row["ended_at"], timezone.utc).isoformat()}
 
 
-def repair_empty_workspace_state(path: Path, owner: Path, *, task_id: str = "", status: str = "") -> bool:
+def repair_empty_workspace_state(path: Path, owner: Path, *, task_id: str = "", status: str = "",
+                                 empty_run_id: str = "") -> bool:
     """沿原状态写门恢复投影，只有同次运行的结束证明能补终态。"""
     if not path.with_name("run_workspace.json").is_file():
         return False
     with locked_json_path(path, blocking=False):
-        identity = _empty_workspace_identity(path, owner, missing_ok=True)
+        identity = _empty_workspace_identity(path, owner, missing_ok=not empty_run_id)
         if not identity or (task_id and identity.get("task_id") != task_id):
             return False
         state = _initial_state(identity)
+        if empty_run_id and state["primary_run_id"] != empty_run_id:
+            return False
         event = _last_finish(path, owner, identity) or _run_finish(owner, identity)
         if event is None and (status or not path.exists()):
             return False

@@ -846,6 +846,8 @@ def build_retention_plan(
         actions = _validated_actions(_collect_retention_actions(context), context.errors)
     unique = {action.action_id: action for action in actions}
     ordered = tuple(sorted(unique.values(), key=lambda item: (item.category, str(item.path))))
+    repairs = tuple(context.workspace_repairs)
+    context.workspace_repairs.clear()
     return MemoryRetentionReport(
         applied=False,
         actions=ordered,
@@ -855,6 +857,7 @@ def build_retention_plan(
         scan_cursor=context.scan_cursor,
         uncurated_threads=context.uncurated_threads,
         held_conversations=dict(context.held_conversations),
+        workspace_repairs=repairs,
         curator_switch=context.curator_facts[0] if context.curator_facts is not None else None,
     )
 
@@ -875,6 +878,7 @@ class _RetentionScanContext:
     config: object = None
     discovery_context: object = None
     discovery_actions: list = field(default_factory=list)
+    workspace_repairs: dict[tuple[Path, str, str], None] = field(default_factory=dict)
     pin_projection: object = None
     requested_roots: tuple[Path, ...] | None = None
     policy_fingerprint: str = ""
@@ -3151,7 +3155,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             raise OSError(22, "unsafe task state parent", str(work))
         self._remember(work, stamp, None)
         self._remember_scope(work, "settled")
-        if stamp is None or self._stamp(path) is None:
+        state_stamp = self._stamp(path) if stamp is not None else None
+        if state_stamp is None:
             self._remember(path, None, None)
             yield 1
             return external
@@ -3160,6 +3165,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 yield 1
                 continue
             status = str(row.get("status") or "").upper()
+            if state_stamp[3] == 0 and self.sources[path][0] == state_stamp:
+                # 预览读到的是临时保护状态，不能让下一轮沿用它而跳过真实修复。
+                external = True
+                if self.context.discovery_context is not None and row["task_id"] not in policy.legal_hold_task_ids:
+                    self.context.workspace_repairs[path, row["task_id"], row["primary_run_id"]] = None
             consulted = (status == "RUNNING" and path.is_relative_to(pins.home / "runs")
                          and row.get("task_id") not in policy.legal_hold_task_ids)
             external |= consulted
@@ -6890,7 +6900,7 @@ def _unwritten_task_pin(path: Path) -> dict:
     state = unwritten_workspace_state(path)
     if not state:
         raise ValueError(f"空状态无法核实运行身份 {path}")
-    # 预览不写盘，只保护这一棵。实际修复由运行目录维护页负责。
+    # 预览不写盘，只保护这一棵。留存执行和运行目录维护共用原状态写门。
     return state
 
 
