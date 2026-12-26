@@ -16,8 +16,11 @@ import math
 import os
 import re
 import stat
+import struct
 import threading
 import time
+from array import array
+from bisect import bisect_left
 from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
@@ -25,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common import nofollow_fs
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.cleanup_calendar import DAY_SECONDS, preserved_cleanup
 from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath, unlink_file_beneath
 from ..common.strict_json import load_strict_json
@@ -410,7 +414,7 @@ def _control_receipt_stat(directory, name):
 
 # 返回最早到龄依据。损坏时只记本版指纹，未核实或有恢复义务时返回 None，保留单项复核。
 def _retire_control_receipt(paths, directory, directory_info, name, *, cutoff, deadline, result, fence,
-                            damaged=None) -> float | tuple | None:
+                            calendar, damaged=None) -> float | tuple | None:
     operation_id = name.removesuffix('.json')
     result["examined"] += 1
     try:
@@ -425,7 +429,8 @@ def _retire_control_receipt(paths, directory, directory_info, name, *, cutoff, d
             return
         with segment_stage("receipt_read"):
             raw = _control_retention_raw(paths.root, name)
-        if raw is None or time.monotonic() >= deadline:
+        # 读完一条后收齐这一条的到龄依据。补登记与退役仍要在各自的写入前检查期限。
+        if raw is None:
             return
         try:
             with segment_stage("receipt_validate"):
@@ -450,7 +455,7 @@ def _retire_control_receipt(paths, directory, directory_info, name, *, cutoff, d
                 )
         if receipt.state not in _CONTROL_SETTLED_STATES:
             result["kept_nonterminal"] += 1
-            # 非终态本身不会到龄。状态推进走同目录原子替换，会撤销证明。
+            # 未决项不进耐久日历，旧写者即使连续换代也不会遮住恢复责任。
             return None if needs_stop_recovery else math.inf
         if receipt.state == "physical_exit_unconfirmed" and receipt.stop_manifest:
             from .stop_convergence import stop_ptys_await_proof
@@ -461,7 +466,11 @@ def _retire_control_receipt(paths, directory, directory_info, name, *, cutoff, d
                 result["kept_referenced"] += 1
                 return
         if receipt.updated_at >= cutoff:
-            return None if needs_stop_recovery else float(receipt.updated_at)
+            if needs_stop_recovery:
+                return None
+            if _control_retention_stamp(_control_receipt_stat(directory, name)) == version:
+                calendar.note(_receipt_generation(name, info.st_ino), receipt.updated_at)
+            return float(receipt.updated_at)
         if time.monotonic() >= deadline:
             return
         path = gateway_control_operation_path(paths, operation_id)
@@ -496,6 +505,136 @@ def _control_retention_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+_RECEIPT_INDEX = ("projection_state", "control_receipt_calendar.bin")
+_RECEIPT_ROW = struct.Struct(">Qd")
+_RECEIPT_BLOCK = struct.Struct(">I32s")
+
+
+# 函数用途: 从目录项取得一次原子发布的标识。只用它跳过未到龄项，退役仍要锁内核原件。
+def _receipt_generation(name, inode):
+    return int.from_bytes(hashlib.blake2b(f"{name}/{inode}".encode("ascii"), digest_size=8).digest())
+
+
+class _ReceiptCalendar:
+    """按检查片追加已核实的到龄依据。每条两个数，目录换代、损坏或中断都不授予删除权。"""
+
+    # 函数用途: 分桶保存紧凑有序数组，避免每条回执常驻文件名、字典和浮点对象。
+    def __init__(self, stamp):
+        self.header = f"receipt.v1/{stamp[0]}/{stamp[1]}\n".encode("ascii")
+        self.buckets = {}
+        self.pending = bytearray()
+        self.size = 0
+        self.rebuild = False
+
+    # 函数用途: 只恢复校验通过的整片。尾片未写完时沿用之前的片，下一次发表时清掉断尾。
+    def load(self, root, result):
+        try:
+            raw = read_bytes_beneath(root, _RECEIPT_INDEX, max_bytes=GATEWAY_STATE_MAX_BYTES)
+        except (OSError, nofollow_fs.ManagedFileReadLimitExceeded) as exc:
+            result["receipt_index_error"] = type(exc).__name__
+            return
+        if raw is None:
+            return
+        if not raw.startswith(self.header):
+            result["receipt_index_error"] = "RECEIPT_INDEX_GENERATION_CHANGED"
+            return
+        offset = len(self.header)
+        view = memoryview(raw)
+        while offset + _RECEIPT_BLOCK.size <= len(raw):
+            length, checksum = _RECEIPT_BLOCK.unpack_from(raw, offset)
+            start = offset + _RECEIPT_BLOCK.size
+            end = start + length
+            if (end > len(raw) or length % _RECEIPT_ROW.size
+                    or hashlib.sha256(view[start:end]).digest() != checksum):
+                break
+            for token, updated in _RECEIPT_ROW.iter_unpack(view[start:end]):
+                self.insert(token, updated, seen=False)
+            offset = end
+        if offset == len(raw):
+            self.size = offset
+        else:
+            result["receipt_index_error"] = "RECEIPT_INDEX_INCOMPLETE_BLOCK"
+            self.rebuild = True
+
+    # 函数用途: 对同一文件代次只留一条到龄记录。
+    def insert(self, token, updated, *, seen):
+        bucket = token & 31
+        if bucket not in self.buckets:
+            self.buckets[bucket] = array("Q"), array("d"), bytearray()
+        keys, times, present = self.buckets[bucket]
+        pos = bisect_left(keys, token)
+        if pos < len(keys) and keys[pos] == token:
+            times[pos] = updated
+            present[pos] = seen
+        else:
+            keys.insert(pos, token)
+            times.insert(pos, updated)
+            present.insert(pos, seen)
+
+    # 函数用途: 同名换代或到龄时交回原校验流程，过期记录不能直接驱动删除。
+    def lookup(self, token, cutoff):
+        bucket = self.buckets.get(token & 31)
+        if bucket is not None:
+            keys, times, present = bucket
+            pos = bisect_left(keys, token)
+            if pos < len(keys) and keys[pos] == token and times[pos] >= cutoff:
+                present[pos] = 1
+                return times[pos]
+        return None
+
+    # 函数用途: 只登记本片真正读过的稳定代次，不记损坏、锁忙和待恢复的回执。
+    def note(self, token, updated):
+        self.insert(token, updated, seen=True)
+        self.pending.extend(_RECEIPT_ROW.pack(token, updated))
+
+    # 函数用途: 仅完整列名后清掉已经消失的代次，失效记录多过有效记录时一起回收旧片。
+    def finish(self):
+        count = 0
+        for keys, times, present in self.buckets.values():
+            if 0 in present:
+                for pos in range(len(present) - 1, -1, -1):
+                    if not present[pos]:
+                        del keys[pos], times[pos], present[pos]
+            present[:] = bytes(len(keys))
+            count += len(keys)
+        if self.size > 2 * (len(self.header) + _RECEIPT_BLOCK.size + count * _RECEIPT_ROW.size):
+            self.rebuild = True
+
+    # 函数用途: 重建时逐桶输出，避免拼出第二份全量内存副本。
+    def chunks(self):
+        yield self.header
+        for keys, times, _ in self.buckets.values():
+            if keys:
+                data = b"".join(_RECEIPT_ROW.pack(key, stamp) for key, stamp in zip(keys, times, strict=True))
+                yield _RECEIPT_BLOCK.pack(len(data), hashlib.sha256(data).digest())
+                yield data
+
+    # 函数用途: 只追加本片新核实的代次，断尾或积累大量废片时原子换新。
+    def save(self, root, result):
+        if not self.pending and not self.rebuild:
+            return
+        new_size = self.size + _RECEIPT_BLOCK.size + len(self.pending)
+        try:
+            if not self.size or self.rebuild or new_size > GATEWAY_STATE_MAX_BYTES:
+                size = len(self.header) + sum(_RECEIPT_BLOCK.size + len(keys) * _RECEIPT_ROW.size
+                                             for keys, _, _ in self.buckets.values() if keys)
+                if size > GATEWAY_STATE_MAX_BYTES:
+                    result["receipt_index_error"] = "RECEIPT_INDEX_CAPACITY"
+                    return
+                nofollow_fs.write_chunks_atomic_beneath(root, _RECEIPT_INDEX, self.chunks())
+                self.size = size
+                self.rebuild = False
+            else:
+                block = _RECEIPT_BLOCK.pack(len(self.pending), hashlib.sha256(self.pending).digest())
+                nofollow_fs.append_text_beneath(root, _RECEIPT_INDEX, block + self.pending)
+                self.size = new_size
+        except OSError as exc:
+            result["receipt_index_error"] = type(exc).__name__
+            self.rebuild = True
+        finally:
+            self.pending.clear()
+
+
 @dataclass(frozen=True)
 class _ControlRetentionProof:
     stamp: tuple
@@ -504,18 +643,20 @@ class _ControlRetentionProof:
     sampled_at: float
     held_until: float | None
     recheck: OrderedDict[str, tuple | None]
+    calendar: _ReceiptCalendar
 
 
 @dataclass
 class _ControlRetentionScan:
     stamp: tuple
     audit_after: float
+    calendar: _ReceiptCalendar
     entries: Any = None
     oldest: float = math.inf
     remaining: int = 0
     recheck: OrderedDict[str, tuple | None] = field(default_factory=OrderedDict)
     overflowed: bool = False
-    interrupted: tuple[str, tuple | None] | None = None
+    interrupted: tuple[str, tuple | None, os.DirEntry | None] | None = None
     blocked: bool = False
 
     def close(self):
@@ -530,9 +671,9 @@ class _ControlRetentionScan:
             if not self.remaining:
                 return None
             self.remaining -= 1
-            return self.recheck.popitem(last=False)
+            return (*self.recheck.popitem(last=False), None)
         entry = next(self.entries, None)
-        return (entry.name, None) if entry is not None else None
+        return (entry.name, None, entry) if entry is not None else None
 
 
 def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadline, result, fence, proof):
@@ -548,36 +689,50 @@ def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadli
     with _CONTROL_RETENTION_SCAN_LOCK:
         scan = _CONTROL_RETENTION_SCANS.pop(key, None)
         # 仅取到同一份证明的扫描者能接管轮转表；并行片不能共享可变游标。
-        if _CONTROL_RETENTION_PROOFS.pop(key, None) is not proof:
+        previous = _CONTROL_RETENTION_PROOFS.pop(key, None)
+        if previous is not proof:
             proof = None
     if scan is not None and scan.stamp[:2] != stamp[:2]:
         scan.close()
         scan = None
     if scan is None:
         if proof is not None and proof.stamp == stamp:
-            scan = _ControlRetentionScan(stamp, proof.audit_after, oldest=proof.oldest,
+            scan = _ControlRetentionScan(stamp, proof.audit_after, proof.calendar, oldest=proof.oldest,
                                          remaining=min(8, len(proof.recheck)), recheck=proof.recheck)
         else:
+            if previous is not None and previous.stamp[:2] == stamp[:2]:
+                calendar = previous.calendar
+            else:
+                calendar = _ReceiptCalendar(stamp)
+                calendar.load(key, result)
             scan = _ControlRetentionScan(
-                stamp, time.monotonic() + _CONTROL_FULL_AUDIT_SECONDS, entries=os.scandir(directory),
+                stamp, time.monotonic() + _CONTROL_FULL_AUDIT_SECONDS, calendar, entries=os.scandir(directory),
                 blocked=info.st_mtime > _retention_wall_clock() - _CONTROL_RETENTION_RACY_STAMP_SECONDS,
             )
     try:
-        for _ in range(max_entries):
-            if time.monotonic() >= deadline:
-                break
+        # 目录项已给出文件代次。列名仍受本片时间约束，条数预算只消费需要核实的回执。
+        while result["examined"] < max_entries and time.monotonic() < deadline:
             resumed = scan.interrupted is not None
             item = scan.take()
             if item is None:
+                if scan.entries is not None:
+                    scan.calendar.finish()
+                scan.calendar.save(key, result)
                 if preserved is None or preserved.resumes_at is not None:
                     _publish_control_retention_proof(key, directory, scan, fence, now,
                                                      preserved.resumes_at if preserved is not None else None)
                 return
-            name, damaged = item
+            name, damaged, entry = item
             if not name.endswith(".json") or not _CONTROL_OPERATION_ID.fullmatch(name[:-5]):
                 continue
+            if entry is not None:
+                updated = scan.calendar.lookup(_receipt_generation(name, entry.inode()), cutoff)
+                if updated is not None:
+                    scan.oldest = min(scan.oldest, updated)
+                    continue
             outcome = _retire_control_receipt(paths, directory, info, name, cutoff=cutoff,
-                                              deadline=deadline, result=result, fence=fence, damaged=damaged)
+                                              deadline=deadline, result=result, fence=fence, damaged=damaged,
+                                              calendar=scan.calendar)
             if outcome is None and not resumed and time.monotonic() >= deadline:
                 # 已取出但来不及核实，下一片优先重试一次；持续超时的单项转入轮转，不能饿死后页。
                 scan.interrupted = item
@@ -591,6 +746,7 @@ def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadli
             else:
                 scan.oldest = min(scan.oldest, outcome)
         result["budget_exhausted"] = True
+        scan.calendar.save(key, result)
         with _CONTROL_RETENTION_SCAN_LOCK:
             replaced = _CONTROL_RETENTION_SCANS.pop(key, None)
             _CONTROL_RETENTION_SCANS[key] = scan
@@ -608,10 +764,10 @@ def _publish_control_retention_proof(key, directory, scan, fence, now, held_unti
     if scan.blocked:
         return
     info = os.fstat(directory) if fence.native else directory.lstat()
-    if _control_retention_stamp(info) != scan.stamp:
+    if _control_retention_stamp(info) != scan.stamp or not cache_entry_trustworthy(info.st_mtime_ns):
         return
     audit_after = time.monotonic() + 30.0 if scan.overflowed else scan.audit_after
-    proof = _ControlRetentionProof(scan.stamp, scan.oldest, audit_after, now, held_until, scan.recheck)
+    proof = _ControlRetentionProof(scan.stamp, scan.oldest, audit_after, now, held_until, scan.recheck, scan.calendar)
     with _CONTROL_RETENTION_SCAN_LOCK:
         _CONTROL_RETENTION_PROOFS[key] = proof
         while len(_CONTROL_RETENTION_PROOFS) > _CONTROL_RETENTION_MAX_CURSORS:
@@ -631,12 +787,11 @@ def _control_retention_proven(paths, *, cutoff, now):
     except OSError:
         current = None
     date_valid = (now < proof.held_until if proof.held_until is not None else cutoff <= proof.oldest)
-    if (current == proof.stamp and proof.sampled_at <= now <= proof.sampled_at + 2 * DAY_SECONDS
+    if (current == proof.stamp and cache_entry_trustworthy(current[3])
+            and proof.sampled_at <= now <= proof.sampled_at + 2 * DAY_SECONDS
             and date_valid and time.monotonic() < proof.audit_after):
         return proof
-    with _CONTROL_RETENTION_SCAN_LOCK:
-        if _CONTROL_RETENTION_PROOFS.get(key) is proof:
-            _CONTROL_RETENTION_PROOFS.pop(key, None)
+    # 失效的是整目录免扫证明，同目录其它代次的到龄依据仍可由下一片领取。
     return None
 
 

@@ -27,8 +27,9 @@ def test_resume_entry_interrupted_after_read(tmp_path, monkeypatch):
     monkeypatch.setattr(ops, "_control_retention_raw", read)
     first = ops.prune_terminal_control_operations(paths, now=now, retention_days=7, max_ms=25)
     assert first["budget_exhausted"] and paths.root not in ops._CONTROL_RETENTION_PROOFS
-    _full_pass(paths, now=now)
-    assert reads == [path.name, path.name]
+    # 已读完的年轻终态本片就登记，下片只接续列名，不再开同一回执。
+    assert _full_pass(paths, now=now)["examined"] == 0
+    assert reads == [path.name]
     assert paths.root in ops._CONTROL_RETENTION_PROOFS
     assert _full_pass(paths, now=now)["examined"] == 0
 
