@@ -27,8 +27,12 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
-from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    retire_idle_runtime_connections,
+    retire_parked_runtime_connections,
+)
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.schema import park_runtime_connections
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.subagents import cancellation
 from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
@@ -49,10 +53,16 @@ HISTORY = pytest.mark.parametrize("finished", [5000, 50000])
 OWNERS = pytest.mark.parametrize("relative", ["local/main", "providers/feishu/users/person"])
 
 
+# 函数用途: 在前后两次整文件验收里留下同口径的原始计数。
+def _record(capsys, lane, size, values):
+    with capsys.disabled():
+        print("measure", lane, size, values, flush=True)
+
+
 # 函数用途: 每页只读一次本人的策略，片内仍随时礼让前台，下一页立即遵守新的保留要求。
 @OWNERS
 @pytest.mark.parametrize("finished", [1000, 10000])
-def test_backup_policy_once_per_page(tmp_path, relative, finished):
+def test_backup_policy_once_per_page(tmp_path, relative, finished, capsys):
     owners = tmp_path / "owners"
     home = owners / relative
     db = home / "data/local_store/local.db"
@@ -70,6 +80,7 @@ def test_backup_policy_once_per_page(tmp_path, relative, finished):
         cursor = worker._advance_backup_expiration(home, db, {}, lambda: True)
         assert cursor and cursor["last_scanned"]
         reads = load.call_count
+        _record(capsys, "policy", finished, (relative, reads))
         visits = 0
 
         # 函数用途: 在第二片中途打开保护，并让前台随即接管。
@@ -117,7 +128,7 @@ def _look(hints, path):
 # 函数用途: 冷户的空证明不能随着活跃实例池轮转而丢失，旧进程只写日志也要准时布防。
 @OWNERS
 @HISTORY
-def test_wake_proof_outlives_live_pool(tmp_path, relative, finished):
+def test_wake_proof_outlives_live_pool(tmp_path, relative, finished, capsys):
     context, _, _ = context_for(tmp_path, owner_agent_pool_max_agents=1)
     home = tmp_path / "owners" / relative
     path = _history(home, finished)
@@ -132,6 +143,7 @@ def test_wake_proof_outlives_live_pool(tmp_path, relative, finished):
                   patch.object(sqlite3, "connect", wraps=sqlite3.connect) as opens):
                 _look(hints, path)
             counts = (opens.call_count, stats.call_count + links.call_count)
+            _record(capsys, "wake", finished, (relative, counts))
         due = time.time() + 600
         with closing(sqlite3.connect(path)) as reader:
             reader.execute("BEGIN")
@@ -149,6 +161,12 @@ conn.close()
         with patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=False):
             recent = _look(hints, path)
             assert recent not in hints._runtime_verified
+        with patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=True):
+            _look(hints, path)
+            with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as opens:
+                _look(hints, path)
+            _record(capsys, "wake-future", finished, (relative, opens.call_count))
+            assert opens.call_count == 0
         assert counts == (0, 2)
     finally:
         hints.close()
@@ -158,11 +176,11 @@ conn.close()
 @OWNERS
 @HISTORY
 @pytest.mark.parametrize("has_tasks", [False, True])
-def test_view_rotation_quiet_until_publication(tmp_path, relative, finished, has_tasks):
+def test_view_rotation_quiet_until_publication(tmp_path, relative, finished, has_tasks, capsys):
     identity = owner_identity_from_owner_id(relative)
     owner = resolve_owner_home_location(tmp_path, identity)
     home = owner.owner_home_dir
-    _history(home, finished)
+    database = _history(home, finished)
     context, _, _ = context_for(tmp_path)
     context.agent.home_paths.owner_id = relative
     store = ConversationStore(runtime_paths_for_agent(None, home, owner)["conversation_workspace"])
@@ -178,22 +196,28 @@ def test_view_rotation_quiet_until_publication(tmp_path, relative, finished, has
             assert any(views._visit(identity, stop) for _ in range(8))
             kept_files.close_connections(home, scope="user")
             assert any(views._visit(identity, stop) for _ in range(8))
-            with (patch.object(os, "stat", wraps=os.stat) as stats,
+            kept_files.close_connections(home, scope="user")
+            retire_idle_runtime_connections(database)
+            with (park_runtime_connections(), patch.object(os, "stat", wraps=os.stat) as stats,
                   patch.object(os, "lstat", wraps=os.lstat) as links,
                   patch.object(sqlite3, "connect", wraps=sqlite3.connect) as opens,
                   patch.object(RuntimeRepository, "_init_runtime_schema", autospec=True,
                                side_effect=RuntimeRepository._init_runtime_schema) as installs):
                 assert views._visit(identity, stop)
             counts = (opens.call_count, installs.call_count, stats.call_count + links.call_count)
+            closed = retire_parked_runtime_connections(database)
+            _record(capsys, "view", finished, (relative, has_tasks, counts, closed))
             store.session_tasks.create(SessionTaskDraft("source", "target", "second"))
             assert not views._visit(identity, stop)
             assert any(views._visit(identity, stop) for _ in range(8))
             kept_files.close_connections(home, scope="user")
+            retire_idle_runtime_connections(database)
             restarted = loops._GatewayViewMaintenance(context, paths)
             with patch.object(RuntimeRepository, "_init_runtime_schema", autospec=True,
                                side_effect=RuntimeRepository._init_runtime_schema) as installs:
                 assert any(restarted._visit(identity, stop) for _ in range(8))
             assert counts == (0, 0, 2)
+            assert closed == 0
             assert not installs.called
     finally:
         kept_files.close_connections(home, scope="user")
@@ -202,7 +226,7 @@ def test_view_rotation_quiet_until_publication(tmp_path, relative, finished, has
 # 函数用途: 走真实的子代理定位文件和规范正文，让原轮在停止退避期间转入历史。
 @OWNERS
 @HISTORY
-def test_finished_runner_after_first_proof_check(tmp_path, relative, finished, monkeypatch):
+def test_finished_runner_after_first_proof_check(tmp_path, relative, finished, monkeypatch, capsys):
     home = tmp_path / "owners" / relative
     _history(home, finished)
     paths = gateway_paths_from_root(home / "workspace/runtime/services/gateway")
@@ -261,6 +285,7 @@ def test_finished_runner_after_first_proof_check(tmp_path, relative, finished, m
         assert receipts._drain(agent, paths) == 16 * stops._STOP_CHECK_BASE_SECONDS
     clock.now += 16 * stops._STOP_CHECK_BASE_SECONDS
     remaining = receipts._drain(agent, paths)
+    _record(capsys, "stop", finished, (relative, repeated, remaining))
     saved = ops.read_gateway_control_operation(paths, receipt.operation_id)
     assert remaining is None and saved.result["details"]["convergence"]["identity_observation_closed"]
     assert saved.state == "physical_exit_unconfirmed"
@@ -287,7 +312,7 @@ def _archive_pass(context, home):
 # 函数用途: 真实 SQLite 开关空日志不重做四域，另一进程提交和损坏的完结票仍须实查。
 @OWNERS
 @HISTORY
-def test_migration_restart_with_empty_wal(tmp_path, relative, finished):
+def test_migration_restart_with_empty_wal(tmp_path, relative, finished, capsys):
     home = tmp_path / "owners" / relative
     path = _history(home, finished)
     retire_idle_runtime_connections(path)
@@ -326,13 +351,14 @@ conn.close()
     mark.write_text("{")
     assert _archive_pass(context, home) == domains
     assert _archive_pass(context, home) == 0
+    _record(capsys, "migration", finished, (relative, removed, created))
     assert (removed, created) == (0, 0)
 
 
 # 函数用途: 合包目录的存在性只查一次，不能跟随换入的链接。
 @OWNERS
 @HISTORY
-def test_pack_directory_probe(tmp_path, relative, finished):
+def test_pack_directory_probe(tmp_path, relative, finished, capsys):
     home = tmp_path / "owners" / relative
     path = _history(home, finished)
     linked = home / "linked"
@@ -341,13 +367,14 @@ def test_pack_directory_probe(tmp_path, relative, finished):
     assert not probe(linked) and not probe(path) and not probe(home / "missing")
     with patch.object(os, "stat", wraps=os.stat) as stats, patch.object(os, "lstat", wraps=os.lstat) as links:
         assert probe(home)
+    _record(capsys, "directory", finished, (relative, stats.call_count + links.call_count))
     assert stats.call_count + links.call_count == (2 if os.name == "nt" else 1)
 
 
 # 函数用途: 退役时只需核对目录和未结登记或损坏原件，登记消失或原地修好时立即交还原扫描。
 @pytest.mark.parametrize("finished", [1000, 10000])
 @pytest.mark.parametrize("registered", [False, True])
-def test_control_proof_checks_each_source_once(tmp_path, finished, registered, monkeypatch):
+def test_control_proof_checks_each_source_once(tmp_path, finished, registered, monkeypatch, capsys):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     for folder in ("control_operations", "stop_obligations"):
         (paths.root / folder).mkdir(parents=True)
@@ -393,12 +420,13 @@ def test_control_proof_checks_each_source_once(tmp_path, finished, registered, m
         if not registered:
             assert not changed.exists()
     receipts._cold(paths)
+    _record(capsys, "control", finished, (registered, counts.total()))
     assert counts.total() == 2, counts
 
 
 # 函数用途: 验证网关本身的归档在两轮之间不走目录和策略，到了原来的时刻照常进入。
 @HISTORY
-def test_host_pack_keeps_the_original_due_time(tmp_path, finished, monkeypatch):
+def test_host_pack_keeps_the_original_due_time(tmp_path, finished, monkeypatch, capsys):
     context, _, _ = context_for(tmp_path)
     context.agent.config = AgentConfig(storage_migration_cpu_budget_percent=100)
     paths = gateway_paths_from_root(context.agent.home_paths.owner_home_dir / "workspace/runtime/services/gateway")
@@ -426,6 +454,7 @@ def test_host_pack_keeps_the_original_due_time(tmp_path, finished, monkeypatch):
             assert controller._host_pack_turn()
             expired.assert_called_once_with("gateway_terminal", paths)
             assert controller._host_pending
+        _record(capsys, "host", finished, (calls.total(), pack.call_count))
         assert (calls.total(), pack.call_count) == (0, 0)
     finally:
         kept_files.close_connections(paths.root, scope="gateway")
@@ -434,7 +463,7 @@ def test_host_pack_keeps_the_original_due_time(tmp_path, finished, monkeypatch):
 # 函数用途: 通过到期索引的真实提交通知核实期限，只有上次已经发表的未来期限可以免重写。
 @HISTORY
 @OWNERS
-def test_scheduler_same_future_due(tmp_path, relative, finished):
+def test_scheduler_same_future_due(tmp_path, relative, finished, capsys):
     context, _, index = context_for(tmp_path)
     path = _history(tmp_path / "owners" / relative, finished)
     hints = loops._OwnerWakeHints(context)
@@ -466,6 +495,7 @@ def test_scheduler_same_future_due(tmp_path, relative, finished):
         index.publish_due(identity, 0, now=5)
         deliver()
         assert hints.index.row(owner)["next_job_due_at"] is None
+        _record(capsys, "scheduler", finished, (relative, write.call_count))
         assert write.call_count == 0
     finally:
         hints.close()

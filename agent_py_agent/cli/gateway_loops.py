@@ -3261,7 +3261,7 @@ def _runtime_file_version(path):
 def _runtime_version_settled(version):
     from ..agent.common.cache_freshness import cache_entry_trustworthy
 
-    return all(item is None or cache_entry_trustworthy(item[3]) for item in version)
+    return all(item is None or cache_entry_trustworthy(max(item[3:])) for item in version)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3735,6 +3735,14 @@ class _OwnerWakeHints:
 
     _runtime_source_version = staticmethod(_runtime_file_version)
 
+    # 函数用途: 在原通知锁内记录本轮完整观察，用读视图的容量，避免活跃池轮转挤掉整轮冷户。
+    def _remember_runtime_proof(self, owner, proof):
+        self._runtime_verified.pop(owner, None)
+        if proof is not None:
+            self._runtime_verified[owner] = proof
+            if len(self._runtime_verified) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+                self._runtime_verified.popitem(last=False)
+
     def _refresh_runtime(self, owner, notice, changed, budget):
         from ..agent.io.projection_read_error import ProjectionReadUnavailableError
         from ..agent.runtime_db.input_lifecycle import (
@@ -3805,6 +3813,8 @@ class _OwnerWakeHints:
             if not changed and previous is not None and due is not None and (
                 previous == due or max(previous, due) <= time.time()
             ):
+                # 刚写过的库在布防时还不能取证。以后期限相同，第一次看稳了就能记下。
+                self._remember_runtime_proof(owner, proof if previous == due else None)
                 # 已过期又没有新写入，交给原扫描兜底，避免通知自激。
                 return
         try:
@@ -3818,17 +3828,11 @@ class _OwnerWakeHints:
             if self._closed_event.is_set() or self._runtime_notice_inflight != (owner, revision):
                 return
             self.timer.schedule((owner, "runtime_wake"), due)
-            self._runtime_verified.pop(owner, None)
+            self._remember_runtime_proof(owner, proof if version == source_version else None)
             if due is None:
                 self._runtime_armed.pop(owner, None)
             else:
                 self._runtime_armed[owner] = due
-            if proof is not None and version == source_version:
-                self._runtime_verified[owner] = proof
-                self._runtime_verified.move_to_end(owner)
-                # 这里只保存两份文件指纹。按活跃实例池淘汰会让冷户每轮刚好全失效。
-                if len(self._runtime_verified) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
-                    self._runtime_verified.popitem(last=False)
 
     def refresh_scheduler(self, *, made_progress=False):
         # 全局最小值只重建一个提示，不全表取快照；原claim分页仍是唯一领取路径。
