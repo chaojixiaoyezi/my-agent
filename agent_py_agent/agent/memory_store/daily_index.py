@@ -188,8 +188,15 @@ def _daily_progress(raw, root):
         state = json.loads(body)
         if state["root"] != os.fspath(root.absolute()):
             return None
+        # 旧进度没有记下读错的日期，不能沿用它的完成证明。
+        if "deferred" not in state:
+            return None
         cursor = state["backfill"]
         if (type(state["epoch"]) is not int or type(state["started"]) not in (int, float)
+                or not isinstance(state["deferred"], dict)
+                or not all(_shard_day(day) and isinstance(item["after"], str)
+                           and (item["prune"] is None or item["prune"].startswith(day + ":"))
+                           for day, item in state["deferred"].items())
                 or state["stamp"] is not None and not isinstance(state["stamp"], list)
                 or state["prune"] is not None and not isinstance(state["prune"], str)
                 or cursor is not None and (
@@ -246,34 +253,49 @@ class DailyEventIndex:
             raw, epoch = self.local_store.daily_index_progress()
             progress = _daily_progress(raw, self.daily_dir)
             stamp, now = _daily_generation(self.daily_dir), time.time()
+            deferred = progress["deferred"] if progress is not None else {}
             if progress is not None and progress["prune"] is None and progress["backfill"] is None:
                 if (stamp is not None and progress["stamp"] == stamp and progress["epoch"] == epoch
                         and 0 <= now - progress["started"] < DAY_SECONDS):
-                    return dict(report, prune_complete=True, backfill_complete=True)
-                progress = None
+                    if not progress["deferred"]:
+                        return dict(report, prune_complete=True, backfill_complete=True)
+                else:
+                    progress = None
             if progress is None:
-                progress = {"root": os.fspath(self.daily_dir.absolute()), "stamp": stamp, "epoch": epoch,
+                progress = {"root": os.fspath(self.daily_dir.absolute()), "stamp": stamp, "epoch": epoch, "deferred": deferred,
                             "started": now, "prune": "", "backfill": {"page": {}, "days": [], "last": False, "after": ""}}
+            row_limit, day_limit = max(1, int(max_rows)), max(1, int(max_shards))
+            # 只处理上拍留下的日期，坏日不能挤占主游标，也不能在同一拍再次进队重读。
+            due = list(deferred)[:day_limit]
             initial_prune = progress["prune"] == ""
             if progress["prune"] is not None:
-                progress["prune"] = self._prune_page(progress["prune"], max(1, int(max_rows)), report)
+                progress["prune"] = self._prune_page(progress["prune"], row_limit, report, deferred)
             if progress["backfill"] is not None:
-                progress["backfill"] = self._backfill(progress["backfill"], max(1, int(max_shards)), report)
-            report["prune_complete"] = progress["prune"] is None
-            report["backfill_complete"] = progress["backfill"] is None
+                progress["backfill"] = self._backfill(progress["backfill"], day_limit, report, deferred)
+            for day in due:
+                self._resume_day(day, deferred, row_limit, report)
+            report["prune_complete"] = progress["prune"] is None and not any(
+                item["prune"] is not None for item in deferred.values())
+            report["backfill_complete"] = progress["backfill"] is None and not deferred
             # 只扣本轮自己提交的写入。并发变化留给下一轮，不能把进行中的长扫描打回首页。
             progress["epoch"] += report["deleted"] + report["refreshed"] + report["backfilled"]
-            if initial_prune and not report["checked"] and report["backfilled"] and not report["backfill_complete"]:
+            if initial_prune and not report["checked"] and report["backfilled"] and progress["backfill"] is not None:
                 progress["prune"] = ""
             body = json.dumps(progress)
-            self.local_store.save_daily_index_progress(raw, json.dumps([body, hashlib.sha256(body.encode()).hexdigest()]))
+            value = json.dumps([body, hashlib.sha256(body.encode()).hexdigest()])
+            if value != raw:
+                self.local_store.save_daily_index_progress(raw, value)
         return report
 
     # 函数用途: 核对一页 daily_event 投影行，删孤儿、刷新已变化的行。
-    def _prune_page(self, after, limit: int, report: dict[str, object]):
+    def _prune_page(self, after, limit, report, deferred):
         rows = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, after_source_id=after, limit=limit)
-        report["checked"] = len(rows)
-        shards: dict[str, dict[str, DailyMemoryEvent] | None] = {}
+        self._check_rows(rows, report, deferred, {})
+        return rows[-1]["source_id"] if len(rows) >= limit else None
+
+    # 函数用途: 对主游标或单日续页核对投影，未读的日期只在日内重查。
+    def _check_rows(self, rows, report, deferred, shards):
+        report["checked"] += len(rows)
         for row in rows:
             metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
             day, event_id = _projection_identity(metadata)
@@ -282,11 +304,16 @@ class DailyEventIndex:
                 if self.local_store.delete_record(row["id"]):
                     report["deleted"] += 1
                 continue
+            if day in deferred:
+                if deferred[day]["prune"] is None:
+                    deferred[day]["prune"] = day + ":"
+                continue
             if day not in shards:
                 shards[day] = _shard_events(self.daily_dir, day, max_bytes=DAILY_VISIBILITY_MAX_BYTES)[0]
             events = shards[day]
             if events is None:
                 report["unreadable"] += 1
+                deferred[day] = {"after": "", "prune": day + ":"}
                 continue
             event = events.get(event_id) if row["source_id"] == f"{day}:{event_id}" else None
             if event is None:
@@ -297,7 +324,23 @@ class DailyEventIndex:
             if not _row_is_current(row, record):
                 self.local_store.upsert_record(record)
                 report["refreshed"] += 1
-        return rows[-1]["source_id"] if len(rows) >= limit else None
+
+    # 函数用途: 下一次例行维护只回看未读日期。长日按原页界轮转，永久坏日保留到下拍。
+    def _resume_day(self, day, deferred, limit, report):
+        cursor = deferred.pop(day)
+        events = _shard_events(self.daily_dir, day, max_bytes=DAILY_VISIBILITY_MAX_BYTES)[0]
+        report["shards"] += 1
+        if events is None:
+            report["unreadable"] += 1
+            deferred[day] = cursor
+            return
+        if cursor["prune"] is not None:
+            rows = self.local_store.record_page(DAILY_EVENT_SOURCE_TYPE, after_source_id=cursor["prune"], limit=limit)
+            rows = [row for row in rows if row["source_id"].startswith(day + ":")]
+            self._check_rows(rows, report, deferred, {day: events})
+            cursor["prune"] = rows[-1]["source_id"] if len(rows) == limit else None
+        if self._fill_day(day, events, cursor, report) or cursor["prune"] is not None:
+            deferred[day] = cursor
 
     # 函数用途: 一次只取当前分片中这一页事件的投影，不读取相邻日期或后续页。
     def _day_rows(self, day, event_ids):
@@ -306,8 +349,25 @@ class DailyEventIndex:
         )
         return {row["source_id"]: row for row in page}
 
+    # 函数用途: 主游标和未读日共用一页补建逻辑，已提交的记录不重写。
+    def _fill_day(self, day, events, cursor, report):
+        keys = sorted(key for key in events if key > cursor["after"])
+        selected = keys[:DAILY_INDEX_DAY_PAGE_ROWS]
+        if selected:
+            current = self._day_rows(day, selected)
+            pending = []
+            for key in selected:
+                record = daily_event_record(self.local_store, events[key])
+                if not _row_is_current(current.get(record.source_id), record):
+                    pending.append(record)
+            if pending:
+                self.local_store.upsert_records(pending)
+                report["backfilled"] += len(pending)
+            cursor["after"] = selected[-1]
+        return len(selected) < len(keys)
+
     # 函数用途: 用原生目录续点和日内事件编号续补，坏分片不阻塞后续日期。
-    def _backfill(self, cursor, limit, report):
+    def _backfill(self, cursor, limit, report, deferred):
         if not cursor["days"] and not cursor["last"]:
             if self.daily_dir.is_symlink() or not self.daily_dir.is_dir():
                 return None
@@ -317,24 +377,13 @@ class DailyEventIndex:
             cursor["days"] = sorted(day for name in names if name.endswith(_SHARD_SUFFIX)
                                     and (day := _shard_day(name[:-len(_SHARD_SUFFIX)])))
         for day in cursor["days"][:limit]:
-            events = _shard_events(self.daily_dir, day, max_bytes=DAILY_VISIBILITY_MAX_BYTES)[0]
-            report["shards"] += 1
-            if events is None:
-                report["unreadable"] += 1
-            elif events:
-                keys = sorted(key for key in events if key > cursor["after"])
-                selected = keys[:DAILY_INDEX_DAY_PAGE_ROWS]
-                current = self._day_rows(day, selected)
-                pending = []
-                for key in selected:
-                    record = daily_event_record(self.local_store, events[key])
-                    if not _row_is_current(current.get(record.source_id), record):
-                        pending.append(record)
-                if pending:
-                    self.local_store.upsert_records(pending)
-                    report["backfilled"] += len(pending)
-                if len(selected) < len(keys):
-                    cursor["after"] = selected[-1]
+            if day not in deferred:
+                events = _shard_events(self.daily_dir, day, max_bytes=DAILY_VISIBILITY_MAX_BYTES)[0]
+                report["shards"] += 1
+                if events is None:
+                    report["unreadable"] += 1
+                    deferred[day] = {"after": "", "prune": None}
+                elif self._fill_day(day, events, cursor, report):
                     return cursor
             cursor["days"].pop(0)
             cursor["after"] = ""

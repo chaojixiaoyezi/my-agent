@@ -206,13 +206,16 @@ def test_daily_index_restart(tmp_path, monkeypatch, owner):
         assert first["unreadable"] >= 1 and first["checked"] == count // 2
         for _ in range(8):
             report = DailyEventIndex(store, daily).maintain(max_rows=count // 2, max_shards=1)
-            if report["prune_complete"] and report["backfill_complete"]:
+            if report["prune_complete"] and not report["checked"] and report["shards"] == 1:
                 break
         pages.clear()
         with wakes._measure(monkeypatch, home) as (calls, _):
             idle = DailyEventIndex(store, daily).maintain(max_rows=count + 1)
         costs.append((calls["total"], len(pages), sum(pages)))
         print("日记", owner, count, costs[-1], plans, idle)
+        assert not idle["backfill_complete"] and idle["unreadable"] == 1
+        (daily / "2026-12-07.jsonl").write_text("", encoding="utf-8")
+        assert DailyEventIndex(store, daily).maintain()["backfill_complete"]
         # 旧版只删除投影而不改日记目录，不能沿用原有完成证明。
         with store._connection() as conn:
             target = conn.execute("SELECT id FROM records WHERE source_type=? AND source_id=?",

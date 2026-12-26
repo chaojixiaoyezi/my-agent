@@ -1,0 +1,80 @@
+"""日记维护、旧件接管、冻结会话和名单、唤醒快查的双渠道回归。"""
+from __future__ import annotations
+
+import json
+import time
+from collections import Counter
+
+import pytest
+
+from agent_py_agent.agent.common import cache_freshness
+from agent_py_agent.agent.local_storage.store import LocalStore
+from agent_py_agent.agent.memory_store.daily import DailyMemoryEvent
+from agent_py_agent.agent.memory_store.daily_index import DAILY_EVENT_SOURCE_TYPE, DailyEventIndex
+from agent_py_agent.tests import test_hist_sweep as sweep
+from agent_py_agent.tests.support.slice_clock import module_clock
+
+KEPT_VIEW = False
+
+
+# 函数用途: 按两种历史量打印同一步的原始计数，成功也保留结果。
+def _show(capsys, name, owner, counts):
+    with capsys.disabled():
+        print(name, owner, counts, flush=True)
+
+
+# 函数用途: 把无关的已结索引留在同一本地库，不给日记核对空库捷径。
+def _local_history(home, count):
+    store = LocalStore(home / "local_store/local.db")
+    with store._connection() as conn:
+        conn.execute("INSERT INTO records(id,source_type,source_id,title,content_path,content_hash,created_at,updated_at) "
+                     "WITH RECURSIVE past(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM past WHERE i<?) "
+                     "SELECT 'past-'||i,'other',i,'归档','','',1,1 FROM past", (count,))
+        conn.commit()
+    return store
+
+
+# 函数用途: 临时坏日和持续坏日都不妨碍后一天，恢复原文不动目录，重建对象后按日补齐。
+@pytest.mark.parametrize("owner", sweep._OWNERS)
+def test_deferred_days(tmp_path, monkeypatch, capsys, owner):
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    counts = []
+    parse = DailyMemoryEvent.from_record
+    for count in (5000, 50000):
+        home = tmp_path / str(count) / "owners" / owner
+        daily = home / "memory/daily"
+        daily.mkdir(parents=True)
+        store = _local_history(home, count)
+        days = ("2026-12-05", "2026-12-06", "2026-12-07")
+        for day in days:
+            event = DailyMemoryEvent(event_type="todo", summary=day, actor="user", event_id=day,
+                                     sequence=1, created_at=day + "T00:00:00+00:00")
+            (daily / (day + ".jsonl")).write_text(json.dumps(event.to_record()) + "\n")
+        blocked = set(days[:2])
+        calls = Counter()
+
+        # 函数用途: 只在原文校验时模拟读错，目录、投影和原件均不变。
+        def read(payload):
+            day = payload["event_id"]
+            calls[day] += 1
+            if day in blocked:
+                raise OSError("临时不可读")
+            return parse(payload)
+
+        monkeypatch.setattr(DailyMemoryEvent, "from_record", staticmethod(read))
+        first = DailyEventIndex(store, daily).maintain()
+        assert first["backfilled"] == 1 and first["unreadable"] >= 2
+        blocked.remove(days[0])
+        second = DailyEventIndex(LocalStore(store.db_path), daily).maintain()
+        calls.clear()
+        with sweep._measure(monkeypatch, home) as (cost, _):
+            idle = DailyEventIndex(store, daily).maintain()
+        counts.append((cost["total"], second["backfilled"], dict(calls), idle["backfill_complete"]))
+        blocked.clear()
+        last = DailyEventIndex(store, daily).maintain()
+        assert last["prune_complete"] and last["backfill_complete"]
+        counts[-1] += (store.count_records(source_type=DAILY_EVENT_SOURCE_TYPE), first["backfill_complete"],
+                       second["backfill_complete"])
+    _show(capsys, "未读日", owner, counts)
+    assert all(row[1:] == (1, {days[1]: 1}, False, 3, False, False) for row in counts)
+    assert counts[1][0] <= counts[0][0] + 4
