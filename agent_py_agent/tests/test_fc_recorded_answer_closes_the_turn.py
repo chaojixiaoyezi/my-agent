@@ -17,7 +17,11 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
 from agent_py_agent.tests.test_decisive_gateway_stop_restart import _ask, _owner_agent, _Wire, http
-from agent_py_agent.tests.test_fc_resumed_turn_keeps_later_messages import _later, _states, _store_of
+from agent_py_agent.tests.test_fc_resumed_turn_keeps_later_messages import (
+    _later,
+    _states,
+    _store_of,
+)
 from agent_py_agent.tests.test_gateway_restart_resume import _drive, _recover
 
 
