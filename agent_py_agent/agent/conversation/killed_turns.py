@@ -59,6 +59,7 @@ def _resume_unanswered_summaries(agent, repo) -> None:
 # 函数用途: 用在途唤醒、失主租约和当前执行三方的编号核实同一次无工具汇总，不重放已做过的操作。
 def _abandoned_summary(store, repo, wake):
     from ..runtime_db.repository import attempt_row_invocation_source
+    from .runtime import _background_claim_scope_id
     from .store_io import read_json_object_report
     from .store_wake_attempts import WAKE_ATTEMPTS_SCHEMA, _in_flight_abandoned
 
@@ -70,11 +71,13 @@ def _abandoned_summary(store, repo, wake):
     if (ledger.get("schema") != WAKE_ATTEMPTS_SCHEMA or ledger.get("wake_signal_id") != wake.wake_signal_id
             or ledger.get("thread_id") != wake.thread_id or not _in_flight_abandoned(flight)):
         return None
-    claim, error = store.claims.load_report(wake.thread_id)
+    scope = _background_claim_scope_id(store, wake.thread_id, wake.root_task_id) or wake.thread_id
+    claim, error = store.claims.load_report(wake.thread_id, claim_scope_id=scope)
     if error:
-        raise DataCorruptionError(f"会话租约不可读 {wake.thread_id}")
+        raise DataCorruptionError(f"后台租约不可读 {scope}")
     binding = claim.get("runtime_authority")
     if (claim.get("status") != "running" or claim.get("cancel_requested") or not isinstance(binding, dict)
+            or claim.get("claim_scope_id") != scope
             or claim.get("thread_id") != wake.thread_id or binding.get("schema_version") != "conversation_claim_execution.v1"
             or claim.get("task_id") != wake.root_task_id or claim.get("owner_process") != flight["owner_process"]
             or not flight.get("claim_id") or claim.get("claim_id") != flight["claim_id"]
