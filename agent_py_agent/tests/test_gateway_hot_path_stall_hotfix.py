@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import threading
 import time
 from collections import Counter
@@ -176,7 +177,9 @@ def _count_stat_checks(monkeypatch) -> list[int]:
     original = process_store_module.cache_stat_signature
 
     def counting(status):
-        checks.append(status.st_ino)
+        # 目录换代也用同一个指纹函数，逐条核对只算记录文件。
+        if not stat.S_ISDIR(status.st_mode):
+            checks.append(status.st_ino)
         return original(status)
 
     monkeypatch.setattr(process_store_module, "cache_stat_signature", counting)
@@ -203,6 +206,7 @@ def test_pending_report_checks_only_the_active_pending_set(tmp_path, monkeypatch
         report = authority.list_pending_completion_records_report()
         assert [row["session_id"] for row in report.records] == ["bg-test-notice"] and report.load_errors == []
     assert len(checks) == 3 and reads == []  # 每轮只核唯一的待通知记录，40 条已结清历史免 stat
+    assert checks == [(authority.root / "bg-test-notice.json").stat().st_ino] * 3
 
     os.utime(authority.root, None)
     assert len(authority.list_records()[0]) == 41

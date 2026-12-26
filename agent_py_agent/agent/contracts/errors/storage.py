@@ -1202,6 +1202,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "安装或更新状态库表结构必须在显式数据库写事务内执行，当前非事务调用已被拒绝；请通过宿主受控写事务入口调用。",
     ),
     error_entry(
+        "OWNER_STATE_HEADER_MISSING", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "个人状态库缺少主记录，无法确认所属代次和已提交版本。请保留原库与日志，核对该用户的备份和迁移记录后恢复主记录。",
+    ),
+    error_entry(
         "READBACK_SOURCE_MISSING", "storage",
         RecoveryAction.REPORT_BLOCKER,
         "缺少旧版发布源码归档（如本地仓库历史不可用），无法完成导回前的旧读口回读校验，已拒绝放行交接；请在具备完整源码归档的环境执行。",
@@ -1215,6 +1220,21 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "RUN_SOURCE_UNREADABLE", "storage",
         RecoveryAction.REPORT_BLOCKER,
         "导回运行工作区散件无法安全读取、文件权限不是私有或结构损坏，导回已被拒绝；请核查散件权限、链接状态与文件内容完整性。",
+    ),
+    error_entry(
+        "RUN_STATE_CHANGED", "state",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "复核时子运行状态内容已变化，未发布旧引用。请待写入结束后重新读取状态并核对运行身份。",
+    ),
+    error_entry(
+        "RUN_STATE_GREW", "state",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "子运行状态文件已超过先前核验的长度，未发布该引用。请待写入结束后读取完整文件，再核对运行状态。",
+    ),
+    error_entry(
+        "RUN_STATE_MISSING_OR_UNSAFE", "path",
+        RecoveryAction.FIX_PATH_WITHIN_ALLOWED_ROOTS,
+        "子运行状态文件缺失或无法安全读取，未发布该引用。请检查运行目录归属和链接，恢复规范路径下的普通文件后再核对。",
     ),
     error_entry(
         "SOURCE_UNKNOWN", "source",

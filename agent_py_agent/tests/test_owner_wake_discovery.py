@@ -1800,7 +1800,7 @@ def test_unfinished_task_scan_read_error_discards_coverage(tmp_path, monkeypatch
     read = discovery.read_bytes_beneath
 
     # 函数用途: 拒绝目标账本所在日期的读取，不依赖整目录枚举。
-    def deny_date(root, parts, *, max_bytes):
+    def deny_date(root, parts, *, max_bytes=None):
         if root.joinpath(*parts).is_relative_to(active.parents[2]):
             raise PermissionError("test: date directory temporarily unavailable")
         return read(root, parts, max_bytes=max_bytes)
@@ -2109,6 +2109,16 @@ def test_unfinished_task_scan_keeps_unchanged_positive_on_independent_generation
 
     state_fp = discovery._unfinished_task_state_fp
     changing_read_count = 0
+    read = discovery.read_bytes_beneath
+    bytes_read = 0
+
+    # 函数用途: 只记实际读回的字节，便于区分时间、条数和字节预算耗尽。
+    def measure_read(root, parts, *, max_bytes=None):
+        nonlocal bytes_read
+        data = read(root, parts, max_bytes=max_bytes)
+        if data is not None:
+            bytes_read += len(data)
+        return data
 
     def replace_before_verification(path, mode):
         nonlocal changing_read_count
@@ -2121,9 +2131,14 @@ def test_unfinished_task_scan_keeps_unchanged_positive_on_independent_generation
         return state_fp(path, mode)
 
     monkeypatch.setattr(discovery, "_unfinished_task_state_fp", replace_before_verification)
+    monkeypatch.setattr(discovery, "read_bytes_beneath", measure_read)
     scan = discovery.unfinished_task_ids_slice(home, entry_limit=1024, time_budget=5)
     assert changing_read_count >= 2
-    assert not scan.complete and scan.cursor is None
+    assert not scan.complete and scan.cursor is None, (
+        f"{scan.stop_reason}，实读 {bytes_read}/{discovery.STORAGE_LANE_SLICE_BYTES} 字节，"
+        f"剩余 {scan.cursor.remaining} 步、{scan.cursor.deadline - discovery.time.monotonic()} 秒"
+        if scan.cursor is not None else scan
+    )
     assert scan.stop_reason == "source_changed"
     assert scan.task_ids == ("task-100",)
     with repo._runtime_connection() as conn:

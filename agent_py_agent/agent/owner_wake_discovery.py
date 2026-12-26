@@ -997,8 +997,10 @@ def discover_owner_home_page(
             limit=max(1, limit), scan_budget=128,
             rescan_seconds=activity.sweep_seconds if activity is not None else _SNAPSHOT_TTL_SECONDS,
         )
-        # 热投影可能在本轮枚举结束前先返回旧页；未读到流末尾就不能签收整轮。
-        read.incomplete |= projection.incomplete or (cursor is None and projection.iterator is not None)
+        # 旧排序页耗尽时，新一轮枚举可能还在分片。先交付已有身份，续查最后一个键之后的新增项。
+        if cursor is None and projection.iterator is not None:
+            cursor = tuple(rows[-1][:3]) if rows else after_cursor or ("", "", "")
+        read.incomplete |= projection.incomplete
     targets = tuple(OwnerHomeDiscoveryTarget(_identity(provider, kind, identifier), Path(path))
                     for provider, kind, identifier, path in rows if read.status(Path(path)) is not None)
     return OwnerHomeDiscoveryPage(targets, cursor, len(rows), incomplete=read.incomplete)

@@ -90,7 +90,7 @@ def test_reconcile_preserves_active_sleep_when_run_directory_is_unreadable(owner
     rejected = []
 
     # 函数用途: 现在按路径打开账本，在同一运行目录的读入口注入拒绝访问。
-    def fail_runs(path, parts, *, max_bytes):
+    def fail_runs(path, parts, *, max_bytes=None):
         if path.joinpath(*parts) == state:
             rejected.append(path)
             raise PermissionError("runs 目录读取失败")
