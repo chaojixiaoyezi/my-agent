@@ -552,3 +552,34 @@ def test_source_activation_calls(homes, monkeypatch):
         with step_looks.one_step():
             assert source.load().content == "other"
     _bounded("默认来源激活", totals, 66)
+
+
+# 函数用途: 本地人格的路径检查和缓存键使用同一规范位置；链接仍不能把另一个用户的正文带进投影。
+def test_document_key_calls(homes, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.common import cache_freshness
+
+    totals = []
+    for home in homes:
+        monkeypatch.setenv("HOME", str(home.root.parent))
+        repository = _repository(home, DEFAULT_DANGEROUS_PATH_ROOTS)
+        later = time.time() + 2 * cache_freshness.CACHE_TRUST_AGE_SECONDS
+        with monkeypatch.context() as aged:
+            aged.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: later))
+            expected = [repository.load(name) for name in ("soul", "user")]
+            with step_looks.one_step(), _count_calls(monkeypatch) as calls:
+                assert [repository.load(name) for name in ("soul", "user")] == expected
+                print(home.owner_id, "人格键", calls)
+                totals.append(calls.total())
+        path = home.owner_user_md
+        saved = path.rename(path.with_name("saved-user"))
+        try:
+            path.symlink_to(home.root.parent / "external-user")
+            with step_looks.one_step():
+                doc = repository.load("user")
+                assert not doc.content and doc.diagnostic.state == "security"
+        finally:
+            path.unlink()
+            saved.rename(path)
+    _bounded("人格文档键", totals, 8)

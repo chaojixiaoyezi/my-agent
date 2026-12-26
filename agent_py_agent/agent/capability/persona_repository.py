@@ -355,6 +355,10 @@ class PersonaRepository:
     # LLM: admin_locked只认宿主治理及owner canonical AGENTS；其余保显式来源原生API和owner边界。
     # 函数用途: 解析人格路径，管理员锁定不能被旧agents_path或自定义来源覆盖。
     def path_for(self, target: str) -> Path:
+        return self._document_paths(target)[0]
+
+    # 函数用途: 一次校验同时给出原路径和缓存标识使用的真实路径，读取仍沿原路径执行防链接检查。
+    def _document_paths(self, target: str) -> tuple[Path, Path]:
         _require_legacy_persona_target(self, target)
         if target not in self.paths:
             raise ValueError(f"unknown persona target: {target}")
@@ -371,7 +375,7 @@ class PersonaRepository:
             resolved.relative_to(self.owner_home)
         except ValueError as exc:
             raise PersonaSecurityError(f"{target} path escapes owner home") from exc
-        return path
+        return path, resolved
 
     def snapshot(self) -> dict[str, PersonaDocumentSnapshot]:
         return {target: self.load(target) for target in ("agents", "soul", "user")}
@@ -381,19 +385,14 @@ class PersonaRepository:
         from .agents_source_repository import AgentsSourceRepository
 
         source = self.agents_source
-        if not isinstance(source, AgentsSourceRepository) or source.default_path != self.paths["agents"]:
+        if (not isinstance(source, AgentsSourceRepository) or source.owner_home != self.owner_home
+                or source.default_path != self.paths["agents"] or source.config_path != self.versions_path.parent / "agents_source.json"):
             return None
         governance, _ = _get_managed_governance()
         if governance(self.owner_home) is not None:
             return None
         try:
             if resolve_access_path(self.owner_home) != self.owner_home:
-                return None
-            try:
-                source.config_path.lstat()
-            except FileNotFoundError:  # absent: 只有缺少显式来源配置才按固定的三个本地原件核对。
-                pass
-            else:
                 return None
             stamps = []
             for path in self.paths.values():
@@ -407,7 +406,8 @@ class PersonaRepository:
         except (OSError, ValueError, RuntimeError):  # absent: 无法核实原件时交还原加载流程给出准确诊断。
             return None
         factory = _agents_factory_cache_stamp(self)
-        if factory is None:
+        if factory is None or not (factory == ("no_persona_dir",)
+                                   or (factory[0] == "default_path" and factory[2] == ("missing",))):
             return None
         return source, self._explicit_prompt_max_chars, factory, tuple(stamps)
 
@@ -424,12 +424,12 @@ class PersonaRepository:
         if target == "agents" and self.agents_source is not None:
             return prepend_managed_persona_base(self, target, _load_agents_source_document(self))
         try:
-            path = self.path_for(target)
+            path, resolved = self._document_paths(target)
             try:
                 info = path.lstat()
             except FileNotFoundError:
                 return prepend_managed_persona_base(self, target, _empty_persona_snapshot(target, "missing"))
-            resolved_key = str(resolve_access_path(path))
+            resolved_key = str(resolved)
             max_chars_key = getattr(self, "_explicit_prompt_max_chars", self.prompt_max_chars)
             factory_stamp: tuple[object, ...] | None = _agents_factory_cache_stamp(self) if target == "agents" else ()
             cached: PersonaDocumentSnapshot | None = None
