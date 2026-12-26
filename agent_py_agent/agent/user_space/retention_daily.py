@@ -8,6 +8,7 @@ import math
 import os
 import sqlite3
 import stat
+from contextlib import ExitStack
 from pathlib import Path
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
@@ -29,11 +30,19 @@ def _digest(values):
 
 # 函数用途: 只查有索引的边界和空表；有未能确定年龄的内容就交回明天的正常维护。
 def _runtime(root):
+    from ..runtime_db.repository import RuntimeRepository
+    from ..runtime_db.schema import one_read_snapshot
     from . import kept_files
 
-    with kept_files.readonly_snapshot(root) as db:
+    with ExitStack() as reads:
+        # 在排期探针里借已有连接。末片仍在 working_on 内，另开普通探针会把冷户写连接停放下来。
+        probing, db = kept_files.current_readonly_probe_connection(root)
+        if not probing:
+            reader = RuntimeRepository(root / 'runtime.db', read_only=True, existing_only=True)
+            db = reads.enter_context(reader._runtime_connection())
         if db is None:
             return None
+        reads.enter_context(one_read_snapshot(db))
         # 日常唤醒会写 metadata，检查点又会改变主库和 WAL，二者都不是业务代次。
         # 1208 不认识新回执，仍会写任务/执行行和关闭时间。首尾各取一行，不统计历史总数。
         facts = db.execute("""
@@ -116,8 +125,8 @@ def _other_lanes(root):
 
 # 函数用途: 按扫描器同一时间字段读小活动审计文件，老分段和不明记录走下一日原通道。
 def _audit(root):
-    from ..memory_store.retention_scan import _timestamp
     from ..audit.paths import audit_segment_matches
+    from ..memory_store.retention_scan import _timestamp
 
     path = root / 'audit_log.jsonl'
     names = _contents(root, ())
@@ -224,6 +233,7 @@ def _sources(root, anchor):
 def _generation(root, anchor):
     try:
         return _sources(root, anchor)
+    # keep: 只读排期取证失败不能阻断刚成功的维护或把损坏的来源当成空库。
     except (OSError, ValueError, sqlite3.Error, RuntimeError, OverflowError) as exc:
         _logger.warning('DAILY_REVIEW_UNAVAILABLE path=%s error=%s，保留原每日排期', root, exc)
         return None
@@ -243,7 +253,9 @@ def record(root: Path, marker: dict):
             or marker.get('apply_outcome') != 'applied' or marker.get('isolated_error_count') != 0
             or marker.get('retention_scan_partial') is not False or marker.get('legal_hold') is not False):
         return
-    anchor = marker['last_daily_cleanup_at']
+    anchor = marker.get('last_daily_cleanup_at')
+    if type(anchor) not in (int, float) or not math.isfinite(anchor) or anchor <= 0:
+        return
     proof = _generation(root, anchor)
     generation, until = proof if proof is not None else (None, anchor + DAY_SECONDS)
     marker['daily_review'] = {'epoch': marker['maintenance_epoch'], 'generation': generation,

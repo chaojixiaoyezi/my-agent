@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,8 +17,10 @@ from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.tests import test_hist_sweep as wakes
 from agent_py_agent.tests import test_hist_tidy as tidy
 from agent_py_agent.tests import test_hist_usage as usage
-from agent_py_agent.tests.support.slice_clock import module_clock
-from agent_py_agent.tests.support.slice_clock import product_clock  # noqa: F401
+from agent_py_agent.tests.support.slice_clock import (
+    module_clock,
+    product_clock,  # noqa: F401
+)
 
 # 用真实的盘上布局计数，旧任务目录不经过测试视图。
 KEPT_VIEW = False
@@ -192,6 +196,7 @@ def test_old_named_task(tmp_path, monkeypatch, owner):
 
 # 函数用途: 造一整批确实已结、仍在保留期内的任务树，日期与日扫同一时间基准。
 def _recent(home, count, now):
+    home = maintenance._default_identity_home(home)
     repo = RuntimeRepository(home.owner_home_dir / "runtime.db")
     with repo.transaction() as conn:
         conn.execute("INSERT INTO tasks(task_id,owner_id,created_at,updated_at) "
@@ -229,10 +234,8 @@ def test_tree_age(tmp_path, monkeypatch, provider):
             conn.execute("UPDATE tasks SET created_at=1,updated_at=2 WHERE task_id='recent-0'")
             conn.execute("UPDATE task_runs SET created_at=1,updated_at=2,closed_at=2 WHERE task_id='recent-0'")
             conn.execute("UPDATE agent_runs SET created_at=1,updated_at=2 WHERE task_run_id='recent-0'")
-        from dataclasses import replace
-
         older = maintain_runtime_history_lane(replace(request, now=now + DAY_SECONDS))
-        assert older["items"] > 0
+        assert older["retired_task_trees"] == 1
     print("任务树 调用/检查行/已完成", provider, costs, plan)
     assert all(complete and rows < 10 for _, rows, complete in costs)
     assert costs[1][0] <= costs[0][0] + 10
@@ -251,7 +254,8 @@ def _daily(home, now):
 
 # 函数用途: 固定逻辑钟只计工作量，未遇任何遥测目录项时无需为下个目录重排整拍。
 @pytest.mark.parametrize("provider", ["local", "feishu"])
-def test_empty_phases(tmp_path, monkeypatch, product_clock, provider):
+@pytest.mark.usefixtures("product_clock")
+def test_empty_phases(tmp_path, monkeypatch, provider):
     costs = []
     now = time.time()
     for count in wakes._COUNTS:
@@ -282,7 +286,11 @@ def _activate(root):
 
 # 函数用途: 逐通道查围栏时不重复开状态库，写入仍须走实库，含同日全部续片。
 @pytest.mark.parametrize("provider", ["local", "feishu"])
-def test_moved_readers(tmp_path, monkeypatch, product_clock, provider):
+@pytest.mark.usefixtures("product_clock")
+def test_moved_readers(tmp_path, monkeypatch, provider):
+    from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
     now = time.time()
     costs = []
     for count in wakes._COUNTS:
@@ -291,20 +299,26 @@ def test_moved_readers(tmp_path, monkeypatch, product_clock, provider):
         repo = _recent(home, count, now)
         _activate(root)
         assert _daily(home, now)
-        repo.record_run_creation(owner_id=home.owner_id, goal="接手", conversation_task_id="another",
+        with _count_owner_fs_calls(root) as daily, wakes._measure(monkeypatch, root) as (quiet, _):
+            idle = _daily(home, now + DAY_SECONDS)
+        repo.record_run_creation(owner_id=maintenance._default_identity_home(home).owner_id,
+                                 goal="接手", conversation_task_id="another",
                                  run_id="other", role="main")
-        with wakes._measure(monkeypatch, root) as (calls, _):
-            changed = _daily(home, now + DAY_SECONDS)
+        with _count_owner_fs_calls(root) as work, wakes._measure(monkeypatch, root) as (calls, _):
+            changed = _daily(home, now + 2 * DAY_SECONDS)
         assert changed and all(result.status == "success" for result in changed)
-        costs.append((calls["sqlite3.connect"], calls["open"], calls["total"], len(changed)))
-    print("迁入后 连接/打开/含路径检查/片", provider, costs)
-    assert all(connections <= 23 and slices == 1 for connections, _, _, slices in costs)
+        costs.append((len(daily), len(work), quiet["total"], calls["total"], calls["sqlite3.connect"],
+                      len(changed), len(idle)))
+    print("迁入后 静止/变化/含路径检查两列/连接/变化片/静止片", provider, costs)
+    assert all(a <= 15 and b <= 600 and q <= 15 and c <= 23 and d == 1 and not e
+               for a, b, q, _, c, d, e in costs)
     assert all(larger <= smaller + 25 for smaller, larger in zip(*costs))
 
 
 # 函数用途: 两档已结束主执行，一天静止，另一天外部写入，同一入口累计整轮文件调用。
 @pytest.mark.parametrize("provider", ["local", "feishu"])
-def test_daily_maintenance(tmp_path, monkeypatch, product_clock, provider):
+@pytest.mark.usefixtures("product_clock")
+def test_daily_maintenance(tmp_path, monkeypatch, provider):
     from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
 
     module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
@@ -317,10 +331,74 @@ def test_daily_maintenance(tmp_path, monkeypatch, product_clock, provider):
         assert _daily(home, now)
         with _count_owner_fs_calls(root) as quiet, wakes._measure(monkeypatch, root) as (idle, _):
             unchanged = _daily(home, now + DAY_SECONDS)
-        tidy._old_main_run(root, home.owner_id)
+        tidy._old_main_run(root, maintenance._default_identity_home(home).owner_id)
         with _count_owner_fs_calls(root) as work, wakes._measure(monkeypatch, root) as (change, _):
             changed = _daily(home, now + 2 * DAY_SECONDS)
         costs.append((len(quiet), len(work), idle["total"], change["total"], len(unchanged), len(changed)))
         print("维护调用", provider, count, idle, change, costs[-1])
     assert all(a <= 15 and b <= 600 and i <= 15 and not c and d for a, b, i, _, c, d in costs)
     assert all(larger <= smaller + 20 for smaller, larger in zip(*costs))
+
+
+# 函数用途: 真实写入后由另一清理轮检查早于七日的缓存截止点；临时文件原地变旧也要立即察觉。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+@pytest.mark.usefixtures("product_clock")
+def test_age_and_in_place(tmp_path, monkeypatch, provider):
+    from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs = []
+    now = time.time()
+    for count in wakes._COUNTS:
+        home = usage._home(tmp_path / str(count), provider)
+        root = home.owner_home_dir
+        _recent(home, count, now)
+        due = root / "cache" / "near"
+        due.write_bytes(b"near")
+        stamp = now - 28.5 * DAY_SECONDS
+        os.utime(due, (stamp, stamp))
+        assert _daily(home, now)
+        with _count_owner_fs_calls(root) as quiet:
+            first = _daily(home, now + DAY_SECONDS)
+        assert due.exists()
+        with _count_owner_fs_calls(root) as work:
+            second = _daily(home, now + 2 * DAY_SECONDS)
+        costs.append((len(quiet), len(work), len(first), len(second)))
+        assert not due.exists()
+        # 新建一条尚未到期的文件，完成维护后只改文件本身，目录的时间不会变。
+        late = root / "tmp" / "late"
+        late.write_bytes(b"late")
+        assert _daily(home, now + 3 * DAY_SECONDS)
+        before = late.parent.stat().st_mtime_ns
+        os.utime(late, (stamp, stamp))
+        assert before == late.parent.stat().st_mtime_ns
+        assert _daily(home, now + 4 * DAY_SECONDS) and not late.exists()
+    print("到龄 静止/到龄/两日片", provider, costs)
+    assert all(a <= 15 and not c and d for a, _, c, d in costs)
+    assert all(larger <= smaller + 20 for smaller, larger in zip(*costs))
+
+
+# 函数用途: 唤醒续点会改运行库，业务没有变化时仍可省日扫，第七天必须真正全扫。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+@pytest.mark.usefixtures("product_clock")
+def test_weekly_pass(tmp_path, monkeypatch, provider):
+    from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs = []
+    now = time.time()
+    for count in wakes._COUNTS:
+        home = usage._home(tmp_path / str(count), provider)
+        root = home.owner_home_dir
+        repo = _recent(home, count, now)
+        assert _daily(home, now)
+        with repo.transaction() as db:
+            db.execute("INSERT INTO metadata(key,value) VALUES('wake.reconcile.links.test','changed')")
+        with _count_owner_fs_calls(root) as daily:
+            dates = [_daily(home, now + day * DAY_SECONDS) for day in range(1, 8)]
+        costs.append((len(daily), [len(rows) for rows in dates]))
+        assert dates[-1][-1].status == "success"
+        assert maintenance.owner_maintenance_due(root, now=now - DAY_SECONDS)
+    print("检查点变化 七日合计/逐日片", provider, costs)
+    assert all(not any(days[:6]) and days[-1] for _, days in costs)
+    assert costs[1][0] <= costs[0][0] + 20

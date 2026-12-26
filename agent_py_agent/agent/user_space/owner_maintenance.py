@@ -3172,7 +3172,11 @@ def configure_owner_capacity_maintenance(root, *, running, host=None, timeout=0,
 
 # 函数用途: 一个所有者的通道共用读租约，逐次查当前见证和域版本，不沿用上一次的事务快照。
 def _lane_fence_reader(stack, path):
-    from ..io.readonly_sqlite import _ProjectionSQLiteConnection, _read_wal_generation, readonly_sqlite_connection
+    from ..io.readonly_sqlite import (
+        _ProjectionSQLiteConnection,
+        _read_wal_generation,
+        readonly_sqlite_connection,
+    )
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_recovery_pending
     from ..runtime_db.repository import RuntimeRepository
     from . import owner_state
@@ -3665,6 +3669,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     #   写回执的 _publish_marker 会重新认路由、重新核围栏，不会写丢。已迁布局每次从同一域重读二元组，不将旧游标充当租约。
     # 函数用途: 给统一框架提供动作前/提交前的实时CAS来源。
     marker_path = _maintenance_state_path(home.owner_home_dir)
+    if isinstance(config, AgentConfig):
+        refresh_live_switches(config)
+    # 同一维护拍用一次部署配置快照；关闭只影响之后发表的段。
+    monthly_receipts = getattr(config, 'gateway_receipt_monthly_partitions', False) is True
     root = runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace']
     paths = gateway_paths_from_root(root)
 
@@ -3879,11 +3887,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     original['pass_started_at'] = pass_started_at
     with ExitStack() as readers:
         read_fence = _lane_fence_reader(readers, marker_path)
-        require_maintenance_fence(read_fence(), expected)
-        if isinstance(config, AgentConfig):
-            refresh_live_switches(config)
-        # 同一维护拍用一次部署配置快照；关闭只影响之后发表的段。
-        monthly_receipts = getattr(config, 'gateway_receipt_monthly_partitions', False) is True
         state = run_storage_maintenance_slice(original, adapters,
             max_items=quota_max_entries + len(adapters) + len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
             max_seconds=max(0.1, quota_max_ms / 1000 + 0.05) + lane_budget_seconds,
