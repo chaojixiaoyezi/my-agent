@@ -248,6 +248,7 @@ class _QuietLooks:
     registered: dict | None = None
     rows: dict = field(default_factory=dict)
     soft_revisions: dict = field(default_factory=dict)
+    digests: dict = field(default_factory=dict)
 
 
 class _ActivityDiscovery:
@@ -440,6 +441,17 @@ class _ActivityDiscovery:
         proven = [key for key in keys if self._proven(key)]
         looks = _QuietLooks(proven, min(proven, key=lambda key: self._settled[key].expires, default=None),
                             next_hint_revision())
+        if (self.revisions is None and self.note_quiet is not None and self.renew_maintenance is not None
+                and len(self._settled) < _SETTLED_OWNER_MAX_COUNT):
+            cold = [key for key in keys if key not in self._settled]
+            if cold:
+                try:
+                    looks.digests = self.index.quiet_digests(cold)
+                    proven.extend(looks.digests)
+                except (OSError, sqlite3.Error) as exc:
+                    self._sweep_failed = True
+                    _LOGGER.warning("OWNER_QUIET_INDEX_UNREADABLE path=%s reason=%r "
+                                    "未用冷启动摘要，本页逐户读取，请检查活动库", self.index.path, exc)
         # 每轮至少一对：不让常驻到期提示饿死未索引尾部，也不让旧目录阻塞优先提示。
         for offset in range(max(len(priorities), len(disk))):
             if self._shared_sweep and offset and (
@@ -508,13 +520,40 @@ class _ActivityDiscovery:
         # 有目录通知的只因事件或抽查才被看到，须由完整探测重新订阅布局。
         return key in self._settled and (self.revisions is None or key not in self.revisions.watched)
 
+    # 函数用途: 摘要只覆盖无待办且不随时间变化的判定。把本户路径、内存配置和逐个来源的代次一起绑定。
+    def _quiet_digest(self, key, home, stamp, watched):
+        body = ("owner-quiet-v1", self.key, key, str(home), stamp, watched)
+        return hashlib.blake2b(repr(body).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
+
+    # 函数用途: 先按本进程读源重算，逐项可信且与上次完全一致才免读正文。维护和调度仍要重新布防。
+    def _restore_quiet(self, key, home, digest):
+        if len(self._settled) >= _SETTLED_OWNER_MAX_COUNT:
+            return False
+        sources = _ProofSources()
+        started = time.time_ns() - step_looks.looked_ago_ns()
+        stamp = _owner_fact_signature_or_none(home, partial(_owner_proof_digest, sources=sources))
+        if stamp is None:
+            return False
+        watched = _watch_sources(home, sources, started, soft=False)
+        if watched is None or digest != self._quiet_digest(key, home, stamp, watched):
+            return False
+        self.renew_maintenance(key, home)
+        now = time.monotonic()
+        self._settled[key] = _SettledOwner(stamp, now, "none", math.inf, now + _SETTLED_RECHECK_SECONDS, watched)
+        return True
+
     def _look(self, key, target, looks):
         """依据仍成立就只比签名，否则完整探测。排队次序不变，排在前面的待办不等后面的签名。"""
+        digest = None
         stamp, old = None, self._settled.get(key) if key in looks.proven else None
-        if old is not None:
+        if old is not None or key in looks.digests:
             if looks.registered is None:
                 looks.registered = self.note_quiet(looks.proven)  # 到期行整页只读一次，第一次用到才读
-            if key in looks.registered:
+            if (key in looks.registered and key in looks.digests
+                    and self._restore_quiet(key, target.home_dir, looks.digests[key])):
+                looks.rows[key] = "none"
+                return "none"
+            if old is not None and key in looks.registered:
                 sources, started = None, time.time_ns() - step_looks.looked_ago_ns()
                 if old.watched is not None and _sources_unchanged(target.home_dir, old.watched):
                     stamp = old.stamp
@@ -522,6 +561,11 @@ class _ActivityDiscovery:
                     sources = _ProofSources()
                     stamp = _owner_fact_signature_or_none(target.home_dir, partial(_owner_proof_digest, sources=sources))
                 current = time.monotonic()
+                if (old.kind == "none" and old.until == 0 and stamp == old.stamp and sources is not None
+                        and current - old.since >= _HISTORY_REVERIFY_SECONDS):
+                    watched = _watch_sources(target.home_dir, sources, started, soft=False)
+                    if watched is not None:
+                        digest = self._quiet_digest(key, target.home_dir, stamp, watched)
                 due = key == looks.oldest and current >= old.expires
                 if (due and sources is None and self.renew_maintenance is not None
                         and stamp == old.stamp and time.time() < old.until):
@@ -546,7 +590,7 @@ class _ActivityDiscovery:
                     return old.kind
         # 判断事实和登记期限都要问本人的库，这一次看完只开一次。
         with kept_files.readonly_probe_scope(target.home_dir, scope="user"):
-            return self._probe(key, target, stamp)
+            return self._probe(key, target, stamp, digest=digest)
 
     def _note_quiet_facts(self, looks):
         if looks.rows:
@@ -657,7 +701,7 @@ class _ActivityDiscovery:
         return (math.isfinite(due) and due > now and due == published
                 and self.revisions.remember_due(key, epoch, due))
 
-    def _probe(self, key, target, stamp=None):
+    def _probe(self, key, target, stamp=None, *, digest=None):
         # note_facts 已按身份 UPSERT；无需在整页判定前逐个开库写入空占位。
         from .owner_activity_index import next_hint_revision
 
@@ -701,7 +745,10 @@ class _ActivityDiscovery:
             if kind == "unknown":
                 self.index.note_facts(key, None, None, revision=revision)
             else:
-                self.index.note_facts(key, kind in ("hard", "settling"), kind == "soft", revision=revision)
+                if digest is not None and kind == "none" and _FACTS_VALID_UNTIL.get() == [math.inf]:
+                    self.index.note_facts(key, False, False, revision=revision, digest=digest)
+                else:
+                    self.index.note_facts(key, kind in ("hard", "settling"), kind == "soft", revision=revision)
                 quiet = observed and kind == "none"
                 if quiet and scheduled is not None:
                     quiet = self._observe_future_schedule(key, target.home_dir, scheduled, publication)

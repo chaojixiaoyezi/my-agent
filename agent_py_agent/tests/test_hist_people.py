@@ -39,6 +39,65 @@ def _gateway(root, count, people=16):
         hints.close()
 
 
+# 函数用途: 进程退出后重新建两张登记表的持有者。未改户不重做完整判定，停机期间的旧版写入必须先被看到。
+def test_cold_start_rechecks_published_sources_before_skipping_work(tmp_path, monkeypatch):
+    from agent_py_agent.agent import owner_activity_index as activity
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.tests._old_release_trees import child, release_1208
+
+    old = release_1208()
+    costs = []
+    for count in (200, 2_000):
+        root = tmp_path / str(count)
+        shift = 0
+        clock = SimpleNamespace(time=lambda: time.time() + shift, monotonic=lambda: time.monotonic() + shift,
+                                perf_counter=time.perf_counter, time_ns=lambda: time.time_ns() + int(1e9 * shift))
+        for module in (discovery, activity, cache_freshness):
+            monkeypatch.setattr(module, "time", clock)
+        monkeypatch.setattr(discovery, "STORAGE_LANE_SLICE_MS", 60_000)
+        bucket = root / "owners/providers/feishu/users"
+        with _gateway(root, count) as (hints, owners, _):
+            for key in owners:
+                folder = bucket / key[-1] / "data/scheduler"
+                folder.mkdir(parents=True)
+                (folder / "store.json").write_text('{"jobs":{},"runs":{}}')
+            for _ in range(3):
+                shift += 121
+                page = hints.discovery.page(hints.home.owners_dir, limit=16, after_cursor=None)
+                assert page.scanned == 16 and not page.hard_owners
+        key = owners[0]
+        home = bucket / key[-1]
+        (home / "agents/old-run").mkdir(parents=True)
+        assert child(old, _OLD_WRITE, home, home / "conversations", "helper", *key, discovery._pending_owner_id(home)) == "helper"
+        context = _context(root)
+        context.paths = SimpleNamespace(root=root / "gateway")
+        new = loops._OwnerWakeHints(context)
+        try:
+            checked, original = [], discovery._evaluate_owner_fact_kind
+
+            # 函数用途: 记录第一轮确实重做事实判定的用户。
+            def probe(home, deadlines):
+                checked.append(home.name)
+                return original(home, deadlines)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(discovery, "_evaluate_owner_fact_kind", probe)
+                # 跨过独立判定缓存的有效期，避免同解释器旧快照替代了磁盘上的接续。
+                shift += discovery._FACT_TTL_SECONDS + 121
+                page = new.discovery.page(new.home.owners_dir, limit=16, after_cursor=None)
+                assert page.scanned == 16 and tuple(owner.owner_id for owner in page.hard_owners) == (key[-1],)
+                costs.append(len(checked))
+        finally:
+            new.close()
+        target = root / "back" / "owner_activity.sqlite3"
+        assert activity.export_owner_activity_to_legacy(context.paths.root, target) == len(owners)
+        with closing(sqlite3.connect(target)) as legacy:
+            assert legacy.execute("SELECT count(*) FROM owner_activity").fetchone() == (len(owners),)
+            assert not legacy.execute("SELECT name FROM sqlite_schema WHERE name LIKE '%quiet%'").fetchall()
+    print("restart-full", costs)
+    assert costs == [1, 1]
+
+
 # 函数用途: 只计调度索引的实际只读打开，核对生产查询没有逐行扫历史或另行排序。
 def test_one_verified_source_snapshot_per_page(tmp_path, monkeypatch):
     results = []
