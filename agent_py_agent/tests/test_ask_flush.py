@@ -374,3 +374,92 @@ def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypat
         assert "task_id" in paths.task_yaml.read_text()
     assert paths.workspace_json.read_bytes() == old
     assert len(paths.timeline_jsonl.read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
+# 函数用途: 库内单页按旧的完整列表表达；历史迁移或要求打包时先发表独立成员，此后不再降回列表。
+def test_short_history_and_pack_boundary(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.conversation import ConversationStore, task_history
+    from agent_py_agent.agent.conversation.models import TASK_LINK_PACK_ORIGIN
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+
+    home = home_paths(tmp_path)
+    root = home.root / "owners" / owner
+    with kept_files.writable_process_scope(True):
+        kept_files.enable_gateway_on_startup(home.root)
+        store = ConversationStore(root / "conversations")
+        thread = store.threads.create(owner_id=owner, owner_home=str(root), title="任务历史")
+        path = store.storage.thread_path(thread.thread_id)
+        assert kept_files.active_ref(path)
+        calls = _sync_count(monkeypatch)
+        request = {"thread_id": thread.thread_id, "task_id": "first", "goal": "核对历史"}
+        store.tasks.bind(request)
+        store.tasks.update_status({"task_id": "first", "status": "completed"})
+        store.tasks.bind(dict(request, task_id="second"))
+        assert not calls
+        reopened = ConversationStore(root / "conversations")
+        latest = reopened.threads.require(thread.thread_id)
+        assert latest.task_history_version == 0
+        assert not task_history.history_root(path).exists()
+        assert task_history.selected_members(path, latest, {"first", "second"}) == ("first", "second")
+        reopened.tasks.bind(dict(request, task_id="packed"), pack_origin=TASK_LINK_PACK_ORIGIN)
+        assert calls
+        after = store.threads.require(thread.thread_id)
+        assert after.task_history_version == 1
+        assert task_history.page(path, after) == (("first", "second", "packed"), None)
+        task_history.remove(path, after, "first")
+        store.tasks.bind(dict(request, task_id="last"))
+        assert tuple(task_history.iter_all(path, after)) == ("second", "packed", "last")
+        assert not task_history.selected_members(path, after, {"first"})
+
+
+# 函数用途: 旧分页的追加与总量无关。清单发表前中断，旧成员都可读，再写时覆盖未发表的位置。
+def test_paged_history_work_and_unpublished_tail(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation import task_history
+    from agent_py_agent.agent.conversation.models import ConversationThread
+
+    reads = []
+    totals = []
+    read = task_history.read_bytes_beneath
+    write = task_history.write_private_json_file_atomic_unlocked
+
+    # 函数用途: 计真实页和成员读取次数。
+    def counted(root, parts):
+        reads.append(parts)
+        return read(root, parts)
+
+    # 函数用途: 只在发表新清单前中断。
+    def interrupt(path, value):
+        if path.name == "index.json":
+            raise InterruptedError("索引未发表")
+        write(path, value)
+
+    syncs = _sync_count(monkeypatch)
+    monkeypatch.setattr(task_history, "read_bytes_beneath", counted)
+    for size in (200, 2000):
+        path = tmp_path / "threads" / f"thread-{size}.json"
+        ids = tuple(f"done-{n}" for n in range(size))
+        thread = ConversationThread(thread_id=path.stem, canonical_user_id="user", task_ids=ids)
+        task_history.initialize(path, thread)
+        current = replace(thread, task_ids=ids[-task_history.PAGE_SIZE:], task_history_version=1)
+        with monkeypatch.context() as patch:
+            patch.setattr(task_history, "write_private_json_file_atomic_unlocked", interrupt)
+            with pytest.raises(InterruptedError):
+                task_history.add(path, current, "aborted")
+        assert not task_history.contains(path, current, "aborted")
+        assert task_history.page(path, current, cursor=size - 1) == ((ids[-1],), None)
+        reads.clear()
+        syncs.clear()
+        task_history.add(path, current, "open")
+        totals.append((len(reads), len(syncs)))
+        assert task_history.selected_members(path, current, (ids[0], ids[-1], "open")) == (ids[0], ids[-1], "open")
+        assert task_history.page(path, current, cursor=size - 1) == ((ids[-1], "open"), None)
+    assert totals[0] == totals[1]
+    assert totals[0][0] <= 3 and 0 < totals[0][1] <= 6
+
+    fresh = ConversationThread(thread_id="empty", canonical_user_id="user")
+    syncs.clear()
+    task_history.add(tmp_path / "threads/empty.json", fresh, "new")
+    assert 0 < len(syncs) <= 6
