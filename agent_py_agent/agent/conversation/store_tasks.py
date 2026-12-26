@@ -1104,7 +1104,7 @@ class TaskStore:
             result["items"] += 1
             position["active"] = active - result["retired_active_task_ids"]
             if link is None and error is None:
-                from .task_link_repair import link_from_run
+                from .runtime_reconciliation import link_from_run
 
                 try:
                     def repair():
@@ -1114,7 +1114,9 @@ class TaskStore:
                         return self._repair_missing_link(thread, proof)
 
                     outcome = write(repair)
-                except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError) as exc:
+                # keep: 原始记录损坏或暂不可读时保留这一项，记录未能核实的编号并继续同页其他任务。
+                except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError,
+                        RecursionError, OverflowError) as exc:
                     outcome = "unresolved_task_links"
                     _STORE_LOGGER.warning("TASK_LINK_REPAIR_UNAVAILABLE thread=%s task=%s error=%s",
                                           thread.thread_id, task_id, exc)

@@ -5,7 +5,14 @@ import pytest
 
 from agent_py_agent.agent.conversation.task_promotion import _reserve_successor_creation
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
-from agent_py_agent.tests.test_fr_monitor_task_record_pack import CHANNELS, GRACE, _activate, _home, _maintain, _run
+from agent_py_agent.tests.test_fr_monitor_task_record_pack import (
+    CHANNELS,
+    GRACE,
+    _activate,
+    _home,
+    _maintain,
+    _run,
+)
 
 
 @pytest.mark.parametrize("channel", CHANNELS)

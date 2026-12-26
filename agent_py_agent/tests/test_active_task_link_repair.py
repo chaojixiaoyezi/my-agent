@@ -7,6 +7,7 @@ from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_ask_repairs import _OWNERS, _person
+from agent_py_agent.tests.test_fr_monitor_task_record_pack import CHANNELS, _home
 
 
 @pytest.mark.parametrize("owner", _OWNERS)
@@ -58,3 +59,34 @@ def test_repair_active_links_from_exact_owner_run(tmp_path, owner):
         assert gc.threads.require(thread.thread_id).active_task_ids == keys[1:]
         assert all(gc.tasks.load(key) is None for key in keys[2:6])
         assert gc.storage.task_path("foreign").read_bytes() == b""
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_scoped_repair_rechecks_link_before_retiring(tmp_path, monkeypatch, channel):
+    from agent_py_agent.agent.conversation import runtime_reconciliation
+
+    env = _home(tmp_path, channel, "workspace")
+    store = env.store
+    repo = RuntimeRepository(env.root / "runtime.db")
+    for key in ("live", "ended"):
+        store.tasks.bind({"thread_id": env.thread, "task_id": key, "goal": "原登记"})
+        store.storage.task_path(key).write_bytes(b"")
+        run = repo.record_run_creation(owner_id=env.home.owner_id, goal="原账", thread_id=env.thread,
+                                       run_id=key, conversation_task_id=key)
+        if key == "ended":
+            repo.settle_agent_run(agent_run_id=run["agent_run_id"], status="done")
+    original = runtime_reconciliation.link_from_run
+
+    def publish_before_repair(tasks, thread, run_id, remaining, costs):
+        proof = original(tasks, thread, run_id, remaining, costs)
+        if run_id == "ended":
+            assert proof.status == "done"
+            tasks.bind({"thread_id": env.thread, "task_id": run_id, "goal": "并发登记"})
+        return proof
+
+    monkeypatch.setattr(runtime_reconciliation, "link_from_run", publish_before_repair)
+    result = store.tasks.heal_broken_links(store.threads.require(env.thread))
+    assert result["rebuilt_task_links"] == result["unresolved_task_links"] == 1
+    assert store.tasks.load("live").goal == "原账"
+    assert store.tasks.load("ended").goal == "并发登记"
+    assert store.threads.require(env.thread).active_task_ids == ("live", "ended")

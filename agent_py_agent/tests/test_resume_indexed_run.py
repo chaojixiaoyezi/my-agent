@@ -9,7 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.user_space import storage_migration
-from agent_py_agent.agent.user_space.home_indexes import RunIndexRef, publish_workspace_refs, register_run_ref
+from agent_py_agent.agent.user_space.home_indexes import (
+    RunIndexRef,
+    publish_workspace_refs,
+    register_run_ref,
+)
 from agent_py_agent.agent.user_space.run_workspace import (
     EnsureRunWorkspaceRequest,
     FinishRunWorkspaceRequest,

@@ -58,6 +58,7 @@ class RunLockMaintenance:
     # Days of run folders a pass looks at (owner_maintenance derives it from the owner's tool-output retention). A run
     # still unsettled after this keeps its sidecars; its folder stays as it is.
     lookback_days: int
+    repair_empty_state: Callable  # 复用工作区写者的身份核验和状态发布，不在目录扫描器另写一份。
     # Pack settled runs that this release created, each as one unit, into the owner's month segment (run_dir_pack).
     # The page only runs when the owner has no legal hold at all (owner_maintenance._own_store_deletion_safe).
     pack: bool = False
@@ -253,10 +254,8 @@ def _settle(root, parts, cutoff, deadline, ports, busy, packer=None):
             work = run.directory(("work",))
             state = _info(work, "state.json") if work is not None else None
             if state is not None and _regular(state) and state.st_size == 0:
-                from .run_workspace import repair_empty_workspace_state
-
                 path = root.joinpath(*parts, "work", "state.json")
-                if repair_empty_workspace_state(path, root.joinpath(*parts[:-3])):
+                if ports.repair_empty_state(path, root.joinpath(*parts[:-3])):
                     return 0, "state_rebuilt", None
                 return 0, "state_unverified", None
             if packer is not None:
@@ -271,8 +270,8 @@ def _settle(root, parts, cutoff, deadline, ports, busy, packer=None):
         return 0, str(exc) or "recent_or_changed", None
     except PackBudgetSpent:
         raise _Yield from None
+    # keep: 本项来源或结束时间不可核实，记录原因并保留原目录。
     except (OSError, NoFollowPathError, ValueError, sqlite3.Error, OverflowError, RecursionError):
-        # keep: 本项来源或结束时间不可核实，记录原因并保留原目录。
         # Nothing of the run was retired: a pack that failed before its rename leaves the whole folder in place.
         if time.monotonic() + _FINISH_RESERVE >= deadline:
             raise _Yield from None
