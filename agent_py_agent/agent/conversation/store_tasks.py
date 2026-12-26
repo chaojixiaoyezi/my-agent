@@ -1741,8 +1741,10 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
     cached_link = store.load(task_id)
     requested_status = str(request.get("status") or "active")
     expected_status = str(request.get("expected_status") or "").strip().lower()
-    if cached_link is None and (expected_status or requested_status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES):
-        return None
+    if cached_link is None:
+        if expected_status or (requested_status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
+                               and requested_status.lower() != "blocked"):
+            return None
     current = now(request.get("now"))
     if (cached_link is not None and str(cached_link.status or "") == requested_status
             and (not expected_status or str(cached_link.status or "").strip().lower() == expected_status)):
@@ -1797,7 +1799,8 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
             equivalent = {"done", "completed"} if status in {"done", "completed"} else {status}
             already_satisfied = str(data.get("status") or "").lower() in equivalent
             proof = link_from_run(store, None, task_id, default_config_int("retention_scan_slice_bytes"), {"bytes": 0},
-                                  existing_end=already_satisfied, attempt_id=request.get("attempt_id"))
+                                  existing_end=already_satisfied and status != "blocked",
+                                  attempt_id=request.get("attempt_id"))
             if (proof is None or proof.status not in equivalent
                     or (request.get("thread_id") and request["thread_id"] != proof.record["thread_id"])):
                 raise _UnconfirmedTaskEnd
