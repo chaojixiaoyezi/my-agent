@@ -6,6 +6,8 @@ import time
 from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent import owner_wake_discovery as discovery
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_gateway_cold_wake_slices import _context, _homes
@@ -310,3 +312,81 @@ def test_unmodified_database_only_owner_does_not_repeat_full_probe(tmp_path, mon
                     assert look() == ("hard", False)
     assert all(result == ("none", True) and files <= 3 and connections <= 2 and listed == 0
                for result, files, connections, listed in costs), costs
+
+# 旧版不知道新版的发现依据。每次在独立解释器里运行旧版写入代码，不能通知本机监听器。
+_OLD_WRITE = """
+import time
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.scheduler import SchedulerJobCreateRequest, SchedulerRepository
+home, root = map(Path, sys.argv[1:3])
+event, provider, kind, name, owner = sys.argv[3:]
+if event in ("message", "wake"):
+    store = ConversationStore(root)
+    thread = store.threads.get_or_create({
+        "channel": "feishu" if provider == "feishu" else "tui", "channel_conversation_id": "from-old",
+        "canonical_user_id": name, "channel_user_id": name, "owner_id": owner, "owner_home": str(home),
+    }).thread_id
+    if event == "message":
+        store.messages.append({"thread_id": thread, "role": "user", "content": "from another process"})
+    else:
+        store.wakes.raise_signal({"thread_id": thread, "root_task_id": "input-1", "reason": "session_message",
+                                  "urgency": "normal", "dedupe_key": "old-input", "metadata": {}})
+elif event == "job":
+    repository = SchedulerRepository(home / "data/scheduler", owner_provider=provider, owner_kind=kind,
+                                     owner_id=owner, due_owner_id=name)
+    due = time.time() - 1
+    repository.create_job(SchedulerJobCreateRequest(
+        name="monitor", prompt="look", thread_id="check", source_task_id="",
+        schedule={"kind":"every", "every_seconds":600, "anchor_at":due-600, "timezone":"UTC"},
+        misfire_grace_seconds=60, skill_refs=[], source_request_id="old-watch", now=due-1))
+elif event == "helper":
+    target = home / "agents/old-run/state.json"
+    write_json_file_atomic(target, {"run_id":"old-run","status":"DONE","runtime_closeout_pending":True})
+else:
+    raise ValueError(event)
+print(json.dumps(event))
+"""
+
+
+# 函数用途: 测试两条实际发现路径的逐户判断。只向旧进程传入隔离目录和合成身份。
+@pytest.mark.parametrize("event", ("message", "wake", "job", "helper"))
+def test_old_process_changes_seen_on_the_very_next_look(tmp_path, monkeypatch, event):
+    import os
+
+    from agent_py_agent.tests._old_release_trees import child, release_1208
+    from agent_py_agent.tests.test_quiet_owner_probe import _Rig
+
+    old = release_1208()
+    for kind in ("main", "user"):
+        costs = []
+        for count in (200, 2_000):
+            with monkeypatch.context() as patch:
+                root = tmp_path / kind / str(count)
+                rig = _Rig(root, kind, patch)
+                try:
+                    _history(rig.home, count)
+                    if event == "helper":
+                        state = rig.home / "agents/old-run/state.json"
+                        state.parent.mkdir(parents=True, exist_ok=True)
+                        state.write_text('{"run_id":"old-run","status":"DONE"}')
+                    before = time.time() - 600
+                    for path in (rig.store.storage.root / "messages").glob("*.jsonl"):
+                        os.utime(path, (before, before))
+                    past = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(before + 60))
+                    rig.curated(last_success_at=past)
+                    rig.settle("none")
+                    result, paths, calls = _measure(patch, rig.home, rig.look)
+                    assert result == ("none", True) and not calls["scandir"]
+                    costs.append((len(paths), sum(calls.values())))
+                    assert child(old, _OLD_WRITE, rig.home, rig.store.storage.root, event, *rig.key,
+                                 rig.agent.home_paths.owner_id) == event
+                    expected = "soft" if event == "message" else "hard"
+                    assert rig.look() == (expected, False)
+                    rig.hints.close()
+                    rig.hints = loops._OwnerWakeHints(SimpleNamespace(agent=rig.agent))
+                    assert rig.look()[0] == expected
+                finally:
+                    rig.hints.close()
+        print("1208-next", event, kind, costs)
+        assert costs[1][0] <= costs[0][0] + 1 and costs[1][1] <= costs[0][1] + 4

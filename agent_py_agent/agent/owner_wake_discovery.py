@@ -3369,7 +3369,8 @@ def _schedule_evidence(home, root, parts, known=None):
 # 函数用途: 这个代次是不是库里的（见 kept_files.probe_dir_generation：开头是 1），而且磁盘上没有剩下的旧文件夹。
 def _generation_of_rows(home, part, generation):
     return (resolve_kept_dir_ref(home.joinpath(*part)) is not None
-            and generation is not None and generation[0] == 1 and generation[4] == -1)
+            and generation is not None and generation[0] == 1 and generation[4] == -1
+            and step_looks.entry_if_there(home.joinpath(*part)) is None)
 
 
 def _schedule_view(pending, due, backoff, now):
