@@ -10,7 +10,7 @@
 workspace/runtime/workspaces/<scope>/conversations/ 工作区会话库；两处同一套规则，月段键是相对户根的原路径。结算证明复用运行工作区锁退役的同一组既有事实：链接已
 关闭且静置满宽限、不在活动集、控制面执行态不含它、无待投 guidance/wake、调度库没有它的活动运行或待停。
 
-读者：原件在读原件，缺失才读同一相对路径最近发表的打包修订；打包件读不了抛 OSError，不当缺失。迟到写先在
+读者：记录缺失或只有零字节时读同一相对路径最近发表的打包修订；打包件读不了抛 OSError，不当缺失。迟到写先在
 原 JSON 锁内把打包原字节放回原名（新 mtime，宽限内不会再被打包），再走原写口；新散件为准，字段不丢。
 回退时把前台晋升的记录和成员成对导回。调度建链的监控记录仍不导回。
 """
@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -154,6 +155,15 @@ def _latest_revisions(db, scope, stream, relatives):
     return {relative: value[1] for relative, value in latest.items()}
 
 
+def task_record_written(path: Path) -> bool:
+    """只把缺失或零字节普通文件视作未写，不能覆盖链接、目录或非空坏件。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 没有散件，仍须核对同户打包记录
+        return False
+    return not stat.S_ISREG(info.st_mode) or info.st_size > 0
+
+
 def restore_packed_task_record(path, *, blocking: bool = True) -> bool:
     """迟到写的前置：记录原件缺失而有打包修订时，在原 JSON 锁内把打包原字节写回原名；返回是否写回。
 
@@ -161,13 +171,13 @@ def restore_packed_task_record(path, *, blocking: bool = True) -> bool:
     它们只在线程锁内由 task_history 改写，缺失时读打包件、改后写新散件即可。blocking 沿调用方的取锁方式。"""
     path = Path(path)
     located = _locate(path)
-    if located is None or located[0] != TASK_RECORD_STREAM or os.path.lexists(path):
+    if located is None or located[0] != TASK_RECORD_STREAM or task_record_written(path):
         return False
     found = read_packed_task_files((path,)).get(path)
     if found is None:
         return False
     with locked_json_path(path, blocking=blocking):
-        if os.path.lexists(path):
+        if task_record_written(path):
             return False
         write_private_text_file_atomic_unlocked(path, found.data.decode("utf-8", "surrogateescape"),
                                                ensure_parent_private=False, preserve_bytes=True)

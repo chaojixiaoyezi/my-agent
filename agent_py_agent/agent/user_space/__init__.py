@@ -71,6 +71,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "pack_task_records_slice": ("task_record_pack", "pack_task_records_slice"),
     "read_packed_task_files": ("task_record_pack", "read_packed_task_files"),
     "restore_packed_task_record": ("task_record_pack", "restore_packed_task_record"),
+    "task_record_written": ("task_record_pack", "task_record_written"),
     "PackBudgetSpent": ("run_dir_pack", "PackBudgetSpent"),
     "RUN_PACK_ORIGIN": ("run_dir_pack", "RUN_PACK_ORIGIN"),
     "RUN_PACK_ORIGIN_KEY": ("run_dir_pack", "RUN_PACK_ORIGIN_KEY"),

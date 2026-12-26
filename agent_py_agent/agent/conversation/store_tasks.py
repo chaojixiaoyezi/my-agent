@@ -297,7 +297,13 @@ def _packed_link_text(path: Path, packed: dict | None = None) -> str:
 # 函数用途: 一批任务记录里原件缺失的，一次读出本户打包件；打包件读不了时每个缺原件的路径都带上这个读错，
 #   逐条读取原样报错，不再逐条重读。
 def _packed_links(paths) -> dict:
-    missing = [path for path in paths if not os.path.lexists(path)]
+    missing = []
+    for path in paths:
+        try:
+            if not _record_written(path):
+                missing.append(path)
+        except OSError:  # keep: 无法核实散件，交给逐条读取报告原始错误
+            continue
     if not missing:
         return {}
     from ..user_space import read_packed_task_files
@@ -324,7 +330,7 @@ def _absent_task_links(storage: ConversationStorage, task_ids) -> set[str]:
 # LLM: 迟到写入口的前置：原件已打包删除时，先在原 JSON 锁内把打包原字节放回原名，后续原写口照常读改写，新散件为准。
 # 函数用途: 写任务记录前恢复已打包的原件；返回是否放回，没有打包件时不做任何事。blocking 沿原写口的取锁方式。
 def _restore_packed_link(path: Path, *, blocking: bool = True) -> bool:
-    if os.path.lexists(path):
+    if _record_written(path):
         return False
     from ..user_space import restore_packed_task_record
 
@@ -335,7 +341,7 @@ def _restore_packed_link(path: Path, *, blocking: bool = True) -> bool:
 #   打包先发表、后删原件，这样判出的缺失就是记录不存在，直接返回，不取锁、不留空锁文件；其余都进锁内读改写。
 # 函数用途: 判断一条任务记录在原件和打包件里都不存在。
 def _task_link_absent(path: Path) -> bool:
-    return not os.path.lexists(path) and not _restore_packed_link(path) and not os.path.lexists(path)
+    return not _record_written(path) and not _restore_packed_link(path) and not _record_written(path)
 
 
 # LLM: 任务记录 require_existing 读改写的统一入口：先放回已打包的原件；放回检查与取锁之间若被打包页删掉原件，
@@ -365,14 +371,14 @@ def update_task_link_file(
 # LLM: bind 的更新器在原 JSON 锁内：原件缺失而本户有打包修订时以它为当前值合并，绝不按“新任务”重建或复活终态。
 # 函数用途: 返回原 JSON 锁内的当前记录字典（原件优先，缺失读打包件，都没有为空）。
 def _current_link_payload(path: Path, data: dict[str, Any]) -> dict[str, Any]:
-    if data or os.path.lexists(path):
+    if data or _record_written(path):
         return data
     try:
         text = _packed_link_text(path)
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: 同户同路径没有已经发表的打包修订
         return data
     payload = json.loads(text)
-    if not isinstance(payload, dict):
+    if not isinstance(payload, dict) or payload.get("task_id") != path.stem or not payload.get("thread_id"):
         raise DataCorruptionError(f"conversation task link is unreadable: {path.stem}")
     return payload
 
@@ -416,8 +422,10 @@ def _read_task_link(
             if gone:
                 raise
             text = _packed_link_text(resolved_path, packed)
-        if not text:  # absent: 刚建的记录还没写到盘上就断电，只剩空文件，和没建过一样
-            raise FileNotFoundError(resolved_path)
+        if not text and not gone:
+            # 空散件不能遮住已结算的原件，打包内容也不能按空散件的指纹缓存。
+            text = _packed_link_text(resolved_path, packed)
+            before_fp = None
         payload = json.loads(text)
         if not isinstance(payload, dict):
             raise ValueError(f"conversation task link is {type(payload).__name__}, expected object")
@@ -622,9 +630,10 @@ def _sync_task_workspace_summary_status(
         write_private_text_file_atomic(summary_path, next_text)
 
 
-# 函数用途: 这条任务记录写进过内容没有；断电后剩下的空文件等于没建过。
 def _record_written(path: Path) -> bool:
-    return path.exists() and path.stat().st_size > 0
+    from ..user_space import task_record_written
+
+    return task_record_written(path)
 
 
 # LLM: 重复绑定保留终态/身份/已发布路径及选择marker；typed pending只传给真正新建分支，不为旧任务补资格。
