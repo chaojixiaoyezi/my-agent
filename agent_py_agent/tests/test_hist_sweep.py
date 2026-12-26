@@ -315,6 +315,56 @@ def test_daily_repair_finishes_on_busy_home(tmp_path, monkeypatch, owner):
     assert costs[1][1]["total"] <= costs[0][1]["total"] + 12
 
 
+# 函数用途: 同户旧任务由新进程重新接管。仅补关页里出现的软链接和异户记录也不能作为终态证明。
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_restart_repairs_cancelled_without_trusting_other_owners(tmp_path, monkeypatch, owner):
+    costs = []
+    for count in _COUNTS:
+        home = tmp_path / str(count) / "owners" / owner
+        scheduler = _history(home, owner, count)
+        repo = scheduler.runtime.agent.subagents.runtime_db
+        _round(scheduler, 1000, True)
+        links = scheduler.store.storage.tasks_dir
+        outside = home.parent / "other.json"
+        outside.write_text('{"task_id":"alias","status":"completed","thread_id":"thread"}', encoding="utf-8")
+        (links / "alias.json").symlink_to(outside)
+        (links / "foreign.json").write_text(json.dumps({
+            "task_id": "foreign", "owner_id": "another-owner", "status": "completed", "thread_id": "thread",
+        }), encoding="utf-8")
+        _files(scheduler, "legacy", "active")
+        link, state = _files(scheduler, "cancelled", "active", address=False)
+        state.with_name("run_workspace.json").write_text(json.dumps({
+            "task_id": "cancelled", "run_id": "cancelled", "request_id": "cancelled",
+        }), encoding="utf-8")
+        runs = {}
+        for task_id in ("cancelled", "alias", "foreign"):
+            run = repo.record_run_creation(owner_id=owner, goal="检查", conversation_task_id=task_id,
+                                           run_id=task_id, role="main")
+            repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=run["attempt_id"],
+                                  status="cancelled" if task_id == "cancelled" else "done")
+            runs[task_id] = run["task_run_id"]
+        with _measure(monkeypatch, home) as (calls, _):
+            _round(scheduler, 1300, True)
+        costs.append(calls)
+        assert all(repo.get_task_run(run_id)["closed_at"] == 0 for run_id in runs.values())
+        assert not repo.list_pending_wakes()
+        subprocess.run(
+            [sys.executable, "-c",
+             "import sys, pathlib\n"
+             "from agent_py_agent.tests.test_hist_sweep import _round, _scheduler\n"
+             "_round(_scheduler(pathlib.Path(sys.argv[1]), sys.argv[2]), 1301, False)",
+             str(home), owner], check=True, timeout=30,
+        )
+        assert json.loads(link.read_text())["status"] == "cancelled"
+        assert json.loads(state.read_text())["status"] == "CANCELLED"
+        assert repo.get_task_run(runs["cancelled"])["closed_at"] > 0
+        assert all(repo.get_task_run(runs[key])["closed_at"] == 0 for key in ("alias", "foreign"))
+        assert [row["root_task_id"] for row in repo.list_pending_wakes()] == ["legacy"]
+    print("补关", owner, costs)
+    assert costs[1]["total"] <= costs[0]["total"] + 12
+    assert all(not cost["task_pages"] and not cost["run_pages"] for cost in costs)
+
+
 # 函数用途: 在相同的模拟时钟上比较真实规划器看望空闲户和后台读盘户的次数。
 def _visits(scheduler, clock, *, discovery_running):
     supervisor = object.__new__(loops._BackgroundMainSupervisor)
