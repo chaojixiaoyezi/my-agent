@@ -37,6 +37,9 @@ def isolate(tree: Path, root: Path) -> None:
 def _serve(fd: int) -> None:
     from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
     from agent_py_agent.agent.gateway_parts import http_service
+    from agent_py_agent.agent.gateway_parts.daemon_control import (
+        write_targeted_gateway_stop_request,
+    )
     from agent_py_agent.cli import gateway_process
 
     pending = deque()
@@ -81,9 +84,20 @@ def _serve(fd: int) -> None:
                     pending.extend(json.loads(line))
                     http_service.GatewayHTTPHandler(peer, ("127.0.0.1", 0), server)
 
+    # 函数用途: 正常收尾与父进程被杀都会关闭专用连接，网关只请求自己的进程代次退出。
+    def until_disconnect(context):
+        try:
+            dispatch(context)
+        finally:
+            paths = context.paths
+            if not write_targeted_gateway_stop_request(
+                paths.pid, paths.stop_request, target_pid=os.getpid(), reason="history gate",
+            ):
+                raise RuntimeError(f"无法确认网关代次 {paths.pid}")
+
     # 函数用途: 等待原启动流程组装好 agent 和 paths，主线程继续执行原有服务循环。
     def serve(context, *, memory_tracing=None):
-        threading.Thread(target=dispatch, args=(context,), name="history-http", daemon=True).start()
+        threading.Thread(target=until_disconnect, args=(context,), name="history-http", daemon=True).start()
         return original(context, memory_tracing=memory_tracing)
 
     EchoBackend.generate = generate
@@ -161,9 +175,6 @@ class Client:
 @contextmanager
 def gateway(root: Path, preload=None):
     from agent_py_agent.agent.common.home_paths import home_paths
-    from agent_py_agent.agent.gateway_parts.daemon_control import (
-        write_targeted_gateway_stop_request,
-    )
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.status_rendering import wait_for_gateway_readiness
 
@@ -197,9 +208,6 @@ def gateway(root: Path, preload=None):
             a.settimeout(60)
             yield Client(a, paths)
             a.shutdown(socket.SHUT_WR)
-            if not write_targeted_gateway_stop_request(paths.pid, paths.stop_request,
-                                                       target_pid=child.pid, reason="history gate"):
-                raise RuntimeError(f"网关代次不匹配，见 {log_path}")
             if child.wait(timeout=60):
                 raise RuntimeError(f"网关非正常退出 {child.returncode}，见 {log_path}")
         finally:
