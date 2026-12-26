@@ -679,7 +679,8 @@ class ScheduleTool(BaseTool):
         schedule = prepared.schedule or _schedule_from_params(self.agent, params, now=current)
         execution = validate_execution_for_agent(self.agent, params.get("execution"))
         policy = normalize_policy(params.get("policy"))
-        delivery = validate_delivery_targets(self.agent, creation_delivery(self.agent, thread_id, delivery_from_params(params)))
+        requested_delivery = delivery_from_params(params)
+        delivery = validate_delivery_targets(self.agent, creation_delivery(self.agent, thread_id, requested_delivery))
         from .execution_policy import schedule_execution_thread, schedule_source_thread_id
 
         source_thread_id = schedule_source_thread_id(self.agent, thread_id)
@@ -726,6 +727,13 @@ class ScheduleTool(BaseTool):
                                          credential_report=asset_input.get("credential_report"))
         payload = json.loads(outcome.output)
         payload["deduplicated"] = deduped
+        if not deduped and requested_delivery is None and job["delivery"]["mode"] == "local":
+            notice = "这个监控只留记录，不会发消息；要发回这个聊天就用 delivery.mode=origin 改一下"
+            call = {"action": "update", "job_id": job["job_id"], "delivery": {"mode": "origin"}}
+            payload = {"hint": notice + "。必须告诉用户这一点。用户要求发回时再调 schedule 的 next_call。",
+                       "next_call": call, **payload}
+            payload["settings_summary"] = notice + "。" + payload["settings_summary"]
+            outcome.result_envelope["settings_summary"] = payload["settings_summary"]
         return replace(outcome, output=json.dumps(payload, ensure_ascii=False))
 
     # LLM: 只更新显式字段，事件来源使用同次锁外网络预检；已预留run保持原冻结策略，写入仍持原群权限锁。

@@ -1,0 +1,48 @@
+"""只在新监控默认留档时明确提醒，并能原样提交回执里的更新。"""
+import json
+
+import pytest
+
+from agent_py_agent.agent.scheduler.tool import ScheduleTool
+from agent_py_agent.agent.tooling.input_schema import validate_tool_input
+from agent_py_agent.tests.test_schedule_minimal_tool import _agent_for_owner
+
+
+@pytest.mark.parametrize(("provider", "kind", "owner", "default", "explicit", "expected", "warn"), [
+    ("feishu", "user", "ou_synth_1", "local", None, "local", True),
+    ("feishu", "user", "ou_synth_1", "local", "local", "local", False),
+    ("feishu", "user", "ou_synth_1", "local", "origin", "origin", False),
+    ("feishu", "user", "ou_synth_1", "origin", None, "origin", False),
+    ("local", "main", "main", "local", None, "origin", False),
+])
+def test_new_monitor_default_notice(tmp_path, provider, kind, owner, default, explicit, expected, warn):
+    agent, _, repository, _, _ = _agent_for_owner(tmp_path, provider, kind, owner)
+    agent.config.scheduler_im_default_delivery_mode = default
+    tool = ScheduleTool(agent)
+    params = {"action": "create", "name": "队列巡检", "description": "每十分钟检查队列",
+              "prompt": "检查队列", "schedule_kind": "every", "every_seconds": 600}
+    if explicit:
+        params["delivery"] = {"mode": explicit}
+    result = tool.execute(params)
+    assert result.ok, result.output
+    answer = json.loads(result.output)
+    job_id = answer["job"]["job_id"]
+    assert repository.get_job(job_id)["delivery"]["mode"] == expected
+    notice = "这个监控只留记录，不会发消息；要发回这个聊天就用 delivery.mode=origin 改一下"
+    assert (notice in result.output.splitlines()[0]) is warn
+    if not warn:
+        assert "next_call" not in answer
+        return
+    assert next(iter(answer)) == "hint"
+    assert answer["hint"].startswith(notice) and "必须告诉用户" in answer["hint"]
+    assert answer["settings_summary"].startswith(notice)
+    assert result.result_envelope["settings_summary"] == answer["settings_summary"]
+    replay = json.loads(tool.execute(params).output)
+    assert replay["deduplicated"] and "next_call" not in replay
+    call = answer["next_call"]
+    assert call == {"action": "update", "job_id": job_id, "delivery": {"mode": "origin"}}
+    assert validate_tool_input(call, tool.model_spec.input_schema).ok
+    updated = tool.execute(call)
+    assert updated.ok, updated.output
+    assert repository.get_job(job_id)["delivery"]["mode"] == "origin"
+    assert notice not in updated.output
