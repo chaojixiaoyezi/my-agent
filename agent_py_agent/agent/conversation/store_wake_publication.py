@@ -266,7 +266,7 @@ def _project_runtime_locator(storage, conn, root_key):
     with closing(_task_projection_sources(storage)) as sources, _bound_wake_root_key(root_key):
         # 套在外面一笔写事务里时，读者看不到那一笔已经改过的；这时全部由本线程自己看。
         looked = (((source, None) for source in sources) if kept.is_nested_transaction(owner_root)
-                  else kept.rows_side_by_side(owner_root, sources, partial(_look_at_source, storage)))
+                  else kept.rows_side_by_side(owner_root, sources, partial(_look_at_sources, storage)))
         faults, first_error = _project_wake_sources(storage, conn, looked)
     if faults:
         _start_root_cursor(conn, root_key=root_key)
@@ -1603,15 +1603,19 @@ def require_removed_task_locator(storage: ConversationStorage, signal: WakeSigna
 def _read_record(path: Path) -> dict[str, Any] | None:
     kept = _kept_files()
     try:
-        raw_text = (
-            kept.read(path).decode("utf-8")
-            if kept.active_ref(path) is not None
-            else path.read_text(encoding="utf-8")
-        )
-        payload = json.loads(raw_text)
+        raw = kept.read(path) if kept.active_ref(path) is not None else path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     except (OSError, ValueError) as exc:
+        raise _WakeSourceError(path, exc) from exc
+    return _parsed_record(path, raw)
+
+
+# 函数用途: 把读到的内容变成一条记录；读不懂的报错，说明是哪一份。
+def _parsed_record(path: Path, raw: bytes | str) -> dict[str, Any]:
+    try:
+        payload = json.loads(raw if isinstance(raw, str) else raw.decode("utf-8"))
+    except ValueError as exc:
         raise _WakeSourceError(path, exc) from exc
     if not isinstance(payload, dict) or not payload:
         raise _WakeSourceError(path, "wake publication record is invalid")
@@ -1675,9 +1679,9 @@ def _signal_install_paths(storage: ConversationStorage, frozen: WakeSignal) -> t
             storage.wake_quarantine_archive_path(frozen.wake_signal_id))
 
 
-def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeSignal | None:
+def _installed_signal(storage: ConversationStorage, frozen: WakeSignal, read=None) -> WakeSignal | None:
     for path in _signal_install_paths(storage, frozen):
-        payload = _read_record(path)
+        payload = (read or _read_record)(path)
         if payload is None:
             continue
         try:
@@ -2143,8 +2147,8 @@ def _task_projection_sources(storage: ConversationStorage):
     return _wake_source_paths(storage)
 
 
-def _projection_source(storage, path, *, receipt):
-    record = _read_record(path)
+def _projection_source(storage, path, *, receipt, read=None):
+    record = (read or _read_record)(path)
     if record is None:
         raise _WakeSourceError(path, "task wake record missing during rebuild")
     try:
@@ -2160,7 +2164,7 @@ def _projection_source(storage, path, *, receipt):
             if not roots:
                 return None
             try:
-                signal = _installed_signal(storage, frozen)
+                signal = _installed_signal(storage, frozen, read)
             except _WakeSourceError as exc:
                 # 回执证明精确失读位置的全部根；内容冲突不借回执宣称归属。
                 if (isinstance(exc.source_reason, OSError)
@@ -2198,13 +2202,36 @@ def _project_wake_source(storage, conn, path, *, receipt):
     return None
 
 
-# 函数用途: 替写库的线程先看一份原件要登记什么；看不懂、看不到的交回 None。
-def _look_at_source(storage, source):
-    path, receipt = source
+# 函数用途: 一份回执的信号可能放在哪几个位置；读不懂的不猜，由 _projection_source 给出准确的错误。
+def _places_of_receipt(storage, row):
     try:
-        return (_projection_source(storage, path, receipt=receipt),)
-    except _WakeSourceError:  # keep: 写库的线程会在自己的事务里重看这一份，真有错在那里登记
-        return None
+        record = None if row is None else json.loads(row[0])
+        signal = record.get("signal") if isinstance(record, dict) else None
+        return _signal_install_paths(storage, WakeSignal.from_dict(signal)) if isinstance(signal, dict) else ()
+    except (ValueError, TypeError, KeyError):  # keep: 坏回执没有可猜的位置，下面照样逐份看它、逐份报错
+        return ()
+
+
+# LLM: 用得久的人有五万多份回执；一份一份看，每份要问库三四次。这里一叠只问两次：先取回这一叠原件，再取回它们的信号可能在的位置。
+#   要不要登记仍由 _projection_source 判断，和逐份看时是同一段。
+# 函数用途: 替写库的线程先看一叠原件各要登记什么，顺序不变；看不懂、看不到的交回 None。
+def _look_at_sources(storage, pile):
+    kept = _kept_files()
+    rows = kept.read_together(path for path, _ in pile)
+    rows |= kept.read_together(place for path, receipt in pile if receipt for place in _places_of_receipt(storage, rows.get(path)))
+
+    def read(path):
+        if path not in rows:
+            return _read_record(path)
+        return None if rows[path] is None else _parsed_record(path, rows[path][0])
+
+    def look(path, receipt):
+        try:
+            return (_projection_source(storage, path, receipt=receipt, read=read),)
+        except _WakeSourceError:  # keep: 写库的线程会在自己的事务里重看这一份，真有错在那里登记
+            return None
+
+    return [look(path, receipt) for path, receipt in pile]
 
 
 # LLM: 用得久的人有五万多份回执，绝大多数早已处理完、不用登记；一份一份地看要半分钟，所以先由几个读者同时看。

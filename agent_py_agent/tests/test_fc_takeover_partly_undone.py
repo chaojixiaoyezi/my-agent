@@ -93,7 +93,7 @@ def test_one_chat_with_an_odd_dedupe_index_does_not_stop_the_other_chats(person,
             conn.execute("CREATE TABLE dedupe_head (slot, source TEXT)")
             conn.execute("INSERT INTO dedupe_head VALUES (?, ?)", ("zero" if n == 2 else 0, f"source {n}"))
     with caplog.at_level(logging.ERROR, logger=kept_files.__name__):
-        assert message_scan.ensure_owner_message_dedupe(person)
+        assert message_scan.ensure_owner_message_dedupe(person, None)
     assert caplog.text.count("OLDER_SOURCE_HELD") == 1 and "thread-2.jsonl" in caplog.text
     with kept_files.read_connection(person, scope="user") as conn:
         heads = [row[0] for row in conn.execute(

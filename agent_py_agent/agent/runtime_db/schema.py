@@ -50,6 +50,7 @@ from ..io.sqlite_scope import (
 from ..observability import health_metrics
 from .current_obligations import (
     CURRENT_OBLIGATION_INDEX_SQL,
+    RARE_EVENT_INDEX_SQL,
     foreground_obligation_schema,
     pending_foreground_event,
     rare_event,
@@ -1204,8 +1205,10 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 )
 
 
-# 1208 的诊断扩展会在运行库摘要不变时独立补回这些索引，只退役确定的旧名字。
-_RETIRED_MODEL_RECORD_INDEX_NAMES = (
+# LLM: 每问一句，事件、执行、用量这几张表都要写好几次，多一个索引就每次多改一页。这些索引的列是别的索引或唯一约束的开头几列
+#   （用量表那些只服务后台列表的筛选，沿时间索引过滤就够），查得到同样的行。1208 打开时会照自己的定义补建。
+#   删一条要把它占的页全走一遍，三 GB 的库二十几条连提交要二十多秒，所以打开时不删，由空闲车道一条一条删。
+_RETIRED_INDEX_NAMES = (
     "idx_llm_records_task_keyset", "idx_llm_records_model_keyset",
     "idx_llm_records_filter_role", "idx_llm_records_filter_status",
     "idx_llm_records_filter_task_id_role", "idx_llm_records_filter_task_id_model",
@@ -1214,7 +1217,13 @@ _RETIRED_MODEL_RECORD_INDEX_NAMES = (
     "idx_llm_records_filter_task_id_role_model", "idx_llm_records_filter_task_id_role_status",
     "idx_llm_records_filter_task_id_model_status", "idx_llm_records_filter_role_model_status",
     "idx_llm_records_filter_task_id_role_model_status",
+    "idx_agent_attempts_run", "idx_agent_attempts_stale_time", "idx_agent_attempts_status_ended", "idx_agent_runs_active_tree",
+    "idx_agent_runs_current_attempt", "idx_agent_runs_parent", "idx_agent_runs_parent_task_status", "idx_runtime_events_type",
+    "idx_runtime_events_type_identity", "idx_runtime_events_type_seq", "idx_task_runs_closed_at",
+    "idx_telemetry_task_owner", "idx_telemetry_task_status", "idx_telemetry_task_trigger", "idx_tool_operations_run",
 )
+# 老库里它和新的“少见事件”索引列完全一样，新的没建好之前由它顶着。
+_RARE_EVENT_OLD_INDEX = "idx_runtime_events_type_identity"
 
 
 # 函数用途: 独立记账没有运行库宿主，首次创建或旧版回写时才在本事务里改变账本结构。
@@ -1223,24 +1232,16 @@ def ensure_model_record_schema(conn):
     if not {"idx_llm_records_owner_created", "idx_llm_records_owner_task", "idx_llm_records_owner_model"} <= names:
         for statement in _MODEL_RECORD_SCHEMA_SQL:
             conn.execute(statement)
-    for name in _RETIRED_MODEL_RECORD_INDEX_NAMES:
-        if name in names:
-            conn.execute("DROP INDEX " + name)
 
 
-# LLM: 每问一句，事件、执行、用量这几张表都要写好几次，多一个索引就每次多改一页。这些索引的列是别的索引或唯一约束的开头几列
-#   （用量表那三个只服务后台列表的筛选，沿时间索引过滤就够），查得到同样的行。1208 打开时会照自己的定义补建。
-_RETIRED_INDEX_NAMES = (
-    *_RETIRED_MODEL_RECORD_INDEX_NAMES,
-    "idx_agent_attempts_run", "idx_agent_attempts_stale_time", "idx_agent_attempts_status_ended", "idx_agent_runs_active_tree",
-    "idx_agent_runs_current_attempt", "idx_agent_runs_parent", "idx_agent_runs_parent_task_status", "idx_runtime_events_type",
-    "idx_runtime_events_type_identity", "idx_runtime_events_type_seq", "idx_task_runs_closed_at",
-    "idx_telemetry_task_owner", "idx_telemetry_task_status", "idx_telemetry_task_trigger", "idx_tool_operations_run",
-)
+# 函数用途: 这个库里换索引还差哪几句：先补上“少见事件”那条，再逐条删退役的。都做过就是空的。
+def index_replacements(conn) -> tuple[str, ...]:
+    names = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type='index'")}
+    return (*(() if "idx_runtime_events_rare_type" in names else (RARE_EVENT_INDEX_SQL,)),
+            *(f"DROP INDEX IF EXISTS {name}" for name in _RETIRED_INDEX_NAMES if name in names))
 
 
 _RUNTIME_MIGRATION_SQL = (
-    *(f"DROP INDEX IF EXISTS {name}" for name in _RETIRED_INDEX_NAMES),
     "CREATE INDEX IF NOT EXISTS idx_wake_queue_lease ON wake_queue(status, lease_until)",
     "CREATE INDEX IF NOT EXISTS idx_task_runs_open_page ON task_runs(closed_at, created_at, task_run_id)",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_run_id ON agent_runs(run_id, created_at DESC)",
@@ -1259,10 +1260,7 @@ _RUNTIME_MIGRATION_SQL = (
 def _runtime_schema_current(conn, fingerprint):
     if not schema_is_current(conn, fingerprint):
         return False
-    if not conn.execute("PRAGMA table_info(pending_foreground_recoveries)").fetchone():
-        return False
-    return not any(row[1] in _RETIRED_MODEL_RECORD_INDEX_NAMES
-                   for row in conn.execute("PRAGMA index_list(llm_call_records)"))
+    return conn.execute("PRAGMA table_info(pending_foreground_recoveries)").fetchone() is not None
 
 
 # LLM: RuntimeDB 迁移仅对内部固定表名查询 PRAGMA 元数据，操作失败返回 False；不接受外部表名，不在此执行 DDL 或提交。
@@ -1959,15 +1957,17 @@ class RuntimeSchemaMixin:
                     # 并发连接已先完成本列迁移，目标态已达成。
         # WK-INT: 状态机索引在迁移后统一确保（列可能由 ALTER 补上，基础
         # schema 阶段建索引会因列缺失失败；CREATE IF NOT EXISTS 幂等）。
-        # 首次接管只沿稀有事件索引找恢复记录。建表、安装触发器、补齐旧待办与结构盖章同事务。
+        # 首次接管只沿按事件类型排的索引找恢复记录。建表、安装触发器、补齐旧待办与结构盖章同事务。
         installed = conn.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_foreground_recoveries'"
         ).fetchone()
         RuntimeSchemaMixin._execute_runtime_schema(conn, _RUNTIME_MIGRATION_SQL)
+        if _RARE_EVENT_OLD_INDEX not in {row[1] for row in conn.execute("PRAGMA index_list(runtime_events)")}:
+            conn.execute(RARE_EVENT_INDEX_SQL)
         if not installed:
             conn.execute(
                 "INSERT OR IGNORE INTO pending_foreground_recoveries(attempt_id) "
-                "SELECT e.attempt_id FROM runtime_events e INDEXED BY idx_runtime_events_rare_type "
+                "SELECT e.attempt_id FROM runtime_events e "
                 f"WHERE {rare_event('e.')} AND {pending_foreground_event()}"
             )
 

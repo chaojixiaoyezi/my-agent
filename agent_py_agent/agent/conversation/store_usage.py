@@ -8,7 +8,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -55,6 +55,7 @@ from .usage_index import (
     read_thread_total,
     resolve_usage_space,
     switch_usage_space,
+    take_over_in_batches,
     usage_coverage,
 )
 
@@ -170,6 +171,12 @@ class ModelUsageStore:
         self._update_thread_atomic = update_thread_atomic
         self._update_thread_display_atomic = update_thread_display_atomic or update_thread_atomic
 
+    # 函数用途: 网关启动后替这个人把旧的用量账一批一批接进库，每接完一批交回来一次。
+    def take_over_older(self) -> Iterator[None]:
+        if self._resolved_space is not None and _has_legacy_usage_artifacts(self._directory):
+            yield from take_over_in_batches(*self._resolved_space, self._directory, scope_fn=_model_usage_scope,
+                                            identity_fn=_model_usage_identity_payload)
+
     # LLM: 文件名仍来自精确 thread_id 的既有映射；路径不从提示词、cwd 或模型回复推导。
     # 函数用途: 定位本领域原有的单会话 JSONL 用量账本。
     def _path(self, thread_id: str) -> Path:
@@ -195,6 +202,7 @@ class ModelUsageStore:
                 owner_root,
                 space,
                 self._directory,
+                thread_id,
                 scope_fn=_model_usage_scope,
                 identity_fn=_model_usage_identity_payload,
             )
@@ -353,7 +361,7 @@ class ModelUsageStore:
     def audit_thread_ids(self, *, since):
         if self._resolved_space is not None:
             owner, space = self._resolved_space
-            mode = ensure_space_for_read(owner, space, self._directory, scope_fn=_model_usage_scope,
+            mode = ensure_space_for_read(owner, space, self._directory, None, scope_fn=_model_usage_scope,
                                          identity_fn=_model_usage_identity_payload)
             if mode == "db":
                 return audit_window_sources(owner, space, since)
@@ -399,6 +407,7 @@ class ModelUsageStore:
                 owner_root,
                 space,
                 self._directory,
+                None,
                 scope_fn=_model_usage_scope,
                 identity_fn=_model_usage_identity_payload,
             )
@@ -469,6 +478,7 @@ class ModelUsageStore:
                 owner_root,
                 space,
                 self._directory,
+                thread_id,
                 scope_fn=_model_usage_scope,
                 identity_fn=_model_usage_identity_payload,
             )
@@ -496,6 +506,7 @@ class ModelUsageStore:
                 owner_root,
                 space,
                 self._directory,
+                normalized,
                 scope_fn=_model_usage_scope,
                 identity_fn=_model_usage_identity_payload,
             )
@@ -550,6 +561,7 @@ class ModelUsageStore:
                     owner_root,
                     space,
                     self._directory,
+                    normalized,
                     scope_fn=_model_usage_scope,
                     identity_fn=_model_usage_identity_payload,
                 )
@@ -653,6 +665,7 @@ class ModelUsageStore:
                 owner_root,
                 space,
                 self._directory,
+                normalized,
                 scope_fn=_model_usage_scope,
                 identity_fn=_model_usage_identity_payload,
             )
@@ -688,7 +701,7 @@ def _usage_summary_state() -> dict[str, Any]:
 
 # 函数用途: 按原求和口径把一条用量事件折进汇总状态。
 def _fold_usage_summary(state: dict[str, Any], event: ThreadModelUsageEvent) -> None:
-    _accumulate_usage_summary(state, event)
+    _accumulate_usage_summary(state, [event])
     _count_unknown_purpose_keys(_purpose_rows(event.model_calls))
 
 
@@ -703,14 +716,16 @@ def _count_projected_purposes(counts):
                     keys[key] = keys.get(key, 0) + count
 
 
-def _accumulate_usage_summary(state: dict[str, Any], event: ThreadModelUsageEvent) -> None:
-    breakdown = event.model_calls.get("usage_breakdown")
-    breakdown = breakdown if isinstance(breakdown, dict) else {}
-    _sum_usage_partition(state["provider"], breakdown.get("provider"))
-    _sum_usage_partition(state["estimated"], breakdown.get("estimated"))
-    state["calls"] = _sum_model_call_summaries([state["calls"], event.model_calls], count_unknown=False)
-    state["count"] += 1
-    state["known"] = state["known"] and "purpose_breakdown" in event.model_calls
+def _accumulate_usage_summary(state: dict[str, Any], events: list[ThreadModelUsageEvent]) -> None:
+    calls = [event.model_calls for event in events]
+    for one in calls:
+        breakdown = one.get("usage_breakdown")
+        breakdown = breakdown if isinstance(breakdown, dict) else {}
+        _sum_usage_partition(state["provider"], breakdown.get("provider"))
+        _sum_usage_partition(state["estimated"], breakdown.get("estimated"))
+        state["known"] = state["known"] and "purpose_breakdown" in one
+    state["calls"] = _sum_model_call_summaries([state["calls"], *calls], count_unknown=False)
+    state["count"] += len(calls)
 
 
 # 函数用途: 由折叠状态生成与原精确汇总相同结构的结果。
@@ -1047,7 +1062,7 @@ def _sum_purpose_breakdowns(summaries: list[dict[str, Any]], *, count_unknown: b
         _count_unknown_purpose_keys(purpose for row in rows for purpose in row)
     purposes = [*_PURPOSES, *sorted({purpose for row in rows for purpose in row} - set(_PURPOSES))]
     return {"schema": _PURPOSE_SCHEMA, **{
-        purpose: _sum_model_call_summaries([row.get(purpose, {}) for row in rows], include_purposes=False)
+        purpose: _sum_model_call_summaries([row[purpose] for row in rows if purpose in row], include_purposes=False)
         for purpose in purposes
     }}
 

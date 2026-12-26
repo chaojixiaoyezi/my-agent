@@ -76,7 +76,8 @@ def test_background_due_lease_starts_after_publication_in_order(tmp_path, monkey
     if phase != "absent":
         context.cold_start_ready_event = ready
     monkeypatch.setattr(loops, "_BackgroundMainSupervisor", lambda ctx: SimpleNamespace(poll_interval=1))
-    for name in ("_start_orphan_reconcile_loop", "_start_owner_maintenance_loop", "_start_storage_migration_loop"):
+    for name in ("_start_orphan_reconcile_loop", "_start_owner_maintenance_loop", "_start_storage_migration_loop",
+                 "_start_older_data_pass"):
         monkeypatch.setattr(loops, name, lambda *args: None)
 
     def due(*args):

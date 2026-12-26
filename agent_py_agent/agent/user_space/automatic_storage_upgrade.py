@@ -69,12 +69,13 @@ class AutomaticStorageUpgrade:
     def _policy(self, owner):
         from ..local_storage.maintenance import LOCAL_STORE_VACUUM_FREE_PERCENT
         from ..local_storage.shadow_rebuild import SHADOW_REBUILD_BACKUP_RETENTION_DAYS
+        from ..runtime_db.current_obligations import RARE_EVENT_INDEX_SQL
         from ..runtime_db.operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
         from ..runtime_db.schema import RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION
 
         config = self.agent.config
         store = getattr(self.agent, "local_store", None) if owner == self.base_home else None
-        return (RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION, TOOL_OPERATION_CREATED_INDEX_SQL,
+        return (RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION, TOOL_OPERATION_CREATED_INDEX_SQL, RARE_EVENT_INDEX_SQL,
                 SHADOW_REBUILD_BACKUP_RETENTION_DAYS, LOCAL_STORE_VACUUM_FREE_PERCENT,
                 getattr(config, "runtime_db_operation_index_budget_ms", 0),
                 getattr(config, "local_store_shadow_rebuild_budget_seconds", 0),

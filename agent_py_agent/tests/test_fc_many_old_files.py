@@ -177,7 +177,7 @@ def test_many_old_little_databases_are_read_side_by_side_too(person, monkeypatch
 
     monkeypatch.setattr(message_scan, "_read_older_dedupe", noted)
     with caplog.at_level(logging.WARNING, logger=message_scan.__name__):
-        assert message_scan.ensure_owner_message_dedupe(person)
+        assert message_scan.ensure_owner_message_dedupe(person, None)
     assert len(names) > 1 and all(name.startswith("older-files") for name in names)
     said = [record.getMessage().split()[0] for record in caplog.records if record.name == message_scan.__name__]
     assert said == ["TRANSCRIPT_LEGACY_DEDUPE_SKIPPED"]

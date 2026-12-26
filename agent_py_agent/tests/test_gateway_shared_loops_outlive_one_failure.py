@@ -106,8 +106,9 @@ def test_background_main_starts_by_itself_after_the_database_was_busy_at_start(t
     monkeypatch.setattr(gateway_loops._BackgroundMainSupervisor, "_new_owner_scheduler",
                         _busy_twice(calls, lambda self, base: SimpleNamespace(runtime=SimpleNamespace(agent=base))))
     monkeypatch.setattr(gateway_loops._BackgroundMainSupervisor, "tick", lambda self: ticks.append(self))
-    for lane in ("orphan_reconcile", "owner_maintenance", "storage_migration", "scheduler_due"):
-        monkeypatch.setattr(gateway_loops, f"_start_{lane}_loop", lambda *_: None)
+    for lane in ("orphan_reconcile_loop", "owner_maintenance_loop", "storage_migration_loop", "scheduler_due_loop",
+                 "older_data_pass"):
+        monkeypatch.setattr(gateway_loops, f"_start_{lane}", lambda *_: None)
 
     thread = threading.Thread(target=gateway_loops._gateway_background_main_loop, args=(context, stop), daemon=True)
     thread.start()

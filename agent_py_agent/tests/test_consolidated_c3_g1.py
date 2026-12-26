@@ -1180,6 +1180,7 @@ def test_unreadable_canonical_usage_is_not_complete_after_projection_rebuild(tmp
         index._owner_root,
         index._space,
         index.source.parent,
+        index.source.stem,
         scope_fn=lambda row: ('thread',),
         identity_fn=lambda ev: {'event_id': ev.event_id},
     )

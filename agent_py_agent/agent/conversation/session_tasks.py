@@ -974,6 +974,11 @@ class SessionTaskStore:
 
         return SessionTaskPendingIndex(self._dir(), reader=self._list_index().reader)
 
+    # 函数用途: 网关启动后替这个人先把派活名单和学习待办建好。
+    def take_over_older(self) -> None:
+        self._list_index().take_over_older()
+        self._learning_index().take_over_older()
+
     # LLM: 每次最多回填128条；热页SQL候选含分页探路行合计至多16条，未追平明确 partial。
     # 函数用途: 向维护者返回学习欠账及原分页覆盖状态。
     def pending_learning_page(self, *, limit=16, cursor=None, deadline=None, config=None):

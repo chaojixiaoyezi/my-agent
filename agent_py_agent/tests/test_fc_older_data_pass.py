@@ -1,0 +1,285 @@
+"""升级后第一次启动：后台替大家先把旧数据转好。谁先开口，只等他自己要用的那几样；停机、出错都不丢东西。"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from contextlib import ExitStack, closing
+from pathlib import Path
+
+import pytest
+
+from agent_py_agent.agent.common.packed_body import unpack
+from agent_py_agent.agent.conversation import ConversationStore, message_scan, usage_index
+from agent_py_agent.agent.conversation import store_usage as usage
+from agent_py_agent.agent.gateway_parts import older_data_pass
+from agent_py_agent.agent.gateway_parts.older_data_pass import OlderDataPass
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
+from agent_py_agent.agent.user_space.storage_migration import foreground_activity, is_speaking
+
+KEPT_VIEW = False
+_TALKS = "workspace/runtime/workspaces/main-0123456789ab/conversations"
+_WAKES = f"{_TALKS}/wake_queue/handled"
+
+
+@pytest.fixture
+def homes(tmp_path):
+    main = tmp_path / "home/owners/local/main"
+    others = [tmp_path / f"home/owners/providers/feishu/users/ou_{n}" for n in range(3)]
+    gateway = main / "workspace/runtime/services/gateway"
+    for home in (*others, main, gateway):
+        home.mkdir(parents=True)
+    kept_files.declare_writable_process()
+    yield gateway, tmp_path / "home/owners", main, others
+    for home in (*others, main):
+        kept_files.close_connections(home, scope="user")
+    kept_files.close_connections(gateway, scope="gateway")
+
+
+def _request(thread, number):
+    return {"thread_id": thread, "event_id": f"event-{number}", "request_id": f"request-{number % 2}", "source": "test",
+            "now": 5.0 + number, "model_calls": {"schema": "model_call_summary.v1", "physical_model_attempt_count": number + 1,
+                                                 "models": ["test-model"]}}
+
+
+def _old_ledgers(home, names):
+    folder = home / _TALKS / "model_usage"
+    folder.mkdir(parents=True)
+    for name in names:
+        lines = [usage_index.serialize_usage_event_line(usage._thread_model_usage_event(_request(name, n))) for n in range(4)]
+        (folder / f"{name}.jsonl").write_bytes(b"".join(lines))
+    return folder
+
+
+def _old_dedupes(home, count):
+    folder = home / _TALKS / "messages"
+    folder.mkdir(parents=True, exist_ok=True)
+    for n in range(count):
+        with closing(sqlite3.connect(folder / f".thread-{n}.jsonl.dedupe.sqlite3")) as conn, conn:
+            conn.execute("CREATE TABLE dedupe_head (slot, source TEXT)")
+            conn.execute("INSERT INTO dedupe_head VALUES (0, ?)", (f"source {n}",))
+    return folder
+
+
+def _old_home(home, count=5):
+    made = {home / _WAKES / f"wake-{n}.json": json.dumps({"n": n}).encode() for n in range(count)}
+    (home / _WAKES).mkdir(parents=True)
+    for path, body in made.items():
+        path.write_bytes(body)
+        path.with_name(path.name + ".lock").touch()
+    _old_ledgers(home, [f"thread-{n}" for n in range(count)])
+    _old_dedupes(home, count)
+    return made
+
+
+def _rows(home, sql):
+    with kept_files.read_connection(home, scope="user") as conn:
+        return [tuple(row) for row in conn.execute(sql)]
+
+
+def _all_usage(home):
+    return (_rows(home, "SELECT * FROM model_usage_events ORDER BY thread_id, byte_offset"),
+            [(*row[:3], json.loads(unpack(row[3]))) for row in _rows(
+                home, "SELECT thread_id, scope_key, last_offset, state FROM model_usage_totals ORDER BY 1, 2")],
+            _rows(home, "SELECT * FROM model_usage_source_issues"))
+
+
+def _run(gateway, owners, main, stop=None):
+    said = []
+    OlderDataPass(gateway, owners, main, said.append).run(stop or threading.Event())
+    return said
+
+
+def test_everybody_is_ready_after_the_first_start_and_the_next_start_only_looks_at_the_mark(homes, monkeypatch):
+    gateway, owners, main, others = homes
+    made = {path: body for home in (main, *others) for path, body in _old_home(home).items()}
+    said = _run(gateway, owners, main)
+    assert [line.split()[0] for line in said] == ["status=started", "status=everybody_answers_at_once", "status=done"]
+    assert said[0].endswith("people=4") and said[2].endswith("left_for_first_use=0")
+    assert {path: kept_files.read(path) for path in made} == made
+    for home in (main, *others):
+        assert not any((home / _WAKES).iterdir())
+        assert not any((home / _TALKS / "messages").iterdir())
+        assert not any(name.endswith(".jsonl") for name in os.listdir(home / _TALKS / "model_usage"))
+        assert ConversationStore(home / _TALKS).model_usage.summary("thread-3")["event_count"] == 4
+        assert _rows(home, "SELECT count(*) FROM message_dedupe_state") == [(5,)]
+    monkeypatch.setattr(OlderDataPass, "_people", lambda *_args: pytest.fail("looked at the people again"))
+    assert _run(gateway, owners, main) == []
+
+
+def test_the_last_one_to_speak_comes_first_and_the_bulky_rest_comes_after_everybody(homes, monkeypatch):
+    gateway, owners, main, others = homes
+    done = []
+    for name in ("_needed_to_answer", "_the_rest"):
+        monkeypatch.setattr(older_data_pass, name, lambda home, name=name: done.append((name, home)) or iter(()))
+    for age, home in ((300, others[0]), (100, others[1]), (200, main)):
+        (home / "runtime.db").touch()
+        os.utime(home / "runtime.db", (time.time() - age, time.time() - age))
+    _run(gateway, owners, main)
+    order = [others[1], main, others[0], others[2]]
+    assert done == [("_needed_to_answer", home) for home in order] + [("_the_rest", home) for home in order]
+
+
+def test_one_who_fails_is_tried_once_more_and_then_left_for_his_first_use(homes, monkeypatch):
+    gateway, owners, main, others = homes
+    tried, broken = [], {others[0]: 1, others[1]: 2}
+
+    def needed(home):
+        tried.append(home)
+        if broken.get(home, 0) > 0:
+            broken[home] -= 1
+            raise sqlite3.OperationalError("database is locked")
+        return iter(())
+
+    monkeypatch.setattr(older_data_pass, "_needed_to_answer", needed)
+    said = _run(gateway, owners, main)
+    assert len(tried) == 6 and tried.count(others[0]) == tried.count(others[1]) == 2
+    assert said[-1].endswith("left_for_first_use=1")
+    assert _run(gateway, owners, main)[-1].endswith("left_for_first_use=0")  # 没有记成转完，下次启动又来一遍
+
+
+def test_one_who_begins_to_speak_gets_his_database_at_once_and_is_finished_after_the_others(homes, monkeypatch):
+    """转到一半他开口了：写了一半的整笔撤掉，库马上让出来；先去转别人的，他说完再回来转完。"""
+    gateway, owners, main, others = homes
+    made = {path: body for home in (main, others[0]) for path, body in _old_home(home, 60).items()}
+    for age, home in ((200, others[0]), (100, main)):
+        (home / "runtime.db").touch()
+        os.utime(home / "runtime.db", (time.time() - age, time.time() - age))
+    read, speaking, finished = kept_files.OlderFiles.read, ExitStack(), []
+    look = older_data_pass.OlderDataPass._take_over
+
+    def noted(older, path):
+        if main in path.parents and len(finished) == 0 and not is_speaking(main):
+            speaking.enter_context(foreground_activity(main))
+        return read(older, path)
+
+    def looked(self, home, work, stop):
+        result = look(self, home, work, stop)
+        if home == main and not result and is_speaking(main):
+            assert all(path.exists() for path in made if main in path.parents)
+            with kept_files.transaction(main, scope="user", wait_ms=0) as conn:  # 他这句话马上就能写
+                assert conn.execute("SELECT count(*) FROM kept_files").fetchone()[0] == 0
+        finished.extend([home] if result else [])
+        if len(finished) == 2 * len(others):  # 别人两样都转好了，他这句话才说完
+            speaking.close()
+        return result
+
+    monkeypatch.setattr(kept_files.OlderFiles, "read", noted)
+    monkeypatch.setattr(older_data_pass.OlderDataPass, "_take_over", looked)
+    assert _run(gateway, owners, main)[-1].endswith("left_for_first_use=0")
+    assert finished == [*finished[:6], main, main] and main not in finished[:6]
+    assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
+
+
+def test_a_stop_in_the_middle_loses_nothing_and_leaves_the_database_free(homes, monkeypatch):
+    gateway, owners, main, _others = homes
+    made, stop, read = _old_home(main, 60), threading.Event(), kept_files.OlderFiles.read
+    seen = []
+
+    def noted(older, path):
+        seen.append(path)
+        if len(seen) == 20:
+            stop.set()
+        return read(older, path)
+
+    monkeypatch.setattr(kept_files.OlderFiles, "read", noted)
+    said = _run(gateway, owners, main, stop)
+    assert said[-1].startswith("status=stopped") and len(seen) < 60
+    assert all(path.exists() for path in made) and not kept_files.is_family_marked(main, FAMILIES["user_ws_wake_handled"])
+    with kept_files.transaction(main, scope="user", wait_ms=0) as conn:  # 没有谁还占着他的库
+        assert conn.execute("SELECT count(*) FROM kept_files").fetchone()[0] == 0
+    _run(gateway, owners, main)
+    assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
+
+
+def test_who_speaks_first_takes_only_his_own_conversation(homes, monkeypatch):
+    """几万份旧账本里，问一句只接眼前这个会话的那一份；后台接完以后，和一次全接的一行不差。"""
+    gateway, owners, main, others = homes
+    names = [f"thread-{n}" for n in range(9)]
+    for home in others[:2]:
+        twice = _old_ledgers(home, names) / "thread-8.jsonl"
+        twice.write_bytes(twice.read_bytes() * 2)  # 同一笔记了两次的，原件留着
+    whole, piecemeal = (ConversationStore(home / _TALKS).model_usage for home in others[:2])
+    assert whole.summary("thread-2")["event_count"] == 4
+    assert [path.stem for path in (others[0] / _TALKS / "model_usage").glob("*.jsonl")] == ["thread-8"]
+    monkeypatch.setattr(usage_index, "_USAGE_BATCH_LEDGERS_COUNT", 3)
+    folder = others[1] / _TALKS / "model_usage"
+    left = lambda: sorted(path.stem for path in folder.glob("*.jsonl"))  # noqa: E731
+    for store in (whole, piecemeal):
+        store._require_thread = lambda name: name
+        store.append_once(_request("thread-2", 7))
+    assert left() == sorted(set(names) - {"thread-2"})
+    assert piecemeal.summary("thread-5")["event_count"] == 4 and left() == sorted(set(names) - {"thread-2", "thread-5"})
+    piecemeal.append_once(_request("thread-new", 1))
+    whole.append_once(_request("thread-new", 1))
+    waiting = {row[0] for row in _rows(others[1], "SELECT stem FROM model_usage_source_issues WHERE reason='pending_adoption'")}
+    assert waiting == set(left())  # 还在外面的，谁都看得出来
+    assert _run(gateway, owners, main)[-1].endswith("left_for_first_use=0")
+    assert _all_usage(others[1]) == _all_usage(others[0]) and left() == ["thread-8"]
+
+
+def test_who_speaks_first_takes_only_the_index_of_his_own_chat(homes, monkeypatch):
+    _gateway, _owners, main, _others = homes
+    folder = _old_dedupes(main, 7)
+    monkeypatch.setattr(message_scan, "_DEDUPE_BATCH_COUNT", 2)
+    own, writes, begin = folder / "thread-4.jsonl", [], kept_files.transaction
+
+    def counted(*args, **kwargs):
+        writes.append(args)
+        return begin(*args, **kwargs)
+
+    monkeypatch.setattr(kept_files, "transaction", counted)
+    kept_heads = "SELECT source_json FROM message_dedupe_state WHERE kind='head' ORDER BY 1"
+    assert message_scan.ensure_owner_message_dedupe(main, own) and len(writes) == 1
+    assert _rows(main, kept_heads) == [("source 4",)] and len(list(folder.iterdir())) == 6
+    assert message_scan.ensure_owner_message_dedupe(main, own) and len(writes) == 1  # 他那份已经在库里，不再写
+    assert message_scan.ensure_owner_message_dedupe(main, folder / "thread-0.jsonl")
+    assert len(list(message_scan.take_over_older_dedupes(main))) == 3
+    assert _rows(main, kept_heads) == [(f"source {n}",) for n in range(7)] and not any(folder.iterdir())
+
+
+def test_a_writer_waits_as_long_as_his_data_is_being_converted(tmp_path):
+    """转一类可能超过数据库统一的等待上限：那时接着等；没有人在转，照样报忙。"""
+    database, asked = kept_files.db_path_for_root(tmp_path, "user"), []
+
+    def busy(_conn):
+        asked.append(str(database) in kept_files._BEING_TAKEN_OVER)
+        if len(asked) == 3:
+            kept_files._BEING_TAKEN_OVER.discard(str(database))
+        if len(asked) < 5:
+            error = sqlite3.OperationalError("database is locked")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+
+    with kept_files._taking_over(tmp_path, "user"), pytest.raises(sqlite3.OperationalError, match="locked"):
+        kept_files._begin_when_taken_over(busy, None, database)
+    assert asked == [True, True, True, False]
+
+
+def test_a_folder_swapped_for_a_link_is_not_followed_from_the_folder_beside_it(tmp_path):
+    """收拾一叠旧文件时只重新打开最后一层：那一层换成了链接，照样不跟过去。"""
+    base, outside = tmp_path / "home/owners/local/main/conversations", tmp_path / "outside"
+    for folder in (base / "one", base / "two", outside):
+        folder.mkdir(parents=True)
+        (folder / "a.json").write_text(folder.name)
+    older = kept_files.OlderFiles()
+    with kept_files._one_folder_after_another():
+        assert older.read(base / "one/a.json") == b"one"
+        os.rename(base / "two", tmp_path / "moved")
+        (base / "two").symlink_to(outside)
+        with pytest.raises(kept_files.NoFollowPathError):
+            older.read(base / "two/a.json")
+    assert (outside / "a.json").read_text() == "outside"
+
+
+def test_what_was_seen_is_kept_small_and_reads_like_a_dictionary():
+    seen, plain = kept_files._SeenFiles(), {}
+    for n in range(40):
+        path, stamp = Path(f"/home/{n % 3}/file-{n}.json"), (1, 2**63 + n, n, -n)
+        seen[path] = plain[path] = stamp
+    del seen[Path("/home/0/file-3.json")], plain[Path("/home/0/file-3.json")]
+    assert dict(seen.items()) == plain and len(seen) == 39 and Path("/home/1/file-1.json") in seen
+    assert seen.get(Path("/home/9/none.json")) is None

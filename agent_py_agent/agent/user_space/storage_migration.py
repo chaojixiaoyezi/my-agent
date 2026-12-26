@@ -10,7 +10,7 @@ import re
 import stat
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -101,6 +101,8 @@ _DURABLE_FIELDS = ("state", "source_generation", "snapshot_end", "source_highwat
                    "deferred_reason")
 # 进程内前台活动计数（Gateway 请求/回合进入与退出时维护）。
 _FOREGROUND = {"active": 0, "arrivals": 0}
+# 正在处理谁的话：个人目录 → 几句。替他整理旧数据的后台看到有，就先停手。
+_SPEAKING: Counter[Path | None] = Counter()
 # 本进程内各 owner 空闲片所需的小事实（清单与检查点的文件身份、检查点内容、各域续点/快照末端/错误身份/发布序号/旧版追平基准、
 #   原像是否已发布），按 LRU 封顶（上限取 background_owner_workers：后台同时服务的 owner 数）；从不缓存整份清单，
 #   落选的 owner 下次只读自己的小检查点。
@@ -225,14 +227,26 @@ def note_foreground_end() -> None:
 
 
 # LLM: 包住一次前台请求/回合的执行区间；挂起等待（停泊）期间仍算前台在进行，迁移按片让步但不会饿死。
-# 函数用途: 在执行区间内登记前台活动，退出时撤销。
+# 函数用途: 在执行区间内登记前台活动，退出时撤销；知道是谁的话就一并记下他的个人目录。
 @contextmanager
-def foreground_activity() -> Iterator[None]:
+def foreground_activity(owner_home: Path | None = None) -> Iterator[None]:
     note_foreground_start()
+    with _STATE_LOCK:
+        _SPEAKING[owner_home] += 1
     try:
         yield
     finally:
+        with _STATE_LOCK:
+            _SPEAKING[owner_home] -= 1
+            if not _SPEAKING[owner_home]:
+                del _SPEAKING[owner_home]
         note_foreground_end()
+
+
+# 函数用途: 这个人现在有没有话正在处理。
+def is_speaking(owner_home: Path) -> bool:
+    with _STATE_LOCK:
+        return owner_home in _SPEAKING
 
 
 # 函数用途: 判断本进程当前是否有前台活动。

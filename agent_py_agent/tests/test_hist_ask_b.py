@@ -406,6 +406,9 @@ def test_retired_ledger_indexes(tmp_path, monkeypatch, owner):
     from agent_py_agent.agent.agent_core.model import llm_metrics
     from agent_py_agent.agent.contracts.model_call_ledger import ModelCallRecord
     from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.runtime_db.operation_index_maintenance import (
+        install_operation_created_index,
+    )
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
     from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 
@@ -426,6 +429,7 @@ def test_retired_ledger_indexes(tmp_path, monkeypatch, owner):
         remaining = []
         for turn in range(2):
             RuntimeRepository(path)
+            assert install_operation_created_index(path, budget_ms=60_000) == "installed"  # 旧索引由空闲时的后台来删
             with closing(sqlite3.connect(path)) as conn, conn:
                 indexes = {row[1] for row in conn.execute("PRAGMA index_list(llm_call_records)")}
                 remaining.append(len(previous & indexes))

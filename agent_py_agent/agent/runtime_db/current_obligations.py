@@ -75,13 +75,16 @@ def foreground_obligation_schema():
     )
 
 
+# 建它要把整张事件表读一遍，用了几个月的库要十几秒：新库当场建，老库先用列完全一样的那条旧索引，由空闲车道换成它。
+RARE_EVENT_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_runtime_events_rare_type ON runtime_events(event_type, agent_run_id, attempt_id, seq) "
+    f"WHERE {rare_event()}"
+)
 CURRENT_OBLIGATION_INDEX_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_agent_attempts_open_time ON agent_attempts(started_at, agent_run_id, attempt_id, status) "
     f"WHERE {open_attempt()}",
     "CREATE INDEX IF NOT EXISTS idx_agent_runs_child_of ON agent_runs(parent_agent_run_id, task_run_id, status, agent_run_id) "
     f"WHERE {has_parent()}",
-    "CREATE INDEX IF NOT EXISTS idx_runtime_events_rare_type ON runtime_events(event_type, agent_run_id, attempt_id, seq) "
-    f"WHERE {rare_event()}",
     f'CREATE INDEX IF NOT EXISTS idx_task_runs_current_task ON task_runs(task_id,task_run_id) WHERE {_RUN_OPEN}',
     f'CREATE INDEX IF NOT EXISTS idx_agent_runs_current_run ON agent_runs(run_id,task_run_id) WHERE {_RUN_OPEN}',
     f'CREATE INDEX IF NOT EXISTS idx_wake_queue_current_task ON wake_queue(root_task_id) WHERE {_WAKE_OPEN}',

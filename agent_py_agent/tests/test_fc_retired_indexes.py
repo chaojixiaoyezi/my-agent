@@ -1,4 +1,4 @@
-"""别的索引已经管得到的索引不再留着：每问一句都要多写它们。老库打开一次就去掉，查法不变。"""
+"""别的索引已经管得到的索引不再留着：每问一句都要多写它们。老库照常打开，空闲车道再一条一条换掉，查法不变。"""
 from __future__ import annotations
 
 import sqlite3
@@ -9,6 +9,10 @@ import pytest
 
 from agent_py_agent.agent.io.sqlite_schema import _SQLITE_SCHEMA_FINGERPRINT_KEY
 from agent_py_agent.agent.runtime_db.current_obligations import has_parent, open_attempt, rare_event
+from agent_py_agent.agent.runtime_db.operation_index_maintenance import (
+    install_operation_created_index,
+)
+from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import _RETIRED_INDEX_NAMES, runtime_db_path
 from agent_py_agent.agent.user_space import kept_files
@@ -71,19 +75,63 @@ def _indexes(database):
         return {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
 
 
-def test_an_old_database_loses_them_at_its_first_opening_and_nothing_else(database):
-    assert set(OLD) == set(_RETIRED_INDEX_NAMES)
+# 函数用途: 把新库改回旧版留下的样子：旧索引都在，新的“少见事件”索引和前台待办表都还没有。
+def _made_old(database):
     kept = _indexes(database)
-    assert not kept & set(OLD)
     with closing(sqlite3.connect(database)) as db, db:
         for name, columns in OLD.items():
             db.execute(f"CREATE INDEX {name} ON {columns}")
+        db.execute("DROP INDEX idx_runtime_events_rare_type")
+        for name, in db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name LIKE 'sync_foreground%'").fetchall():
+            db.execute(f"DROP TRIGGER {name}")
+        db.execute("DROP TABLE pending_foreground_recoveries")
+        db.execute("INSERT INTO runtime_events(event_id, event_type, task_run_id, agent_run_id, attempt_id, payload_json, created_at) "
+                   "VALUES ('e1', 'attempt_recovered', 'task', 'run', 'waiting', '{\"operator\":\"foreground-user-turn\"}', 1)")
         assert db.execute("UPDATE metadata SET value='older' WHERE key=?", (_SQLITE_SCHEMA_FINGERPRINT_KEY,)).rowcount == 1
-    assert _indexes(database) == kept | set(OLD)
+    return kept
+
+
+def test_opening_an_old_database_leaves_the_big_index_work_for_later(database):
+    assert set(OLD) == set(_RETIRED_INDEX_NAMES)
+    kept = _made_old(database)
+    assert not kept & set(OLD)
     RuntimeRepository(database).upsert_wake(root_task_id="task-2", next_due_at=2.0)
-    assert _indexes(database) == kept
+    assert _indexes(database) == kept - {"idx_runtime_events_rare_type"} | set(OLD)
     with closing(sqlite3.connect(database)) as db:
         assert db.execute("SELECT root_task_id FROM wake_queue ORDER BY 1").fetchall() == [("task-1",), ("task-2",)]
+        assert db.execute("SELECT attempt_id FROM pending_foreground_recoveries").fetchall() == [("waiting",)]
+        for lookup in LOOKUPS:
+            plan = [row[3] for row in db.execute(f"EXPLAIN QUERY PLAN SELECT * FROM {lookup}", ("",) * lookup.count("?"))]
+            assert "SCAN" not in plan[0], plan
+
+
+def test_the_idle_lane_swaps_them_and_nothing_else(database):
+    kept = _made_old(database)
+    RuntimeRepository(database)
+    assert install_operation_created_index(database, budget_ms=10000) == "installed"
+    assert _indexes(database) == kept
+    assert install_operation_created_index(database, budget_ms=10000) == "already_present"
+    RuntimeRepository(database).upsert_wake(root_task_id="task-2", next_due_at=2.0)
+    assert _indexes(database) == kept
+
+
+def test_somebody_speaking_stops_the_swap_between_two_and_the_rest_comes_later(database):
+    kept = _made_old(database)
+    RuntimeRepository(database)
+    seen = []
+
+    # 函数用途: 等到删掉三条旧索引以后有人开口。
+    def quiet():
+        seen.append(len(_indexes(database) & set(OLD)))
+        return seen[-1] > len(OLD) - 3
+
+    with pytest.raises(RuntimeDatabaseDeferred, match="index_foreground_active") as stopped:
+        install_operation_created_index(database, budget_ms=10000, is_idle=quiet)
+    assert stopped.value.effect_outcome == "partial"
+    left = _indexes(database)
+    assert "idx_runtime_events_rare_type" in left and len(left & set(OLD)) == len(OLD) - 3
+    assert install_operation_created_index(database, budget_ms=10000) == "installed"
+    assert _indexes(database) == kept
 
 
 @pytest.mark.parametrize("lookup", LOOKUPS)

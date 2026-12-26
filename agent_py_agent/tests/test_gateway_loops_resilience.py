@@ -103,6 +103,7 @@ def test_background_main_loop_survives_tick_exceptions_and_reports_supply_error(
     monkeypatch.setattr(gateway_loops, "_start_orphan_reconcile_loop", lambda _context, _stop: None)
     monkeypatch.setattr(gateway_loops, "_start_owner_maintenance_loop", lambda _context, _stop: None)
     monkeypatch.setattr(gateway_loops, "_start_scheduler_due_loop", lambda _context, _stop: None)
+    monkeypatch.setattr(gateway_loops, "_start_older_data_pass", lambda _context, _stop: None)
 
     # 使用真实提示设施所需的组合根，仍保留连续tick失败及原错误分类断言。
     context = SimpleNamespace(agent=SimpleNamespace(config=SimpleNamespace(), home_paths=SimpleNamespace(

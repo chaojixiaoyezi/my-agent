@@ -4462,12 +4462,13 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
     reconcile_thread = _start_lane(_start_orphan_reconcile_loop, context, stop_event, "orphan-reconcile")
     maintenance_thread = _start_lane(_start_owner_maintenance_loop, context, stop_event, "owner-maintenance")
     migration_thread = _start_lane(_start_storage_migration_loop, context, stop_event, "storage-migration")
-    scheduler_due_thread = None
+    scheduler_due_thread = older_data_thread = None
     try:
         # 只闸住领取和执行：启动恢复、监听、停机和提示订阅均不依赖本轮首次 tick。
         if not _ready_for_background_work(getattr(context, "cold_start_ready_event", None), stop_event):
             return
         scheduler_due_thread = _start_lane(_start_scheduler_due_loop, context, stop_event, "scheduler-due")
+        older_data_thread = _start_lane(_start_older_data_pass, context, stop_event, "older-data")
         _run_background_main_ticks(supervisor, stop_event, poll_interval)
         loop_health.mark_background_main_stopped()
     finally:
@@ -4475,7 +4476,7 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
             hints.close()
         _shutdown_background_main(
             supervisor,
-            (reconcile_thread, maintenance_thread, migration_thread, scheduler_due_thread),
+            (reconcile_thread, maintenance_thread, migration_thread, scheduler_due_thread, older_data_thread),
         )
 
 
@@ -4572,6 +4573,16 @@ def _start_storage_migration_loop(
     if controller.cpu_budget <= 0 or controller.owners_dir is None:
         return None
     return start_gateway_loop_thread("gateway-storage-migration", controller.run, (stop_event,))
+
+
+# 函数用途: 起一个线程，替大家把旧版留下的数据先转好；转完线程就结束。开始、大家都不用等了、全部转完，各在日志里写一行。
+def _start_older_data_pass(context: GatewayRunContext, stop_event: threading.Event) -> threading.Thread:
+    from ..agent.gateway_parts.older_data_pass import OlderDataPass
+
+    home = _gateway_agent_from_context(context).home_paths
+    older = OlderDataPass(context.paths.root, home.owners_dir, home.owner_home_dir,
+                          lambda line: print(f"[gateway-older-data] {line}", flush=True))
+    return start_gateway_loop_thread("gateway-older-data", older.run, (stop_event,))
 
 
 # 存储迁移线程的错误落点：计数进 loop_health 的 "storage-migration"，打印以 storage-migration 的名义限流。

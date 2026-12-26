@@ -2879,7 +2879,7 @@ def _execute_claimed_gateway_request_steps(context: _ClaimedGatewayRequestContex
     timing.update(note_gateway_request_stage(processing_path, request_payload, "owner_agent_ready_at"))
 
     with (request_stage_timing_scope(timing), register_interruptible(conversation_request_interrupt_name(request_id)),
-          foreground_activity(),
+          foreground_activity(request_agent.home_paths.owner_home_dir),
           (nullcontext() if park else sqlite_connection_reuse() if os.name == "posix" else sqlite_connection_scope(True)),
           approval_retirement_request_observation(request_agent, processing_path, request_payload,
               gateway_request_fingerprint(request_payload, request_id), receiver=True) as retirement_observation):
