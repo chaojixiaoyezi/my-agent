@@ -768,6 +768,16 @@ def resolve_access_path(target: Path) -> Path:
     return target.resolve(strict=False)
 
 
+# 函数用途: 同批声明只解析一次相同拼写。大小写和别名必须解析后再按原 Path 语义合并，保留首次顺序。
+def resolve_access_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
+    resolved: dict[str, Path] = {}
+    for path in paths:
+        name = str(path)
+        if name not in resolved:
+            resolved[name] = resolve_access_path(path)
+    return tuple(dict.fromkeys(resolved.values()))
+
+
 def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:

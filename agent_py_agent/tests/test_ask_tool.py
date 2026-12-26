@@ -237,3 +237,32 @@ def test_persona_render_calls(homes, monkeypatch):
         with step_looks.one_step():
             assert "本轮读新文乙" in _thread_persona_context(builder, request, False)[1]
     _bounded("同一步再次渲染", totals, 110)
+
+
+# 函数用途: 工作区、读写声明和子目录有重合，去重时保留首次出现顺序、相对路径及链接语义。
+def test_workspace_root_calls(homes, monkeypatch):
+    from agent_py_agent.agent.tooling.registry_invoke import RegistryToolInvokeRequest, _workspace_roots_for_invocation
+
+    totals = []
+    for home in homes:
+        base = home.owner_workspace_dir
+        left, right = base / "left", base / "right"
+        left.mkdir()
+        right.mkdir()
+        link = base / "alias-root"
+        link.symlink_to(left, target_is_directory=True)
+        boundary = {"allowed_read_roots": [str(base), "alias-root", "left/../right"],
+                    "owner_workspace_dir": str(base), "allowed_write_roots": [str(base), "alias-root"],
+                    "task_dir": str(left), "task_root": str(left), "task_work_dir": str(left / "work"),
+                    "task_output_dir": str(left / "output")}
+        request = RegistryToolInvokeRequest("read_file", {}, {}, base, [base, base], None, boundary)
+        with step_looks.one_step(), _count_calls(monkeypatch) as calls:
+            assert _workspace_roots_for_invocation(request) == [base, left, right, left / "output", left / "work"]
+            print(home.owner_id, "根", calls)
+            totals.append(calls.total())
+        link.unlink()
+        link.symlink_to(right, target_is_directory=True)
+        with step_looks.one_step():
+            assert _workspace_roots_for_invocation(request) == [base, right, left, left / "output", left / "work"]
+    # 链接与含 .. 的名字仍逐级解析，两条特殊路径在深目录下都要计入。
+    _bounded("工作区根", totals, 72)
