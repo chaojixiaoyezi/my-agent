@@ -74,6 +74,7 @@ class CuratorSuccessCommit:
     committed_at: str = ""
     retain_lease: bool = False
     pending_local_dates: list[dict[str, object]] | None = None
+    checked_threads: str = ""
 
 
 # LLM: 只携带领取参数，不携带旧 state；整批恢复方必须持规范 state 锁再调用锁内领取。
@@ -860,6 +861,7 @@ def build_success_state(
         ),
         per_thread_cursors=cursors,
         last_success_at=committed_at,
+        checked_threads=commit.checked_threads,
         last_failure_code="",
         dispatch_retry={},
         consecutive_failures=0,

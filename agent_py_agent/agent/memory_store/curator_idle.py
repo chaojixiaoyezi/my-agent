@@ -50,6 +50,8 @@ def _at_end(home, path, key, cursor, limit):
 
 # 函数用途: 与采集器同序核对最后一个审计分片和各线程，目录超出原批次不签空闲。
 def _consumed(home, state, config, roots):
+    from .curator_inputs import _threads_dir_stamp, checked_thread_revision
+
     paths = audit_shards(home)
     if paths:
         if not _at_end(home, max(paths), "event_id", state.last_processed_audit_event_id, config.max_input_chars):
@@ -60,6 +62,12 @@ def _consumed(home, state, config, roots):
     for root in roots:
         folder = root / "messages"
         names = step_looks.names(folder, limit=remaining)
+        if len(names) > remaining and state.checked_threads:
+            # 只允许原分页扫描确实走完且全程无输入的这个根复用结果，其他根仍须单独核对。
+            with kept_files.readonly_probe_scope(home):
+                current = _threads_dir_stamp(root / "threads")
+                if checked_thread_revision(root, current) == state.checked_threads:
+                    continue
         remaining -= len(names)
         if remaining < 0:
             return False

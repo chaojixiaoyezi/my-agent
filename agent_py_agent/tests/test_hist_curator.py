@@ -186,6 +186,62 @@ def _supervisor(root, owners, built, base_runs):
     return s
 
 
+# 函数用途: 旧消息按原页走完才留一份证明，重建服务只复核来源。旧版原子更新线程后不能沿用它。
+def test_completed_thread_round_survives_restart(tmp_path, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.memory_store.curator import _PrecollectedBatch
+    from agent_py_agent.tests.test_memory_curator_v2 import _service, _StaticStructuredBackend
+
+    clock = datetime(2026, 12, 25, 23, 10, tzinfo=timezone.utc)
+    costs = []
+    for count in (200, 2000):
+        home = tmp_path / str(count)
+        store, thread, message = _conversation(home, message_at=clock.timestamp() - 86400)
+        cursors = {thread.thread_id: message.message_id}
+        for i in range(1, count):
+            tid, mid = f"th-{i}", f"msg-{i}"
+            record = {**thread.to_dict(), "thread_id": tid, "channel_conversation_id": f"chat-{i}"}
+            store.storage.thread_path(tid).write_text(json.dumps(record))
+            row = {**message.to_dict(), "thread_id": tid, "message_id": mid}
+            store.storage.message_path(tid).write_text(json.dumps(row) + "\n")
+            cursors[tid] = mid
+        service = _service(home, _StaticStructuredBackend({}), store, timezone_name="UTC")
+        initial = MemoryCuratorState(per_thread_cursors=cursors, processed_count=count,
+                                     last_success_at=(clock - timedelta(hours=2)).isoformat())
+        service.state_store.path.write_text(json.dumps(initial.to_dict()))
+        # 只推进缓存可信窗口所见的墙钟，文件时间和目录身份均由文件系统提供。
+        monkeypatch.setattr(cache_freshness, "time", NS(time=lambda: time.time() + 60))
+        for page in range(count):
+            batch = service._collect(initial, include_formal=False)
+            assert not batch.messages and not batch.load_errors and not batch.isolated_message_errors
+            if not batch.message_scan_partial:
+                break
+            assert not batch.checked_threads
+        assert page > 0 and batch.checked_threads
+        prepared = _PrecollectedBatch(batch, initial, service.config.revision(), frozenset(), 0)
+        result = service.run(reason="daily_finalize", now=clock, precollected_batch=prepared)
+        assert result.status == "succeeded"
+        state = MemoryCuratorStateStore(service.state_store.path).load()
+        assert state.checked_threads and state.processed_count == count
+        with _meter() as calls:
+            deadline = MemoryCuratorStateStore.settle_idle(
+                home, config=service.config, timezone_name="UTC", now=clock.timestamp(),
+                commit=lambda operation: operation())
+        assert deadline is not None, (state, calls)
+        costs.append(calls.total())
+        subprocess.run([sys.executable, "-I", "-c",
+                        'import sys,pathlib; p=pathlib.Path(sys.argv[1]); q=p.with_suffix(".tmp"); '
+                        'q.write_bytes(p.read_bytes()); q.replace(p)', str(store.storage.thread_path(thread.thread_id))],
+                       check=True, timeout=30)
+        assert MemoryCuratorStateStore.settle_idle(
+            home, config=service.config, timezone_name="UTC", now=clock.timestamp(),
+            commit=lambda operation: operation()) is None
+        print("完整线程轮次", count, "页数", page + 1, "重启", costs[-1])
+    assert costs[1] <= costs[0] + 2
+
+
 # 函数用途: 复刻旧版已消费的原始审计分片和日期，不预置新程序特有的提示。
 def _finished(home, clock, rows, count, *, daily):
     path = home / "audit/2026-12-24.jsonl"

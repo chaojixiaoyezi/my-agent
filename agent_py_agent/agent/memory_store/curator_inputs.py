@@ -252,6 +252,7 @@ class CuratorInputBatch:
     date_backlog: bool = False
     # 规范存储里已沉淀为缺失的线程：其 audit 事件按排除规则跳过，这里只留无正文诊断供运行账记录原因。
     quarantined_audit_threads: tuple[dict[str, object], ...] = ()
+    checked_threads: str = ""
 
     # LLM: 原始消息/游标完整保留，仅模型视图聚合跨线程广播；标签和关系仍核原来源hash与正式版本。
     # 函数用途: 生成一次后台模型调用的完整结构化输入。
@@ -500,6 +501,7 @@ def collect_curator_inputs(
         message_scan_reasons=scan_state["reasons"],
         isolated_message_errors=isolated_message_errors,
         quarantined_audit_threads=tuple(quarantined_audit_threads),
+        checked_threads=scan_state.get("checked_threads", ""),
     )
     if tool_reference_source is not None:
         from .task_file_evidence import attach_task_file_evidence
@@ -743,14 +745,46 @@ def _collect_messages(
         changed = current_directory != checkpoint.get("directory_stamp")
         partial = bool(state["scan_partial"] or changed or checkpoint["waiting"] or not checkpoint["complete"])
         checkpoint["round_partial"] = bool(checkpoint.get("round_partial") or state["scan_partial"] or changed)
+        if selected or errors or thread_errors or skipped_cursors or source.excluded_conversation_ids:
+            checkpoint["checked_threads"] = ""
         if checkpoint["complete"] and not checkpoint["waiting"]:
             partial = partial or checkpoint["round_partial"]
+            if not partial and scan_state is not None:
+                scan_state["checked_threads"] = checkpoint.get("checked_threads", "")
             checkpoint = {"cursor": {}, "waiting": [], "complete": False, "round_partial": False}
         _THREAD_DISCOVERY.put(key, checkpoint)
     if scan_state is not None:
         scan_state["partial"] = partial
         scan_state["reasons"] = tuple(sorted(state["scan_reasons"]))
     return selected, errors
+
+
+# 函数用途: 把原线程页的首代次绑定到规范根、旧线程目录、消息目录及运行库身份。刚改过的不留证明。
+def checked_thread_revision(root, current):
+    from ..common.cache_freshness import cache_stat_signature
+    from ..user_space import kept_files
+
+    if current is None:
+        return ""
+    signature = [str(root), current]
+    try:
+        for folder in (root / "threads", root / "messages"):
+            try:
+                info = folder.lstat()
+            except FileNotFoundError:  # absent: 入库后旧目录可以不存在，旧写者一建目录便使旧证明失效。
+                signature.append(None)
+                continue
+            if not cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns)):
+                return ""
+            signature.append(cache_stat_signature(info))
+        ref = kept_files.resolve_kept_dir_ref(root / "threads")
+        if current.dev == 0 and ref is not None:
+            info = kept_files.db_path_for_root(ref.root, ref.family.scope).lstat()
+            signature.append((info.st_dev, info.st_ino))
+    except OSError:
+        # keep: 来源身份不完整不生成空闲证明，原消息页仍按原有读错规则推进。
+        return ""
+    return hashlib.blake2b(repr(signature).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest()
 
 
 def _threads_dir_stamp(threads_dir):
@@ -888,6 +922,8 @@ def _message_thread_window(store, budget, *, lane="messages"):
     checkpoint = dict(_THREAD_DISCOVERY.get(key) or {"cursor": {}, "waiting": [], "complete": False, "round_partial": False})
     current = _threads_dir_stamp(store.storage.threads_dir)
     previous = checkpoint.get("directory_stamp")
+    if lane == "messages" and "directory_stamp" not in checkpoint:
+        checkpoint["checked_threads"] = checked_thread_revision(store.storage.threads_dir.parent, current)
     if previous is not None and current != previous:
         checkpoint["round_partial"] = True
         if current is None or not current.same_file(previous):

@@ -1575,6 +1575,8 @@ class _CuratorExecutionMixin:
             finalize_date = _finalize_date(context.reason, self.timezone_name, started_at=context.started_at)
         state_commit = _success_commit(context, prepared, finished_at=finished_at, finalize_date=finalize_date,
                                        pending_dates=pending_dates)
+        if batch.checked_threads and not needs_continuation and replay is None:
+            state_commit = replace(state_commit, checked_threads=batch.checked_threads)
         request = CuratorBatchCommit(
             run_record=run_record,
             state_commit=state_commit,
