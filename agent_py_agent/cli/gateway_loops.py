@@ -9553,6 +9553,10 @@ class _GatewaySchedulerDueController:
         return announced
 
 
+# 本机主账号在孤儿收敛器名单里的键。
+_BASE_OWNER_KEY = ("local", "main", "main")
+
+
 # LLM: 独立于对话回合的死 runner 孤儿收敛器；复用共享 owner 登记表与独立 scoped-agent 池，巡检节流与完成水位变化联动须与 test_gateway_orphan_reconciler.py 保持一致。
 # 类用途: 在网关后台周期性扫描并回收失联的子代理与任务运行态，不阻塞主模型执行。
 class _GatewayOrphanReconciler:
@@ -9585,6 +9589,10 @@ class _GatewayOrphanReconciler:
         self._owner_inflight: dict[tuple[str, str, str], object] = {}
         self._base_next_at = 0.0
         self._owner_next_at: dict[tuple[str, str, str], float] = {}
+        # 每个还有未结登记的人：最近一次变动、上次看完的时刻，以及他在到期堆里唯一有效的那一条。
+        self._quiet_since: dict[tuple[str, str, str], float] = {}
+        self._looked_at: dict[tuple[str, str, str], float] = {}
+        self._queued: dict[tuple[str, str, str], int] = {}
         self._next_discovery_at = 0.0
         self._owners_dir = getattr(getattr(self._base_agent, "home_paths", None), "owners_dir", None)
         # 规范根：符号链接/别名写进来的提示与持久标记都落到同一 owner 键。
@@ -9673,9 +9681,9 @@ class _GatewayOrphanReconciler:
         future = self._base_inflight
         if future is not None and getattr(future, "done", lambda: True)():
             self._base_inflight = None
-            # 冷却只由控制线程在收割时写：完成之后至少再隔一个 interval。
-            self._base_next_at = max(self._base_next_at, time.monotonic() + self.interval)
             report = self._consume_sweep_result(future, "base")
+            # 冷却只由控制线程在收割时写：完成之后至少再隔一个 interval。
+            self._base_next_at = max(self._base_next_at, self._look_again_at(_BASE_OWNER_KEY, report, self._base_pending))
             if not isinstance(report, dict) or report.get("orphan_idle") is not True:
                 self._base_pending = True
             elif not self._base_pending and self._base_seq:
@@ -9696,8 +9704,26 @@ class _GatewayOrphanReconciler:
                 if key in self._orphan_owners:
                     self._settle_ready.append(key)
             elif key in self._watched:
-                self._owner_next_at[key] = max(self._owner_next_at.get(key, 0.0), time.monotonic() + self.interval)
+                self._owner_next_at[key] = max(self._owner_next_at.get(key, 0.0), self._look_again_at(
+                    key, report, key in self._changed_inflight))
                 self._finish_owner(key, report)
+
+    # 函数用途: 排定下次何时再查一个人。有活在跑、刚有变化或没查清，照常隔一个 interval；只剩查不出新结果的旧登记时，
+    #   离最近一次变动越久看得越稀，晚来的时间不超过已经等了的四分之一，最久一天一次。
+    def _look_again_at(self, key, report, changed) -> float:
+        from ..agent.common.cleanup_calendar import DAY_SECONDS
+
+        now = self._looked_at[key] = time.monotonic()
+        if changed or not isinstance(report, dict) or report.get("orphan_quiet") is not True:
+            self._quiet_since.pop(key, None)
+            return now + self.interval
+        waited = now - self._quiet_since.setdefault(key, now)
+        return now + max(self.interval, min(DAY_SECONDS, waited / 4))
+
+    # 函数用途: 有新变化时不再等放稀的那一轮，回到上次看完后的正常间隔。
+    def _soonest(self, key) -> float:
+        self._quiet_since.pop(key, None)
+        return self._looked_at[key] + self.interval if key in self._looked_at else 0.0
 
     def _finish_owner(self, key, report):
         changed = key in self._changed_inflight
@@ -9712,6 +9738,8 @@ class _GatewayOrphanReconciler:
             idle = not self._owner_home_exists(self._watched[key])
         if not changed and idle:
             self._watched.pop(key)
+            for known in (self._quiet_since, self._looked_at, self._queued):
+                known.pop(key, None)
             self._idle_until[key] = self._owner_next_at.pop(key)
             if len(self._idle_until) > self._watch_limit:
                 self._idle_until.popitem(last=False)
@@ -9791,6 +9819,7 @@ class _GatewayOrphanReconciler:
 
     def _enqueue_owner(self, key, *, probe=False):
         self._serial += 1
+        self._queued[key] = self._serial
         heapq.heappush(self._ready, (self._owner_next_at.get(key, 0.0), self._serial, key, probe))
 
     def _watch(self, owner, *, changed=False) -> bool:
@@ -9798,6 +9827,9 @@ class _GatewayOrphanReconciler:
         if key in self._watched:
             if changed and key in self._owner_inflight and key not in self._orphan_inflight:
                 self._changed_inflight.add(key)
+            elif changed and (due := self._soonest(key)) < self._owner_next_at[key]:
+                self._owner_next_at[key] = due
+                self._enqueue_owner(key)
             return True
         if len(self._watched) >= self._watch_limit:
             return False
@@ -9820,9 +9852,9 @@ class _GatewayOrphanReconciler:
         key = self._owner_key(owner)
         if self._owner_ref(key) != ref:
             return True  # 归一后换了身份的别名不冒充另一个 owner。
-        if key == ("local", "main", "main"):
-            if changed and not self._base_pending and self._base_inflight is None:
-                self._base_next_at = 0.0
+        if key == _BASE_OWNER_KEY:
+            if changed and self._base_inflight is None:
+                self._base_next_at = min(self._base_next_at, self._soonest(key)) if self._base_pending else 0.0
             self._base_pending = True
             self._base_seq = max(self._base_seq, seq, self._settled_marks.pop(ref, 0))
             return True
@@ -10030,6 +10062,8 @@ class _GatewayOrphanReconciler:
                    and self._ready and self._ready[0][0] <= now):
                 entry = heapq.heappop(self._ready)
                 key = entry[2]
+                if self._queued.get(key) != entry[1]:
+                    continue  # 有了更早的一次，这条是放稀时留下的旧排期。
                 if key in self._owner_inflight:
                     held.append(entry)
                     continue
@@ -10066,6 +10100,7 @@ class _GatewayOrphanReconciler:
         from ..agent.agent_core.orchestration.dispatch.capability_auto_sweep import (
             orphan_supervision_idle,
         )
+        from ..agent.common.cleanup_calendar import DAY_SECONDS
 
         # 冷启动可能仅剩过期的 owner 投影，早退前也要核对；这里只发一片，不在 tick 上扩扫。
         try:
@@ -10088,6 +10123,9 @@ class _GatewayOrphanReconciler:
             return report
         try:
             report["orphan_idle"] = not more and orphan_supervision_idle(agent, report)
+            report["orphan_quiet"] = not (
+                more or report["orphan_idle"] or report.get("skipped_locked")
+                or agent.subagents.runtime_db.has_running_attempt(started_after=_calendar_time_ns() / 1e9 - DAY_SECONDS))
             home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
             if home and label != "base" and not report["orphan_idle"]:
                 quiet = getattr(getattr(agent, "config", None), "lease_stale_without_heartbeat_seconds", None)

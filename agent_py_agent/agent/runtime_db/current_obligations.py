@@ -66,6 +66,14 @@ def has_orphan_obligations(conn) -> bool:
     ).fetchone()[0])
 
 
+def has_running_attempt(conn, *, started_after: float) -> bool:
+    """给定时刻以后开始、现在还在跑的执行轮：它的进程可能无声死掉，巡检不能放慢。"""
+    return bool(conn.execute(
+        "SELECT EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_open_time "
+        f"WHERE {open_attempt()} AND status='running' AND started_at>?)", (started_after,),
+    ).fetchone()[0])
+
+
 def _identities(values):
     values = tuple(dict.fromkeys(values))
     if len(values) > 512 or any(type(value) is not str or not value for value in values):
