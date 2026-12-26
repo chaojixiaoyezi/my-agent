@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sqlite3
 from contextlib import contextmanager
+from copy import copy
 from pathlib import Path
 
 from ..common.opaque_id import is_opaque_id
@@ -36,6 +37,14 @@ def _workspace(value):
     if not value:
         return ""
     return str(_resolve_root_path(Path(value).expanduser(), strict=False))
+
+
+# 函数用途: 名单计数和最终展示共用相同的归属与内部会话判定。
+def public_thread(metadata, recorded_home, owner_home):
+    if isinstance(metadata, dict) and str(metadata.get("thread_kind") or "").strip() == "agent":
+        return False
+    recorded = str(recorded_home or "").strip()
+    return not recorded or not owner_home or recorded == owner_home or os.path.realpath(recorded) == os.path.realpath(owner_home)
 
 
 # 函数用途: 同一活动时间沿旧目录的正序，跨时间倒序。等时组也按索引分批读，不让同分行撑大排序。
@@ -123,13 +132,8 @@ class ThreadReadIndex(SessionListIndex):
         state = ""
         if error:
             state = "unreadable"
-        elif thread:
-            recorded = str(thread.get("owner_home") or "").strip()
-            metadata = thread.get("metadata") or {}
-            if (str(metadata.get("thread_kind") or "").strip() != "agent"
-                    and (not recorded or recorded == str(target.owner_root)
-                         or os.path.realpath(recorded) == os.path.realpath(target.owner_root))):
-                state = "visible"
+        elif thread and public_thread(thread.get("metadata"), thread.get("owner_home"), str(target.owner_root)):
+            state = "visible"
         before = self._rt_meta(conn, key)
         if before == state:
             return
@@ -164,14 +168,21 @@ class ThreadReadIndex(SessionListIndex):
             self._work_member(conn, self.root / relative, None, None)
         return deleted
 
-    # 函数用途: 首位时间可滞后，归属和内部身份仍须随原名单的同一事务更新。
+    # 函数用途: 名单发布时直接复用它读到的记录；只给本次发布绑定读者，不改其它线程共用的实例。
     def _rt_publish(self, path, *, source_before=None, wait_ms=None):
         from ..user_space import kept_files
 
-        with kept_files.transaction(self._rt_info.owner_root, scope="user", durable=False, wait_ms=wait_ms) as conn:
-            super()._rt_publish(path, source_before=source_before, wait_ms=wait_ms)
-            thread, error = self.threads._load_path_report(path, clone=False)
-            self._work_member(conn, path, thread.to_dict() if thread else None, error)
+        # 函数用途: 即使仍排第一，归属和内部身份也须随原名单的同一事务更新。
+        def read_for_publish(source):
+            payload, error = self.reader(source)
+            if source == path:
+                conn = kept_files.open_transaction(kept_files.db_path_for_root(self._rt_info.owner_root, "user"))
+                self._work_member(conn, source, payload, error)
+            return payload, error
+
+        publishing = copy(self)
+        publishing.reader = read_for_publish
+        SessionListIndex._rt_publish(publishing, path, source_before=source_before, wait_ms=wait_ms)
 
     # 函数用途: 旧名单未记录可见条数，沿原维护配额按文件名续建；并发发布单独更新自己的成员。
     def _backfill_work(self, conn, budget):

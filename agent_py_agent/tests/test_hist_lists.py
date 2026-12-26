@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import signal
+import subprocess
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -283,3 +287,153 @@ def test_artifact_target(tmp_path, identity):
         assert legacy_path.exists() and reader.read_tool_output_artifact(request)["content"] == "旧版新发布" * 30
     print("artifact", counts)
     assert counts[0] == counts[1] and max(counts[1]) <= 30
+
+
+# 函数用途: 在同一份真实库结构另铺冷分区，检查没有统计表时，跨分区及分区内都能定位到目标行。
+def _sql_history(conn, size):
+    from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
+    from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
+
+    conn.execute("WITH RECURSIVE cold(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM cold WHERE n<?) "
+                 "INSERT INTO tasks(task_id,owner_id,created_at,updated_at) "
+                 "SELECT 'cold-'||n,'local/main',n,n FROM cold", (size,))
+    conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at) "
+                 "SELECT task_id,task_id,'completed',created_at,updated_at FROM tasks WHERE task_id LIKE 'cold-%'")
+    conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,run_id,status,created_at,updated_at) "
+                 "SELECT task_id,task_id,task_id,'completed',created_at,updated_at FROM tasks WHERE task_id LIKE 'cold-%'")
+    conn.execute("INSERT INTO threadlist_entries(conv_scope,path,sort_at,filter_key,stamp,generation) "
+                 "SELECT 'cold',task_id||'.json',created_at,'','kept:1:60:1:1',1 FROM tasks WHERE task_id LIKE 'cold-%'")
+    conn.execute("INSERT INTO conv_list_meta(index_kind,conv_scope,key,value) "
+                 "SELECT 'threadlist','cold','work:'||task_id,'visible' FROM tasks WHERE task_id LIKE 'cold-%'")
+    event = serialize_usage_event_line(_thread_model_usage_event(_usage("cold", 1, 1, 1)))
+    conn.execute("INSERT INTO model_usage_events(space,thread_id,byte_offset,event_id,scope_key,created_at,row_kind,raw_line) "
+                 "SELECT 'cold',task_id,0,task_id,'[]',created_at,0,"
+                 "CAST(json_set(?,'$.thread_id',task_id,'$.event_id',task_id,'$.created_at',created_at) AS BLOB) "
+                 "FROM tasks WHERE task_id LIKE 'cold-%'", (event.decode(),))
+    assert conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone() is None
+
+
+# 函数用途: 对真实工具发出的 SQL 计虚拟机指令，每百条记一次，并报告五万行库的实际查询计划。
+def test_sql_pages(tmp_path):
+    from agent_py_agent.agent.memory_archive.artifact import reader
+    from agent_py_agent.agent.tooling import audit_records_tool as audit
+
+    counts = []
+    for size in (200, 2000):
+        identity = OwnerIdentity.local_main()
+        root = tmp_path / str(size)
+        owner, _, request = _archive(root, size, identity)
+        agent = _home(root, size, identity)
+        _old_usage(agent, size)
+        with kept_files.transaction(owner, scope="user") as conn:
+            _sql_history(conn, size * 25)
+        registry = maps.SelfMapRegistry()
+        register_work_section(registry)
+        snapshot = SimpleNamespace(available_tool_names=(), snapshot_hash="work", runtime=lambda name: None)
+        context = maps.SelfMapReadContext(agent, SimpleNamespace(runtime_snapshot=snapshot), frozenset(), thread_id="here")
+        tool = maps.SelfMapTool(agent, registry)
+        steps, statements = [], []
+
+        # 函数用途: 仅记录原生 SQLite 进度，不改变查询是否继续。
+        def progress():
+            steps.append(1)
+            return 0
+
+        with kept_files.readonly_snapshot(owner) as conn:
+            conn.set_trace_callback(statements.append)
+            conn.set_progress_handler(progress, 100)
+            try:
+                assert listing.ListOwnerSessionsTool(agent).execute({"limit": 5}).ok
+                assert tool._query({"section": "work", "limit": 5}, context)["remaining"] == size - 2
+                query = audit.AuditQuery("decision", "owner", "", 5000.0, 20)
+                assert audit._decision_topic(agent, query)["owners"][0]["usage"]["calls"] == 6
+                assert reader.read_tool_output_artifact(request)["ok"]
+            finally:
+                conn.set_progress_handler(None, 0)
+                conn.set_trace_callback(None)
+            counts.append(len(steps))
+            if size == 2000:
+                plans = {row[3] for sql in statements if sql.lstrip().startswith("SELECT") for row in
+                         conn.execute("EXPLAIN QUERY PLAN " + sql.replace("<Inf", "<1e999"))}
+                print("EXPLAIN", sorted(plan for plan in plans if any(table in plan for table in (
+                    "threadlist_entries", "model_usage", "conv_list_meta", "agent_runs", "task_runs", "tasks", "kept_files"))))
+    print("SQL / 100", counts)
+    assert 0 < counts[1] <= counts[0] + 15
+
+
+# 函数用途: 独立写者先提交一次真实修改，落盘旧格式的会话和用量，再在未提交事务中断进程。
+def _interrupt_writer(owner):
+    from pathlib import Path
+
+    from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
+    from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
+
+    kept_files.declare_writable_process()
+    store = ConversationStore(Path(owner) / "conversations", initialize=False)
+    current = replace(store.threads.require("old-00001"), updated_at=13000.0, status="active")
+    store.threads.write(current)
+    restored = replace(current, thread_id="legacy", updated_at=15000.0)
+    path = store.storage.thread_path(restored.thread_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(restored.to_dict()))
+    ledger = store.model_usage._path("legacy")
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_bytes(serialize_usage_event_line(_thread_model_usage_event(_usage("legacy", 14000, 7, 4))))
+    with kept_files.transaction(Path(owner), scope="user"):
+        store.threads.write(replace(current, thread_id="uncommitted", updated_at=17000.0))
+        os.kill(os.getpid(), signal.SIGKILL)
+
+
+# 函数用途: 接管旧名单被打断后从已提交位置继续，目录发生变化仍收敛，下次启动不重扫。
+@pytest.mark.skipif(os.name == "nt", reason="需要 POSIX 进程终止信号")
+@pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_resume")])
+def test_resume_after_another_writer(tmp_path, identity):
+    from agent_py_agent.agent.tooling import audit_records_tool as audit
+
+    counts = []
+    for size in (200, 2000):
+        agent = _home(tmp_path / str(size), size, identity)
+        store = agent.conversation_store
+        owner = agent.home_paths.owner_home_dir
+        _old_usage(agent, size)
+        with kept_files.transaction(owner, scope="user") as conn:
+            conn.execute("DELETE FROM conv_list_meta WHERE index_kind='threadlist' AND key LIKE 'work%'")
+        index = store.threads._get_read_index()
+        index.maintain()
+        with kept_files.readonly_snapshot(owner) as conn:
+            before = index._rt_meta(conn, "work_after")
+        kept_files.close_connections(owner)
+        writer = subprocess.run([sys.executable, "-c", "import sys; from agent_py_agent.tests.test_hist_lists "
+                                 "import _interrupt_writer; _interrupt_writer(sys.argv[1])", str(owner)])
+        assert writer.returncode == -signal.SIGKILL
+        store = agent.conversation_store = ConversationStore(store.storage.root, initialize=False)
+        threads = store.threads
+        assert threads.load("uncommitted") is None
+        assert threads.require("old-00001").updated_at == 13000.0
+        assert threads.require("legacy").updated_at == 15000.0
+        index = threads._get_read_index()
+        with kept_files.readonly_snapshot(owner) as conn:
+            assert index._rt_meta(conn, "work_after") == before
+        for _ in range(size // 32 + 10):
+            if index.maintain()["coverage"] == "complete":
+                break
+        else:
+            pytest.fail("名单维护没有结束")
+        expected = _old_list(agent, 5)
+        assert [row["thread_id"] for row in expected["sessions"][:2]] == ["legacy", "old-00001"]
+        tool = listing.ListOwnerSessionsTool(agent)
+        actual, visited = _measure(threads, lambda: tool.execute({"limit": 5}))
+        assert json.loads(actual.output) == expected
+        query = audit.AuditQuery("decision", "owner", "", 5000.0, 20)
+        report = audit._decision_topic(agent, query)["owners"][0]["usage"]
+        assert report["calls"] == 13 and report["in_flight"] == 5
+        kept_files.close_connections(owner)
+        store = agent.conversation_store = ConversationStore(store.storage.root, initialize=False)
+        done, idle = _measure(store.threads, lambda: store.threads._get_read_index().maintain())
+        assert done["coverage"] == "complete" and idle == 0
+        assert audit._decision_topic(agent, query)["owners"][0]["usage"] == report
+        with kept_files.readonly_snapshot(owner) as conn:
+            assert index._rt_meta(conn, "work_visible") == str(size + 3)
+        counts.append((visited, idle))
+    print("restart", counts)
+    assert counts[0] == counts[1] and counts[1][0] < 24

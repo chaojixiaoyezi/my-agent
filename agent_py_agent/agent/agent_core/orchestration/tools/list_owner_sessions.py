@@ -150,11 +150,9 @@ def _owner_home(agent: object) -> str:
 # LLM: 子代理内部线程不是会话；记录里写了别的 owner_home 的会话一律跳过且不计数，不泄露其存在。
 # 函数用途: 判断一条会话记录是否应出现在清单里。
 def _listable(thread: object, owner_home: str) -> bool:
-    metadata = getattr(thread, "metadata", None) or {}
-    if isinstance(metadata, dict) and str(metadata.get("thread_kind") or "").strip() == "agent":
-        return False
-    recorded = str(getattr(thread, "owner_home", "") or "").strip()
-    return not (recorded and owner_home and os.path.realpath(recorded) != owner_home)
+    from ....conversation.thread_read_index import public_thread
+
+    return public_thread(getattr(thread, "metadata", None), getattr(thread, "owner_home", ""), owner_home)
 
 
 # LLM: 只输出结构化字段，不输出 title/summary/消息正文；allowed_kinds 由唯一判定函数逐类算出，
