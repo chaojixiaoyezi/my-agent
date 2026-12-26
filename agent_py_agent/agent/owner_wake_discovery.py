@@ -4272,7 +4272,9 @@ def _unfinished_task_scan_steps(cursor, queue):
         key = os.getpid(), home.absolute()
         with _OWNER_FACT_LOCK:
             previous_sweep = _WAKE_SWEEPS.get(key)
-    sweep = previous_sweep is None or queue.started_at - previous_sweep.started_at >= DAY_SECONDS
+    sweep = previous_sweep is None or not 0 <= queue.started_at - previous_sweep.started_at < DAY_SECONDS
+    history = None
+    sweep_times = []
     links_root = home.joinpath(*_TASK_DISCOVERY_WORKSPACE)
     link_dirs: list[Path] = []
     namespace: dict[Path, tuple[int, ...]] = {}
@@ -4319,6 +4321,11 @@ def _unfinished_task_scan_steps(cursor, queue):
                 if after is None:
                     break
             open_runs = repo.next_open_task_runs_reconcile_page(reader)
+            if queue is not None and sweep:
+                history = partial(
+                    _unfinished_task_resume, reader, repo, queue.started_at, sweep_times,
+                    candidates, main_tasks, matches, deferred,
+                )
             yield
         except (OSError, ValueError, sqlite3.Error) as exc:
             if classify_sqlite_operational_error(exc) == "bounded_backoff":
@@ -4335,7 +4342,7 @@ def _unfinished_task_scan_steps(cursor, queue):
             extra = None
         paths = _unfinished_task_link_source_paths(
             cursor, links_root, extra, coverage, link_dirs, namespace, namespace_coverage,
-            None if sweep else candidates,
+            None if sweep else candidates, history,
         )
         for path in paths:
             yield
@@ -4412,10 +4419,11 @@ def _unfinished_task_scan_steps(cursor, queue):
         # 只留缺少主执行行的未结任务和暂时无法核实的旧候选，下一轮仍须重读文件。
         revisit = (set(filtered) - main_tasks).union(busy_tasks)
         revisit.update((matches.keys() & deferred) - main_tasks)
+        revisit.update((candidates.keys() & deferred) - main_tasks)
         if previous_sweep is not None:
             revisit.update(previous_sweep.revisit & deferred if complete else previous_sweep.revisit)
         queue.finished = _WakeSweep(
-            queue.started_at if sweep else previous_sweep.started_at, frozenset(revisit),
+            min(sweep_times, default=queue.started_at) if sweep else previous_sweep.started_at, frozenset(revisit),
         )
     return UnfinishedTaskScan(
         task_ids=tuple(filtered), complete=complete, stop_reason=reason,
@@ -4498,7 +4506,7 @@ def _unfinished_task_verify_namespace(namespace, coverage):
 
 # 函数用途: 默认工作区和配置的关联目录共用同一组补关凭据。
 def _unfinished_task_link_source_paths(
-    cursor, links_root, extra, coverage, link_dirs, namespace, namespace_coverage, candidates,
+    cursor, links_root, extra, coverage, link_dirs, namespace, namespace_coverage, candidates, history,
 ):
     for workspace in _unfinished_task_names(
         cursor, links_root, coverage, namespace=namespace, namespace_coverage=namespace_coverage,
@@ -4506,21 +4514,21 @@ def _unfinished_task_link_source_paths(
         if workspace is not None:
             folder = links_root / workspace / "conversations" / "tasks"
             yield from _unfinished_task_link_paths(
-                cursor, folder, coverage, link_dirs, namespace, namespace_coverage, candidates,
+                cursor, folder, coverage, link_dirs, namespace, namespace_coverage, candidates, history,
             )
         yield None
     if extra is not None:
         yield from _unfinished_task_link_paths(
-            cursor, extra, coverage, link_dirs, namespace, namespace_coverage, candidates, required=True,
+            cursor, extra, coverage, link_dirs, namespace, namespace_coverage, candidates, history, required=True,
         )
 
 
 def _unfinished_task_link_paths(
-    cursor, folder, coverage, link_dirs, namespace, namespace_coverage, candidates, *, required=False,
+    cursor, folder, coverage, link_dirs, namespace, namespace_coverage, candidates, history, *, required=False,
 ):
     for name in _unfinished_task_names(
         cursor, folder, coverage, link_dirs=link_dirs, namespace=namespace,
-        namespace_coverage=namespace_coverage, required=required, candidates=candidates,
+        namespace_coverage=namespace_coverage, required=required, candidates=candidates, history=history,
     ):
         yield folder / name if name is not None and name.endswith(".json") else None
 
@@ -4558,9 +4566,102 @@ def _unfinished_task_dir_fp(directory):
         return ()
 
 
+# 函数用途: 在本户运行库核对关联目录的页位置。只把待重读的编号和续点一起发表，绝不持久化执行决定。
+def _unfinished_task_resume(reader, repo, now, sweep_times, candidates, main_tasks, matches, deferred, directory, generation):
+    from .common.cache_freshness import cache_entry_trustworthy
+
+    key = "wake.reconcile.links." + hashlib.sha256(os.fsencode(directory.absolute())).hexdigest()
+    with reader._runtime_connection() as conn:
+        row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+    expected = row[0] if row else None
+    page, active, started = {}, set(), now
+    initial = list(generation)
+    trusted = cache_entry_trustworthy(max(generation[2:4]))
+    if row:
+        try:
+            body, checksum = json.loads(expected)
+            if hashlib.sha256(body.encode()).hexdigest() != checksum:
+                raise ValueError("唤醒对账续点校验不符")
+            saved = json.loads(body)
+            if (not isinstance(saved["active"], list) or not all(map(_wake_task_name_valid, saved["active"]))
+                    or not isinstance(saved["page"], dict) or type(saved["started"]) not in (int, float)
+                    or not math.isfinite(saved["started"])):
+                raise ValueError("唤醒对账页或任务编号无效")
+            if saved["page"] and saved["initial"][:2] == initial[:2]:
+                # 同一目录的增删不能抹掉已读前缀。跨越变动的遍历不能出具未变证明。
+                page, initial = saved["page"], saved["initial"]
+                for task_id in saved["active"]:
+                    candidates.setdefault(task_id, None)
+                trusted = trusted and saved["trusted"] is True
+                started = saved["started"]
+            elif (not saved["page"] and trusted and saved["trusted"] is True and saved["initial"] == initial
+                  and 0 <= now - saved["started"] < DAY_SECONDS):
+                sweep_times.append(saved["started"])
+                for task_id in saved["active"]:
+                    candidates.setdefault(task_id, None)
+                return None, set(candidates), None, None
+        # keep: 只重建派生续点，旧关联和待唤醒字条均原样保留。
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, OverflowError) as exc:
+            _LOGGER.warning("WAKE_SCAN_CURSOR_INVALID path=%s key=%s error=%s，重新核对本目录", directory, key, exc)
+    sweep_times.append(started)
+    direct = set(candidates)
+    first = True
+    current_writer = True
+
+    # 函数用途: 一页只借一次库。已结束的主执行不驱动唤醒，取消投影、缺主执行和待办仍须核对原件。
+    def inspect(names):
+        ids = [name[:-5] for name in names if name.endswith(".json") and name[:-5] not in direct
+               and _wake_task_name_valid(name[:-5])]
+        if not ids:
+            return []
+        # 与 main_agent_run_for_task 取同一个最新根执行。目录页只是外表，不能遍历整本执行历史。
+        with reader._runtime_connection() as conn:
+            finished = {row[0] for row in conn.execute(
+                "SELECT j.value FROM json_each(?) j WHERE ("
+                "SELECT ar.status FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+                "JOIN tasks t ON t.task_id=tr.task_id WHERE t.task_id=j.value AND ar.role='main' "
+                "AND +ar.parent_agent_run_id='' ORDER BY ar.created_at DESC LIMIT 1) IN ('done','failed')",
+                (json.dumps(ids),),
+            )}
+        return [f"{task_id}.json" for task_id in ids if task_id not in finished]
+
+    # 函数用途: 仅在整页关联和账本读完后前进，强退至多重看本页，另一进程先发表则不覆盖。
+    def save(names, following, complete):
+        nonlocal expected, first, current_writer
+        if not current_writer:
+            return
+        if first:
+            # 本轮未结主执行已有持久索引。只在第一页记一次缺权威的旧关联，不随每一片重复交集。
+            active.update((direct & matches.keys()) - main_tasks)
+            active.update((direct & deferred) - main_tasks)
+            first = False
+        for name in names:
+            task_id = name[:-5]
+            if task_id in matches or task_id in deferred:
+                active.add(task_id)
+        body = json.dumps({"page": {} if complete else following, "initial": initial, "trusted": trusted,
+                           "started": started, "active": sorted(active)})
+        value = json.dumps([body, hashlib.sha256(body.encode()).hexdigest()])
+        try:
+            with repo.transaction() as conn:
+                if expected is None:
+                    changed = conn.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES(?,?)", (key, value))
+                else:
+                    changed = conn.execute("UPDATE metadata SET value=? WHERE key=? AND value=?", (value, key, expected))
+                current_writer = changed.rowcount == 1
+            expected = value
+        # keep: 续点写失败不撤掉已经发现的正向候选，重启后从上一片再核实。
+        except (sqlite3.Error, OSError) as exc:
+            if _OwnerHomeDiagnosticLedger.claim(f"wake-cursor:{directory}:{type(exc).__name__}"):
+                _LOGGER.warning("WAKE_SCAN_SAVE_DEFERRED path=%s key=%s error=%s，保留原续点", directory, key, exc)
+
+    return page, direct, inspect, save
+
+
+# 函数用途: 分页枚举工作区和待自愈的关联目录，正常对账只读未结编号。
 def _unfinished_task_names(
     cursor, directory, coverage, *, link_dirs=None, namespace=None, namespace_coverage=None, required=False,
-    candidates=None,
+    candidates=None, history=None,
 ):
     try:
         generation = _unfinished_task_dir_fp(directory)
@@ -4592,6 +4693,12 @@ def _unfinished_task_names(
         root = cursor.owner_home if directory.is_relative_to(cursor.owner_home) else directory
         parts = directory.relative_to(root).parts
         page_cursor = {}
+        if history is not None:
+            page_cursor, direct, inspect, save = history(directory, generation)
+            for task_id in direct:
+                yield f"{task_id}.json"
+            if page_cursor is None:
+                return
         while True:
             limit = max(1, min(cursor.remaining, STORAGE_LANE_SLICE_ENTRIES))
             names, following, complete = directory_page(root, parts, page_cursor, limit, require_dir_fd=False)
@@ -4605,7 +4712,13 @@ def _unfinished_task_names(
                     workspace_coverage.changed()
                 if current[:2] != generation[:2]:
                     return
-            yield from names
+            if history is None:
+                yield from names
+            else:
+                pending = inspect(names)
+                yield from pending
+                if complete or scanned:
+                    save(pending, following, complete)
             if complete:
                 return
             if not scanned:

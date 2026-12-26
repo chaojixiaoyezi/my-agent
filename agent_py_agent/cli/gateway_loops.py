@@ -273,6 +273,8 @@ def _check_what_the_last_process_left(agent) -> None:
 
 
 def _cleanup_runtime_repositories(agents):
+    from ..agent.user_space.owner_maintenance import runtime_cleanup_idle
+
     seen = set()
     for item in agents:
         repo = getattr(getattr(item, "subagents", None), "runtime_db", None)
@@ -280,6 +282,8 @@ def _cleanup_runtime_repositories(agents):
         if callable(cleanup) and id(repo) not in seen:
             seen.add(id(repo))
             try:
+                if runtime_cleanup_idle(repo):
+                    continue
                 with sqlite_connection_scope(True):
                     # 先核对再清理：清理会把超过一天的直接结清，接着做的那一步就不知道做过什么了。
                     if repo.recover_stale_attempts():
@@ -9665,6 +9669,112 @@ class _GatewayOrphanReconciler:
             self._journal_retry_at = now + self.interval
             _print_gateway_loop_error("gateway_orphan_reconcile.journal", "orphan-reconcile", exc)
 
+    # 函数用途: 只在控制线程借原有孤儿日志的库，网关复用现有事务，独立控制器复用日志连接。
+    def _orphan_book(self, *, writing):
+        from ..agent.user_space import kept_files
+
+        gateway = self._journal._gateway_root
+        if gateway is None:
+            return self._journal._connection()
+        if writing:
+            return kept_files.transaction(gateway, scope="gateway", durable=False, wait_ms=0)
+        return kept_files.read_connection(gateway, scope="gateway")
+
+    # 函数用途: 只取本页已查清的身份。库坏了仍按原途径逐户查看，不妨碍在途工作。
+    def _orphan_checked(self, targets):
+        refs = [self._owner_ref(self._owner_key(target.identity)) for target in targets]
+        if not refs or not self._journal.path.is_file():
+            return {}
+        try:
+            with self._orphan_book(writing=False) as conn:
+                if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orphan_checked'").fetchone():
+                    return {}
+                rows = conn.execute(
+                    "SELECT owner_ref, checked_ns, stamp FROM orphan_checked "
+                    "WHERE owner_ref IN (SELECT value FROM json_each(?))", (json.dumps(refs),))
+                return {row[0]: (row[1], row[2]) for row in rows}
+        except (OSError, sqlite3.Error) as exc:
+            _print_gateway_loop_error("gateway_orphan_reconcile.read_checked", "orphan-reconcile", exc)
+            return {}
+
+    # 函数用途: 每页只记新查清的结果。删掉过期待复核的旧证据，已离开的用户不占永久位置。
+    def _remember_orphan_page(self, checked):
+        from ..agent.common.cleanup_calendar import DAY_SECONDS
+
+        if not checked:
+            return
+        try:
+            with self._orphan_book(writing=True) as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS orphan_checked("
+                             "owner_ref TEXT PRIMARY KEY,checked_ns INTEGER NOT NULL,stamp TEXT NOT NULL)")
+                conn.execute("CREATE INDEX IF NOT EXISTS orphan_checked_time ON orphan_checked(checked_ns)")
+                conn.execute("DELETE FROM orphan_checked WHERE owner_ref IN ("
+                             "SELECT owner_ref FROM orphan_checked WHERE checked_ns<? ORDER BY checked_ns LIMIT ?)",
+                             (_calendar_time_ns() - DAY_SECONDS * 10**9, len(checked)))
+                conn.executemany("INSERT INTO orphan_checked(owner_ref,checked_ns,stamp) VALUES(?,?,?) "
+                                 "ON CONFLICT(owner_ref) DO UPDATE SET checked_ns=excluded.checked_ns,stamp=excluded.stamp",
+                                 checked)
+        except (OSError, sqlite3.Error) as exc:
+            _print_gateway_loop_error("gateway_orphan_reconcile.save_checked", "orphan-reconcile", exc)
+
+    # 函数用途: 规范库和存量库一并核对，任一库刚写过、旁文件不全或有链接就不采用旧证明。
+    @staticmethod
+    def _orphan_database_stamp(home):
+        from ..agent.common.cache_freshness import (
+            cache_entry_trustworthy,
+            cache_stat_signature,
+            wal_stat_signature,
+        )
+        from ..agent.runtime_db.schema import runtime_evidence_paths
+
+        stamp = []
+        observed = _calendar_time_ns()
+        for path in runtime_evidence_paths(home):
+            stamp.append(str(path))
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                try:
+                    info = os.lstat(str(path) + suffix)
+                except FileNotFoundError:  # absent: 写前日志和共享内存允许同时不存在，缺了主库则交回原核验。
+                    if not suffix or (suffix == "-shm" and stamp[-1] is not None):
+                        return None
+                    stamp.append(None)
+                    continue
+                if not stat_mode.S_ISREG(info.st_mode) or info.st_nlink != 1 or suffix == "-journal":
+                    return None
+                if suffix == "-shm":
+                    stamp.append((info.st_dev, info.st_ino))
+                    continue
+                signature = wal_stat_signature(info) if suffix == "-wal" else cache_stat_signature(info)
+                if not cache_entry_trustworthy(max(signature[3:]) + _calendar_time_ns() - observed):
+                    return None
+                stamp.append(signature)
+        return stamp
+
+    # 函数用途: 重启逐户接下去，已查清的两本库只比代次。子代理正文能原地修改，仍由原投影入口逐项判定。
+    def _orphan_probe_due(self, target, previous, checked, deadline):
+        from ..agent.common.cleanup_calendar import DAY_SECONDS
+        from ..agent.owner_wake_discovery import _agent_projections_need_orphan_probe
+
+        home = target.home_dir
+        ref = self._owner_ref(self._owner_key(target.identity))
+        now = _calendar_time_ns()
+        try:
+            stamp = self._orphan_database_stamp(home)
+            if stamp and ref in previous:
+                when, saved = previous[ref]
+                if (type(when) is int and 0 <= now - when < DAY_SECONDS * 10**9
+                        and saved == hashlib.sha256(repr((ref, when, stamp)).encode()).hexdigest()):
+                    return _agent_projections_need_orphan_probe(home, deadline=deadline)
+        # keep: 不可靠的证据绝不签成空闲，按原规则交监督核验。
+        except (OSError, ValueError, TypeError, sqlite3.Error) as exc:
+            logging.getLogger(__name__).debug("孤儿预检需核验 owner=%s error=%s", ref, exc)
+            return True
+        if owner_needs_orphan_probe(home, deadline=deadline):
+            return True
+        if stamp:
+            checked.append((ref, now, hashlib.sha256(repr((ref, now, stamp)).encode()).hexdigest()))
+        return False
+
     def _scan_owner_page(self, now):
         if not self._owners_dir or now < self._next_discovery_at:
             return
@@ -9682,15 +9792,19 @@ class _GatewayOrphanReconciler:
         deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
         try:
             page = discover_owner_home_page(self._owners_dir, limit=limit, after_cursor=self._discovery_cursor)
-            for target in page.targets:
-                key = self._owner_key(target.identity)
-                if key in self._watched:
-                    self._watch(target.identity, changed=self._backfill)
-                elif owner_needs_orphan_probe(target.home_dir, deadline=deadline):
-                    self._watch(target.identity)
-                self._discovery_cursor = key
-                if time.monotonic() >= deadline:
-                    return
+            previous, checked = self._orphan_checked(page.targets), []
+            try:
+                for target in page.targets:
+                    key = self._owner_key(target.identity)
+                    if key in self._watched:
+                        self._watch(target.identity, changed=self._backfill)
+                    elif self._orphan_probe_due(target, previous, checked, deadline):
+                        self._watch(target.identity)
+                    self._discovery_cursor = key
+                    if time.monotonic() >= deadline:
+                        return
+            finally:
+                self._remember_orphan_page(checked)
             self._discovery_cursor = page.next_cursor
             if page.next_cursor is None:
                 self._cold_base = not self._backfill
