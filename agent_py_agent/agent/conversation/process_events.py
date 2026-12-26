@@ -18,6 +18,7 @@ from weakref import WeakKeyDictionary
 
 from ..common.nofollow_fs import _supports_dir_fd, open_verified_nofollow_directory
 from ..common.process_identity import kernel_terminated, process_birth, store_birth
+from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from ..contracts.diagnostics import DIAGNOSTIC_DETAILS_MAX_BYTES, redact_diagnostic_text
 from ..tooling import process_registry as _registry_module
 from ..tooling.process_registry import (
@@ -236,6 +237,12 @@ def reconcile_process_completions(agent: object, *, deadline: float | None = Non
         return 0
     enabled = getattr(getattr(agent, "config", None), "background_process_notifications", True)
     if deadline is not None:
+        # absent: 首拍没有上一轮结论，切片未结束时必须续办。
+        rest = getattr(agent, "_process_completion_rest", None)
+        # absent: 未开始巡检的实例没有在途切片。
+        if (rest is not None and rest.root == root and getattr(agent, "_process_completion_sweep", None) is None
+                and time.monotonic() < rest.next_check and rest.stamp == settled_process_folder_stamp(root)):
+            return 0
         authority = _completion_store(agent, root)
         if authority is None:
             return 0
@@ -310,6 +317,7 @@ class _ProcessCompletionSweep:
     complete: bool = False
     stamp: tuple[int, ...] | None = None
     open_names: list[str] = field(default_factory=list)
+    live_until: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -319,6 +327,8 @@ class _ProcessCompletionRest:
     root: Path
     stamp: tuple[int, ...]
     names: tuple[str, ...]
+    live_until: dict[str, float]
+    next_check: float
 
 
 def _begin_completion_sweep(agent, store, root: Path) -> _ProcessCompletionSweep:
@@ -327,14 +337,34 @@ def _begin_completion_sweep(agent, store, root: Path) -> _ProcessCompletionSweep
     # absent: 第一轮看完之前还没有结论。
     rest = getattr(agent, "_process_completion_rest", None)
     if not prune and rest is not None and (rest.root, rest.stamp) == (root, stamp):
-        return _ProcessCompletionSweep(root, False, names=deque(rest.names), complete=True, stamp=stamp)
-    return _ProcessCompletionSweep(root, prune, stamp=stamp)
+        now = time.monotonic()
+        progress = _ProcessCompletionSweep(root, False, complete=True, stamp=stamp)
+        for name in rest.names:
+            due = rest.live_until.get(name)
+            if due is None or now >= due:
+                progress.names.append(name)
+            else:
+                progress.open_names.append(name)
+                progress.live_until[name] = due
+        return progress
+    # 宿主原子发布退出记录。目录刚变时先核对已知欠件，不能让新通知等历史翻到末页。
+    waiting = rest.names if rest is not None and rest.root == root else ()
+    return _ProcessCompletionSweep(root, prune, names=deque(waiting), stamp=stamp)
 
 
 def _end_completion_sweep(agent, progress: _ProcessCompletionSweep) -> None:
     unchanged = progress.stamp is not None and progress.stamp == settled_process_folder_stamp(progress.root)
-    agent._process_completion_rest = (
-        _ProcessCompletionRest(progress.root, progress.stamp, tuple(progress.open_names)) if unchanged else None)
+    rest = None
+    if unchanged:
+        names = tuple(dict.fromkeys(progress.open_names))
+        with _PROCESS_COMPLETION_PRUNE_LOCK:
+            last = _PROCESS_COMPLETION_PRUNE_TIMES.get(str(agent.conversation_store.storage.root))
+        next_check = last + _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS if last is not None else 0.0
+        for name in names:
+            due = progress.live_until.get(name)
+            next_check = min(next_check, due) if due is not None else 0.0
+        rest = _ProcessCompletionRest(progress.root, progress.stamp, names, progress.live_until, next_check)
+    agent._process_completion_rest = rest
     agent._process_completion_sweep = None
 
 
@@ -378,7 +408,9 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
                 if time.monotonic() >= deadline:
                     return sent
                 if payload is not None and enabled:
-                    sent += _reconcile_process_record(store, authority, payload, root=authority.root, deadline=deadline)
+                    progress.live_until.pop(name, None)
+                    sent += _reconcile_process_record(store, authority, payload, root=authority.root, deadline=deadline,
+                                                      live_until=progress.live_until)
                 if payload is not None and _may_still_notify(store, payload):
                     progress.open_names.append(name)
                 if (progress.prune and payload is not None and payload["status"] in PROCESS_TERMINAL_STATUSES):
@@ -397,7 +429,7 @@ def _reconcile_process_completions_slice(agent, store, authority, *, enabled, de
     return sent
 
 
-def _reconcile_process_record(store, authority, payload, *, root, deadline=None) -> int:
+def _reconcile_process_record(store, authority, payload, *, root, deadline=None, live_until=None) -> int:
     if not _may_still_notify(store, payload):
         return 0
     target = payload["completion_target"]
@@ -419,6 +451,9 @@ def _reconcile_process_record(store, authority, payload, *, root, deadline=None)
                 lock.release()
             if time.monotonic() >= deadline:
                 raise BlockingIOError("PROCESS_COMPLETION_DEADLINE_EXPIRED")
+        # 只给本次通过内核存活核验的实例记下次复核时刻。锁忙、坏记录和待补发终态仍逐拍办理。
+        if live_until is not None and summary and summary.get("verified_live"):
+            live_until[f"{session_id}.json"] = time.monotonic() + SUBPROCESS_LATE_EXIT_POLL_SECONDS
         if not summary or summary["status"] not in PROCESS_TERMINAL_STATUSES:
             return 0
         report = authority.load(session_id)
@@ -467,7 +502,7 @@ def _process_completion_status(
             if recorded_status not in PROCESS_TERMINAL_STATUSES and _managed_instance_still_live(
                 session_id, source, payload
             ):
-                return {"status": recorded_status}
+                return {"status": recorded_status, "verified_live": True}
         record = process_registry.get(session_id, store_root=root)
         return {"status": record.status} if record is not None else None
     return status(session_id, store_root=root)
