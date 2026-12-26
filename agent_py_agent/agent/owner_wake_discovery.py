@@ -4416,13 +4416,14 @@ def _unfinished_task_scan_steps(cursor, queue):
         reason = "task_lock_busy"
     elif runtime_db_busy:
         reason = "runtime_db_busy"
-    if queue is not None:
+    # 缺页时不交付完成日期。已读页的续点、待复核编号仍在本户库中，下一轮从缺页接上。
+    if queue is not None and complete and not runtime_db_busy:
         # 只留缺少主执行行的未结任务和暂时无法核实的旧候选，下一轮仍须重读文件。
         revisit = (set(filtered) - main_tasks).union(busy_tasks)
         revisit.update((matches.keys() & deferred) - main_tasks)
         revisit.update((candidates.keys() & deferred) - main_tasks)
         if previous_sweep is not None:
-            revisit.update(previous_sweep.revisit & deferred if complete else previous_sweep.revisit)
+            revisit.update(previous_sweep.revisit & deferred)
         queue.finished = _WakeSweep(
             min(sweep_times, default=queue.started_at) if sweep else previous_sweep.started_at, frozenset(revisit),
         )
