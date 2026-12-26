@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
+import threading
+import time
 from contextlib import closing, contextmanager
 
 import pytest
@@ -402,6 +405,31 @@ def test_locked_locations(tmp_path):
     assert counts == [1, 1]
 
 
+# 函数用途: 补记一次合成问答前后进程和这个临时家的变化。资源只报数，回归门槛只看读事务。
+@contextmanager
+def _question_resources(home, channel, size):
+    # 函数用途: 范围只有本用例自己建的临时目录，两档历史都存于库内。
+    def files():
+        return {root / name for root, _, names in home.walk() for name in names}
+
+    # 函数用途: 只在有进程资源统计的系统读取，避免 Windows 导入 Unix 模块。
+    def process():
+        if sys.platform in ("darwin", "linux") and os.path.isdir("/dev/fd"):
+            import resource
+
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            return len(os.listdir("/dev/fd")) - 1, threading.active_count(), peak
+        return (threading.active_count(),)
+
+    before = files()
+    start = process()
+    begin = time.process_time_ns()
+    yield
+    cpu_ns = time.process_time_ns() - begin
+    finish = process()
+    print("resources", channel, size, cpu_ns, start, finish, len(files() - before))
+
+
 # 函数用途: 经过真实入队、领取、模型、会话和终态回读，对个人库和网关库的每次借用计数。
 @pytest.mark.parametrize("channel", ["chat", "feishu"])
 def test_question(tmp_path, monkeypatch, channel):
@@ -481,7 +509,8 @@ def test_question(tmp_path, monkeypatch, channel):
         _history(paths.done / "history.json", start, end)
         for loans in logs.values():
             loans.clear()
-        assert ask().home_paths.owner_home_dir == owner
+        with _question_resources(tmp_path, channel, end):
+            assert ask().home_paths.owner_home_dir == owner
         totals = {db: sum(_reads(log) for log in loans) for db, loans in logs.items()}
         print(channel, end, totals)
         assert all(totals.values())
