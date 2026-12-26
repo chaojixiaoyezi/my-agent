@@ -226,3 +226,56 @@ def test_changed_between_projection_and_catalog(tmp_path, monkeypatch, provider)
     assert [result for result, _ in observed] == ["改两次", "改两次"]
     if hasattr(os, "O_NOFOLLOW_ANY"):
         assert max(count for _, count in observed) <= 20
+
+
+# 函数用途: 真实归档移走在役目录，稳定期不得重建全册。恢复和损坏仍能单独发现。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_archived_learning_state(tmp_path, monkeypatch, provider):
+    from agent_py_agent.agent.capability import skill_learning_versions as versions
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.test_hist_ask import _old
+
+    costs = []
+    original = versions._stat_signature
+    for n in (200, 2_000):
+        with kept_files.writable_process_scope():
+            home, store, service = _catalog(tmp_path / str(n), n, provider)
+            owner = home.owner_home_dir
+            name = "manual-0"
+            with store.state_lock():
+                store._transition_archive_locked(store.load_registry(), name)
+            _old(store.registry_path)
+            _old(store.learned_root)
+            assert store.archived_skill_path(name).is_file()
+            assert not store.skill_path(name).exists()
+            warm = service.snapshot_for(primary_workspace_root=owner)
+            assert len(warm.entries) == n - 1
+            visits = []
+
+            # 函数用途: 统计实际在役文件、历史版本和注册表的核验次数。
+            def counted(path):
+                visits.append(path)
+                return original(path)
+
+            with step_looks.one_step(), monkeypatch.context() as patch:
+                patch.setattr(versions, "_stat_signature", counted)
+                assert service.snapshot_for(primary_workspace_root=owner) is warm
+            costs.append(len(visits))
+            with store.state_lock():
+                store._transition_restore_locked(store.load_registry(), name)
+            _old(store.registry_path)
+            _old(store.learned_root)
+            with step_looks.one_step():
+                restored = service.snapshot_for(primary_workspace_root=owner)
+                assert restored.resolve(name).frozen_path
+            damaged = store.versions_dir / name / "v2.md"
+            damaged.write_bytes(b"\xff")
+            with step_looks.one_step():
+                current = service.snapshot_for(primary_workspace_root=owner)
+                assert not current.resolve(name).frozen_path
+                assert current.resolve("manual-1").frozen_path
+            kept_files.close_connections(owner)
+    print("archived skill stats", provider, costs)
+    if hasattr(os, "O_NOFOLLOW_ANY"):
+        assert max(costs) <= 5
