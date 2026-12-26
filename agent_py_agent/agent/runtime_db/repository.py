@@ -1667,19 +1667,37 @@ class RuntimeRepository(
                 "SELECT * FROM agent_runs WHERE run_id = ?", (run_id,)
             ).fetchone()
 
-    def task_link_run(self, run_id: str) -> sqlite3.Row | None:
+    def task_link_run(self, run_id: str, *, include_goal: bool = True) -> sqlite3.Row | None:
         """仅按运行编号点查原树和当前代次，不把同一会话或任务下的其他运行当作它。"""
-        with self._read_leaf() as conn:
-            rows = conn.execute(
-                """SELECT t.owner_id,t.thread_id,t.conversation_task_id,t.goal,a.created_at,a.parent_agent_run_id,
+        return self._task_link_row(run_id, include_goal=include_goal)
+
+    def task_link_run_matches(self, run_id: str, previous: sqlite3.Row | None) -> bool:
+        """提交前只取匹配结论。没有借用任务目标时，进度和目标变化都不影响补链。"""
+        if previous is None:
+            with self._read_leaf() as conn:
+                return conn.execute("SELECT 1 FROM agent_runs WHERE run_id=? LIMIT 1", (run_id,)).fetchone() is None
+        match = self._task_link_row(run_id, include_goal=previous["goal"] is not None, previous=previous)
+        return match is not None and bool(match[0])
+
+    def _task_link_row(self, run_id, *, include_goal, previous=None):
+        query = """SELECT t.owner_id,t.thread_id,t.conversation_task_id,CASE WHEN ? THEN t.goal END AS goal,
+                          a.created_at,a.parent_agent_run_id,a.agent_run_id,a.task_run_id,a.workspace_epoch,
                           a.status,b.status AS attempt_status,b.ended_at,a.current_attempt_id,a.current_attempt_generation
                    FROM agent_runs a
                    LEFT JOIN task_runs r ON r.task_run_id=a.task_run_id
                    LEFT JOIN tasks t ON t.task_id=r.task_id
                    LEFT JOIN agent_attempts b ON b.attempt_id=a.current_attempt_id
                         AND b.agent_run_id=a.agent_run_id AND b.attempt_generation=a.current_attempt_generation
-                   WHERE a.run_id=? LIMIT 2""", (run_id,),
-            ).fetchall()
+                   WHERE a.run_id=? LIMIT 2"""
+        params = (include_goal, run_id)
+        if previous is not None:
+            query = f"""SELECT (owner_id,thread_id,conversation_task_id,goal,created_at,parent_agent_run_id,
+                                agent_run_id,task_run_id,workspace_epoch,status,attempt_status,ended_at,
+                                current_attempt_id,current_attempt_generation)
+                               IS (?,?,?,?,?,?,?,?,?,?,?,?,?,?) FROM ({query})"""
+            params = (*previous, *params)
+        with self._read_leaf() as conn:
+            rows = conn.execute(query, params).fetchall()
         if len(rows) > 1:
             raise ValueError(f"运行编号不唯一，保留原活动成员 run_id={run_id}")
         return rows[0] if rows else None

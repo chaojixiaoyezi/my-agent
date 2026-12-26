@@ -436,8 +436,26 @@ def scheduler_parent_absent_reason(agent, root_id: str) -> str | None:
     return 'parent_turn_ended'
 
 
-def _run_payload(owner, workspace, run_id, remaining, costs):
-    from ..common.nofollow_fs import read_bytes_beneath
+def _run_source(owner, parts, *, inspect_only=False, limit=None):
+    from ..common.nofollow_fs import inspect_file_snapshot_beneath, read_bytes_snapshot_beneath
+
+    try:
+        if inspect_only:
+            return inspect_file_snapshot_beneath(owner, parts)
+        return read_bytes_snapshot_beneath(owner, parts, max_bytes=limit)
+    except FileNotFoundError:  # absent: 没有该层运行目录时仍须查下一个同户来源
+        return None
+
+
+def _run_file_version(source):
+    from ..common.cache_freshness import cache_stat_signature
+
+    if source is None:
+        return None
+    return source.parents, cache_stat_signature(source.stat)[:4], source.changed_ns
+
+
+def _run_payload(owner, workspace, run_id, remaining, costs, versions):
     from ..subagents.services.agent_run_state import (
         canonical_state_path_from_payload,
         is_agent_state_locator,
@@ -445,11 +463,14 @@ def _run_payload(owner, workspace, run_id, remaining, costs):
 
     def read(path):
         limit = None if remaining is None else remaining - costs["bytes"]
-        raw = read_bytes_beneath(owner, path.relative_to(owner).parts, max_bytes=limit)
-        if raw is None:
+        parts = path.relative_to(owner).parts
+        source = _run_source(owner, parts, limit=limit)
+        # 也记住高优先级来源原先不存在，防止提交前出现新原件。
+        versions.append((parts, _run_file_version(source)))
+        if source is None:
             return None
-        costs["bytes"] += len(raw)
-        payload = json.loads(raw)
+        costs["bytes"] += len(source.content)
+        payload = json.loads(source.content)
         if not isinstance(payload, dict):
             raise ValueError(f"运行记录应为对象 {path}")
         return payload
@@ -472,11 +493,28 @@ def _run_payload(owner, workspace, run_id, remaining, costs):
 @dataclass(frozen=True)
 class RunLinkProof:
     record: dict
-    generation: tuple
+    files: tuple
+    run: sqlite3.Row | None
 
     @property
     def status(self):
         return self.record["status"]
+
+    def current(self, owner: Path) -> bool:
+        from ..runtime_db.repository import RuntimeRepository
+
+        for parts, version in self.files:
+            if version is not None and version[-1] is None:
+                return False
+            if _run_file_version(_run_source(owner, parts, inspect_only=True)) != version:
+                return False
+        db = owner / "runtime.db"
+        if db.is_symlink():
+            return False
+        if not db.is_file():
+            return self.run is None
+        return RuntimeRepository(db, read_only=True, existing_only=True).task_link_run_matches(
+            self.record["task_id"], self.run)
 
 
 def link_from_run(store, thread, run_id: str, remaining, costs, *, existing_end=False, attempt_id=""):
@@ -514,11 +552,12 @@ def link_from_run(store, thread, run_id: str, remaining, costs, *, existing_end=
     ):
         return None
     workspace = Path(store._subagent_workspace or root.parent / "subagents")
-    payload = _run_payload(owner, workspace, run_id, remaining, costs)
+    versions = []
+    payload = _run_payload(owner, workspace, run_id, remaining, costs, versions)
     db = owner / "runtime.db"
     if db.is_symlink():
         return None
-    row = (RuntimeRepository(db, read_only=True, existing_only=True).task_link_run(run_id)
+    row = (RuntimeRepository(db, read_only=True, existing_only=True).task_link_run(run_id, include_goal=payload is None)
            if db.is_file() else None)
     if row is None and payload is None:
         return None
@@ -549,7 +588,7 @@ def link_from_run(store, thread, run_id: str, remaining, costs, *, existing_end=
             record["created_at"] = created_at
         if task_path:
             record["task_path"] = task_path
-        return RunLinkProof(record, (tuple(row) if row is not None else None, payload))
+        return RunLinkProof(record, tuple(versions), row)
 
     ended = False
     if row is not None:

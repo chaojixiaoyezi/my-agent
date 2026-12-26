@@ -1072,7 +1072,7 @@ class TaskStore:
     # 函数用途: 自愈长寿会话里的坏活动任务链接与幽灵历史链接，返回 (隔离数, 剔除数)。
     def heal_broken_links(
         self, thread: ConversationThread, *, cursor: dict | None = None, limit: int = 128, run_write=None,
-        max_bytes: int | None = None,
+        max_bytes: int | None = None, partial_slice: bool = False,
     ) -> dict:
         """维护只消费一页活动/历史定位；续点不授予删除权。"""
         if type(limit) is not int or not 0 < limit <= 128:
@@ -1109,20 +1109,29 @@ class TaskStore:
             result["items"] += 1
             position["active"] = active - result["retired_active_task_ids"]
             if link is None and error is None:
+                from ..common.nofollow_fs import ManagedFileReadLimitExceeded
                 from .runtime_reconciliation import link_from_run
 
+                before = result["bytes"]
                 try:
                     def repair():
                         version = _file_fingerprint(self.storage.task_path(task_id))
                         proof = link_from_run(self, thread, task_id, max_bytes, result)
                         if proof is None:
                             return "unresolved_task_links"
-                        return self._repair_missing_link(thread, proof, version, max_bytes, result)
+                        return self._repair_missing_link(thread, proof, version)
 
                     outcome = write(repair)
                 # keep: 原始记录损坏或暂不可读时保留这一项，记录未能核实的编号并继续同页其他任务。
                 except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError,
                         RecursionError, OverflowError) as exc:
+                    if isinstance(exc, ManagedFileReadLimitExceeded) and max_bytes is not None:
+                        result["bytes"] = max_bytes
+                        if before or partial_slice:
+                            # 本页余量不足，下片从该成员开始。整片也放不下则按单项未核实处理。
+                            active -= 1
+                            position["active"] -= 1
+                            break
                     outcome = "unresolved_task_links"
                     _STORE_LOGGER.warning("TASK_LINK_REPAIR_UNAVAILABLE thread=%s task=%s error=%s",
                                           thread.thread_id, task_id, exc)
@@ -1159,9 +1168,7 @@ class TaskStore:
         result["complete"] = next_cursor is None
         return result
 
-    def _repair_missing_link(self, thread: ConversationThread, evidence, version, max_bytes, costs) -> str:
-        from .runtime_reconciliation import link_from_run
-
+    def _repair_missing_link(self, thread: ConversationThread, evidence, version) -> str:
         proof = ThreadTaskLink.from_dict(evidence.record)
         path = self.storage.task_path(proof.task_id)
 
@@ -1175,7 +1182,7 @@ class TaskStore:
                 raise ValueError(f"补链前原件已变化 task={proof.task_id}")
             latest, error = self._load_thread_report(thread.thread_id)
             if (error or latest is None or not same_member(latest)
-                    or link_from_run(self, latest, proof.task_id, max_bytes, costs) != evidence):
+                    or not evidence.current(Path(latest.owner_home))):
                 raise ValueError(f"补链前会话成员或运行代次已变化 task={proof.task_id}")
             return evidence.record
 
