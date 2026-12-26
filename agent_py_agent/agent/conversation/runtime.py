@@ -3195,6 +3195,7 @@ _HEARTBEAT_LOGGER = logging.getLogger("agent.conversation.background_claim_heart
 # 46 分钟 18 次 task_ledger_resume)。死停最长 cooldown 内被发现(H 批前是 6h)。
 _TASK_RESUME_COOLDOWN_SECONDS = 900
 # 五分钟只查未结任务和字条。历史关联只在启动和每日自愈时分页读取。
+# 热层每 tick 只消费 wake_queue 到期字条(索引查询)。长期助手 分频同款。
 _WAKE_RECONCILE_INTERVAL_SECONDS = 300.0
 _WAKE_RECONCILE_RETRY_REASONS = frozenset({"source_changed", "task_lock_busy", "runtime_db_busy"})
 _WAKE_RECONCILE_PARTIAL_REASONS = _WAKE_RECONCILE_RETRY_REASONS | {"source_unreadable"}
