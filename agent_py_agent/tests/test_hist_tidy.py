@@ -15,6 +15,9 @@ from agent_py_agent.tests import test_hist_commands as commands
 from agent_py_agent.tests import test_hist_sweep as wakes
 from agent_py_agent.tests.support.slice_clock import slice_clock
 
+# 旧版写的原件和新版库里的行要分开核对。
+KEPT_VIEW = False
+
 
 # 函数用途: 用两档完整历史核对密集规划、到时复核、跨进程退出和重启后的去重。
 @pytest.mark.parametrize("kind", ["local", "feishu"])
@@ -413,3 +416,120 @@ def test_cold_orphan_checkpoint(tmp_path, monkeypatch, gateway):
     assert all(row[:2] == (1, 0) for row in costs)
     assert costs[1][2] <= costs[0][2] + 8
     assert costs[1][3] <= costs[0][3] + 8
+
+
+# 函数用途: 两个真实通配层分别走个人和飞书目录。旧版写入、事务回滚和坏件原地修复都必须能被接回。
+def test_legacy_leaf_scans(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
+    from agent_py_agent.tests._old_release_trees import child, release_1208
+    from agent_py_agent.tests.support.slice_clock import module_clock
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs = []
+    scandir = os.scandir
+    for count in (200, 2000):
+        base = tmp_path / str(count) / "owners"
+        places, folders, parents = [], set(), set()
+        for owner, name in zip(wakes._OWNERS, ("user_runtime_fact_task", "user_ws_conv_channel_bindings"), strict=True):
+            family, root = FAMILIES[name], base / owner
+            parents.add(root.joinpath(*family.relative_dir[:family.relative_dir.index("*")]))
+            for index in range(count):
+                directory = root.joinpath(*(f"w-{index}" if part == "*" else part for part in family.relative_dir))
+                directory.mkdir(parents=True)
+                (directory / "retired.tmp").touch()
+                folders.add(directory)
+            places.append((root, family, directory / family.filename_suffix))
+        seen, metadata = [], []
+        lstat = Path.lstat
+
+        # 函数用途: 防链接的叶目录核验仍按目录数增长，和进入目录的调用分开记录。
+        def look(path):
+            if path in folders:
+                metadata.append(path)
+            return lstat(path)
+
+        # 函数用途: 区分一次上层枚举和逐个进入旧目录。
+        def observe(path):
+            if not isinstance(path, int):
+                seen.append(Path(path))
+            return scandir(path)
+
+        # 函数用途: 新进程没有本进程启用记录，从本人的库重新接手该类。
+        def reopen():
+            for root, family, _ in places:
+                kept_files.close_connections(root)
+                assert kept_files._ensure_family_active(root, family)
+
+        with kept_files.writable_process_scope(), monkeypatch.context() as patch:
+            try:
+                reopen()
+                reopen()
+                patch.setattr(os, "scandir", observe)
+                patch.setattr(Path, "lstat", look)
+                reopen()
+                idle = sum(path in folders for path in seen)
+                parent_calls = sum(path in parents for path in seen)
+                print("旧件 叶目录元数据", count, len(metadata))
+                assert len(metadata) == len(folders)
+                changed = [path for _, _, path in places]
+                receipt = child(release_1208(), """
+from agent_py_agent.agent.common.json_io import write_private_json_file_atomic_no_newline
+for i, value in enumerate(sys.argv[1:]):
+    write_private_json_file_atomic_no_newline(Path(value), {"source": 1208, "owner": i})
+print(json.dumps([Path(value).read_text() for value in sys.argv[1:]]))
+""", *changed)
+                seen.clear()
+                for i, (root, family, path) in enumerate(places):
+                    kept_files.close_connections(root)
+                    with pytest.raises(RuntimeError, match="撤回"):
+                        with kept_files.transaction(root, scope="user"):
+                            assert kept_files.read(path) == receipt[i].encode()
+                            raise RuntimeError("撤回")
+                    assert path.is_file()
+                reopen()
+                for i, path in enumerate(changed):
+                    assert not path.exists() and kept_files.read(path) == receipt[i].encode()
+                costs.append((parent_calls, idle, len(set(seen) & folders - {path.parent for path in changed})))
+                root, family, path = places[0]
+                broken = path.parent.parent / "w-0" / family.filename_suffix
+                broken.write_bytes(b"\xff")
+                os.utime(broken, (1, 1))
+                (broken.parent.parent / "foreign").symlink_to(changed[1].parent, target_is_directory=True)
+                read = kept_files.OlderFiles.read
+
+                # 函数用途: 只把这一份旧件标为不可读，验证不能把一次拒读记成目录中没有文件。
+                def denied(older, path):
+                    if path == broken:
+                        raise PermissionError(str(path))
+                    return read(older, path)
+
+                with monkeypatch.context() as blocked:
+                    blocked.setattr(kept_files.OlderFiles, "read", denied)
+                    reopen()
+                assert broken.exists()
+                broken.write_bytes(b'{"fixed": true}')
+                reopen()
+                assert kept_files.read(broken) == b'{"fixed": true}' and not broken.exists()
+            finally:
+                for root, _, _ in places:
+                    kept_files.close_connections(root)
+    print("旧件 上层枚举/重启逐目录枚举/变更时重列无关目录", costs)
+    assert costs == [(2, 0, 0), (2, 0, 0)]
+    # 破坏一个人的派生记录，不能阻止另一人沿用原证明。
+    root = places[0][0]
+    with kept_files.writable_process_scope(), monkeypatch.context() as patch:
+        try:
+            with kept_files.transaction(root, scope="user") as conn:
+                assert conn.execute("SELECT count(*) FROM kept_legacy_empty").fetchone()[0] == 1
+                conn.execute("UPDATE kept_legacy_empty SET digest=X'00',entries=X'FF'")
+            seen.clear()
+            patch.setattr(os, "scandir", observe)
+            reopen()
+            assert broken.parent in seen and not any(p in folders and p.is_relative_to(places[1][0]) for p in seen)
+        finally:
+            for root, _, _ in places:
+                kept_files.close_connections(root)
