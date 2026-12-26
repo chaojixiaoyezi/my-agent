@@ -1711,23 +1711,37 @@ def test_directory_projection_reads_state_outside_global_lock(tmp_path, monkeypa
     assert discovery._directory_scan(root, "ledger").active_rows[0][0] == "task-1"
 
 
+# 函数用途: 把旧目录的定位写进关联，保留跨页历史和任意旧目录名。
+def _linked_history(home, family="runs"):
+    settled, active = _settled_history(home, family)
+    folder = home / "workspace/runtime/workspaces/ws-1/conversations/tasks"
+    for path in (*settled, active):
+        task_id = json.loads(path.read_text())["task_id"]
+        (folder / f"{task_id}.json").write_text(json.dumps({
+            "task_id": task_id, "status": "active" if path == active else "completed",
+            "task_path": str(path.parents[1].relative_to(home)),
+        }))
+    return active
+
+
 @pytest.mark.parametrize("owner_parts", [("local", "main"), ("providers", "feishu", "users", "resolved-owner")])
 def test_unfinished_task_scan_resumes_after_deadline(tmp_path, monkeypatch, owner_parts):
     from agent_py_agent.agent import owner_wake_discovery as discovery
 
     home = tmp_path.joinpath(*owner_parts)
-    _settled_history(home, "tasks")
+    _linked_history(home, "tasks")
     now = [0.0]
-    read_record = discovery._directory_record
+    read_record = discovery._unfinished_task_record
     read_paths = []
 
-    def slow_record(path, mode):
+    # 函数用途: 一次点读就用完本片时间，核对下一片从原位置继续。
+    def slow_record(root, path, mode, task_id):
         read_paths.append(path)
         now[0] += 1
-        return read_record(path, mode)
+        return read_record(root, path, mode, task_id)
 
     monkeypatch.setattr(discovery.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(discovery, "_directory_record", slow_record)
+    monkeypatch.setattr(discovery, "_unfinished_task_record", slow_record)
     cursor = None
     for turn in range(256):
         scan = discovery.unfinished_task_ids_slice(
@@ -1782,16 +1796,17 @@ def test_unfinished_task_scan_read_error_discards_coverage(tmp_path, monkeypatch
     from agent_py_agent.agent import owner_wake_discovery as discovery
 
     home = tmp_path.joinpath(*owner_parts)
-    _, active = _settled_history(home, "tasks")
-    page = discovery.directory_page
+    active = _linked_history(home, "tasks")
+    read = discovery.read_bytes_beneath
 
-    def deny_date(root, *args, **kwargs):
-        if root == active.parents[2].resolve():
+    # 函数用途: 拒绝目标账本所在日期的读取，不依赖整目录枚举。
+    def deny_date(root, parts, *, max_bytes):
+        if root.joinpath(*parts).is_relative_to(active.parents[2]):
             raise PermissionError("test: date directory temporarily unavailable")
-        return page(root, *args, **kwargs)
+        return read(root, parts, max_bytes=max_bytes)
 
     with monkeypatch.context() as patch:
-        patch.setattr(discovery, "directory_page", deny_date)
+        patch.setattr(discovery, "read_bytes_beneath", deny_date)
         scan = discovery.unfinished_task_ids_slice(home, entry_limit=1024, time_budget=5)
     assert scan.stop_reason == "source_unreadable"
     assert not scan.complete and scan.cursor is None and scan.task_ids == ()
@@ -1802,13 +1817,14 @@ def test_unfinished_task_scan_read_error_discards_coverage(tmp_path, monkeypatch
 def test_unfinished_task_scan_detects_nested_generation_change(tmp_path, monkeypatch):
     from agent_py_agent.agent import owner_wake_discovery as discovery
 
-    _, active = _settled_history(tmp_path)
+    active = _linked_history(tmp_path)
     day = active.parents[2]
     dates_stamp = discovery._directory_fp(day)
-    read_record = discovery._directory_record
+    read_record = discovery._unfinished_task_record
 
-    def replace_after_read(path, mode):
-        result = read_record(path, mode)
+    # 函数用途: 读完账本后立即原子换代，保留原有竞态窗口。
+    def replace_after_read(root, path, mode, task_id):
+        result = read_record(root, path, mode, task_id)
         if path == active:
             replacement = active.with_suffix(".tmp")
             replacement.write_text(json.dumps({"task_id": "task-100", "status": "DONE"}))
@@ -1817,7 +1833,7 @@ def test_unfinished_task_scan_detects_nested_generation_change(tmp_path, monkeyp
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(discovery, "_directory_record", replace_after_read)
+        patch.setattr(discovery, "_unfinished_task_record", replace_after_read)
         scan = discovery.unfinished_task_ids_slice(tmp_path, entry_limit=1024, time_budget=5)
     assert scan.stop_reason == "source_changed"
     assert not scan.complete and scan.cursor is None and scan.task_ids == ()
@@ -1871,7 +1887,7 @@ def test_unfinished_task_scan_keeps_independent_positive_with_bad_legacy_leaf(tm
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
     home = tmp_path.joinpath(*owner_parts)
-    _settled_history(home, "runs")
+    _linked_history(home)
     broken = home / "tasks" / "2026-09-01" / "old-run" / "work" / "state.json"
     broken.parent.mkdir(parents=True)
     broken.write_text('{"task_id": "other-task", ')
@@ -1892,14 +1908,14 @@ def test_unfinished_task_scan_keeps_independent_positive_with_bad_legacy_leaf(tm
         assert not scan.complete and scan.task_ids == ()
         cursor = scan.cursor
     assert turn > 1
-    assert not scan.complete
-    assert scan.stop_reason == "source_unreadable"
+    # 没有关联指向这份损坏的旧账本，既不读它，也不影响其它任务补关。
+    assert scan.complete and scan.stop_reason == "complete"
     assert scan.task_ids == ("task-100",)
     with repo._runtime_connection() as conn:
         closed_at = conn.execute(
             "SELECT closed_at FROM task_runs WHERE task_run_id = ?", (orphan["task_run_id"],),
         ).fetchone()[0]
-    assert closed_at == 0
+    assert closed_at > 0
 
 
 def _seed_disabled_policy_page(owner_home: Path, count: int) -> tuple[Path, set[Path]]:
@@ -2076,11 +2092,14 @@ def test_unfinished_task_scan_keeps_unchanged_positive_on_independent_generation
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
     home = tmp_path.joinpath(*owner_parts)
-    _settled_history(home, "runs")
+    _linked_history(home)
     changing = home / "tasks" / "2026-09-01" / "legacy-run" / "work" / "state.json"
     changing.parent.mkdir(parents=True)
     changing.write_text(json.dumps({"task_id": "changing-task", "status": "RUNNING"}))
-    _write_link(home, "changing-task", "active")
+    link = home / "workspace/runtime/workspaces/ws-1/conversations/tasks/changing-task.json"
+    link.write_text(json.dumps({
+        "task_id": "changing-task", "status": "active", "task_path": str(changing.parents[1]),
+    }))
     repo = RuntimeRepository(home / "runtime.db")
     orphan = repo.record_run_creation(
         owner_id="/".join(owner_parts), goal="g", conversation_task_id="gwreq-terminal",
