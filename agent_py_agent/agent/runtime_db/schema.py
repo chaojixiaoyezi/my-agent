@@ -48,7 +48,12 @@ from ..io.sqlite_scope import (
     sqlite_connection_scope,
 )
 from ..observability import health_metrics
-from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
+from .current_obligations import (
+    CURRENT_OBLIGATION_INDEX_SQL,
+    foreground_obligation_schema,
+    pending_foreground_event,
+    rare_event,
+)
 from .identity import runtime_db_identity
 from .maintenance import execute_runtime_statement
 from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
@@ -1217,7 +1222,15 @@ _RUNTIME_MIGRATION_SQL = (
     "CREATE INDEX IF NOT EXISTS idx_runtime_events_task_run ON runtime_events(task_run_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_resource_mutations_state ON resource_mutations(state)",
     *CURRENT_OBLIGATION_INDEX_SQL,
+    *foreground_obligation_schema(),
 )
+
+
+# 函数用途: 旧库结构摘要可能随备份恢复，额外确认可重建的前台待办表仍在。
+def _runtime_schema_current(conn, fingerprint):
+    return schema_is_current(conn, fingerprint) and bool(
+        conn.execute("PRAGMA table_info(pending_foreground_recoveries)").fetchone()
+    )
 
 
 # LLM: RuntimeDB 迁移仅对内部固定表名查询 PRAGMA 元数据，操作失败返回 False；不接受外部表名，不在此执行 DDL 或提交。
@@ -1835,7 +1848,7 @@ class RuntimeSchemaMixin:
     # 函数用途: 在新建或丢失的库上原子安装原schema，返回本次是否实际安装。
     def _install_runtime_schema(self, conn) -> bool:
         fingerprint = schema_fingerprint((_BASE_RUNTIME_SQL, _RUNTIME_MIGRATIONS, _RUNTIME_MIGRATION_SQL))
-        if schema_is_current(conn, fingerprint):
+        if _runtime_schema_current(conn, fingerprint):
             metadata_present, generation, _ = _read_runtime_schema_generation(conn)
             if (not metadata_present or generation >= RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS
                     or not _has_live_tool_result_blobs(conn)):
@@ -1859,7 +1872,7 @@ class RuntimeSchemaMixin:
         before_changes = conn.total_changes
         conn.execute("BEGIN IMMEDIATE")
         try:
-            if schema_is_current(conn, fingerprint):
+            if _runtime_schema_current(conn, fingerprint):
                 adopted = _adopt_tool_result_blob_generation_in_tx(conn)
                 if adopted or conn.total_changes > before_changes:
                     conn.commit()
@@ -1911,7 +1924,17 @@ class RuntimeSchemaMixin:
                     # 并发连接已先完成本列迁移，目标态已达成。
         # WK-INT: 状态机索引在迁移后统一确保（列可能由 ALTER 补上，基础
         # schema 阶段建索引会因列缺失失败；CREATE IF NOT EXISTS 幂等）。
+        # 首次接管只沿稀有事件索引找恢复记录。建表、安装触发器、补齐旧待办与结构盖章同事务。
+        installed = conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_foreground_recoveries'"
+        ).fetchone()
         RuntimeSchemaMixin._execute_runtime_schema(conn, _RUNTIME_MIGRATION_SQL)
+        if not installed:
+            conn.execute(
+                "INSERT OR IGNORE INTO pending_foreground_recoveries(attempt_id) "
+                "SELECT e.attempt_id FROM runtime_events e INDEXED BY idx_runtime_events_rare_type "
+                f"WHERE {rare_event('e.')} AND {pending_foreground_event()}"
+            )
 
     # LLM: RuntimeDB 在调用方同一 schema 事务逐条执行固定 SQL，不使用会隐式提交的 executescript；失败必须由原事务回滚。
     # 函数用途: 执行建表及迁移语句，保持 schema 初始化的原子提交边界。

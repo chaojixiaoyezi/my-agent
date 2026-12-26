@@ -309,3 +309,72 @@ def test_scoped_lexical_hits(tmp_path, monkeypatch):
         samples.append(work)
     assert samples[1][0] <= samples[0][0] + 1000
     assert samples[1][1] <= samples[0][1] + 1000
+
+
+# 函数用途: 同一线程既有大量已结束运行也有已送达恢复，只允许读取仍待交接的主轮和本线程子轮。
+@pytest.mark.parametrize("owner", ["local/main", "feishu/person"])
+def test_pending_in_one_long_thread(tmp_path, owner):
+    import sqlite3
+    import subprocess
+    import sys
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.runtime_mixin import _pending_foreground_recovery_attempts
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.tests.test_hist_question import _finished_runs, _runtime_db, _sql_work
+
+    current = {"agent_run_id": "ar-2"}
+    params = SimpleNamespace(task_attributes={"conversation_thread_id": "same"})
+    counts = []
+    for n in (5_000, 50_000):
+        path = tmp_path / owner / f"{n}.db"
+        with _runtime_db(path) as (_, conn):
+            _finished_runs(conn, n)
+            conn.execute("UPDATE tasks SET thread_id=CASE WHEN task_id='task-4' THEN 'other' ELSE 'same' END,owner_id=?",
+                         (owner,))
+            conn.execute("UPDATE agent_runs SET parent_agent_run_id='ar-2' WHERE agent_run_id!='ar-2'")
+            conn.execute(
+                """INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,payload_json,created_at)
+                   SELECT 'e-'||rowid,'attempt_recovered',current_attempt_id,agent_run_id,
+                          CASE WHEN rowid=1 THEN '{' ELSE json_object('operator','foreground-user-turn',
+                          'recovery_target','child_agent_run','thread_id',CASE WHEN rowid=5 THEN 'other' ELSE 'same' END)
+                          END,created_at FROM agent_runs ORDER BY -rowid"""
+            )
+            conn.execute(
+                """INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,created_at)
+                   SELECT 'd-'||rowid,'foreground_recovery_notice_delivered',current_attempt_id,agent_run_id,created_at
+                   FROM agent_runs WHERE rowid>5"""
+            )
+            conn.commit()
+            view = SimpleNamespace(_runtime_connection=lambda: nullcontext(conn))
+            with _sql_work(conn) as work:
+                assert _pending_foreground_recovery_attempts(view, current, params) == ("at-3", "at-2")
+            counts.append(work[0])
+            # 接管未安装投影的旧库，必须从已提交事件恢复，直到另一进程真正确认才消失。
+            conn.execute("DROP TABLE IF EXISTS pending_foreground_recoveries")
+            if n == 5_000:
+                conn.execute("DELETE FROM metadata WHERE key='sqlite_schema_fingerprint'")
+        reopened = RuntimeRepository(path)
+        assert _pending_foreground_recovery_attempts(reopened, current, params) == ("at-3", "at-2")
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,created_at) "
+                         "VALUES('rolled','foreground_recovery_notice_delivered','at-2','ar-2',1)")
+            conn.rollback()
+            conn.execute("UPDATE runtime_events SET payload_json='{' WHERE event_id='e-3'")
+            conn.commit()
+            assert _pending_foreground_recovery_attempts(reopened, current, params) == ("at-2",)
+            conn.execute("UPDATE runtime_events SET payload_json=json_object('operator','foreground-user-turn',"
+                         "'recovery_target','child_agent_run','thread_id','same') WHERE event_id='e-3'")
+            conn.commit()
+            assert _pending_foreground_recovery_attempts(reopened, current, params) == ("at-3", "at-2")
+        subprocess.run([sys.executable, "-I", "-c", """
+import sqlite3,sys
+from contextlib import closing
+with closing(sqlite3.connect(sys.argv[1])) as db, db:
+    db.execute("INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,created_at) "
+               "VALUES('done','foreground_recovery_notice_delivered','at-3','ar-3',2)")
+""", str(path)], check=True)
+        assert _pending_foreground_recovery_attempts(reopened, current, params) == ("at-2",)
+    print("one thread recovery VM", owner, counts)
+    assert counts[1] <= counts[0] + 30
