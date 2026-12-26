@@ -23,7 +23,7 @@ from fnmatch import fnmatchcase
 from itertools import islice
 from pathlib import Path
 
-from ..common import json_io
+from ..common import json_io, step_looks
 from ..common.nofollow_fs import (
     NoFollowPathError,
     _SnapshotLeafChanged,
@@ -1134,7 +1134,7 @@ def activate(root: Path, domain: Domain | _LocalStoreDomain, *, ready: bool = Fa
         return Result(_denial(exc))
     finally:
         # 抛错或 busy 之前也可能已提交准备记录。
-        _ROUTE_SLOTS.pop(Path(root), None)
+        invalidate_routes(Path(root))
 
 
 def _require_reupgrade(owner, ticket):
@@ -1388,8 +1388,13 @@ def _refresh_committed_hint(owner, ticket, domain):
         _LOG.warning("OWNER_STATE_HINT_DEFERRED domain=%s reason=%s", domain.name, type(exc).__name__)
 
 
+def invalidate_routes(root: Path) -> None:
+    _ROUTE_SLOTS.pop(root, None)
+    step_looks.forget_records((_route, root))
+
+
 def domain_moved(owner_root: Path, domain: Domain) -> bool | Refusal:
-    """只缓存已确认的正向读路由；写者取得原旁锁后必须用 domain_moved_exact。"""
+    """仅一步内共用读见证，跨步只保留已迁正提示。写者取得原旁锁后必须用 domain_moved_exact。"""
     try:
         return _route(owner_root, domain)
     except (AccessDenied, PermissionError, ProjectionReadUnavailableError) as exc:
@@ -1403,7 +1408,22 @@ def _route(owner_root, domain):
     hit = _MOVED.get(key)
     if hit and item in hit[1]:
         return True
-    epoch = _moved_epoch(root, domain)
+    if step_looks.in_step():
+        family = _route, root
+        step_key = os.getpid(), key
+        witness = step_looks.known_record(family, step_key)
+        if witness is not None:
+            ticket, rows = witness
+            row = rows.get(domain.name)
+            # 已导回还要核对令牌是否消费，始终走完整现读。
+            if row is None or row[2] != "exported":
+                moved = _movement(ticket, domain, row)
+                if not moved and domain.unversioned_delta is not None:
+                    _legacy_source(root, domain.sources[0].pattern)
+                return moved
+        epoch = _moved_epoch(root, domain, step_key=step_key)
+    else:
+        epoch = _moved_epoch(root, domain)
     if epoch is None and domain.unversioned_delta is not None:
         _legacy_source(root, domain.sources[0].pattern)
     # 必须等两个读租约都正常返回，再核对同一文件、同户身份及检查点版本。
@@ -1417,32 +1437,49 @@ def domain_moved_exact(owner_root: Path, domain: Domain) -> bool:
     return _moved_epoch(owner_root, domain) is not None
 
 
-def _moved_epoch(owner_root, domain):
+def _movement(ticket, domain, row):
+    if row is None:
+        return False
+    if (row[:2] != (domain.layout_version, ticket.epoch) or row[3] < 1
+            or row[2] not in ("imported", "delta_pending", "exported")):
+        raise OwnerStateError("OWNER_STATE_LAYOUT_OR_EPOCH_MISMATCH")
+    return row[2] != "exported"
+
+
+def _movement_rows(owner, domain, share):
+    if not owner.runtime_id:
+        if owner.state_file() is not None:
+            raise OwnerStateError("OWNER_STATE_WITNESS_DB_MISSING")
+        return None, {}, True
+    ticket = _read_ticket(owner)
+    if ticket is None:
+        return None, {}, True
+    if not ticket.published:
+        raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
+    with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True, require_private_directory=False) as db:
+        # 每域只有一行元数据，沿用清点上限。遇到超额库只问当前主键，不把截断的集合当成完整依据。
+        sql = "SELECT h.epoch,m.domain,m.layout_version,m.epoch,m.state,m.rev FROM owner_header h LEFT JOIN meta m ON "
+        rows = db.execute(sql + "1 WHERE h.id=1 LIMIT ?", (_OWNER_STATE_MAX_ENTRIES + 1,)).fetchall() if share else ()
+        whole = share and len(rows) <= _OWNER_STATE_MAX_ENTRIES
+        if not whole:
+            rows = db.execute(sql + "m.domain=? WHERE h.id=1", (domain.name,)).fetchall()
+        owner.check()
+        owner.state_file(ticket)
+        if not rows or rows[0][0] != ticket.epoch:
+            raise OwnerStateError(_MISSING)
+        return ticket, {row[1]: row[2:] for row in rows}, whole
+
+
+def _moved_epoch(owner_root, domain, *, step_key=None):
     with _owner(owner_root) as owner:
-        if not owner.runtime_id:
-            if owner.state_file() is not None:
-                raise OwnerStateError("OWNER_STATE_WITNESS_DB_MISSING")
-            return None
-        ticket = _read_ticket(owner)
-        if ticket is None:
-            return None
-        if not ticket.published:
-            raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
-        with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True, require_private_directory=False) as db:
-            row = db.execute("""SELECT h.epoch,m.layout_version,m.epoch,m.state,m.rev
-                FROM owner_header h LEFT JOIN meta m ON m.domain=? WHERE h.id=1""", (domain.name,)).fetchone()
-            owner.check()
-            owner.state_file(ticket)
-            if not row or row[0] != ticket.epoch:
-                raise OwnerStateError(_MISSING)
-            if row[1] is None:
-                return None
-            if row[1:3] != (domain.layout_version, ticket.epoch) or row[4] < 1:
-                raise OwnerStateError("OWNER_STATE_LAYOUT_OR_EPOCH_MISMATCH")
-            if row[3] in ("imported", "delta_pending"):
-                return ticket.epoch
-            if row[3] != "exported":
-                raise OwnerStateError("OWNER_STATE_LAYOUT_OR_EPOCH_MISMATCH")
+        ticket, rows, whole = _movement_rows(owner, domain, step_key is not None)
+        row = rows.get(domain.name)
+        moved = _movement(ticket, domain, row)
+        if step_key is not None and whole:
+            # 只挂在读取前的身份上。期间换库或新建状态库，下一问的键必不同。
+            step_looks.remember_record((_route, owner.path.parent), step_key, (ticket, rows))
+        if moved or row is None:
+            return ticket.epoch if moved else None
         # exported 早于换库和全户复核。令牌未消费时绝不把它读成旧件写许可。
         repo = RuntimeRepository(runtime_db_path(owner_root), read_only=True, existing_only=True)
         with repo._runtime_connection() as db:

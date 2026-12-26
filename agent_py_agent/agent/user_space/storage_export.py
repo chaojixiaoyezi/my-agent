@@ -820,7 +820,7 @@ def prepare_legacy_before_fr_readback(owners, fence):
             try:
                 _prepare(owner, spec, restore=False, results=None)
             finally:
-                state._ROUTE_SLOTS.pop(spec.root, None)
+                state.invalidate_routes(spec.root)
 
 
 def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence: ExportFence | None = None,
@@ -851,7 +851,7 @@ def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence:
                     from ..memory_store.retention_scan import release_owner_pin_builds
 
                     release_owner_pin_builds(spec.root)
-                    state._ROUTE_SLOTS.pop(spec.root, None)
+                    state.invalidate_routes(spec.root)
     finally:
         state._MOVED.clear()
     return len(owners)
