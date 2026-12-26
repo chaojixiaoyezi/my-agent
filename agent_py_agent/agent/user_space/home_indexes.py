@@ -541,6 +541,36 @@ def register_run_ref(home: MyAgentHomePaths, ref: RunIndexRef) -> dict[str, Any]
     return payload
 
 
+def recent_run_ref(scope: TaskRefLookupScope, task_id: str) -> Path | None:
+    """任务位置投影还未追平时，只在运行索引的末片找本户最新的精确引用。"""
+    from io import BytesIO
+
+    from ..common.nofollow_fs import read_tail_snapshot_beneath
+    from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES
+
+    path = scope.source.with_name("active_runs.jsonl")
+    tail = read_tail_snapshot_beneath(
+        path.parent.parent, (path.parent.name, path.name), max_bytes=STORAGE_LANE_SLICE_BYTES,
+    )
+    if tail is None:
+        return None
+    found = None
+    with BytesIO(tail.content) as rows:
+        if tail.stat.st_size > len(tail.content):
+            rows.readline()
+        for raw in rows:
+            if not raw.endswith(b"\n"):
+                break
+            try:
+                row = json.loads(raw)
+            except (ValueError, RecursionError):  # keep: 索引坏行不提供位置，原件交由既有核对页处理
+                continue
+            if (isinstance(row, dict) and row.get("owner_id") == scope.owner_id and row.get("task_id") == task_id
+                    and isinstance(row.get("run_path"), str) and row["run_path"]):
+                found = Path(row["run_path"])
+    return found
+
+
 # LLM: Agent projection follows the same change-only rule as task/run indexes;
 # identity and status come from structured refs, never display text.
 # 函数用途: 登记子代理最新引用，避免每次状态刷新都写一模一样的记录。
