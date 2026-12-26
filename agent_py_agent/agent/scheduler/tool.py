@@ -201,11 +201,11 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "policy": {
                     "type": "object",
                     "additionalProperties": False,
-                    "description": "逾期失败策略",
+                    "description": "逾期失败策略，用户明说才填",
                     "properties": {
                         "misfire": {"type": "string", "enum": ["skip", "coalesce"], "description": "逾期策略"},
                         "queue_timeout_seconds": {"type": "integer", "description": "排队超时秒"},
-                        "run_timeout_seconds": {"type": "integer", "description": "每轮开工后总时限秒，含等子代理；0不限"},
+                        "run_timeout_seconds": {"type": "integer", "description": "每轮总秒数含子代理，0不限"},
                         "failure_pause_after": {"type": "integer", "description": "连败N次暂停"},
                         "failure_backoff_seconds": {"type": "integer", "description": "失败退避秒"},
                         "on_failure": {"type": ["object", "null"], "description": "retry_once/investigate/after_failures/prompt"},
@@ -728,11 +728,16 @@ class ScheduleTool(BaseTool):
         payload = json.loads(outcome.output)
         payload["deduplicated"] = deduped
         if not deduped and requested_delivery is None and job["delivery"]["mode"] == "local":
-            notice = "这个监控只留记录，不会发消息；要发回这个聊天就用 delivery.mode=origin 改一下"
-            call = {"action": "update", "job_id": job["job_id"], "delivery": {"mode": "origin"}}
-            payload = {"hint": notice + "。必须告诉用户这一点。用户要求发回时再调 schedule 的 next_call。",
-                       "next_call": call, **payload}
-            payload["settings_summary"] = notice + "。" + payload["settings_summary"]
+            notice = "普通结果只留档，不会发回当前聊天。"
+            if extras is not None or "notice_policy" in params:
+                # 用户另行指定了通知，按保存后的设置说明收件人与加急，不建议改回原会话。
+                hint = notice + payload["settings_summary"] + "必须告诉用户以上通知设置。"
+                payload = {"hint": hint, **payload}
+            else:
+                call = {"action": "update", "job_id": job["job_id"], "delivery": {"mode": "origin"}}
+                payload = {"hint": notice + "必须告诉用户这一点。仅当用户要求发回时再调 schedule 的 next_call。",
+                           "next_call": call, **payload}
+            payload["settings_summary"] = notice + payload["settings_summary"]
             outcome.result_envelope["settings_summary"] = payload["settings_summary"]
         return replace(outcome, output=json.dumps(payload, ensure_ascii=False))
 
