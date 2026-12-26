@@ -1953,15 +1953,15 @@ class RuntimeRepository(
                 if conn.execute("SELECT 1 FROM thread_stop_fences WHERE attempt_id=?", (expected_attempt_id,)).fetchone():
                     return {"recovered": False, "status": "blocked", "reason": "stopped_by_the_person"}
             if not selected_task_id:
-                exists = conn.execute(
-                    "SELECT 1 FROM agent_runs WHERE run_id = ? LIMIT 1",
-                    (selected_run_id,),
-                ).fetchone()
-                return {
-                    "recovered": False,
-                    "status": "blocked" if exists is not None else "absent",
-                    "reason": "identity_missing" if exists is not None else "no_exact_run",
-                }
+                # 执行身份先建在库里、再写回请求，写回之后才会找模型或用工具。进程死在这两步之间时请求里没有任务编号，
+                #   但这一轮的编号就是请求自己的编号：只有一条、又是主回合，才算找到，后面的核对照样一条不少。
+                rows = conn.execute(
+                    "SELECT tr.task_id, ar.role='main' AND ar.parent_agent_run_id='' AS is_root FROM agent_runs ar "
+                    "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id WHERE ar.run_id=?", (selected_run_id,)).fetchall()
+                if len(rows) != 1 or not rows[0]["is_root"]:
+                    return {"recovered": False, "status": "blocked" if rows else "absent",
+                            "reason": "identity_missing" if rows else "no_exact_run"}
+                selected_task_id = rows[0]["task_id"]
             row = _exact_active_turn_run(conn, selected_task_id, selected_run_id)
             if row is None:
                 return {"recovered": False, "status": "absent", "reason": "no_exact_run"}
