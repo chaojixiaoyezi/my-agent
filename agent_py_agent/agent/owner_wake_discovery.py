@@ -4463,11 +4463,11 @@ def _unfinished_task_states(cursor, task_id, link, stamps):
     checked = set()
     if raw is not None and raw != "":
         parts = _discovery_state_path(home, raw)
-        if parts is None or len(parts) != 5 or parts[0] not in ("runs", "tasks"):
-            raise ValueError("任务目录不在本户的规范运行目录内")
-        path = home.joinpath(*parts)
-        checked.add(path)
-        yield path
+        # 子代理等关联指向的不是运行目录，那里没有运行账本。绝不读它，按编号和日期照常找。
+        if parts is not None and len(parts) == 5 and parts[0] in ("runs", "tasks"):
+            path = home.joinpath(*parts)
+            checked.add(path)
+            yield path
     storage_key = owner_run_storage_key(task_id)
     for stamp in stamps:
         if type(stamp) not in (int, float) or not 0 < stamp < math.inf:
