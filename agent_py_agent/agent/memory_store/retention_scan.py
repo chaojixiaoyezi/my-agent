@@ -3157,15 +3157,32 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self._remember_scope(work, "settled")
         state_stamp = self._stamp(path) if stamp is not None else None
         if state_stamp is None:
+            from ..user_space.run_workspace import unwritten_workspace_state
+
             self._remember(path, None, None)
             yield 1
-            return external
-        for row in self._rows(path, required=True):
+            frozen = work / "run_workspace.json"
+            if stamp is None or not frozen.is_file():
+                return external
+            try:
+                initial = unwritten_workspace_state(path, owner=pins.home, missing_ok=True)
+            # keep: 冻结身份损坏只保护本目录并报告，不能影响其余工作区的留存。
+            except (OSError, ValueError, RecursionError) as exc:
+                self.context.errors.append(MemoryRetentionError(
+                    "MEMORY_RETENTION_TASK_STATE_INVALID", str(frozen), f"{type(exc).__name__}: {exc}"))
+                pins.paths.add(base.resolve(strict=False))
+                return True
+            if not initial:
+                return external
+            rows = (initial,)
+        else:
+            rows = self._rows(path, required=True)
+        for row in rows:
             if row is None:
                 yield 1
                 continue
             status = str(row.get("status") or "").upper()
-            if state_stamp[3] == 0 and self.sources[path][0] == state_stamp:
+            if state_stamp is None or (state_stamp[3] == 0 and self.sources[path][0] == state_stamp):
                 # 预览读到的是临时保护状态，不能让下一轮沿用它而跳过真实修复。
                 external = True
                 if self.context.discovery_context is not None and row["task_id"] not in policy.legal_hold_task_ids:
@@ -6310,7 +6327,7 @@ def _read_state(
     if report.load_error is not None or not report.payload:
         from ..user_space.run_workspace import empty_workspace_state
 
-        if empty_workspace_state(path):
+        if empty_workspace_state(path, missing_ok=path.with_name("run_workspace.json").is_file()):
             return None  # 未写状态没有回收资格，引用扫描另核冻结身份。
         errors.append(_state_error(code, path))
         return None
