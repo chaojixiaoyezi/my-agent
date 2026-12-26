@@ -1,6 +1,7 @@
 """线程列表的可重建定位投影；原 JSON 和继任发表条件始终是唯一事实源。"""
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from contextlib import ExitStack, contextmanager
@@ -125,6 +126,17 @@ class ThreadReadIndex(SessionListIndex):
     def _filter_field(self):
         return "workspace_root"
 
+    # 函数用途: 同名次改归属时 revision 可以不变，目录水位也须纳入证明。
+    def _work_source(self, conn):
+        keys = ("page_epoch", "generation", "revision", "directory")
+        values = self._page_meta_values(conn, keys, runtime=True)
+        return json.dumps(values, sort_keys=True)
+
+    # 函数用途: 旧写者只推进主名单，旧布尔标记或不同版的计数一律不能作答。
+    def _work_current(self, conn):
+        ready = self._rt_meta(conn, "work_ready")
+        return bool(ready) and ready == self._work_source(conn)
+
     # 函数用途: 复用名单元数据的有序主键，补工作目录独有的编号顺序和可见总数。只在成员变化时改计数。
     def _work_member(self, conn, path, thread, error):
         target = self._rt_info
@@ -159,7 +171,7 @@ class ThreadReadIndex(SessionListIndex):
     def _adopt_older_list(self, conn, first, older):
         super()._adopt_older_list(conn, first, older)
         if first:
-            self._rt_put_meta(conn, "work_ready", 1)
+            self._rt_put_meta(conn, "work_ready", self._work_source(conn))
 
     # 函数用途: 删除和后台剔除过期条目同时撤销工作目录成员。
     def _rt_delete_entry_row(self, conn, relative):
@@ -176,17 +188,53 @@ class ThreadReadIndex(SessionListIndex):
         def read_for_publish(source):
             payload, error = self.reader(source)
             if source == path:
-                conn = kept_files.open_transaction(kept_files.db_path_for_root(self._rt_info.owner_root, "user"))
                 self._work_member(conn, source, payload, error)
             return payload, error
 
         publishing = copy(self)
         publishing.reader = read_for_publish
-        SessionListIndex._rt_publish(publishing, path, source_before=source_before, wait_ms=wait_ms)
+        with kept_files.transaction(self._rt_info.owner_root, scope="user", durable=False, wait_ms=wait_ms) as conn:
+            before = self._work_source(conn)
+            SessionListIndex._rt_publish(publishing, path, source_before=source_before, wait_ms=wait_ms)
+            # 新写者只能为自己同时更新的成员续签，不能替中间的旧写者确认完整。
+            for mark in ("work_ready", "work_build"):
+                if before and self._rt_meta(conn, mark) == before:
+                    self._rt_put_meta(conn, mark, self._work_source(conn))
+
+    # 函数用途: 旧写者可能已从主名单删行，用工作目录自己的主键逐页撤掉孤立成员。
+    def _prune_work(self, conn, after, budget):
+        if after == "work;":
+            return True
+        rows = conn.execute(
+            "SELECT m.key,t.path FROM conv_list_meta m LEFT JOIN threadlist_entries t "
+            "ON t.conv_scope=m.conv_scope AND t.path=substr(m.key,6)||'.json' "
+            "WHERE m.index_kind='threadlist' AND m.conv_scope=? AND m.key>? AND m.key<'work;' "
+            "ORDER BY m.key LIMIT ?", (self._rt_info.conv_scope, after, _REBUILD_BATCH),
+        ).fetchall()
+        for key, path in rows:
+            if budget is not None and budget.exhausted():
+                break
+            if budget is not None:
+                budget.charge(entries=1)
+            if path is None:
+                self._work_member(conn, self.root / (key[5:] + ".json"), None, None)
+            after = key
+        else:
+            if len(rows) < _REBUILD_BATCH:
+                after = "work;"
+        self._rt_put_meta(conn, "work_prune", after)
+        return after == "work;"
 
     # 函数用途: 旧名单未记录可见条数，沿原维护配额按文件名续建；并发发布单独更新自己的成员。
     def _backfill_work(self, conn, budget):
-        after = self._rt_meta(conn, "work_after")
+        source = self._work_source(conn)
+        build = self._rt_meta(conn, "work_build")
+        after = self._rt_meta(conn, "work_after") if build else ""
+        prune = self._rt_meta(conn, "work_prune") if build else "work:"
+        if not build:
+            build = source
+            self._rt_put_meta(conn, "work_build", build)
+        pruned = self._prune_work(conn, prune, budget)
         rows = conn.execute(
             "SELECT path FROM threadlist_entries WHERE conv_scope=? AND path>? ORDER BY path LIMIT ?",
             (self._rt_info.conv_scope, after, _REBUILD_BATCH),
@@ -204,9 +252,14 @@ class ThreadReadIndex(SessionListIndex):
                 thread, error = self.threads._load_path_report(path, clone=False, use_cache=False)
                 self._work_member(conn, path, thread.to_dict() if thread else None, error)
         else:
-            if len(rows) < _REBUILD_BATCH:
-                self._rt_put_meta(conn, "work_ready", 1)
-                return True
+            if len(rows) < _REBUILD_BATCH and pruned:
+                self._rt_put_meta(conn, "work_build", "")
+                self._rt_put_meta(conn, "work_after", "")
+                # 旧写者可能改过已经走过的前缀。本轮走完再核对，期间仍由原读口作答。
+                if build == source:
+                    self._rt_put_meta(conn, "work_ready", source)
+                    return True
+                return False
         self._rt_put_meta(conn, "work_after", after)
         return False
 
@@ -223,7 +276,7 @@ class ThreadReadIndex(SessionListIndex):
                     thread, error = self.threads.load_report(name)
                     if thread is not None and not error:
                         selected.append((thread.updated_at, name + ".json", name))
-            if scope is not None and self._rt_meta(conn, "work_ready") == "1":
+            if scope is not None and self._work_current(conn):
                 unreadable = int(self._rt_meta(conn, "work_unreadable", "0"))
                 available = bool(selected) or int(self._rt_meta(conn, "work_visible", "0")) > 0
             else:
@@ -243,7 +296,7 @@ class ThreadReadIndex(SessionListIndex):
             if source is None or source[1] is None or owner_home != os.path.realpath(self._rt_info.owner_root):
                 return None
             conn, scope = source
-            if self._rt_meta(conn, "work_ready") != "1":
+            if not self._work_current(conn):
                 return None
             size = int(self._rt_meta(conn, "work_visible", "0"))
             errors = int(self._rt_meta(conn, "work_unreadable", "0"))
@@ -313,7 +366,7 @@ class ThreadReadIndex(SessionListIndex):
                 rows.sort(key=lambda row: row.updated_at, reverse=True)
                 return [row for row in rows if include(row)][:limit], len(errors)
             conn, scope = source
-            indexed = scope is not None and self._rt_meta(conn, "work_ready") == "1"
+            indexed = scope is not None and self._work_current(conn)
             unreadable = int(self._rt_meta(conn, "work_unreadable", "0")) if indexed else 0
             result = []
             for name, thread, error in _activity_rows(self.threads, conn, scope):
@@ -532,7 +585,7 @@ class ThreadReadIndex(SessionListIndex):
                 if (
                     self._rt_meta(ro_conn, "complete") == "1"
                     and self._rt_meta(ro_conn, "directory") == self._rt_kept_dir_stamp(ro_conn)
-                    and self._rt_meta(ro_conn, "work_ready") == "1"
+                    and self._work_current(ro_conn)
                 ):
                     return {"coverage": "complete", "side_effects": "projection_only"}
             with kept_files.transaction(t.owner_root, scope="user", durable=False) as conn:
@@ -540,7 +593,7 @@ class ThreadReadIndex(SessionListIndex):
                 self._uncached_refresh = True
                 try:
                     complete = self._rt_refresh(conn, budget=budget)
-                    if complete and self._rt_meta(conn, "work_ready") != "1":
+                    if complete and not self._work_current(conn):
                         complete = self._backfill_work(conn, budget)
                 finally:
                     self._uncached_refresh = False

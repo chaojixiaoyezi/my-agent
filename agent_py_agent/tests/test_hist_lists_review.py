@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -11,7 +14,10 @@ import pytest
 from agent_py_agent.agent.agent_core.orchestration.tools import list_owner_sessions as listing
 from agent_py_agent.agent.capability.config import CapabilityConfig
 from agent_py_agent.agent.conversation.models import ConversationThread
+from agent_py_agent.agent.conversation.self_map_work import register_work_section, work_projection
+from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.tooling import self_map_tool as maps
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -19,7 +25,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     ensure_owner_home,
     home_paths_with_owner,
 )
-from agent_py_agent.tests.test_hist_lists import _measure
+from agent_py_agent.tests.test_hist_lists import _home, _measure, _public_page
 
 
 # 函数用途: 两种户根各跑一遍相同的存储合同。
@@ -75,3 +81,86 @@ def test_listing_does_not_adopt(tmp_path, identity):
         assert not index.path.exists()
     print("list_write_takeover_read", counts)
     assert counts[0] == counts[1] == (0, 0, 6)
+
+
+# 函数用途: 直接调用旧名单发布者，它不认识工作目录中的成员和计数。
+def _publish_old(root, name, remove):
+    store = ConversationStore(Path(root) / "conversations", initialize=False)
+    index = store.threads._get_read_index()
+    old = SessionListIndex(store.storage.threads_dir, kind="thread", reader=index._read)
+    path = store.storage.thread_path(name)
+    with kept_files.transaction(Path(root), scope="user"):
+        if remove:
+            kept_files.remove(path)
+        else:
+            thread = replace(store.threads.require("here"), thread_id=name, updated_at=20000.0)
+            kept_files.write(path, json.dumps(thread.to_dict()).encode())
+        old.publish(path)
+
+
+# 函数用途: 两种身份都直接检验底层公开名单，实际工具还按原权限比较结果。
+def _work_rows(agent):
+    home = listing._owner_home(agent)
+    return agent.conversation_store.threads.work_page(
+        owner_home=home, after=0, limit=5, item="", include=lambda row: listing._listable(row, home))
+
+
+# 函数用途: 对照旧工具的真实整页结果，普通飞书身份只能检查当前线程。
+def _check_projection(agent):
+    snapshot = SimpleNamespace(available_tool_names=(), snapshot_hash="work", runtime=lambda name: None)
+    context = maps.SelfMapReadContext(agent, SimpleNamespace(runtime_snapshot=snapshot), frozenset(), thread_id="here")
+    sections = maps.SelfMapRegistry()
+    register_work_section(sections)
+    tool = maps.SelfMapTool(agent, sections)
+    params = {"section": "work", "limit": 5}
+    old = replace(work_projection(context), title=sections.get("work").title)
+    assert _public_page(tool._query(params, context)) == _public_page(maps._page(params, context, old))
+
+
+# 函数用途: 有限页内结束，原对象退出后不依赖进程内的完成状态。
+def _settle(agent, size):
+    store = agent.conversation_store
+    store = agent.conversation_store = ConversationStore(store.storage.root, initialize=False)
+    index = store.threads._get_read_index()
+    for _ in range(size // 32 + 10):
+        if index.maintain()["coverage"] == "complete":
+            break
+    else:
+        pytest.fail("工作目录维护未结束")
+    done, idle = _measure(store.threads, index.maintain)
+    assert done["coverage"] == "complete" and idle == 0
+    return _measure(store.threads, lambda: _work_rows(agent))
+
+
+# 函数用途: 旧进程新增后紧接新版发布，补页期间再由旧版删除和插入已走过的前缀。
+def test_work_generation(tmp_path, identity):
+    counts = []
+    stale = []
+    for size in (200, 2000):
+        agent = _home(tmp_path / str(size), size, identity)
+        owner = agent.home_paths.owner_home_dir
+        store = agent.conversation_store
+        assert _work_rows(agent)[1] == size + 2
+        kept_files.close_connections(owner)
+        subprocess.run([sys.executable, "-c", "import sys; from agent_py_agent.tests.test_hist_lists_review "
+                        "import kept_files, _publish_old; kept_files.declare_writable_process(); "
+                        "_publish_old(sys.argv[1], 'aaa-added', False)", str(owner)], check=True)
+        store = agent.conversation_store = ConversationStore(store.storage.root, initialize=False)
+        store.threads.write(replace(store.threads.require("here"), updated_at=21000.0))
+        page = _work_rows(agent)
+        if page is not None:
+            stale.append((size, page[1], size + 3))
+            continue
+        _check_projection(agent)
+        index = store.threads._get_read_index()
+        assert index.maintain()["coverage"] == "partial"
+        _publish_old(owner, "also", True)
+        _publish_old(owner, "aaa-again", False)
+        assert _work_rows(agent) is None
+        page, calls = _settle(agent, size)
+        assert page[1:3] == (size + 3, 0)
+        assert [row.thread_id for row in page[0]][:3] == ["aaa-added", "aaa-again", "here"]
+        _check_projection(agent)
+        counts.append(calls)
+    print("stale_actual_expected", stale, "work_page", counts)
+    assert not stale and counts == [5, 5]
