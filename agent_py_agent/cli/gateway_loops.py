@@ -3803,8 +3803,9 @@ class _OwnerWakeHints:
             proof = (path, version)
             with self._due_work_lock:
                 armed = self._runtime_armed.get(owner)
+                # Windows 的写时间可能等句柄关闭才更新，未来期限仍要问库里有没有更早的一项。
                 if (not changed and self._runtime_verified.get(owner) == proof
-                        and (armed is None or armed > time.time())):
+                        and (armed is None or (os.name != "nt" and armed > time.time()))):
                     self._runtime_verified.move_to_end(owner)
                     return
         source_version = notice.source_version or version

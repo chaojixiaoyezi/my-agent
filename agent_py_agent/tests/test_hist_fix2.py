@@ -230,3 +230,54 @@ def test_list_probe_one_family(tmp_path, monkeypatch, capsys, owner):
     _show(capsys, "名单文件调用/完成/错误", owner, results)
     assert all(settled and not errors for _, settled, errors in results)
     assert results[1][0] <= results[0][0] + 4
+
+
+# 函数用途: 模拟 Windows 写时间滞后，让另一进程写入更早的期限，原有布防必须提前。
+@pytest.mark.parametrize("owner", sweep._OWNERS)
+def test_windows_earlier_due(tmp_path, monkeypatch, capsys, owner):
+    import os
+    import subprocess
+    import sys
+    from unittest.mock import patch
+
+    from agent_py_agent.cli import gateway_loops as loops
+    from agent_py_agent.tests import test_hist_quiet as quiet
+
+    results = []
+    for count in (5000, 50000):
+        root = tmp_path / str(count)
+        context, _, _ = quiet.context_for(root, owner_agent_pool_max_agents=1)
+        home = root / "owners" / owner
+        path = quiet._history(home, count)
+        hints = loops._OwnerWakeHints(context)
+        late = time.time() + 600
+        earlier = late - 300
+
+        # 函数用途: 从独立进程写入正式队列，不发送本进程通知。
+        def publish(name, due):
+            subprocess.run([sys.executable, "-I", "-c", """
+import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect(sys.argv[1])) as conn, conn:
+    conn.execute("INSERT INTO wake_queue(wake_id,root_task_id,next_due_at,created_at,updated_at) VALUES(?,?,?,1,1)",
+                 (sys.argv[2], sys.argv[2], float(sys.argv[3])))
+""", str(path), name, str(due)], check=True)
+
+        try:
+            publish("late", late)
+            version = hints._runtime_source_version(path)
+            with (patch.object(loops, "os", wraps=os, name="windows") as platform,
+                  patch.object(hints, "_runtime_source_version", return_value=version),
+                  patch.object(loops, "_runtime_version_settled", return_value=True)):
+                platform.name = "nt"
+                key = quiet._look(hints, path)
+                assert hints.index.row(key)["next_wake_at"] == late
+                publish("early", earlier)
+                with sweep._measure(monkeypatch, home) as (cost, _):
+                    quiet._look(hints, path)
+                results.append((cost["total"], cost["sqlite3.connect"], hints.index.row(key)["next_wake_at"] == earlier))
+        finally:
+            hints.close()
+    _show(capsys, "Windows 文件调用/连接/提前", owner, results)
+    assert all(early for _, _, early in results)
+    assert results[1][0] <= results[0][0] + 4
