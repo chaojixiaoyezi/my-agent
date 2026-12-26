@@ -294,6 +294,49 @@ def settled_process_folder_stamp(root: Path) -> tuple[int, int, int] | None:
     return key if key is not None and cache_entry_trustworthy(key[2]) else None
 
 
+# 函数用途: 从同一代列表中取指定会话的非终态和仍欠通知的退出项，观察者仍须自行核验原记录。
+def active_process_ids(root: Path, scopes: tuple[ProcessAccessScope, ...], limit: int) -> tuple[str, ...] | None:
+    files = _process_record_files(root)
+    if files.validated_at and files.pending is None:
+        # 已知有坏记录时需要原观察口的逐条错误及归属诊断。
+        return None
+    keys = {process_list_scope_key(asdict(scope)) for scope in scopes}
+    stamp = _process_list_stamp(root)
+    selected = set()
+    try:
+        _raise_if_process_redo_pending(root)
+        with _read_process_list_db(root) as db:
+            db.execute("BEGIN")
+            if not db.execute("SELECT 1 FROM publication JOIN completion_coverage USING(generation) "
+                              "WHERE stamp=?", (stamp,)).fetchone():
+                return None
+            for key in keys:
+                selected.update(row[0] for row in db.execute(
+                    "SELECT session_id FROM sessions WHERE scope=? AND terminal=0 LIMIT ?",
+                    (key, limit + 1 - len(selected)),
+                ))
+                if len(selected) > limit:
+                    return None
+            # 从待通知表出发，避免按会话反查该会话的全部历史终态。
+            for sid, scope in db.execute(
+                "SELECT c.session_id,s.scope FROM completion_tasks c LEFT JOIN sessions s USING(session_id) "
+                "WHERE s.terminal=1 OR s.terminal IS NULL"
+            ):
+                if scope is None:
+                    return None
+                if scope in keys:
+                    selected.add(sid)
+                    if len(selected) > limit:
+                        return None
+        _raise_if_process_redo_pending(root)
+        if stamp == _process_list_stamp(root):
+            return tuple(sorted(validate_session_id(sid) for sid in selected))
+    # absent: 旧目录、构建中或不可核验的投影没有可用名单，交回原只读观察口诊断。
+    except (OSError, ProcessSessionRedoPending, ValueError, sqlite3.Error):
+        return None
+    return None
+
+
 # LLM: 便宜命中(一期候选③): 只做一次 stat。条件与设计逐字对应:
 #   ① 目录身份与缓存一致;② mtime 已离开 2 秒粗粒度保护窗口(cache_freshness 唯一实现);
 #   ③ 距最近一次全量读取不足 60 秒。命中不刷新 verified_at;未命中返回 None(调用方走原路径)。

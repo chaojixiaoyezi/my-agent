@@ -45,7 +45,8 @@ def scan_fixture(tmp_path, monkeypatch, failure, failures):
 
     # LLM: 每次调用代表一次完整尝试，不复用失败后的半份快照。
     # 函数用途: 按确定性次序产生瞬态或硬失败。
-    def attempt(_root, _home, *, allow_initial_missing=True, resolved_home=None):
+    def attempt(_root, _home, *, allow_initial_missing=True, resolved_home=None, scopes=None):
+        assert scopes is None
         assert resolved_home is None
         assert allow_initial_missing is (not calls)
         calls.append(1)
