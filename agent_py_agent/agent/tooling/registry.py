@@ -485,7 +485,7 @@ class ToolSearchTool(BaseTool):
                 return _tool_search_invalid_arguments(snapshot, "catalog只接受action，不接受搜索参数", catalog=True)
             return tool_catalog_result(self.registry, snapshot, context)
         if action != "search" or set(params) - {"action", "query", "names", "category", "limit"}:
-            return _tool_search_invalid_arguments(snapshot, "未知动作或字段")
+            return _tool_search_invalid_arguments(snapshot, "未知动作或字段", lookup=True)
         query = params.get("query", "")
         if not isinstance(query, str) or ("query" in params and not query.strip()):
             return _tool_search_invalid_arguments(snapshot, "query 必须是非空字符串")
@@ -494,7 +494,7 @@ class ToolSearchTool(BaseTool):
                                   or any(not isinstance(name, str) or not name.strip() for name in names)):
             return _tool_search_invalid_arguments(snapshot, "names 必须是1-16项非空工具名列表")
         if not query.strip() and not names:
-            return _tool_search_invalid_arguments(snapshot, "query 或 names 至少提供一项")
+            return _tool_search_invalid_arguments(snapshot, "query 或 names 至少提供一项", lookup=True)
         limit = params.get("limit", self._DEFAULT_SEARCH_LIMIT)
         if type(limit) is not int or not 1 <= limit <= 20:
             return _tool_search_invalid_arguments(snapshot, "limit 必须在 1-20 之间")
@@ -513,10 +513,11 @@ class ToolSearchTool(BaseTool):
 
 # LLM: 参数错误不产生加载信封或触发检索；所有调用入口共用此失败分类。
 # 函数用途: 返回可修正的工具发现参数错误。
-def _tool_search_invalid_arguments(snapshot: ToolRuntimeSnapshot, message: str, *, catalog: bool = False) -> ToolHandlerOutcome:
+def _tool_search_invalid_arguments(snapshot: ToolRuntimeSnapshot, message: str, *, catalog: bool = False,
+                                   lookup: bool = False) -> ToolHandlerOutcome:
     if catalog:
         advice = '目录查询只传 tool_search({"action":"catalog"})。'
-    elif can_suggest_schema_detail(snapshot, "tool_search"):
+    elif lookup and can_suggest_schema_detail(snapshot, "tool_search"):
         advice = '先调 tool_search({"schema_request":{"name":"tool_search"}}) 核对参数，搜索时填写非空 query 或 names。'
     else:
         advice = ""
