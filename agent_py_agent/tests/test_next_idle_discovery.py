@@ -6,7 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -110,11 +110,8 @@ def test_subscribed_ancestor_change_and_descriptor_return(tmp_path, monkeypatch,
     assert feed.queue.closed
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
-@pytest.mark.parametrize("directories", (False, True))
-@pytest.mark.parametrize("history", (45_000, 450_000))
-@pytest.mark.parametrize("after_last", (False, True))
-def test_notices_between_two_owners_on_one_page(tmp_path, monkeypatch, directories, history, after_last):
+@contextmanager
+def _subscribed_page(tmp_path, monkeypatch, directories, history):
     with _gateway(tmp_path, history, 100) as (hints, owners, _):
         probe = hints.discovery
         if directories:
@@ -137,8 +134,8 @@ def test_notices_between_two_owners_on_one_page(tmp_path, monkeypatch, directori
         for module in (discovery, activity, cache_freshness, settled_files, owner_directory_index):
             monkeypatch.setattr(module, "time", clock)
 
-        def page():
-            return probe.page(hints.home.owners_dir, limit=16, after_cursor=None)
+        def page(limit=16):
+            return probe.page(hints.home.owners_dir, limit=limit, after_cursor=None)
 
         for _ in range(4):
             clock.now += 121
@@ -157,6 +154,70 @@ def test_notices_between_two_owners_on_one_page(tmp_path, monkeypatch, directori
             assert "data/scheduler/store.json" not in watch.subscription.paths
         clock.now += 121
         clock.tick += 121
+        yield probe, feed, stores, page
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
+@pytest.mark.parametrize("directories", (False, True))
+@pytest.mark.parametrize("history,limit,phase", ((45_000, 16, "end"), (450_000, 128, "end"),
+                                                (45_000, 128, "visit"), (45_000, 16, "start")))
+def test_incomplete_notices_continue_search(tmp_path, monkeypatch, directories, history, limit, phase):
+    with _subscribed_page(tmp_path, monkeypatch, directories, history) as (probe, feed, stores, page):
+        # 目录整体可观察时也要触发本轮磁盘分页，分别让故障落在首片和末片。
+        (feed.owners / "providers/feishu/users/new").mkdir()
+        first, second = stores
+        visit, note, publish = probe._look, probe._note_quiet_facts, probe.index.note_facts_page
+        published, completed = [], []
+
+        def change():
+            feed.batch = 1
+            stores[first].write_text('{"jobs":{},"runs":{"late":{"status":"queued"}}}')
+
+        def between(key, target, looks):
+            if key == second:
+                assert first in looks.rows
+                change()
+            return visit(key, target, looks)
+
+        def late_change(looks):
+            assert stores.keys() <= looks.rows.keys()
+            change()
+            note(looks)
+
+        def record(rows, *, revision):
+            published.extend(key for key, _, _ in rows)
+            return publish(rows, revision=revision)
+
+        with monkeypatch.context() as patch:
+            if phase == "end":
+                patch.setattr(probe, "_note_quiet_facts", late_change)
+            elif phase == "visit":
+                patch.setattr(probe, "_look", between)
+            else:
+                change()
+            patch.setattr(probe.index, "note_facts_page", record)
+            patch.setattr(probe, "on_sweep_complete", completed.append)
+            current = page(limit)
+        assert feed.queue.closed and not feed.handles
+        assert not published and True not in completed
+        assert current.next_cursor is not None and probe.next_sweep_at <= discovery.time.monotonic()
+        # 无需等下一次常规发现，在本轮续扫里看见原地改写的调度。
+        found = []
+        for _ in range(16):
+            follow = page(limit)
+            found.extend(owner.owner_id for owner in follow.hard_owners)
+            if follow.next_cursor is None:
+                break
+        assert first[-1] in found and follow.next_cursor is None
+        assert probe.next_sweep_at > discovery.time.monotonic()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
+@pytest.mark.parametrize("directories", (False, True))
+@pytest.mark.parametrize("history", (45_000, 450_000))
+@pytest.mark.parametrize("after_last", (False, True))
+def test_notices_between_two_owners_on_one_page(tmp_path, monkeypatch, directories, history, after_last):
+    with _subscribed_page(tmp_path, monkeypatch, directories, history) as (probe, feed, stores, page):
         original, visits = probe._look, []
         publish, published = probe.index.note_facts_page, []
 
@@ -251,3 +312,114 @@ def test_wake_subscriptions_reclaim_optional_handles(tmp_path, monkeypatch, kind
     finally:
         rig.hints.close()
     assert feed.queue.closed and not feed.handles
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
+@pytest.mark.parametrize("history", (45_000, 450_000))
+def test_due_rechecks_precede_full_page_of_file_notices(tmp_path, monkeypatch, history):
+    with _subscribed_page(tmp_path, monkeypatch, True, history) as (_, feed, stores, _):
+        now, wall = discovery.time.monotonic(), discovery.time.time()
+        # 两个可选订阅户先完成上一轮复查。另一户的原定复查和调度即将同时到期。
+        assert set(feed.take(now, 2, wall)) == stores.keys()
+        watched = iter(feed.watched)
+        timer, review = next(watched), next(watched)
+        assert feed.remember_due(timer, "epoch", wall + 1)
+        feed.finish(review, False, now + 1)
+        for key, store in stores.items():
+            feed.finish(key, False, now + (60 if key == next(iter(stores)) else 120))
+            store.write_text('{"jobs":{},"runs":{"late":{"status":"queued"}}}')
+        feed.poll()
+        notices = list(feed.dirty)
+        assert set(notices) == stores.keys()
+        assert feed.take(now + 1, 2, wall + 1) == [timer, review]
+        assert feed.take(now + 1, 1, wall + 1) == notices[:1]
+        assert feed.take(now + 1, 1, wall + 1) == notices[1:]
+        assert not feed.pending(now + 1, wall + 1)
+        # 同一户的复查和文件通知只占一个名额，另一户的通知可以填满余位。
+        for store in stores.values():
+            store.write_text('{"jobs":{},"runs":{}}')
+        feed.poll()
+        assert set(feed.take(now + 60, 2, wall + 60)) == stores.keys()
+        assert not feed.pending(now + 60, wall + 60)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
+@pytest.mark.parametrize("people", (100, 1000))
+@pytest.mark.parametrize("local", (False, True))
+def test_insufficient_wake_slots_preserve_existing_subscriptions(tmp_path, people, local, capsys):
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.user_space.admin_binding_publication import _darwin_local_volume
+
+    with _gateway(tmp_path, 450 * people, people) as (hints, owners, _):
+        hints.discovery.activate_revisions(hints._source_current)
+        feed = hints.discovery.revisions
+        users = feed.owners / "providers/feishu/users"
+        for key in owners[:-2]:
+            assert feed.begin(key, users / key[-1], local_volume=_darwin_local_volume)
+            feed.finish(key, True, 0)
+        donor, new = owners[-2:]
+        if local:
+            donor = ("local", "main", "main")
+        home = feed.owners / "local/main" if local else users / donor[-1]
+        relative = "data/scheduler/store.json"
+        store = home / relative
+        for path in (store, users / new[-1] / relative):
+            path.parent.mkdir(parents=True)
+            path.write_text('{"jobs":{},"runs":{}}')
+        watch = feed.cover(donor, home, [relative], (), discovery._stamps_digest(()),
+                           local_volume=_darwin_local_volume, entry=step_looks.entry)
+        assert len(watch.descriptors) == 3
+        # 即使让出这三个句柄也不能装下新户的四级路径。
+        before = tuple(watch.descriptors)
+        feed.capacity = len(feed.handles)
+        assert not feed.begin(new, users / new[-1], local_volume=_darwin_local_volume)
+        feed.finish(new, False, time.monotonic() + 60)
+        with capsys.disabled():
+            print("slots", people, donor[0], "closed", len(before) - len(watch.descriptors),
+                  "extra", len(feed.dirty), flush=True)
+        assert watch.valid and tuple(watch.descriptors) == before
+        assert not feed.dirty and new in feed.retry and len(feed.handles) == feed.capacity
+        store.write_text('{"jobs":{},"runs":{"late":{"status":"queued"}}}')
+        feed.poll()
+        assert feed.take(time.monotonic(), 1, time.time()) == [donor]
+    assert feed.queue.closed and not feed.handles
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
+@pytest.mark.parametrize("history", (45_000, 450_000))
+def test_empty_source_queue_keeps_pending_notices_without_polling(tmp_path, monkeypatch, history, capsys):
+    with _subscribed_page(tmp_path, monkeypatch, False, history) as (probe, feed, stores, page):
+        for store in stores.values():
+            store.write_text('{"jobs":{},"runs":{"late":{"status":"queued"}}}')
+        feed.poll()
+        assert set(feed.dirty) == stores.keys()
+        for key in stores:
+            probe._settled[key].watched.subscription.close()
+        assert not feed.handles
+        queue, take = feed.queue, feed.take
+        reads, picked = [], []
+
+        def control(changes, limit, timeout):
+            if changes is None:
+                reads.append(len(feed.handles))
+            return queue.control(changes, limit, timeout)
+
+        def consume(now, limit, wall):
+            keys = take(now, limit, wall)
+            picked.extend(keys)
+            return keys
+
+        with monkeypatch.context() as patch:
+            patch.setattr(feed, "queue", SimpleNamespace(control=control, close=queue.close))
+            patch.setattr(feed, "take", consume)
+            current = page()
+            assert set(picked) == stores.keys() and not feed.dirty
+            assert {owner.owner_id for owner in current.hard_owners} == {key[-1] for key in stores}
+            for _ in range(16):
+                if current.next_cursor is None:
+                    break
+                current = page()
+        with capsys.disabled():
+            print("no-handles", history, "reads", len(reads), "picked", len(picked), flush=True)
+        assert current.next_cursor is None and not feed.handles
+        assert not reads

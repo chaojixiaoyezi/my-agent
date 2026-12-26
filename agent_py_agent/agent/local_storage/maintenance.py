@@ -838,7 +838,7 @@ def _local_events_advance(
     scanned_bytes = receipt['bytes']
     segments_pending = segments_due
     if backlog or resumable or segments_due:
-        for _ in range(LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
+        for step in range(LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
             if event_maintenance_expired() or budget.exhausted(size=scanned_bytes):
                 break
             remaining = budget.max_bytes - scanned_bytes
@@ -854,6 +854,10 @@ def _local_events_advance(
             }
             if commit_gate is not None:
                 options["commit_gate"] = commit_gate
+            # 首批只放行一次。内层返回后才抵达的前台请求也会结束本片的空闲窗口。
+            if step and not idle():
+                receipt["deferred_reason"] = "foreground"
+                break
             result = store.prune_events_step(**options)
             deleted_db += result["deleted_db"]
             deleted_jsonl += result["deleted_jsonl"]
@@ -867,7 +871,7 @@ def _local_events_advance(
                 from ..contracts.storage_lane_budget import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
                 receipt['errors'] = (receipt['errors'] + result['errors'])[:STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT]
                 break
-            if reason or (not result["partial"] and result["deleted_db"] == 0):
+            if reason or not segments_pending:
                 break
     if receipt.get("deferred_reason") or event_maintenance_expired() or budget.exhausted(size=scanned_bytes):
         vacuum = {"performed": False, "deferred_reason": receipt.get("deferred_reason", "budget_exhausted")}

@@ -283,6 +283,7 @@ class _QuietLooks:
     rows: dict = field(default_factory=dict)
     soft_revisions: dict = field(default_factory=dict)
     digests: dict = field(default_factory=dict)
+    notices_complete: bool = True
 
 
 class _ActivityDiscovery:
@@ -388,28 +389,28 @@ class _ActivityDiscovery:
     def _poll_sources(self, feed):
         try:
             feed.poll()
+            return True
+        # keep: OWNER_SOURCE_EVENTS_UNAVAILABLE 撤销失效订阅，保留原件，交给下一页逐项核对。
         except OSError as exc:
-            # keep: 队列不完整时撤销全部订阅，本页就按原代次逐个核对。
             if feed is self.revisions:
                 self._drop_revisions()
-                self.next_sweep_at = 0.0
             else:
                 feed.close()
                 self._source_feed = None
+            self.next_sweep_at = 0.0
             self._can_subscribe = False
             _LOGGER.warning("OWNER_SOURCE_EVENTS_UNAVAILABLE root=%s reason=%r 已恢复逐路径检查，请检查文件系统事件队列", self.key, exc)
+            return False
 
     def _changes(self, database, started, limit):
-        feed = self.revisions
+        feed = self.revisions or self._source_feed
         if feed is None:
-            # 目录布局无法整体订阅时，文件通知也要进入同一条优先路径。
-            feed = self._source_feed
-            if feed is None:
-                return []
-            self._poll_sources(feed)
+            return []
+        if not self._poll_sources(feed):
+            return None
+        if feed is self._source_feed:
             return [] if self._priority_tail else feed.take(started, limit, time.time())
         try:
-            feed.poll()
             if feed.database is not None and database != feed.database:
                 raise OSError("activity generation changed")
             feed.database = database
@@ -507,6 +508,10 @@ class _ActivityDiscovery:
             # 最后一页也可能分拍，不能只校验 SQL 续点而沿用旧库剩余的提示。
             database = self.index.wake_database_identity()
             changes = self._changes(database, started, limit)
+            if changes is None:
+                # 页首取不全，未消费任何优先项。按原续页节拍从头核查。
+                self._sweep_cursor = None
+                return OwnerWakeDiscoveryPage((), ("", "", ""), 0)
             # 两次扫盘之间按原间隔复核的只有有待办、有新动静、未判定和到期的户。
             # 安静的户都在扫盘那一轮里看，不能每分钟把所有人重排一遍。
             review = (self.revisions is None and after_cursor is None
@@ -590,6 +595,10 @@ class _ActivityDiscovery:
                     soft.append(target.identity)
                     revisions.append(looks.soft_revisions.get(key) or _soft_revision(target.home_dir))
         self._note_quiet_facts(looks)
+        if not looks.notices_complete:
+            # 丢失的通知也可能属于已翻过的户。保留原优先续点，磁盘续扫从头补核。
+            cursor = None
+            self._sweep_failed = self._priority_refresh = True
         if self._shared_sweep:
             self._priority_tail = tail
             self._sweep_cursor = cursor
@@ -597,7 +606,8 @@ class _ActivityDiscovery:
         if page is not None and cursor is None:
             completed = time.monotonic()
             rest = 0.0 if self._sweep_failed else _SWEEP_REST_PER_QUIET_OWNER_SECONDS * len(self._settled)
-            self.next_sweep_at = completed + max(self.sweep_seconds, rest)
+            if looks.notices_complete:
+                self.next_sweep_at = completed + max(self.sweep_seconds, rest)
             self.next_review_at = completed + self.freshness_seconds if self.revisions is None else math.inf
             if self.revisions is not None:
                 if self._sweep_failed or self._scan_stamp != _quiet_topology(self.revisions.owners):
@@ -679,7 +689,7 @@ class _ActivityDiscovery:
                 if old.watched and (watch := old.watched.subscription):
                     # 页首之后也可能有外部提交。只消费即将核对的本人，其他通知保留在原优先队列。
                     if watch.valid:
-                        self._poll_sources(watch.feed)
+                        looks.notices_complete = self._poll_sources(watch.feed)
                     watch.feed.dirty.pop(key, None)
                 watched = _sources_unchanged(target.home_dir, old.watched) if old.watched is not None else None
                 if watched is not None:
@@ -722,9 +732,12 @@ class _ActivityDiscovery:
         feed = self.revisions or self._source_feed
         if looks.rows and feed is not None:
             # 最后一户核完到整页登记之间也可能有写入。只过滤本页，晚到的通知留给下一页。
-            self._poll_sources(feed)
+            looks.notices_complete = self._poll_sources(feed)
             if feed.dirty:
                 looks.rows = {key: kind for key, kind in looks.rows.items() if key not in feed.dirty}
+        if not looks.notices_complete:
+            looks.rows.clear()
+            return
         if looks.rows:
             try:
                 self.index.note_facts_page([(key, False, kind == "soft") for key, kind in looks.rows.items()],
@@ -3689,10 +3702,13 @@ def _schedule_evidence(home, root, parts, known=None):
 # 已核对同代库，含尚未接管的类。只剩旧目录可能有新记录，目录缺失也须查新建。
 def _same_schedule_directory(path, saved):
     disk = saved[4:] if saved is not None and len(saved) == 10 else saved
+    if disk is None or disk[0] == -1:
+        return step_looks.entry(path) is None
+    # 旧目录戳还在保护期内，即使相同也得完整核验，省去这次预读。
+    if not _directory_stamp_trusted(disk):
+        return False
     info = step_looks.entry(path)
-    if info is None:
-        return disk is None or disk[0] == -1
-    return S_ISDIR(info.st_mode) and disk == _directory_metadata(info) and _directory_stamp_trusted(disk)
+    return info is not None and S_ISDIR(info.st_mode) and disk == _directory_metadata(info)
 
 
 def _schedule_view(pending, due, backoff, now):
