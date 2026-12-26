@@ -333,3 +333,44 @@ def test_pin_witness_does_not_outlive_its_scan(tmp_path, monkeypatch, owner):
     with json_io.formal_pin_publication(formal, formal, formal):
         assert marker.read_bytes() != fresh
     assert calls
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
+# 函数用途: 身份和交付合同单独落盘，删掉空白件重新激活，破损的非空证据按缺失处理并保留原字节。
+def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypatch, owner):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.user_space import run_workspace as workspace
+
+    home = tmp_path / "owners" / owner
+    root = home / "runs/2026-12-26/initial"
+    contract = {"task_workspace": {"output_dir": str(home / "first")}}
+    request = workspace.EnsureRunWorkspaceRequest(
+        home=home, template="runs/{date}/{task_name}", task_name="initial", user_prompt="重新打开",
+        request_id="request", task_id="task", run_id="run", owner_id=owner, owner_home=str(home),
+        delivery_contract=contract,
+    )
+    calls = _sync_count(monkeypatch)
+    paths = workspace.activate_run_workspace(root, request)
+    assert 0 < len(calls) <= 2
+    updated = replace(request, delivery_contract={"task_workspace": {"output_dir": str(home / "changed")}})
+    old = paths.workspace_json.read_bytes()
+    seeds = [paths.state_json, paths.artifact_manifest_json, paths.task_yaml, paths.collab_blackboard_md,
+             paths.collab_messages_jsonl, paths.collab_findings_jsonl]
+    for path in seeds:
+        path.unlink()
+    restored = workspace.activate_run_workspace(root, updated)
+    assert restored.delivery_contract == contract
+    assert all(path.is_file() for path in seeds)
+    assert workspace._read_json_object(paths.state_json)["primary_run_id"] == request.run_id
+    assert workspace._read_json_object(paths.artifact_manifest_json)["artifacts"] == []
+    for broken in (b"", b'{"task_id":', b'{"task_id":"\xe4'):
+        for path in seeds[:3]:
+            path.write_bytes(broken)
+        assert workspace.activate_run_workspace(root, updated).delivery_contract == contract
+        for path in seeds[:2]:
+            assert not workspace._read_json_object(path)
+            assert path.read_bytes() == broken
+        assert "task_id" in paths.task_yaml.read_text()
+    assert paths.workspace_json.read_bytes() == old
+    assert len(paths.timeline_jsonl.read_text().splitlines()) == 1

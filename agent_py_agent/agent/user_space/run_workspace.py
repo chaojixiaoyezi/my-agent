@@ -12,12 +12,13 @@ from typing import TYPE_CHECKING
 from ..common.json_io import (
     append_private_jsonl_records,
     locked_json_path,
+    private_text_file_matches,
     workspace_pin_owner,
     workspace_pin_publication,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
     write_private_text_file_atomic,
-    write_private_text_file_if_changed,
+    write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import BinaryFileSnapshot, ensure_private_dir, read_bytes_snapshot_beneath
 from ..contracts.state_machine import REGISTERED_STATES, VERIFICATION_STATES
@@ -335,6 +336,7 @@ def activate_run_workspace(
         # updated_at 仍表示上次投影变更；不把每次工具调用变成一次新激活。
         repeated = _same_workspace_projection(paths, request, current, payload) if same_activation else None
         if repeated is None:
+            # 同一任务原先冻结的交付位置和会话库不能从重启后的配置推断。
             write_private_json_file_atomic_unlocked(paths.workspace_json, payload)
     paths = replace(paths, delivery_contract=payload.get("delivery_contract"))
     _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
@@ -393,7 +395,9 @@ def _write_task_yaml(path: Path, request: EnsureRunWorkspaceRequest) -> None:
         f'owner_home: "{_yaml_escape(request.owner_home)}"\n'
         f'source: "{_yaml_escape(request.source)}"\n'
     )
-    write_private_text_file_if_changed(path, text)
+    with locked_json_path(path):
+        if not private_text_file_matches(path, text):
+            write_private_text_file_atomic_unlocked(path, text, durable=False)
 
 
 def _workspace_identity_payload(request: EnsureRunWorkspaceRequest, paths: RunWorkspacePaths) -> dict[str, object]:
@@ -576,7 +580,8 @@ def _read_json_object(path: Path) -> dict[str, object]:
         return {}
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, TypeError):
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+        # absent: 不完整的投影不提供任何状态或身份，保留原件供排查
         return {}
     return payload if isinstance(payload, dict) else {}
 
@@ -656,7 +661,7 @@ def _yaml_escape(value: object) -> str:
 def _write_seed_file(path: Path, content: str) -> None:
     if not path.exists():
         # 任务协作种子文件属宿主运行数据：私有原子写（0600/0700）；内容逐字节不变。
-        write_private_text_file_atomic(path, content)
+        write_private_text_file_atomic(path, content, durable=False)
 
 
 # LLM: 只在原叶锁内比较；严格 FD 快照核父链、普通单链接、文件身份和代次，宽权限或平台不支持时仍走原私有耐久写。
@@ -725,7 +730,8 @@ def _activate_task_state(
     with locked_json_path(path):
         if not path.exists():
             with workspace_pin_publication(path):
-                write_private_json_file_atomic_unlocked(path, incoming)
+                # 只有全新空白状态可从运行重建，保留已有证据和产物的更新仍然同步。
+                write_private_json_file_atomic_unlocked(path, incoming, durable=False)
             return
         current = _read_json_object(path)
         if not current:
@@ -771,7 +777,7 @@ def _activate_artifact_manifest(path: Path, request: EnsureRunWorkspaceRequest) 
 
     incoming = _artifact_manifest_payload(request)
     if not path.exists():
-        write_private_json_file_atomic(path, incoming)
+        write_private_json_file_atomic(path, incoming, durable=False)
         return
     current = _read_json_object(path)
     if not current:
