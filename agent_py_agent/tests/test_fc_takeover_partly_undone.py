@@ -7,6 +7,7 @@ import logging
 import os
 import sqlite3
 import threading
+import weakref
 from contextlib import closing
 from pathlib import Path
 
@@ -113,6 +114,24 @@ def test_a_removal_that_fails_does_not_end_the_removals_after_it(caplog):
         remover.later(done.set)
         assert done.wait(10)
     assert "OLDER_SOURCE_HELD source=older-files-away reason=OSError" in caplog.text
+
+
+# LLM: 一批就是一个重账号的几万个路径。后台线程收完就停在“等下一批”，不能一直拿着上一批，否则内存要等下一个重账号来了才还。
+# 函数用途: 收完一批、后面没有别的活时，那一批马上放掉。
+def test_the_thread_lets_go_of_a_finished_batch_while_it_waits():
+    remover, released = kept_files._OlderRemover(), threading.Event()
+
+    class Batch:
+        def __call__(self) -> None:
+            pass
+
+    def queue_one() -> None:  # 在后台线程里造，引用全归它自己
+        batch = Batch()
+        weakref.finalize(batch, released.set)
+        remover.later(batch)
+
+    remover.later(queue_one)
+    assert released.wait(5)
 
 
 def test_an_original_that_cannot_be_removed_costs_nothing_else(person, monkeypatch, caplog):

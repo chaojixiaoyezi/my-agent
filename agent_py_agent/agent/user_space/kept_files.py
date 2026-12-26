@@ -2959,6 +2959,7 @@ class _OlderRemover:
         for job in iter(self._jobs.get, None):
             with _held_when_bad("older-files-away"), _stays_when_stuck("older-files-away"):
                 job()
+            del job  # 等下一批时不再拿着这一批的几万个路径
 
 
 _OLDER_REMOVER = _OlderRemover()
