@@ -193,3 +193,41 @@ def test_fixed_monitor(tmp_path, monkeypatch, kind):
         costs.append((calls["total"], len(members)))
     assert costs[1][0] <= costs[0][0] + 12
     assert costs[1][1] == costs[0][1] <= 2 * task_history.PAGE_SIZE
+
+
+# 函数用途: 旧具名目录中账本已结束而关联还活着，常规轮和重启都只查未结项。
+@pytest.mark.parametrize("owner", wakes._OWNERS)
+def test_old_ledger_revisit(tmp_path, monkeypatch, owner):
+    import time
+
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.tests.support.slice_clock import module_clock
+    from agent_py_agent.tests.test_hist_wake_places import _discovery_round, _restart
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs = []
+    for count in wakes._COUNTS:
+        home = tmp_path / str(count) / "owners" / owner
+        agent = tidy._finished_runs(home, owner, count)
+        scheduler = wakes._scheduler(home, owner)
+        day = home / "tasks/2026-12-08"
+        for i in range(count):
+            key = f"legacy-{i}"
+            work = day / f"named-{i}" / "work"
+            work.mkdir(parents=True)
+            (work / "state.json").write_text(json.dumps({"task_id": key, "status": "DONE"}))
+            scheduler.store.storage.task_path(key).write_text(json.dumps({"task_id": key, "status": "active"}))
+        bad = day / "broken/work"
+        bad.mkdir(parents=True)
+        (bad / "state.json").write_text("{")
+        wakes._files(scheduler, "waiting", "active")
+        assert _discovery_round(scheduler, 1000) == {"waiting"}
+        agent.subagents.runtime_db.upsert_wake(root_task_id="waiting", root_thread_id="thread", next_due_at=1500)
+        with wakes._measure(monkeypatch, home) as (warm, _):
+            assert _discovery_round(scheduler, 1300) == {"waiting"}
+        scheduler = _restart(home, owner)
+        with wakes._measure(monkeypatch, home) as (restart, _):
+            assert _discovery_round(scheduler, 1600) == {"waiting"}
+        print(owner, "wake", count, warm, restart, flush=True)
+        costs.append((warm["total"], restart["total"]))
+    assert all(larger <= smaller + 8 and larger < 100 for smaller, larger in zip(*costs))
