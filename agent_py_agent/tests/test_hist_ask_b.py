@@ -1,7 +1,11 @@
 """复核旧库接管及变更边界，用执行计数和真实存储结果判定。"""
 from __future__ import annotations
 
+import os
 from contextlib import closing
+from pathlib import Path
+
+import pytest
 
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory, MemoryRecord
 from agent_py_agent.agent.memory_store.read_index import MemoryReadIndex
@@ -143,3 +147,82 @@ def test_untouched_legacy_scope(tmp_path, monkeypatch):
     # 仍须核验代次清单中的分片键。十倍库多 45 个键，禁止为额外 45,000 行付费。
     assert costs[1] <= costs[0] + 300
     assert all(upgrades)
+
+
+# 函数用途: 构造本人活动树和版本树，走正常的技能发现及目录代次登记。
+def _catalog(root, n, provider):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.capability.skill_service import SkillsService
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.tests.test_hist_ask import _learned
+    from agent_py_agent.tests.test_hist_usage import _home
+
+    home = _home(root, provider)
+    owner = home.owner_home_dir
+    store = _learned(home, n)
+    policy = SimpleNamespace(owner_id="local/main" if provider == "local" else "feishu/ou_hist",
+                             skills_enabled=True, enabled_skill_sources=("owner",),
+                             disabled_skills=(), enabled_shared_skills=())
+    kept_files._user_repo(owner, writable=True)
+    service = SkillsService(home_paths=home, workspace_root=owner, policy_provider=lambda: policy)
+    return home, store, service
+
+
+# 函数用途: 在借出签名后、读目录代次前由另一个进程原位再改一次，前后均与登记内容不同。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_changed_between_projection_and_catalog(tmp_path, monkeypatch, provider):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.capability import skill_learning_versions as versions
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.user_space import kept_files
+
+    observed = []
+    project = versions.learning_catalog_projection
+    for n in (200, 2_000):
+        with kept_files.writable_process_scope():
+            home, store, service = _catalog(tmp_path / str(n), n, provider)
+            owner = home.owner_home_dir
+            name = f"manual-{n - 1}"
+            path = store.learned_root / name / "SKILL.md"
+            body = path.read_text()
+            path.write_text(body.replace("旧记录", "改一次"))
+            first = service.snapshot_for(primary_workspace_root=owner)
+            assert first.resolve(name).description == "改一次"
+            assert service.snapshot_for(primary_workspace_root=owner) is first
+            writes = []
+
+            # 函数用途: 确保外部进程在两次真实读取之间写完，避免用时间猜竞态。
+            def edit_after_read(paths, *, recommended_limit, explore_percent):
+                value = project(paths, recommended_limit=recommended_limit, explore_percent=explore_percent)
+                subprocess.run([sys.executable, "-I", "-c",
+                                "import sys,pathlib;pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())",
+                                str(path)], input=body.replace("旧记录", "改两次").encode(), check=True)
+                writes.append(path)
+                return value
+
+            with step_looks.one_step(), monkeypatch.context() as patch:
+                patch.setattr(versions, "learning_catalog_projection", edit_after_read)
+                service.snapshot_for(primary_workspace_root=owner)
+            assert writes == [path]
+            with step_looks.one_step():
+                new = service.snapshot_for(primary_workspace_root=owner)
+            visits = []
+            original = Path.lstat
+
+            # 函数用途: 验证变更被发现之后，稳定请求仍然不必逐文件重读。
+            def counted(file):
+                visits.append(file)
+                return original(file)
+
+            with step_looks.one_step(), monkeypatch.context() as patch:
+                patch.setattr(Path, "lstat", counted)
+                assert service.snapshot_for(primary_workspace_root=owner) is new
+            observed.append((new.resolve(name).description, len(visits)))
+            kept_files.close_connections(owner)
+    print("in-place edit / lstat", provider, observed)
+    assert [result for result, _ in observed] == ["改两次", "改两次"]
+    if hasattr(os, "O_NOFOLLOW_ANY"):
+        assert max(count for _, count in observed) <= 20

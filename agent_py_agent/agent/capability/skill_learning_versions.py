@@ -39,6 +39,13 @@ _BASE_READ_TEXT_BENEATH = read_text_beneath
 
 
 @dataclass(frozen=True)
+class VerifiedSkillStats:
+    root: Path
+    revision: tuple | None
+    signatures: dict[str, tuple]
+
+
+@dataclass(frozen=True)
 class _LearningStateMemo:
     registry_stat: tuple
     registry: SkillLearningRegistry
@@ -416,7 +423,7 @@ def _load_memo_or_state(
         proof = (_memo_stats_match, key)
         if trusted and observed is not None and observed == cached.revision:
             return store, cached, "ok"
-        if trusted and step_looks.once(proof, lambda: None) is cached:
+        if trusted and observed is None and cached.revision is None and step_looks.once(proof, lambda: None) is cached:
             return store, cached, "ok"
         if (not trusted or observed == cached.revision) and _memo_stats_match(store, cached, reg_stat):
             if trusted:
@@ -568,7 +575,7 @@ def learning_catalog_projection(home_paths, *, recommended_limit: int, explore_p
     store, memo, status = _load_memo_or_state(home_paths)
     if memo is None:
         marker = "learning-state-unavailable" if status == "unavailable" else ""
-        return marker, marker, {}
+        return marker, marker, None
     key = (learning_catalog_projection, store.directory, store.skills_root)
     verified, signatures = step_looks.once(key, lambda: (None, {}))
     if verified is not memo:
@@ -578,7 +585,9 @@ def learning_catalog_projection(home_paths, *, recommended_limit: int, explore_p
                 _, mtime, ctime, size, *identity = sig
                 signatures[str(path)] = (str(path), mtime, size, ctime, *identity)
         step_looks.look_again(key, lambda: (memo, signatures))
-    return memo.default_fingerprint, _selection_digest(memo, recommended_limit, explore_percent), signatures
+    # 只能携带取得签名时的在役代次。此处再读一次会把中途改写后的代次贴到旧签名上。
+    verified = VerifiedSkillStats(store.skills_root, memo.revision[0] if memo.revision else None, signatures)
+    return memo.default_fingerprint, _selection_digest(memo, recommended_limit, explore_percent), verified
 
 
 # LLM: 只投影影响发现目录、版本绑定与默认推荐选集的语义事实；纯计数器与时间戳写入不触发失效，坏文件永不缓存。
