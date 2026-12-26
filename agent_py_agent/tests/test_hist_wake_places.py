@@ -197,3 +197,109 @@ def test_busy_page(tmp_path, monkeypatch, owner, stage):
     final = ["good", "named"] if stage.startswith("legacy") else ["good"]
     assert results == [(("runtime_db_busy", False, found), True, True, True, True, final)] * 2
     assert costs[1] <= costs[0] + 15
+
+
+# 函数用途: 取到调度器接收的真实候选后停下，不创建会改变下轮查找范围的新字条。
+def _discovery_round(scheduler, now):
+    from agent_py_agent.agent.conversation.runtime import _scan_wake_reconcile
+
+    work = scheduler._wake_reconcile_start(scheduler._wake_reconcile_context(), now)
+    cursor = None
+    for _ in range(4096):
+        receipt = _scan_wake_reconcile(work, cursor)
+        cursor = receipt.cursor
+        if cursor is None:
+            assert receipt.complete
+            return scheduler._wake_reconcile_result(work, receipt, now).unfinished
+    pytest.fail("工作区对账没有结束")
+
+
+# 函数用途: 每个目录有独立的旧任务，核对重启、常规轮和次日日扫的实际点查及落盘范围。
+@pytest.mark.parametrize("owner", wakes._OWNERS)
+@pytest.mark.parametrize("width", [20, 200])
+def test_workspace_local_places(tmp_path, monkeypatch, owner, width):
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    costs, results = [], []
+    for count in wakes._COUNTS:
+        home, scheduler, repo = _history(tmp_path, owner, count)
+        root = home.joinpath(*discovery._TASK_DISCOVERY_WORKSPACE)
+        expected = {}
+        for index in range(width):
+            task_id = f"open-{index}"
+            path, _ = wakes._files(scheduler, task_id, "active")
+            folder = path.parent if index == 0 else root / f"space-{index}/conversations/tasks"
+            if index:
+                folder.mkdir(parents=True)
+                path.rename(folder / path.name)
+            expected[folder] = {task_id}
+        active = set().union(*expected.values())
+        assert _discovery_round(scheduler, 1000) == active
+        assert not repo.list_pending_wakes()
+        scheduler = _restart(home, owner)
+        reads = []
+        read = discovery._unfinished_task_record
+
+        # 函数用途: 连未命中也计入，不能用只数成功打开的办法漏掉跨目录探测。
+        def observe(root, path, mode, task_id):
+            if mode == "link":
+                reads.append((path.parent, task_id))
+            return read(root, path, mode, task_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(discovery, "_unfinished_task_record", observe)
+            with wakes._measure(monkeypatch, home) as (restart, _):
+                assert _discovery_round(scheduler, 1300) == active
+            cold = len(reads)
+            reads.clear()
+            with wakes._measure(monkeypatch, home) as (regular, _):
+                assert _discovery_round(scheduler, 1600) == active
+            hot = len(reads)
+            reads.clear()
+            # 没有目录提示的字条仍要找遍各处，只有确实看到关联的目录能保存这个名字。
+            link, _ = wakes._files(scheduler, "new", "active")
+            link.rename(folder / link.name)
+            expected[folder].add("new")
+            repo.upsert_wake(root_task_id="new", root_thread_id="thread", next_due_at=100000)
+            assert _discovery_round(scheduler, 88000) == active | {"new"}
+            across = {directory for directory, key in reads if key == "new"}
+            assert across == expected.keys()
+        saved = {directory: set(_place(repo, directory)["active"]) for directory in expected}
+        costs.append((restart["total"], regular["total"]))
+        results.append((cold, hot, len(reads), sum(map(len, saved.values())), saved == expected))
+        assert not restart["task_pages"] and not regular["task_pages"]
+    print("工作区 重启/常规/次日含一条全局待办/落盘数/归属", owner, width, results, costs)
+    assert results == [(width, width, 2 * width, width + 1, True)] * 2
+    assert all(larger <= smaller + 12 for smaller, larger in zip(*costs))
+
+
+# 函数用途: 旧版换了关联目录后，失去原位置的编号应在本轮转为未定位任务，其余目录仍按名查。
+@pytest.mark.parametrize("owner", wakes._OWNERS)
+def test_lost_workspace_location(tmp_path, monkeypatch, owner):
+    costs, results = [], []
+    for count in wakes._COUNTS:
+        home, scheduler, _ = _history(tmp_path, owner, count)
+        links = scheduler.store.storage.tasks_dir
+        target = links.parents[2] / "next/conversations/tasks"
+        target.mkdir(parents=True)
+        live, _ = wakes._files(scheduler, "moved", "active")
+        missing, state = wakes._files(scheduler, "repair", "active")
+        state.unlink()
+        assert _discovery_round(scheduler, 1000) == {"moved"}
+        assert child(release_1208(), """
+from agent_py_agent.agent.common.json_io import write_private_json_file_atomic_no_newline
+state, folder, *links = map(Path, sys.argv[1:])
+write_private_json_file_atomic_no_newline(state, {"task_id": "repair", "status": "RUNNING"})
+for link in links:
+    write_private_json_file_atomic_no_newline(folder / link.name, json.loads(link.read_text()))
+    link.unlink()
+print(json.dumps(True))
+""", state, target, live, missing)
+        with wakes._measure(monkeypatch, home) as (moved, _):
+            found = _discovery_round(scheduler, 1300)
+        with wakes._measure(monkeypatch, home) as (again, _):
+            stable = _discovery_round(scheduler, 1600)
+        results.append((sorted(found), sorted(stable), moved["task_pages"], again["task_pages"]))
+        costs.append((moved["total"], again["total"]))
+    print("旧版移位 找回/再查/关联页", owner, results, costs)
+    assert results == [(["moved", "repair"], ["moved", "repair"], 0, 0)] * 2
+    assert all(larger <= smaller + 12 for smaller, larger in zip(*costs))
