@@ -854,6 +854,11 @@ def audit_window_sources(owner_root, space, since):
             "SELECT DISTINCT thread_id FROM model_usage_events INDEXED BY idx_model_usage_events_space_time "
             "WHERE space=? AND row_kind=0 AND created_at>=?", (space, since),
         )}
+        # 全是坏行的旧账版本时间为零，只有包含零的窗口才需要查这些线程。
+        if since <= 0:
+            threads.update(row[0] for row in conn.execute(
+                "SELECT DISTINCT thread_id FROM model_usage_events WHERE space=? AND row_kind>0", (space,),
+            ))
         if table_exists(conn, "model_usage_source_issues"):
             threads.update(row[0] for row in conn.execute(
                 "SELECT stem FROM model_usage_source_issues WHERE space=? AND stem<>''", (space,),

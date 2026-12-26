@@ -177,9 +177,24 @@ def _old_usage(agent, size):
         )
 
 
+# 函数用途: 两次归属判定重放同一页真实请求键，避免网关的前台时限让两次拿到不同长度的页。
+def _replay_observation_page(index, query):
+    from agent_py_agent.agent.gateway_parts.request_audit_records import (
+        _audit_result,
+        _filtered_entry,
+    )
+
+    with index.connection() as conn:
+        keys = conn.execute("SELECT request_id FROM audit_keys WHERE recorded_at>=? "
+                            "ORDER BY recorded_at DESC,request_id DESC LIMIT ?", (query.since, query.limit)).fetchall()
+    entries = [entry for (key,) in keys if (entry := _filtered_entry(index.paths, key, query)) is not None]
+    return _audit_result(entries, scanned=len(keys), complete=len(keys) < query.limit)
+
+
 # 函数用途: 两户分别核验近期老会话、未结调用、坏会话和只有请求观察的会话，绝不从用途猜归属。
 @pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_lists")])
 def test_decision_window(tmp_path, identity):
+    from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
     from agent_py_agent.agent.tooling import audit_records_tool as audit
     from agent_py_agent.tests.test_decision_audit_controls import _in_gateway_turn, _request_record
 
@@ -197,7 +212,8 @@ def test_decision_window(tmp_path, identity):
         _request_record(queue, "foreign", "not-my-thread")
         _in_gateway_turn(agent, queue, "here")
         query = audit.AuditQuery("decision", "owner", "", 5000.0, 20)
-        with kept_files.readonly_snapshot(agent.home_paths.owner_home_dir):
+        with (kept_files.readonly_snapshot(agent.home_paths.owner_home_dir),
+              patch.object(GatewayHistoryIndex, "audit_page", _replay_observation_page)):
             threads, errors = store.threads.list_report(limit=0)
             ids = [t.thread_id for t in threads]
             expected = audit._decision_owner_report(agent.home_paths.owner_id, agent, ids, query)
@@ -405,6 +421,7 @@ def test_resume_after_another_writer(tmp_path, identity):
         index.maintain()
         with kept_files.readonly_snapshot(owner) as conn:
             before = index._rt_meta(conn, "work_after")
+            assert before
         kept_files.close_connections(owner)
         writer = subprocess.run([sys.executable, "-c", "import sys; from agent_py_agent.tests.test_hist_lists "
                                  "import _interrupt_writer; _interrupt_writer(sys.argv[1])", str(owner)])
@@ -440,3 +457,59 @@ def test_resume_after_another_writer(tmp_path, identity):
         counts.append((visited, idle))
     print("restart", counts)
     assert counts[0] == counts[1] and counts[1][0] < 24
+
+
+# 函数用途: 非管理员只可见当前会话，即使给出有效的其它编号也不能拿到详情。
+@pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_limited")])
+def test_work_scoped(tmp_path, identity):
+    counts = []
+    for size in (200, 2000):
+        agent = _home(tmp_path / str(size), size, identity)
+        registry = maps.SelfMapRegistry()
+        register_work_section(registry)
+        tool = maps.SelfMapTool(agent, registry)
+        snapshot = SimpleNamespace(available_tool_names=(), snapshot_hash="scope", runtime=lambda name: None)
+        context = maps.SelfMapReadContext(agent, SimpleNamespace(runtime_snapshot=snapshot), frozenset(),
+                                          thread_id="here", child=identity.provider == "local")
+        assert not context.admin
+        params = {"section": "work", "limit": 20}
+        old = replace(work_projection(context), title=registry.get("work").title)
+        page, calls = _measure(agent.conversation_store.threads, lambda: tool._query(params, context))
+        assert page == maps._page(params, context, old)
+        assert [row["id"] for row in page["items"] if row["id"].startswith("thread:")] == ["thread:here"]
+        with pytest.raises(ValueError):
+            tool._query({"section": "work", "item": "thread:also"}, context)
+        counts.append(calls)
+    print("limited", counts)
+    assert counts == [1, 1]
+
+
+# 函数用途: 回退写的账本尚未接完，同事件不重算；只有坏行的账本在全时段仍计一次错误。
+def test_interrupted_usage_adoption(tmp_path):
+    from agent_py_agent.agent.conversation.store_usage import _thread_model_usage_event
+    from agent_py_agent.agent.conversation.usage_index import serialize_usage_event_line
+    from agent_py_agent.agent.tooling import audit_records_tool as audit
+
+    counts = []
+    for size in (200, 2000):
+        agent = _home(tmp_path / str(size), size, OwnerIdentity.provider_user("feishu", "ou_usage"))
+        store = agent.conversation_store
+        _old_usage(agent, size)
+        owner, space = store.model_usage._resolved_space
+        ledger = store.model_usage._path("here")
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_bytes(b"".join(serialize_usage_event_line(_thread_model_usage_event(_usage("here", at, 3, 1)))
+                                    for at in (9000, 9001)))
+        with kept_files.transaction(owner, scope="user") as conn:
+            conn.execute("INSERT INTO model_usage_source_issues VALUES(?, 'here','pending_adoption',1)", (space,))
+            conn.execute("INSERT INTO model_usage_events VALUES(?,'also',0,'__corrupt__:0','[]',0,1,?)", (space, b'{bad\n'))
+        query = audit.AuditQuery("decision", "owner", "", 5000.0, 20)
+        with kept_files.writable_process_scope(False), kept_files.readonly_snapshot(owner):
+            current, calls = _measure(store.threads, lambda: audit._decision_topic(agent, query))
+            totals = current["owners"][0]["usage"]
+            assert totals["calls"] == 9 and totals["in_flight"] == 4 and totals["unreadable_threads"] == 1
+            counts.append(calls)
+            entire = audit._decision_topic(agent, replace(query, since=0))["owners"][0]["usage"]
+            assert entire["unreadable_threads"] == 2 and entire["calls"] == size + 8
+    print("pending", counts)
+    assert counts == [2, 2]

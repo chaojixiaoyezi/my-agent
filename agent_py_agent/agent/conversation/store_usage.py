@@ -18,6 +18,7 @@ from ..common.json_io import (
     locked_json_path,
     seal_private_jsonl_tail_unlocked,
 )
+from ..common.opaque_id import is_opaque_id
 from ..contracts.model_call_latency import MODEL_LATENCY_FIELDS
 from ..contracts.model_call_ledger import MODEL_CALL_LIVE_STATUSES
 from ..gateway_parts.io import locked_file_transition
@@ -360,7 +361,7 @@ class ModelUsageStore:
                 return set()
         selected = set()
         for stem, regular in _legacy_source_names(self._directory):
-            if regular:
+            if regular and is_opaque_id(stem, kind="thread_id"):
                 revision = self._legacy_revision(stem)
                 if revision and revision[3] / 1e9 >= since:
                     selected.add(stem)
