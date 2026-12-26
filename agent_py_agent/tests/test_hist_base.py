@@ -231,3 +231,57 @@ def test_old_ledger_revisit(tmp_path, monkeypatch, owner):
         print(owner, "wake", count, warm, restart, flush=True)
         costs.append((warm["total"], restart["total"]))
     assert all(larger <= smaller + 8 and larger < 100 for smaller, larger in zip(*costs))
+
+
+# 函数用途: 一页待重派的失败里有一个刚被重新派出，其余照常交给重派，它自己不签收。
+def test_restarted_run_does_not_hold_the_other_failures(tmp_path):
+    from agent_py_agent.agent.subagents.manager import SubAgentManager
+    from agent_py_agent.agent.subagents.models import TaskStatus
+    from agent_py_agent.tests.test_rf_w2_provider_supply_redispatch import _settled
+
+    manager = SubAgentManager(tmp_path / "subagents")
+    tasks = [_settled(manager, failure="provider_timeout") for _ in range(3)]
+    persistence = manager.persistence
+    assert {task.id for task in persistence.supply_failures_report().runs} == {task.id for task in tasks}
+    page = persistence.run_index.supply_review_page
+
+    # 函数用途: 页读完、规范记录还没读的那一刻，把其中一个改成运行中。
+    def restarted(after, limit):
+        result = page(after, limit)
+        if not after:
+            current = manager.load(tasks[1].id)
+            current.status = TaskStatus.RUNNING.value
+            manager.save(current)
+        return result
+
+    persistence.run_index.supply_review_page = restarted
+    try:
+        report = persistence.supply_failures_report()
+    finally:
+        del persistence.run_index.supply_review_page
+    assert {task.id for task in report.runs} == {tasks[0].id, tasks[2].id}
+    assert [error["run_id"] for error in report.load_errors] == [tasks[1].id]
+
+
+# 函数用途: 同一页里删掉第一份到期备份以后管理员改成保留，后面的到期备份一份都不能再删。
+def test_retention_turned_on_in_the_middle_of_a_page(tmp_path):
+    import os
+
+    from agent_py_agent.agent.local_storage import shadow_rebuild
+
+    db = tmp_path / "local.db"
+    db.touch()
+    backups = [tmp_path / f"local.db.bak-{i}-{i:032x}" for i in (1, 2, 3)]
+    for path in backups:
+        path.write_bytes(b"old")
+        os.utime(path, (1, 1))
+    asked = []
+
+    # 函数用途: 第一份删除前还允许，之后都不允许。
+    def may_delete():
+        asked.append(sum(path.exists() for path in backups))
+        return asked[-1] == 3
+
+    result = shadow_rebuild.prune_expired_shadow_backups(db, may_delete=may_delete)
+    assert (result["removed"], result["deferred"]) == (1, 2)
+    assert sum(path.exists() for path in backups) == 2 and asked[0] == 3

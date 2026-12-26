@@ -1793,6 +1793,7 @@ def prune_expired_shadow_backups(
     budget: StorageLaneBudget | None = None, cursor: dict | None = None,
     is_idle: Callable[[], bool] | None = None,
     directory_page: Callable | None = None,
+    may_delete: Callable[[], bool] | None = None,
 ) -> dict:
     if not _is_finite_number(retention_days) or retention_days < 0 or (now is not None and not _is_finite_number(now)):
         raise ValueError("local_db_shadow_invalid_backup_retention")
@@ -1824,9 +1825,12 @@ def prune_expired_shadow_backups(
     def available(scanned):
         return (budget is None or not budget.exhausted(scanned)) and (is_idle is None or is_idle() is True)
 
+    # 函数用途: 只在真要删到期备份的那一刻再问一次保留策略；没有东西可删的页不为它多读一次文件。
     def check():
         if not available(0):
             raise BlockingIOError("shadow_backup_prune_window_ended")
+        if may_delete is not None and may_delete() is not True:
+            raise BlockingIOError("shadow_backup_prune_retained_by_policy")
 
     if not available(0):
         return receipt("shadow_backup_prune_window_ended")

@@ -1117,8 +1117,15 @@ class SubAgentPersistenceService:
             errors.extend(report.load_errors)
             checked = []
             for task in report.runs:
-                if task.id not in selected or task.status not in SUBAGENT_RETRYABLE_FAILURE_STATUSES:
+                if task.id not in selected:
                     raise SubagentRunIndexUnavailable("供应失败索引与规范运行不符，请核对运行索引 " + task.id)
+                if task.status not in SUBAGENT_RETRYABLE_FAILURE_STATUSES:
+                    # 翻页以后它刚被重新派出：只记这一条，不签收，同一页的其他失败照常重派。
+                    error = runtime_error_report(ValueError("子代理供应失败索引与 canonical 不一致"),
+                                                 context="subagents.supply_failures")
+                    error["run_id"] = task.id
+                    errors.append(error)
+                    continue
                 if known_failure_type(task.failure_type) in PROVIDER_SUPPLY_FAILURE_TYPES:
                     runs.append(task)
                 else:

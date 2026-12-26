@@ -22,7 +22,6 @@ from agent_py_agent.agent.user_space.owner_resolver import (
 )
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 
-
 PROVIDER_FAILURE = FailureType.PROVIDER_TIMEOUT.value
 
 
