@@ -4286,11 +4286,13 @@ def _unfinished_task_scan_steps(cursor, queue):
     leaf_coverage = coverage if queue is None else _UnfinishedTaskCoverage()
     namespace_coverage = _UnfinishedTaskCoverage()
     matches = {}
+    unlocated = {}
     candidates = {}
     main_tasks = set()
     deferred = set()
     open_runs = ()
     runtime_db_busy = False
+    repo = reader = None
     db_path = runtime_db_path(home)
     if cursor.reader is not None and cursor.reader.db_path.absolute() != db_path.absolute():
         raise ValueError("唤醒对账的运行库不属于当前用户目录")
@@ -4327,7 +4329,7 @@ def _unfinished_task_scan_steps(cursor, queue):
             if queue is not None and sweep:
                 history = partial(
                     _unfinished_task_resume, reader, repo, queue.started_at, sweep_times,
-                    candidates, main_tasks, matches, deferred,
+                    candidates, main_tasks, matches, deferred, unlocated,
                 )
             yield
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -4366,6 +4368,10 @@ def _unfinished_task_scan_steps(cursor, queue):
                         if previous is None or str(path) > str(previous[0]):
                             matches[task_id] = path, link_generation, state, generation
                     break
+                else:
+                    # 仅在所有确定位置都缺失时再找旧账本。不能用同号旧件推翻已知终态。
+                    if task_id not in unlocated or str(path) > str(unlocated[task_id][0]):
+                        unlocated[task_id] = path, link_generation
             except _UnfinishedTaskSourceChanged:
                 leaf_coverage.changed()
                 deferred.add(task_id)
@@ -4375,6 +4381,11 @@ def _unfinished_task_scan_steps(cursor, queue):
                 leaf_coverage.unreadable()
                 if _OwnerHomeDiagnosticLedger.claim(f"wake-task:{path}:{type(exc).__name__}"):
                     _LOGGER.warning("WAKE_TASK_UNREADABLE path=%s error=%s，保留该任务，继续核对其它任务", path, exc)
+
+    if unlocated:
+        yield from _unfinished_task_legacy(
+            cursor, reader if queue is not None else None, repo, sweep, unlocated, matches, deferred, coverage,
+        )
 
     # 补关核对关联目录拓扑及指定任务的所有关联。无关链接和账本的写入不影响该证据。
     yield from _unfinished_task_verify_namespace(namespace, namespace_coverage)
@@ -4447,7 +4458,7 @@ def _unfinished_task_read(home, path, mode, task_id):
 
 # 函数用途: 只读本户一个确定位置，先核文件类型，再核读前读后代次、任务号和显式归属。
 def _unfinished_task_record(home, path, mode, task_id):
-    if not _wake_task_name_valid(task_id):
+    if not (mode == "ledger" and task_id is None) and not _wake_task_name_valid(task_id):
         raise ValueError("无效的唤醒任务编号")
     try:
         generation = _unfinished_task_state_fp(path, mode)
@@ -4460,10 +4471,117 @@ def _unfinished_task_record(home, path, mode, task_id):
     if data is None or _unfinished_task_state_fp(path, mode) != generation:
         raise _UnfinishedTaskSourceChanged()
     record = json.loads(data)
-    if (not isinstance(record, dict) or not _discovery_state_matches(home, record, task_id)
+    if task_id is None and isinstance(record, dict):
+        task_id = record.get("task_id")
+    if (not isinstance(record, dict) or not _wake_task_name_valid(task_id)
+            or not _discovery_state_matches(home, record, task_id)
             or not isinstance(record.get("status"), str) or not record["status"].strip()):
         raise ValueError(f"任务编号、归属或状态不符 {path}")
     return generation, record
+
+
+# 函数用途: 旧版只把任务号写在账本里面，目录名不作身份依据，坏账本只隔离这一份。
+def _unfinished_task_old_state(home, parts, wanted, matches, locations, coverage):
+    path = home.joinpath("tasks", *parts, "work", "state.json")
+    try:
+        generation, state = yield from _unfinished_task_read(home, path, "ledger", None)
+    except _UnfinishedTaskSourceChanged:
+        coverage.changed()
+        return
+    except (OSError, ValueError, RecursionError) as exc:
+        if _OwnerHomeDiagnosticLedger.claim(f"wake-task:{path}:{type(exc).__name__}"):
+            _LOGGER.warning("WAKE_TASK_UNREADABLE path=%s error=%s，保留旧账本并继续核对", path, exc)
+        return
+    if state is None or state["task_id"] not in wanted:
+        return
+    task_id = state["task_id"]
+    if state["status"].strip().upper() in _UNFINISHED_RUN_STATUSES:
+        matches[task_id] = *wanted.pop(task_id), path, generation
+        locations[task_id] = parts
+
+
+# 函数用途: 旧目录只在日扫逐页查一次，五分钟轮次只重读找到过的原件。续点不授予唤醒权。
+def _unfinished_task_legacy(cursor, reader, repo, sweep, unlocated, matches, deferred, coverage):
+    home = cursor.owner_home
+    root = home / "tasks"
+    wanted = {key: value for key, value in unlocated.items() if key not in matches and key not in deferred}
+    if not wanted:
+        return
+    position, known, locations = {}, {}, {}
+    persist = None
+    if reader is not None:
+        raw, persist = _unfinished_task_checkpoint(reader, repo, "wake.reconcile.legacy", root)
+        if raw is not None:
+            try:
+                body, checksum = json.loads(raw)
+                if hashlib.sha256(body.encode()).hexdigest() != checksum:
+                    raise ValueError("旧账本续点校验不符")
+                saved = json.loads(body)
+                page = saved["position"]
+                if (not isinstance(page, dict) or page and (
+                        not isinstance(page["days"], dict) or not isinstance(page["folders"], dict)
+                        or page["day"] and not _wake_task_name_valid(page["day"]))):
+                    raise ValueError("旧账本目录续点无效")
+                for task_id, parts in saved["locations"].items():
+                    if not isinstance(parts, list) or len(parts) != 2 or not all(map(_wake_task_name_valid, parts)):
+                        raise ValueError("旧账本位置无效")
+                    known[task_id] = parts
+                position = page
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
+                _LOGGER.warning("WAKE_SCAN_CURSOR_INVALID path=%s error=%s，重新核对旧目录", root, exc)
+    for task_id in wanted.keys() & known.keys():
+        yield from _unfinished_task_old_state(home, known[task_id], wanted, matches, locations, coverage)
+    if not sweep:
+        return
+    try:
+        generation = _unfinished_task_dir_fp(root)
+        if not generation:
+            return
+        days, day, folders = {}, "", {}
+        if position and position["days"].get("directory_identity") == list(generation[:2]):
+            days, day, folders = position["days"], position["day"], position["folders"]
+        while wanted:
+            if not day:
+                names, days, complete = directory_page(home, ("tasks",), days, 1, require_dir_fd=False)
+                yield
+                if not names:
+                    if complete:
+                        break
+                    if not days.get("last_scanned"):
+                        coverage.unreadable()
+                        return
+                    continue
+                day = names[0]
+                entry = (root / day).lstat()
+                if not S_ISDIR(entry.st_mode) or os.name == "nt" and entry.st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT:
+                    day = ""
+                    continue
+            parts = ("tasks", day)
+            before = _unfinished_task_dir_fp(home.joinpath(*parts))
+            limit = max(1, min(cursor.remaining, STORAGE_LANE_SLICE_ENTRIES))
+            names, following, complete = directory_page(home, parts, folders, limit, require_dir_fd=False)
+            cursor.remaining -= following.get("last_scanned", len(names))
+            yield
+            for name in names:
+                yield from _unfinished_task_old_state(home, (day, name), wanted, matches, locations, coverage)
+                if not wanted:
+                    break
+            if before != _unfinished_task_dir_fp(home.joinpath(*parts)):
+                coverage.changed()
+            if not complete and not following.get("last_scanned"):
+                coverage.unreadable()
+                return
+            day, folders = ("", {}) if complete else (day, following)
+            if persist is not None and wanted:
+                page = {"days": days, "day": day, "folders": folders}
+                persist(json.dumps({"position": page, "locations": locations}))
+        if _unfinished_task_dir_fp(root) != generation:
+            coverage.changed()
+        if persist is not None:
+            persist(json.dumps({"position": {}, "locations": locations}))
+    except (OSError, ValueError, RuntimeError) as exc:
+        coverage.unreadable()
+        _LOGGER.warning("WAKE_LEGACY_DIRECTORY_UNREADABLE path=%s error=%s，保留上次续点", root, exc)
 
 
 # 函数用途: 已取消的主执行不在未结页里。旧关联缺时间时还可按任务登记时间和关联文件修改时间寻址。
@@ -4580,18 +4698,46 @@ def _unfinished_task_dir_fp(directory):
         return ()
 
 
-# 函数用途: 在本户运行库核对关联目录的页位置。只把待重读的编号和续点一起发表，绝不持久化执行决定。
-def _unfinished_task_resume(reader, repo, now, sweep_times, candidates, main_tasks, matches, deferred, directory, generation):
-    from .common.cache_freshness import cache_entry_trustworthy
-
-    key = "wake.reconcile.links." + hashlib.sha256(os.fsencode(directory.absolute())).hexdigest()
+# 函数用途: 关联目录和旧账本共用本户的比较写入，别的进程先提交就不再覆盖。
+def _unfinished_task_checkpoint(reader, repo, key, directory):
     with reader._runtime_connection() as conn:
         row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
     expected = row[0] if row else None
+    current_writer = True
+
+    # 函数用途: 只在该页的候选全部核对后，将续点和仍须重读的位置一起提交。
+    def persist(body):
+        nonlocal expected, current_writer
+        if not current_writer:
+            return
+        value = json.dumps([body, hashlib.sha256(body.encode()).hexdigest()])
+        try:
+            with repo.transaction() as conn:
+                if expected is None:
+                    changed = conn.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES(?,?)", (key, value))
+                else:
+                    changed = conn.execute("UPDATE metadata SET value=? WHERE key=? AND value=?", (value, key, expected))
+                current_writer = changed.rowcount == 1
+            expected = value
+        # keep: 续点写失败不撤掉已经发现的正向候选，重启后从上一片再核实。
+        except (sqlite3.Error, OSError) as exc:
+            if _OwnerHomeDiagnosticLedger.claim(f"wake-cursor:{directory}:{type(exc).__name__}"):
+                _LOGGER.warning("WAKE_SCAN_SAVE_DEFERRED path=%s key=%s error=%s，保留原续点", directory, key, exc)
+
+    return expected, persist
+
+
+# 函数用途: 在本户运行库核对关联目录的页位置。只把待重读的编号和续点一起发表，绝不持久化执行决定。
+def _unfinished_task_resume(reader, repo, now, sweep_times, candidates, main_tasks, matches, deferred, unlocated,
+                            directory, generation):
+    from .common.cache_freshness import cache_entry_trustworthy
+
+    key = "wake.reconcile.links." + hashlib.sha256(os.fsencode(directory.absolute())).hexdigest()
+    expected, persist = _unfinished_task_checkpoint(reader, repo, key, directory)
     page, active, started = {}, set(), now
     initial = list(generation)
     trusted = cache_entry_trustworthy(max(generation[2:4]))
-    if row:
+    if expected is not None:
         try:
             body, checksum = json.loads(expected)
             if hashlib.sha256(body.encode()).hexdigest() != checksum:
@@ -4620,7 +4766,6 @@ def _unfinished_task_resume(reader, repo, now, sweep_times, candidates, main_tas
     sweep_times.append(started)
     direct = set(candidates)
     first = True
-    current_writer = True
 
     # 函数用途: 一页只借一次库。已结束的主执行不驱动唤醒，取消投影、缺主执行和待办仍须核对原件。
     def inspect(names):
@@ -4641,33 +4786,20 @@ def _unfinished_task_resume(reader, repo, now, sweep_times, candidates, main_tas
 
     # 函数用途: 仅在整页关联和账本读完后前进，强退至多重看本页，另一进程先发表则不覆盖。
     def save(names, following, complete):
-        nonlocal expected, first, current_writer
-        if not current_writer:
-            return
+        nonlocal first
         if first:
             # 本轮未结主执行已有持久索引。只在第一页记一次缺权威的旧关联，不随每一片重复交集。
             active.update((direct & matches.keys()) - main_tasks)
+            active.update((direct & unlocated.keys()) - main_tasks)
             active.update((direct & deferred) - main_tasks)
             first = False
         for name in names:
             task_id = name[:-5]
-            if task_id in matches or task_id in deferred:
+            if task_id in matches or task_id in deferred or task_id in unlocated:
                 active.add(task_id)
         body = json.dumps({"page": {} if complete else following, "initial": initial, "trusted": trusted,
                            "started": started, "active": sorted(active)})
-        value = json.dumps([body, hashlib.sha256(body.encode()).hexdigest()])
-        try:
-            with repo.transaction() as conn:
-                if expected is None:
-                    changed = conn.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES(?,?)", (key, value))
-                else:
-                    changed = conn.execute("UPDATE metadata SET value=? WHERE key=? AND value=?", (value, key, expected))
-                current_writer = changed.rowcount == 1
-            expected = value
-        # keep: 续点写失败不撤掉已经发现的正向候选，重启后从上一片再核实。
-        except (sqlite3.Error, OSError) as exc:
-            if _OwnerHomeDiagnosticLedger.claim(f"wake-cursor:{directory}:{type(exc).__name__}"):
-                _LOGGER.warning("WAKE_SCAN_SAVE_DEFERRED path=%s key=%s error=%s，保留原续点", directory, key, exc)
+        persist(body)
 
     return page, direct, inspect, save
 

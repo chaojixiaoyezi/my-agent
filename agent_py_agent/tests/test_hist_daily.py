@@ -121,3 +121,62 @@ def test_large_task_state(tmp_path, monkeypatch, owner):
     print("超大状态 首片/账本及发现", owner, costs, outcomes)
     assert outcomes == [(1, {"large-one", "large-two"})] * 2
     assert costs[1] <= costs[0] + 10
+
+
+# 函数用途: 让日扫读到旧版具名目录深处的任务，平日只许按已知位置点查。
+@pytest.mark.parametrize("owner", wakes._OWNERS)
+def test_old_named_task(tmp_path, monkeypatch, owner):
+    costs, found = [], []
+    for count in wakes._COUNTS:
+        home = tmp_path / str(count) / "owners" / owner
+        agent = tidy._finished_runs(home, owner, count)
+        scheduler = wakes._scheduler(home, owner)
+        day = home / "tasks" / "2026-12-08"
+        day.parent.mkdir(exist_ok=True)
+        (day.parent / "unrelated.txt").write_bytes(b"unrelated")
+        for i in range(count):
+            work = day / f"old-name-{i}" / "work"
+            work.mkdir(parents=True)
+            (work / "state.json").write_text(json.dumps({"task_id": f"old-{i}", "status": "DONE"}))
+        target = day / _last(home, ("tasks", day.name)) / "work/state.json"
+        target.write_text(json.dumps({"task_id": "forgotten", "owner_id": owner, "status": "RUNNING"}))
+        for name, value in (("broken", "{"), ("wrong", '{"owner_id":"wrong","task_id":"wrong","status":"RUNNING"}')):
+            work = day / name / "work"
+            work.mkdir(parents=True)
+            (work / "state.json").write_text(value)
+        for name in ("forgotten", "wrong"):
+            (scheduler.store.storage.tasks_dir / f"{name}.json").write_text(json.dumps({
+                "task_id": name, "status": "active", "thread_id": "thread",
+            }))
+        with wakes._measure(monkeypatch, home) as (first, _):
+            scheduler._reconcile_wake_queue(now=1000)
+        repo = agent.subagents.runtime_db
+        for _ in range(12):
+            with repo._runtime_connection() as conn:
+                row = conn.execute("SELECT value FROM metadata WHERE key='wake.reconcile.legacy'").fetchone()
+            if row or not vars(scheduler).get("_wake_reconcile_scan"):
+                break
+            scheduler._reconcile_wake_queue(now=1000)
+        resumed = []
+        page = discovery.directory_page
+
+        # 函数用途: 重建调度器，核实第一张旧目录页从已提交的位置开始。
+        def observe(root, parts, cursor, limit, *, require_dir_fd):
+            if Path(root).joinpath(*parts) == day:
+                resumed.append(bool(cursor))
+            return page(root, parts, cursor, limit, require_dir_fd=require_dir_fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(discovery, "directory_page", observe)
+            wakes._round(wakes._scheduler(home, owner), 1001, False)
+        ids = {w["root_task_id"] for w in repo.list_pending_wakes()}
+        for row in repo.pop_due_wakes(now=1200):
+            assert repo.settle_runtime_wake(row)
+        with wakes._measure(monkeypatch, home) as (normal, _):
+            wakes._round(wakes._scheduler(home, owner), 1300, False)
+        found.append((ids, {w["root_task_id"] for w in repo.list_pending_wakes()}, resumed[:1]))
+        costs.append((first["total"], normal["total"], normal["run_pages"]))
+    print("旧目录 首片/五分钟/五分钟旧目录页", owner, costs, found)
+    assert found == [({"forgotten"}, {"forgotten"}, [True])] * 2
+    assert not any(row[2] for row in costs)
+    assert all(larger <= smaller + 15 for smaller, larger in zip(*costs))
