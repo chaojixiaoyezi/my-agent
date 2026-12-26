@@ -204,7 +204,11 @@ def test_scoped_observers(tmp_path, kind):
         assert first["active_count"] == 0 and len(first["items"]) == 128
         with _measure(cost, "221.1 archive unchanged"):
             assert view.list_background_processes(home, thread_id=other, watch_limit=128) == first
-        incoming = archive / "bg-000-arrived.json"
+        with _measure(cost, "221.1 archive unrelated"):
+            no_matches = view.list_background_processes(home, thread_id="unrelated", watch_limit=128)
+        assert no_matches["projection_ok"] and no_matches["items"] == []
+        assert cost["221.1 archive unrelated"][-1] <= 128 * 3
+        incoming = archive / "bg-zzz-arrived.json"
         incoming.write_text(json.dumps(dict(record, session_id=incoming.stem)), encoding="utf-8")
         _age_path(incoming)
         _age_path(archive)
