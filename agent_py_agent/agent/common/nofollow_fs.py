@@ -1095,7 +1095,7 @@ def _open_private_lock_portable(root: str | Path, parts: tuple[str, ...], *, exc
 
 # LLM: Managed cleanup unlinks regular leaves only and never follows an attacker-controlled link.
 # 函数用途: 从受信根安全删除一个普通状态文件；文件不存在时视为已经清理。
-def unlink_file_beneath(root: str | Path, relative_parts: tuple[str, ...]) -> None:
+def unlink_file_beneath(root: str | Path, relative_parts: tuple[str, ...], *, durable: bool = True) -> None:
     _validate_relative_parts(relative_parts)
     if not _supports_dir_fd():
         target = _portable_path(root, relative_parts, create=False)
@@ -1119,7 +1119,8 @@ def unlink_file_beneath(root: str | Path, relative_parts: tuple[str, ...]) -> No
         if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
             raise NoFollowPathError("managed file is not regular")
         os.unlink(relative_parts[-1], dir_fd=parent_fd)
-        os.fsync(parent_fd)
+        if durable:
+            os.fsync(parent_fd)
     finally:
         os.close(parent_fd)
 

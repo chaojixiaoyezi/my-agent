@@ -58,7 +58,8 @@ def connection(owner):
         return info.st_dev, info.st_ino
     with locked_json_path(path):
         ensure_private_sqlite_beneath(owner, _PARTS)
-        with scoped_connection(path, False, factory, rebuild_projection=source_proof) as db:
+        with scoped_connection(path, False, factory, rebuild_projection=source_proof,
+                               shared="artifact_registry_locator") as db:
             try:
                 yield db
                 db.commit()
@@ -86,7 +87,8 @@ def prepare_record(root, record):
         return
     data = json.dumps({'artifact_id': record.artifact_id, 'root': str(root.relative_to(owner)),
         'run_id': record.run_id, 'task_id': record.task_id}).encode()
-    write_bytes_atomic_beneath(owner, _pending_parts(record.artifact_id, root), data)
+    # 仅为定位提示。原登记照常同步，未及写入索引时由运行索引按页补回。
+    write_bytes_atomic_beneath(owner, _pending_parts(record.artifact_id, root), data, durable=False)
 
 
 def publish_record(root, record):
@@ -99,7 +101,7 @@ def publish_record(root, record):
         _put(db, owner, root, record)
     parts = _pending_parts(record.artifact_id, root)
     try:
-        unlink_file_beneath(owner, parts)
+        unlink_file_beneath(owner, parts, durable=False)
         if _supports_dir_fd():
             descriptor = open_directory_beneath(owner, parts[:-2])
             try:
@@ -116,9 +118,8 @@ def publish_record(root, record):
 
 
 def repair_record(root, record):
-    owner = _owner_for_root(root)
-    if owner is not None and read_bytes_beneath(owner, _pending_parts(record.artifact_id, root), max_bytes=16385) is not None:
-        publish_record(root, record)
+    """调用方已重新核对原登记和归属。待办和定位行可能一起丢失，按原键幂等补回。"""
+    publish_record(root, record)
 
 def _put(db, owner, root, record):
     relative = str(Path(root).relative_to(owner))
@@ -312,7 +313,9 @@ def lookup(owner, artifact_id):
                     if index >= 3:
                         raise ValueError('ARTIFACT_LOCATOR_PENDING_CONFLICT')
                     raw = read_bytes_beneath(owner, (*parts, entry.name), max_bytes=16385)
-                    if raw is None or len(raw) > 16384:
+                    if not raw:
+                        continue
+                    if len(raw) > 16384:
                         raise ValueError('ARTIFACT_LOCATOR_PENDING_UNREADABLE')
                     item = json.loads(raw)
                     if (not isinstance(item, dict) or item.get('artifact_id') != artifact_id
