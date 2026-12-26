@@ -165,7 +165,8 @@ def _new_list_build(root: Path) -> Path:
             ) WITHOUT ROWID""")
             db.execute("CREATE INDEX prune_order ON prune_candidates(kind,finished,session_id)")
             db.execute("CREATE INDEX prune_archive ON prune_candidates(finished DESC,session_id) WHERE kind='archive'")
-            db.execute("CREATE TABLE prune_coverage(generation TEXT PRIMARY KEY)")
+            db.execute("CREATE TABLE prune_coverage(generation TEXT PRIMARY KEY, stamp TEXT, complete INTEGER)")
+            db.execute("CREATE TABLE checked_names(name TEXT PRIMARY KEY, signature TEXT, facts TEXT) WITHOUT ROWID")
             db.execute("""
                 CREATE TABLE build (generation TEXT, stamp TEXT, discovery_stamp TEXT,
                                     cursor TEXT, after_name TEXT, discovered INTEGER)
@@ -173,6 +174,7 @@ def _new_list_build(root: Path) -> Path:
             db.execute("CREATE TABLE names (name TEXT PRIMARY KEY, discovery_stamp TEXT) WITHOUT ROWID")
             db.execute("CREATE TABLE mutations (session_id TEXT PRIMARY KEY) WITHOUT ROWID")
             db.execute("INSERT INTO build VALUES (?,?,?,'{}','',0)", (uuid4().hex, stamp, stamp))
+            db.execute("INSERT INTO prune_coverage SELECT generation,stamp,0 FROM build")
     except BaseException:
         path.unlink()
         raise
@@ -217,11 +219,11 @@ def _publish_prune_changes(root, prior, changes):
     with closing(open_budgeted_sqlite(path, timeout=0)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         if (not db.execute("SELECT 1 FROM sqlite_master WHERE name='prune_coverage'").fetchone()
-                or not db.execute("SELECT 1 FROM prune_coverage WHERE generation=?", (prior,)).fetchone()):
+                or not db.execute("SELECT 1 FROM prune_coverage WHERE generation=? AND complete=1", (prior,)).fetchone()):
             return False
         for sid, record in changes.items():
             _index_prune_row(db, sid, _prune_row(record, None))
-        db.execute("UPDATE prune_coverage SET generation=(SELECT generation FROM publication)")
+        db.execute("UPDATE prune_coverage SET (generation,stamp)=(SELECT generation,stamp FROM publication)")
         return True
 
 
@@ -238,7 +240,7 @@ class ProcessPruneSweep:
 def _prune_covered(db, stamp):
     return (db.execute("SELECT 1 FROM sqlite_master WHERE name='prune_coverage'").fetchone()
             and db.execute("SELECT 1 FROM publication JOIN completion_coverage USING(generation) "
-                           "JOIN prune_coverage USING(generation) WHERE stamp=?", (stamp,)).fetchone())
+                           "JOIN prune_coverage USING(generation,stamp) WHERE stamp=? AND complete=1", (stamp,)).fetchone())
 
 
 # 函数用途: 普通命令结清即可移走，通知仍待消费时只查收件库，激活证据只按可信结束时间查。
@@ -294,7 +296,7 @@ def _read_prune_page(root, sweep, max_finished, max_age_seconds, now, consumed):
     with closing(open_budgeted_sqlite(path, f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as db:
         db.execute("BEGIN")
         if (db.execute("SELECT 1 FROM sqlite_master WHERE name='prune_coverage'").fetchone()
-                and db.execute("SELECT 1 FROM build JOIN prune_coverage USING(generation) WHERE stamp=?",
+                and db.execute("SELECT 1 FROM build JOIN prune_coverage USING(generation,stamp) WHERE stamp=? AND complete=1",
                                (stamp,)).fetchone()):
             return _prune_page(db, sweep, max_finished, max_age_seconds, now, consumed)
     return None
@@ -1177,9 +1179,12 @@ class ProcessSessionTransaction:
                 return not published and bool(self.list_changes)
             with closing(open_budgeted_sqlite(build, timeout=0)) as db, db:
                 state = _ProcessListBuild.read(db)
-                if state.stamp != before:
+                if (state.stamp != before or not db.execute(
+                        "SELECT 1 FROM prune_coverage WHERE generation=? AND stamp=?", (state.generation, before),
+                ).fetchone()):
                     return not published and bool(self.list_changes)
                 for session_id, record in self.list_changes.items():
+                    db.execute("DELETE FROM checked_names WHERE name=?", (f"{session_id}.json",))
                     # 只有已经发现、仍待读正文的名称，才可能被锁外旧读覆盖。
                     db.execute("""
                         INSERT OR IGNORE INTO mutations
@@ -1198,6 +1203,7 @@ class ProcessSessionTransaction:
                         else:
                             db.execute("DELETE FROM completion_tasks WHERE session_id=?", (row[0],))
                 db.execute("UPDATE build SET stamp=?", (stamp,))
+                db.execute("UPDATE prune_coverage SET stamp=?", (stamp,))
                 entries = state.discovery_entries
                 return not published and bool(self.list_changes) and (
                     entries is None or entries <= _PROCESS_LIST_MIGRATION_MAX_ENTRIES
@@ -1509,15 +1515,12 @@ class ProcessSessionStore:
                         with os.scandir(self.root) as entries:
                             if next(islice(entries, remaining, None), None) is not None:
                                 return "pending", None, ()
-                    names = db.execute(
-                        "SELECT name, discovery_stamp FROM names WHERE name>? ORDER BY name LIMIT ?",
-                        (state.after, remaining + 1),
-                    ).fetchall()
+                    query = ("SELECT name,discovery_stamp,signature,facts FROM names LEFT JOIN checked_names USING(name) "
+                             "WHERE name>? ORDER BY name LIMIT ?")
+                    names = db.execute(query, (state.after, remaining + 1)).fetchall()
                     if not names and state.after:
                         # 未能核实的叶保留在原清单，下一轮维护只重看这些叶。
-                        names = db.execute(
-                            "SELECT name, discovery_stamp FROM names ORDER BY name LIMIT ?", (remaining + 1,),
-                        ).fetchall()
+                        names = db.execute(query, ("", remaining + 1)).fetchall()
                 return "pending", state, names
 
         try:
@@ -1532,21 +1535,31 @@ class ProcessSessionStore:
             result = "deferred"
             for offset in range(0, limit, batch_size):
                 indexed = []
-                for name, discovery_stamp in names[offset:min(offset + batch_size, limit)]:
+                for name, discovery_stamp, verified, facts in names[offset:min(offset + batch_size, limit)]:
                     if time.monotonic() >= deadline:
                         break
                     if discovery_stamp != state.discovery_stamp:
                         # 升级前的旧构建可能留有已经失效的名称。
-                        indexed.append((name, None, None, True))
+                        indexed.append((name, None, None, True, None))
                         continue
                     row = None
                     candidate = None
+                    signature = None
                     valid = True
                     try:
                         session_id = validate_session_id(name[:-len(".json")])
                         available = max_bytes - consumed_bytes - read_bytes
                         if available <= 0:
                             break
+                        if inline is None:
+                            # 目录外写后重新列名，只有可信且五项指纹完全相同的叶能沿用上一片的摘要。
+                            info = _listed_metadata(self.root, name, None)
+                            if cache_entry_trustworthy(info.st_mtime_ns):
+                                signature = json.dumps(cache_stat_signature(info))
+                                if signature == verified:
+                                    row, candidate = json.loads(facts)
+                                    indexed.append((name, row, candidate, True, None))
+                                    continue
                         raw = read_bytes_beneath(
                             self.root, (name,), max_bytes=min(available, _PROCESS_SESSION_RECORD_MAX_BYTES),
                         )
@@ -1561,9 +1574,9 @@ class ProcessSessionStore:
                         if exc.observed_bytes <= min(max_bytes, _PROCESS_SESSION_RECORD_MAX_BYTES):
                             break
                         valid = False
-                    except (OSError, ValueError, TypeError, RecursionError):
+                    except (OSError, ValueError, TypeError, RecursionError, OverflowError):
                         valid = False
-                    indexed.append((name, row, candidate, valid))
+                    indexed.append((name, row, candidate, valid, signature))
                 if not indexed:
                     break
                 visited += len(indexed)
@@ -1589,9 +1602,10 @@ class ProcessSessionStore:
                     yield entry.name, stamp
 
         with db:
-            # 丢弃旧版本未完成轮次留下的候选，所有正文由完整清单重新核验。
+            # 目录换代后按新名单重建，锁外已核过的叶凭指纹接续，不继承旧代的覆盖结论。
             db.execute("DELETE FROM names")
             db.execute("DELETE FROM sessions")
+            db.execute("DELETE FROM completion_tasks")
             db.execute("DELETE FROM prune_candidates")
             db.execute("DELETE FROM mutations")
             with os.scandir(self.root) as entries:
@@ -1599,9 +1613,12 @@ class ProcessSessionStore:
             if _process_list_stamp(self.root) != stamp:
                 raise BlockingIOError("process list discovery directory changed")
             cursor = json.dumps({"entries": count})
-            db.execute("UPDATE build SET stamp=?, discovery_stamp=?, cursor=?, after_name='', discovered=1",
-                       (stamp, stamp, cursor))
-        return replace(state, stamp=stamp, discovery_stamp=stamp, cursor=cursor, after="", discovered=True)
+            generation = uuid4().hex
+            db.execute("UPDATE build SET generation=?,stamp=?,discovery_stamp=?,cursor=?,after_name='',discovered=1",
+                       (generation, stamp, stamp, cursor))
+            db.execute("UPDATE prune_coverage SET generation=?,stamp=?,complete=0", (generation, stamp))
+        return replace(state, generation=generation, stamp=stamp, discovery_stamp=stamp, cursor=cursor,
+                       after="", discovered=True)
 
     def _prepare_list_build(self) -> Path:
         try:
@@ -1611,8 +1628,10 @@ class ProcessSessionStore:
         stamp = _process_list_stamp(self.root)
         try:
             with closing(open_budgeted_sqlite(build, timeout=0)) as db:
-                if (_ProcessListBuild.read(db).stamp == stamp
-                        and db.execute("SELECT 1 FROM sqlite_master WHERE name='prune_coverage'").fetchone()):
+                state = _ProcessListBuild.read(db)
+                if db.execute("SELECT 1 FROM build JOIN prune_coverage USING(generation,stamp)").fetchone():
+                    if state.stamp != stamp:
+                        self._discover_list_names(db, state)
                     return build
         except sqlite3.OperationalError as exc:
             if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
@@ -1630,17 +1649,21 @@ class ProcessSessionStore:
             with closing(open_budgeted_sqlite(build, timeout=0)) as db, db:
                 current = _ProcessListBuild.read(db)
                 if ((current.generation, current.after) != (state.generation, state.after)
-                        or current.stamp != stamp):
+                        or current.stamp != stamp
+                        or not db.execute("SELECT 1 FROM build JOIN prune_coverage USING(generation,stamp)").fetchone()):
                     return "deferred"
                 covered = len(indexed) == count
                 blocked = False
                 after = current.after
-                for name, row, candidate, valid in indexed:
+                for name, row, candidate, valid, signature in indexed:
                     mutated = db.execute("SELECT 1 FROM mutations WHERE session_id=?",
                                          (name[:-len(".json")],)).fetchone()
                     if not valid and mutated is None:
                         after = name
                         continue
+                    if signature is not None and mutated is None:
+                        db.execute("INSERT OR REPLACE INTO checked_names VALUES(?,?,?)",
+                                   (name, signature, json.dumps((row, candidate))))
                     if candidate is not None and mutated is None:
                         _index_prune_row(db, name[:-len(".json")], candidate)
                     if row is not None and mutated is None:
@@ -1656,10 +1679,11 @@ class ProcessSessionStore:
                 if after != current.after:
                     db.execute("UPDATE build SET after_name=?", (after,))
                 if covered:
-                    db.execute("INSERT OR IGNORE INTO prune_coverage VALUES(?)", (state.generation,))
+                    db.execute("UPDATE prune_coverage SET complete=1")
                     blocked = db.execute("SELECT 1 FROM names LIMIT 1").fetchone() is not None
                     covered = not blocked
                 if covered:
+                    db.execute("DELETE FROM checked_names")
                     db.execute("DELETE FROM publication")
                     db.execute("INSERT INTO publication VALUES (?,?)", (state.generation, stamp))
                     db.execute("DELETE FROM completion_coverage")
