@@ -219,6 +219,17 @@ def test_view_rotation_quiet_until_publication(tmp_path, relative, finished, has
             assert counts == (0, 0, 2)
             assert closed == 0
             assert not installs.called
+            # 旧库已经接过任务正文，名单结构还没装齐。只读快查不能挡住原来的建表入口。
+            kept_files.close_connections(home, scope="user")
+            retire_idle_runtime_connections(database)
+            with closing(sqlite3.connect(database)) as older, older:
+                older.execute("DELETE FROM metadata WHERE key='sqlite_schema_fingerprint'")
+                older.execute("DROP TABLE sessiontasklist_publications")
+            repair = loops._GatewayViewMaintenance(context, paths)
+            assert any(repair._visit(identity, stop) for _ in range(8))
+            with closing(sqlite3.connect(database)) as restored:
+                assert restored.execute("SELECT count(*) FROM task_runs").fetchone()[0] == finished
+                restored.execute("SELECT 1 FROM sessiontasklist_publications LIMIT 1")
     finally:
         kept_files.close_connections(home, scope="user")
 

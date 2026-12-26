@@ -1268,7 +1268,14 @@ class _GatewayViewMaintenance:
             # 维护先于第一条任务时可以已有完整空页，但还没有写者安装的名单标记。
             if index._has_older_list():
                 return NotImplemented
-            finished = index._rt_finished_page()
+            try:
+                finished = index._rt_finished_page()
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_ERROR:
+                    raise
+                # 正文已入库不代表名单的表、列也齐全。记录诊断后让正常维护片核实和安装，忙锁仍然让步。
+                _print_gateway_loop_error("gateway_read_views.owner_probe", str(owner_root), exc)
+                return NotImplemented
             if finished is None:
                 return NotImplemented
             # 退出只读快照后仍由 active_dir 接管回退期间写入的旧件。让它复用本次已见的启用标记。
