@@ -1780,19 +1780,17 @@ def _run_checkpoint(registry: _Registry, path: Path) -> None:
 
 
 def _dispatch_checkpoint(registry: _Registry) -> None:
-    from ..concurrency.daemon_executor import DeferredCall
+    from .history_maintenance import HISTORY_REPAIR_WORKERS
 
     with _EXTERNAL_POOL_LOCK:
         if registry.checkpoint_active is not None or not registry.checkpoint_ready:
             return
         path, _ = registry.checkpoint_ready.popitem(last=False)
         registry.checkpoint_active = path
-        clock = _storage_retirement_clock_locked()
-    call = Context().run(DeferredCall, partial(_run_checkpoint, registry, path))
     try:
-        clock.start(call, 0)
+        # 不把本次问答的连接租约、身份或权限带给维护工位。
+        HISTORY_REPAIR_WORKERS.submit(Context().run, _run_checkpoint, registry, path)
     except (OSError, RuntimeError) as exc:  # keep: 调度失败保留待办，不能让调用方重做已提交的业务。
-        call.cancel()
         with _EXTERNAL_POOL_LOCK:
             registry.checkpoint_active = None
             registry.checkpoint_ready[path] = None

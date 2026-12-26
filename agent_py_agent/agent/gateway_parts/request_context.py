@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import locked_json_path
 from ..common.step_looks import step_real_path
-from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor, job_result
+from ..concurrency.daemon_executor import job_result
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.subagent_completion import (
     CONVERSATION_SUBAGENT_COMPLETIONS_SCHEMA_VERSION,
@@ -55,6 +55,12 @@ from ..conversation.learning_source import (
 )
 from ..conversation.models import PREVIOUS_USER_TURN_PREVIEW_MAX_CHARS, PreviousUserTurn
 from ..conversation.verbose import effective_verbose_level, initial_verbose_settings
+from ..io.history_maintenance import (
+    HISTORY_REPAIR_PARALLELISM as _HISTORY_REPAIR_PARALLELISM,
+)
+from ..io.history_maintenance import (
+    HISTORY_REPAIR_WORKERS as _HISTORY_REPAIR_WORKERS,
+)
 from ..io.sqlite_scope import sqlite_connection_factory
 from ..memory_store.learning_exclusions import (
     curator_learning_exclusions,
@@ -263,11 +269,6 @@ _HISTORY_REPAIR_QUEUE = _HistoryRepairQueue()
 _HISTORY_REPAIR_RUNNING: set[tuple[str, str]] = set()
 _HISTORY_REPAIR_FAILURES: OrderedDict[tuple[str, str], tuple[str, tuple]] = OrderedDict()
 _HISTORY_REPAIR_WAKE: set = set()
-# 进程内并行执行的会话历史修复线程数上限。
-_HISTORY_REPAIR_PARALLELISM = 4
-# S4-1：历史修复的并行轮次改用常驻守护池（工位数等于并行上限），不再每轮新建线程池再全部退出；空闲工位按池的空闲超时退役。
-_HISTORY_REPAIR_WORKERS = DurableDaemonThreadPoolExecutor(max_workers=_HISTORY_REPAIR_PARALLELISM,
-                                                          thread_name_prefix="history-repair")
 # 当前线程是否正在池工位上跑修复作业：池内作业不能再等同一个池（池满时会互等死锁）。
 _HISTORY_REPAIR_IN_POOL = threading.local()
 _HISTORY_LEGACY_VERIFIED: OrderedDict[str, tuple] = OrderedDict()
