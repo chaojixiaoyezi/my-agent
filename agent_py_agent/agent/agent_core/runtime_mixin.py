@@ -43,7 +43,8 @@ from ..runtime_context import (
     current_task_attributes,
     run_scope_for_owner,
 )
-from ..runtime_db.current_obligations import pending_foreground_event
+from ..runtime_db.current_obligations import foreground_event_candidates, pending_foreground_event
+from ..runtime_db.schema import one_read_snapshot
 from ..runtime_db.repository import AGENT_RUN_TERMINAL_STATUSES
 from ..runtime_db.run_takeover import TAKEOVER_RUNTIME_SOURCE
 from ..settings.live_switches import refresh_live_switches
@@ -391,11 +392,20 @@ def _pending_foreground_recovery_attempts(repo, row, params: RunParams) -> tuple
     thread_id = str(attrs.get("conversation_thread_id") or "").strip()
     if not agent_run_id and not thread_id:
         return ()
-    with repo._runtime_connection() as conn:
-        # 从未交接的尝试出发，回查原事件。子轮还须沿运行号反查任务线程，不能单凭载荷认领。
+    with repo._runtime_connection() as conn, one_read_snapshot(conn):
+        candidates = foreground_event_candidates(conn, agent_run_id, thread_id)
+        if candidates == []:
+            return ()
+        if candidates is None:
+            source = ("pending_foreground_recoveries p CROSS JOIN runtime_events e "
+                      "INDEXED BY idx_runtime_events_attempt ON e.attempt_id=p.attempt_id ")
+            bindings = ()
+        else:
+            source = "json_each(?) ids CROSS JOIN runtime_events e ON e.seq=ids.value "
+            bindings = (json.dumps(candidates),)
+        # 原事件仍须未交接，子轮仍须同时核对载荷和任务树。
         rows = conn.execute(
-            "SELECT e.attempt_id FROM pending_foreground_recoveries p "
-            "CROSS JOIN runtime_events e INDEXED BY idx_runtime_events_attempt ON e.attempt_id=p.attempt_id "
+            f"SELECT e.attempt_id FROM {source}"
             f"WHERE {pending_foreground_event()} AND ((e.agent_run_id=? AND ?!='') OR ("
             "CASE WHEN json_valid(e.payload_json) THEN "
             "json_extract(e.payload_json, '$.recovery_target')='child_agent_run' "
@@ -403,7 +413,7 @@ def _pending_foreground_recovery_attempts(repo, row, params: RunParams) -> tuple
             "AND EXISTS (SELECT 1 FROM agent_runs ar CROSS JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
             "CROSS JOIN tasks t ON t.task_id=tr.task_id WHERE ar.agent_run_id=e.agent_run_id AND t.thread_id=?))) "
             "ORDER BY +e.rowid",
-            (agent_run_id, agent_run_id, thread_id, thread_id, thread_id),
+            (*bindings, agent_run_id, agent_run_id, thread_id, thread_id, thread_id),
         ).fetchall()
     return tuple(str(item["attempt_id"]) for item in rows)
 
