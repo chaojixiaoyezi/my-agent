@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as discovery
+from agent_py_agent.agent.common.cleanup_calendar import DAY_SECONDS
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.tests import test_hist_sweep as wakes
 from agent_py_agent.tests import test_hist_tidy as tidy
+from agent_py_agent.tests import test_hist_usage as usage
 
 # 用真实的盘上布局计数，旧任务目录不经过测试视图。
 KEPT_VIEW = False
@@ -180,3 +184,51 @@ def test_old_named_task(tmp_path, monkeypatch, owner):
     assert found == [({"forgotten"}, {"forgotten"}, [True])] * 2
     assert not any(row[2] for row in costs)
     assert all(larger <= smaller + 15 for smaller, larger in zip(*costs))
+
+
+# 函数用途: 造一整批确实已结、仍在保留期内的任务树，日期与日扫同一时间基准。
+def _recent(home, count, now):
+    repo = RuntimeRepository(home.owner_home_dir / "runtime.db")
+    with repo.transaction() as conn:
+        conn.execute("INSERT INTO tasks(task_id,owner_id,created_at,updated_at) "
+                     "WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i+1<?) "
+                     "SELECT 'recent-'||i,?,?,? FROM ids", (count, home.owner_id, now - DAY_SECONDS - 1, now - DAY_SECONDS))
+        conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at,closed_at) "
+                     "SELECT task_id,task_id,'done',created_at,updated_at,updated_at FROM tasks")
+        conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,run_id,role,status,created_at,updated_at) "
+                     "SELECT task_id,task_id,task_id,'main','done',created_at,updated_at FROM tasks")
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone()
+    return repo
+
+
+# 函数用途: 未到期的已结树不占后续页，检查实际使用的查询和旧树仍能到期。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_tree_age(tmp_path, monkeypatch, provider):
+    from agent_py_agent.agent.runtime_db.history_retention import maintain_runtime_history_lane
+    from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
+
+    costs = []
+    now = time.time()
+    for count in (5000, 50000):
+        home = usage._home(tmp_path / str(count), provider)
+        repo = _recent(home, count, now)
+        with repo._runtime_connection() as conn:
+            plan = [row[3] for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT closed_at FROM task_runs WHERE closed_at>0 ORDER BY closed_at LIMIT 1")]
+        assert any("idx_task_runs_open_page" in detail and "SEARCH" in detail for detail in plan)
+        request = StorageLaneRequest("runtime_history", home, now, {}, StorageLaneBudget(512, None, None),
+                                     False, False, None, None)
+        with wakes._measure(monkeypatch, home.owner_home_dir) as (calls, _):
+            receipt = maintain_runtime_history_lane(request)
+        costs.append((calls["total"], receipt["items"], receipt["complete"]))
+        with repo.transaction() as conn:
+            conn.execute("UPDATE tasks SET created_at=1,updated_at=2 WHERE task_id='recent-0'")
+            conn.execute("UPDATE task_runs SET created_at=1,updated_at=2,closed_at=2 WHERE task_id='recent-0'")
+            conn.execute("UPDATE agent_runs SET created_at=1,updated_at=2 WHERE task_run_id='recent-0'")
+        from dataclasses import replace
+
+        older = maintain_runtime_history_lane(replace(request, now=now + DAY_SECONDS))
+        assert older["items"] > 0
+    print("任务树 调用/检查行/已完成", provider, costs, plan)
+    assert all(complete and rows < 10 for _, rows, complete in costs)
+    assert costs[1][0] <= costs[0][0] + 10
