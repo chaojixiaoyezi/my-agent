@@ -13,6 +13,8 @@ from .agents_source_contract import (
 )
 from .agents_source_files import (
     AGENTS_CONTROL_MAX_BYTES,
+    activated_source_unchanged,
+    note_activated_source,
     read_source_bytes,
     source_configuration_lock,
     write_control_json,
@@ -44,6 +46,8 @@ def _activation_metadata(repository, snapshot):
         validate_source_snapshot(repository.configuration(), repository.owner, snapshot.configuration_cas)
         repository.require_permission(current)
         metadata["identity"] = identity
+        if identity and current.kind == "owner_default":
+            note_activated_source(Path(current.locator), identity)
         return metadata
     record, result = last_good_record(repository, snapshot)
     if result is None:
@@ -97,7 +101,9 @@ def _require_active_permission(repository, metadata):
         raise AgentsContractError("AGENTS_SOURCE_RESULT_INVALID", "activation")
     if identity:
         require_digest(identity, "identity")
-        read_source_bytes(Path(snapshot.locator), expected_identity=identity)
+        path = Path(snapshot.locator)
+        if snapshot.kind != "owner_default" or not activated_source_unchanged(path, identity):
+            read_source_bytes(path, expected_identity=identity)
 
 
 # LLM: 安全失败不消费缓存；HTTP技术失败进入唯一同owner/CAS/当前许可缓存验证路径。

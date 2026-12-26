@@ -387,3 +387,93 @@ def test_workspace_status_calls(homes, monkeypatch):
             assert json.loads((outside / "state.json").read_text())["status"] == "RUNNING"
     # 包含持久目录归属校验和提交门内的留存引用复核，飞书目录多两级。
     _bounded("任务状态", totals, 160)
+
+
+# 函数用途: 复核已读原件还要计算描述符读写位置、取元数据、读正文、关闭和访问检查。
+@contextmanager
+def _count_source_calls(monkeypatch):
+    access, fstat, read, seek, close = os.access, os.fstat, os.read, os.lseek, os.close
+
+    # 函数用途: 统计当前进程权限检查。
+    def checked_access(path, mode, *, dir_fd=None, effective_ids=False, follow_symlinks=True):
+        if hasattr(_watch, "calls"):
+            calls["access"] += 1
+        return access(path, mode, dir_fd=dir_fd, effective_ids=effective_ids, follow_symlinks=follow_symlinks)
+
+    # 函数用途: 统计文件句柄元数据读取。
+    def checked_fstat(fd):
+        if hasattr(_watch, "calls"):
+            calls["fstat"] += 1
+        return fstat(fd)
+
+    # 函数用途: 统计经描述符读出的正文。
+    def checked_read(fd, size):
+        if hasattr(_watch, "calls"):
+            calls["read"] += 1
+        return read(fd, size)
+
+    # 函数用途: 统计描述符重新定位。
+    def checked_seek(fd, offset, whence):
+        if hasattr(_watch, "calls"):
+            calls["lseek"] += 1
+        return seek(fd, offset, whence)
+
+    # 函数用途: 统计描述符归还。
+    def checked_close(fd):
+        if hasattr(_watch, "calls"):
+            calls["close"] += 1
+        return close(fd)
+
+    with monkeypatch.context() as patch, _count_calls(monkeypatch) as calls:
+        for wrapper, name in ((checked_access, "access"), (checked_fstat, "fstat"), (checked_read, "read"),
+                              (checked_seek, "lseek"), (checked_close, "close")):
+            patch.setattr(os, name, wrapper)
+        yield calls
+
+
+# 函数用途: 同一渲染期间重复消费默认来源，仍需及时拒绝新增硬链接、同文异文件和换过祖先的目录。
+def test_active_source_calls(homes, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.common import cache_freshness
+
+    totals = []
+    for home in homes:
+        monkeypatch.setenv("HOME", str(home.root.parent))
+        repository = _repository(home, DEFAULT_DANGEROUS_PATH_ROOTS)
+        source = repository.agents_source
+        path = home.owner_agents_md
+        path.write_bytes(b"source text")
+        with step_looks.one_step():
+            with monkeypatch.context() as aged:
+                later = time.time() + 2 * cache_freshness.CACHE_TRUST_AGE_SECONDS
+                aged.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: later))
+                metadata = repository.load("agents").agents_source_metadata
+                assert metadata["identity"]
+                with _count_source_calls(monkeypatch) as calls:
+                    source.require_active_permission(metadata)
+                    source.require_active_permission(metadata)
+                    print(home.owner_id, "活跃身份", calls)
+                    totals.append(calls.total())
+            alias = path.with_name("another-link")
+            os.link(path, alias)
+            with pytest.raises(AgentsContractError) as denied:
+                source.require_active_permission(metadata)
+            assert denied.value.code == "AGENTS_SOURCE_UNSAFE_PATH"
+            alias.unlink()
+            copy = path.with_name("other-source")
+            copy.write_bytes(path.read_bytes())
+            copy.replace(path)
+            with pytest.raises(AgentsContractError) as denied:
+                source.require_active_permission(metadata)
+            assert denied.value.code == "AGENTS_SOURCE_IDENTITY_CHANGED"
+        with step_looks.one_step():
+            metadata = repository.load("agents").agents_source_metadata
+            original = path.parent.parent
+            moved = original.rename(original.with_name("previous-parent"))
+            original.mkdir()
+            (moved / path.parent.name).rename(path.parent)
+            with pytest.raises(AgentsContractError) as denied:
+                source.require_active_permission(metadata)
+            assert denied.value.code == "AGENTS_SOURCE_IDENTITY_CHANGED"
+    _bounded("默认来源重复消费", totals, 68)

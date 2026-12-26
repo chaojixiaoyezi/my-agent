@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 
+from ..common import step_looks
+from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.nofollow_fs import (
     NoFollowPathError,
     _openat_directory,
@@ -41,8 +43,8 @@ def _try_open_verified_nofollow_dir(target: Path) -> int:
     return -1
 
 
-def _ancestor_chain_identities(path: Path, parent_fd: int) -> list[tuple[int, int]] | None:
-    expected = os.fsencode(str(path.parent))
+# 函数用途: 核对路径上每一级当前的目录身份，不能只认最近的父目录。
+def _path_ancestor_identities(path: Path) -> list[tuple[int, int]] | None:
     current = Path(path.anchor)
     chain: list[tuple[int, int]] = []
     try:
@@ -56,8 +58,20 @@ def _ancestor_chain_identities(path: Path, parent_fd: int) -> list[tuple[int, in
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
                 return None
             chain.append((info.st_dev, info.st_ino))
-        actual = os.fstat(parent_fd)
     except OSError:
+        return None
+    return chain
+
+
+# 函数用途: 对照用于打开叶子的目录句柄，确保身份链终点仍是这一目录。
+def _ancestor_chain_identities(path: Path, parent_fd: int) -> list[tuple[int, int]] | None:
+    expected = os.fsencode(str(path.parent))
+    chain = _path_ancestor_identities(path)
+    if chain is None:
+        return None
+    try:
+        actual = os.fstat(parent_fd)
+    except OSError:  # absent: 无法确认目录句柄时由原逐级打开流程重核路径。
         return None
     if chain[-1] != (actual.st_dev, actual.st_ino) or _directory_real_path(parent_fd) != expected:
         return None
@@ -73,6 +87,38 @@ AGENTS_CONTROL_MAX_BYTES = 512 * 1024
 # 函数用途: 给整个目录链和最终文件形成固定身份摘要。
 def _identity_digest(records: list[tuple[int, int]]) -> str:
     return sha256(json.dumps(records, separators=(",", ":")).encode()).hexdigest()
+
+
+# 函数用途: 只对本步开始前就已放稳的单链接普通文件提供代次，改写或换名后立即回到完整读取。
+def _stable_source_stamp(path: Path):
+    try:
+        info = path.lstat()
+    except OSError:  # absent: 缺失或失去访问权都不能复用，原来源读取负责给出具体错误。
+        return None
+    if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and cache_entry_trustworthy(max(info.st_ctime_ns, info.st_mtime_ns) + step_looks.looked_ago_ns())):
+        return cache_stat_signature(info)
+    return None
+
+
+# 函数用途: 默认来源完成正文摘要、身份和权限复核后，只记本步成功读过的文件代次，不保存正文。
+def note_activated_source(path: Path, identity: str) -> None:
+    if os.name == "posix" and step_looks.looked_ago_ns():
+        step_looks.look_again(("activated source", str(path), identity), lambda: _stable_source_stamp(path))
+
+
+# 函数用途: 当前权限已重核；只有原件及整条目录身份仍与本步激活一致时，省去再次打开、读完并丢弃正文。
+def activated_source_unchanged(path: Path, identity: str) -> bool:
+    if os.name != "posix" or not step_looks.looked_ago_ns():
+        return False
+    stamp = step_looks.once(("activated source", str(path), identity), lambda: None)
+    if stamp is None or _stable_source_stamp(path) != stamp:
+        return False
+    chain = _path_ancestor_identities(path)
+    if chain is None or _identity_digest([*chain, stamp[:2]]) != identity:
+        return False
+    return (os.geteuid() == os.getuid() and os.getegid() == os.getgid()
+            and os.access(path.parent, os.R_OK | os.X_OK) and os.access(path, os.R_OK))
 
 
 # LLM: 从根逐段nofollow打开；create排他创建，expected_parent绑定预先冻结父FD，核验后仍以该同一目录FD开叶子。

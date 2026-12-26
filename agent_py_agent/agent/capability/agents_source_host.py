@@ -1,6 +1,7 @@
 # LLM: 构造仅绑定规范owner/home身份锚点；每次来源使用仍读原活权限，坏权限保持拒绝，不能阻断closed宿主恢复。
 # 模块用途: 将唯一AGENTS来源服务接进现有宿主身份和实时权限裁决，不签权或新增网络许可。
 import os
+from pathlib import Path
 
 from ..common.step_looks import once
 from ..path_access_policy import PathAccessPolicy, _normalized_root
@@ -29,7 +30,12 @@ def build_agents_source_repository(agent, *, file_commit=None):
             return PathAccessPolicy.from_values(mode=mode, owner_scope_root=scope,
                                                 dangerous_roots=dangerous, agent_home_root=root)
 
-        if _normalized_root(root) != root or (scope and str(_normalized_root(scope)) != scope):
+        # 规范的绝对目录已核对过它的每一级父目录，普通 owner 不再为同一路径的前缀查第二次。
+        if scope and str(_normalized_root(scope)) != scope:
+            return build()
+        covered = (scope and os.name == "posix" and Path(scope).is_absolute()
+                   and Path(scope).is_relative_to(root) and os.path.expandvars(str(root).strip()) == str(root))
+        if not covered and _normalized_root(root) != root:
             return build()
         declarations = tuple(str(value or "").strip() for value in dangerous)
         names = tuple(os.path.expanduser(os.path.expandvars(value)) for value in declarations)
