@@ -259,7 +259,8 @@ def _prune_page(db, sweep, max_finished, max_age_seconds, now, consumed):
             limit += max_finished
             page.extend(db.execute(
                 "SELECT kind,finished,session_id,digest,notice,destination FROM prune_candidates "
-                "WHERE kind='archive' ORDER BY finished DESC,session_id LIMIT ?", (limit - len(page),),
+                "INDEXED BY prune_archive WHERE kind='archive' ORDER BY finished DESC,session_id LIMIT ?",
+                (limit - len(page),),
             ))
         else:
             after = sweep.after[1:] if sweep.after and sweep.after[0] == kind else (0, "")

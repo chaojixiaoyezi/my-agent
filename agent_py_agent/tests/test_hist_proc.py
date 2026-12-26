@@ -8,6 +8,7 @@ import sys
 import time
 from collections import defaultdict
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -280,18 +281,41 @@ def test_due_query_plans(tmp_path):
     for count in (5000, 50000):
         root = tmp_path / str(count)
         root.mkdir()
+        scope = sessions.ProcessAccessScope("local", "thread", str(root))
+        key = sessions.process_list_scope_key(asdict(scope))
+        authority = sessions.ProcessSessionStore(root)
         with closing(sessions.open_budgeted_sqlite(sessions._new_list_build(root), timeout=0)) as db, db:
+            db.execute("INSERT INTO publication VALUES('test',?)", (sessions._process_list_stamp(root),))
+            db.execute("INSERT INTO completion_coverage VALUES('test')")
+            db.executemany("INSERT INTO sessions VALUES(?,?,1,0,'digest')",
+                           ((f"bg-{i:06}", key) for i in range(count)))
             db.executemany("INSERT INTO prune_candidates VALUES(?,?,90000,'digest','','')",
                            ((f"bg-{i:06}", "archive" if i % 2 else "activation") for i in range(count)))
+            db.commit()
+
+            # 函数用途: 让各个读口共用带指令计数的真实 SQLite 连接，保留原查询和事务。
+            @contextmanager
+            def monitored(path):
+                assert path == root
+                with db:
+                    yield db
+
             queries, steps = [], []
             db.set_trace_callback(queries.append)
             db.set_progress_handler(lambda: steps.append(1), 1)
             rows, complete = sessions._prune_page(db, sessions.ProcessPruneSweep(), 128, 86400, 90001, None)
+            with patch.object(sessions, "_read_process_list_db", monitored):
+                assert authority._indexed_active_task("task", float("inf")) == ([], [])
+                assert sessions.process_observation_ids(root, (scope,), 128, section="active") == ()
+                assert len(sessions.process_observation_ids(root, (scope,), 128, section="finished")) == 128
             db.set_progress_handler(None, 0)
             db.set_trace_callback(None)
             assert not complete and len(rows) == sessions.DEFAULT_RETENTION_SCAN_SLICE_ENTRIES + 128
-            plans = [row[3] for query in queries for row in db.execute("EXPLAIN QUERY PLAN " + query)]
+            plans = [row[3] for query in queries if query.startswith("SELECT")
+                     for row in db.execute("EXPLAIN QUERY PLAN " + query)]
             print(count, plans, len(steps))
-            assert not any("TEMP B-TREE" in plan for plan in plans)
-            cost["prune VM"].append(len(steps))
+            assert not any("TEMP B-TREE" in plan or "SCAN sessions" in plan for plan in plans)
+            assert any("completion_tasks_by_task" in plan for plan in plans)
+            assert sum("sessions_page" in plan for plan in plans) == 2
+            cost["combined VM"].append(len(steps))
     _bounded(cost)
