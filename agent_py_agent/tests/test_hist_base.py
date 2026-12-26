@@ -137,3 +137,59 @@ def test_orphan_after_change(tmp_path, monkeypatch, kind):
         finally:
             controller._shutdown_executors()
     assert max(costs) < 100 and costs[1] <= costs[0] + 4
+
+
+# 函数用途: 运行一轮真实固定脚本，记录领取、监控池执行和静默收口期间的文件调用与成员读取。
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_fixed_monitor(tmp_path, monkeypatch, kind):
+    import time
+
+    from agent_py_agent.agent.conversation import task_history
+    from agent_py_agent.agent.scheduler.repository import _terminal_misfire_run
+    from agent_py_agent.tests import test_monitor_pre_script_e2e as monitor
+
+    costs = []
+    for count in wakes._COUNTS:
+        space = monitor.P._space(tmp_path / str(count), kind)
+        agent = space.agent
+        monitor._save_script(space, "check", "assert sum(range(1000)) == 499500\n", effects="read_only")
+        job_id = monitor._create_monitor(space, "check")
+        repo = agent.scheduler_repository
+        job = repo.get_job(job_id)
+        now = int(time.time())
+        with repo.history_path.open("a") as stream:
+            for number in range(count, 0, -1):
+                at = now - number * 600
+                stream.write(json.dumps(_terminal_misfire_run(job, scheduled_for=at, now=at + 1)) + "\n")
+        for _ in range(64):
+            if repo.maintain_history_index()["complete"]:
+                break
+        else:
+            pytest.fail("调度历史索引未完成")
+        store = agent.conversation_store
+        thread = store.threads.require(job["thread_id"])
+        path = store.storage.thread_path(thread.thread_id)
+        for number in range(count):
+            task_history.add(path, thread, f"old-{number}")
+        members = []
+        read = task_history._read
+
+        # 函数用途: 单列历史成员读取，防止其它文件的固定开销掩盖重复翻页。
+        def observe(root, parts, *, once_per_step=False):
+            if root == task_history.history_root(path) and parts[0] == "members":
+                members.append(parts)
+            return read(root, parts, once_per_step=once_per_step)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(task_history, "_read", observe)
+            with wakes._measure(monkeypatch, agent.home_paths.owner_home_dir) as (calls, _):
+                done = monitor._round(space, job_id)
+        print(kind, "monitor", count, calls, len(members), flush=True)
+        assert not done.model
+        rows, errors = repo.history(job_id=job_id)
+        assert not errors
+        row = next(item for item in rows if item["run_id"] == done.run_id)
+        assert row["status"] == "done" and row["delivery_reason"] == "pre_script_quiet"
+        costs.append((calls["total"], len(members)))
+    assert costs[1][0] <= costs[0][0] + 12
+    assert costs[1][1] == costs[0][1] <= 2 * task_history.PAGE_SIZE
