@@ -214,7 +214,7 @@ def test_require_settled_previous_resources_clears_dead_pids_and_blocks_live_pid
 
     mock_written = []
     fake_tx = SimpleNamespace(
-        list_records=lambda: ([dead_record], []),
+        activation_records=lambda scope: [dead_record] if scope == dead_record["activation_scope"] else [],
         write=lambda rec: mock_written.append(rec) or rec,
     )
     mock_store = SimpleNamespace(transaction=lambda: fake_tx_cm(fake_tx))
@@ -246,7 +246,7 @@ def test_require_settled_previous_resources_clears_dead_pids_and_blocks_live_pid
         "termination": {"cleanup": {"confirmed": False}},
     }
     fake_tx_live = SimpleNamespace(
-        list_records=lambda: ([live_record], []),
+        activation_records=lambda scope: [live_record] if scope == live_record["activation_scope"] else [],
         write=lambda rec: rec,
     )
     mock_store_live = SimpleNamespace(transaction=lambda: fake_tx_cm(fake_tx_live))
