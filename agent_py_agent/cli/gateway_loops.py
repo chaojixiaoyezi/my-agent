@@ -1265,14 +1265,25 @@ class _GatewayViewMaintenance:
     def _finished_view(store, owner_root):
         from ..agent.user_space import kept_files
 
+        target = kept_files.resolve_kept_dir_ref(store.storage.session_tasks_dir)
+        if target is None or target.root != owner_root or target.family.scope != "user":
+            return NotImplemented
         with kept_files.readonly_snapshot(owner_root) as conn:
-            if conn is None or kept_files.active_dir(store.storage.session_tasks_dir) is None:
-                return NotImplemented
-            index = store.session_tasks._list_index()
-            # 维护先于第一条任务时可以已有完整空页，但还没有写者安装的名单标记。
-            if index._has_older_list():
+            if conn is None:
                 return NotImplemented
             try:
+                # 只核对该名单对应的正文类，别的类即使计数损坏也不影响此页。
+                row = conn.execute("SELECT enabled,changes FROM kept_families WHERE family=?",
+                                   (target.family.name,)).fetchone()
+                if row is None or row[0] == 0:
+                    return NotImplemented
+                if row[0] != 1 or type(row[1]) is not int or row[1] < 0:
+                    raise ValueError(f"名单状态损坏 root={owner_root} family={target.family.name} "
+                                     f"enabled={row[0]!r} changes={row[1]!r}，请修复该类的启用标记和非负整数计数")
+                index = store.session_tasks._list_index()
+                # 维护先于第一条任务时可以已有完整空页，但还没有写者安装的名单标记。
+                if index._has_older_list():
+                    return NotImplemented
                 finished = index._rt_finished_page()
             except sqlite3.OperationalError as exc:
                 if exc.sqlite_errorcode != sqlite3.SQLITE_ERROR:
@@ -1283,7 +1294,8 @@ class _GatewayViewMaintenance:
             if finished is None:
                 return NotImplemented
             # 退出只读快照后仍由 active_dir 接管回退期间写入的旧件。让它复用本次已见的启用标记。
-            kept_files._note_marked_families(conn, owner_root, "user")
+            if kept_files.open_transaction(kept_files.db_path_for_root(owner_root, "user")) is None:
+                kept_files._mark_family_cached(owner_root, target.family)
             return finished
 
     # LLM: S4-5c：空载证明 = 本步实际跑过的每一片都返回 coverage=complete 的结果，且 (coverage, generation,

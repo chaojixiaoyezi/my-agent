@@ -171,3 +171,62 @@ def test_frozen_evidence(tmp_path, monkeypatch, capsys, owner):
     _show(capsys, "冻结取证", owner, costs)
     assert all(proofs == ("observed", "observed", "observed", "original", "observed") for _, proofs in costs)
     assert costs[1][0] <= costs[0][0] + 4
+
+
+# 函数用途: 名单探针只看任务类自己的启用与计数，异类坏值不阻断，本类坏值必须报明。
+@pytest.mark.parametrize("owner", sweep._OWNERS)
+def test_list_probe_one_family(tmp_path, monkeypatch, capsys, owner):
+    import sqlite3
+    import threading
+    from contextlib import closing
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.conversation import ConversationStore
+    from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id, resolve_owner_home_location
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+    from agent_py_agent.cli import gateway_loops as loops
+    from agent_py_agent.tests import test_hist_quiet as quiet
+
+    results = []
+    for count in (5000, 50000):
+        root = tmp_path / str(count)
+        identity = owner_identity_from_owner_id(owner)
+        location = resolve_owner_home_location(root, identity)
+        home = location.owner_home_dir
+        path = quiet._history(home, count)
+        context, _, _ = quiet.context_for(root)
+        store = ConversationStore(runtime_paths_for_agent(None, home, location)["conversation_workspace"])
+        context.agent.home_paths.owner_id = owner
+        if owner == "local/main":
+            context.agent.conversation_store = store
+        store.session_tasks.create(SessionTaskDraft("source", "target", "first"))
+        family = kept_files.resolve_kept_dir_ref(store.storage.session_tasks_dir).family.name
+        paths = gateway_paths_from_root(root / "gateway")
+        views = loops._GatewayViewMaintenance(context, paths)
+        stop = threading.Event()
+        try:
+            assert any(views._visit(identity, stop) for _ in range(8))
+            kept_files.close_connections(home)
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("INSERT INTO kept_families(family,enabled,changes) VALUES('other',1,'broken')")
+                plan = list(conn.execute("EXPLAIN QUERY PLAN SELECT enabled,changes FROM kept_families WHERE family=?",
+                                         (family,)))
+                assert any("SEARCH kept_families" in row[3] for row in plan)
+            restarted = loops._GatewayViewMaintenance(context, paths)
+            with (patch.object(loops, "_print_gateway_loop_error") as errors,
+                  sweep._measure(monkeypatch, home) as (cost, _)):
+                settled = any(restarted._visit(identity, stop) for _ in range(3))
+            results.append((cost["total"], settled, errors.call_count))
+            with closing(sqlite3.connect(path)) as conn, conn:
+                conn.execute("DELETE FROM kept_families WHERE family='other'")
+                conn.execute("UPDATE kept_families SET changes='damaged' WHERE family=?", (family,))
+            with pytest.raises(ValueError, match="damaged"):
+                views._finished_view(store, home)
+        finally:
+            kept_files.close_connections(home)
+    _show(capsys, "名单文件调用/完成/错误", owner, results)
+    assert all(settled and not errors for _, settled, errors in results)
+    assert results[1][0] <= results[0][0] + 4
