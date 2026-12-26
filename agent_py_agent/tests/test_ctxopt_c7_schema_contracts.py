@@ -47,7 +47,8 @@ _SCHEMA_HASHES = {
     'create_subagents': 'b5b2b703d502e218042d7fbed1bba0a98e2e5375e07cd0a2fe64f77de431d11d',
     'create_subagents_media': '7d8c5a740ddb73f7d6e9a9a200834c0a43e284794ca935577b6354ec16f0a3e4',
     'task_progress': '19c1da2f85e49ae0dd39905eaebef4a6109662f73cd96f0a3055a790beabeaba',
-    'remember': '6e5247f608933ef1a19e67393c556ce68b1703a6927e49fd189a4effd63c03ba',
+    # evidence_refs 的说明补上 user_explicit 不填；结构、枚举、必填与校验零改。
+    'remember': '93ca14836b31e1cce710eb3bab5a4f1863be7d39fca1f503fce1f3a45f12b5ac',
     # 技能检索和审计只精简中文说明，结构约束与游标语义保持不变。
     'skill_search': 'a600a76616279d5e4c9dde1ffa0de5d083a3b414cf3050b7a7257e757878aec6',
     'audit_records': '671f12ba14664cf9368fcb4f28a5366f6428cfc8675357b1c0382bdd1a8b9cda',

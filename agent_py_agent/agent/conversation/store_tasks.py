@@ -425,6 +425,8 @@ def _read_task_link(
             if gone:
                 raise
             text = _packed_link_text(resolved_path, packed)
+        if not text:  # absent: 刚建的记录还没写到盘上就断电，只剩空文件，和没建过一样
+            raise FileNotFoundError(resolved_path)
         payload = json.loads(text)
         if not isinstance(payload, dict):
             raise ValueError(f"conversation task link is {type(payload).__name__}, expected object")
@@ -627,6 +629,14 @@ def _sync_task_workspace_summary_status(
         # 任务摘要含任务标题与步骤，私有落盘：目录缺失按 0700 建、文件出生 0600、原子替换；
         # 文本内容与原来逐字节一致。
         write_private_text_file_atomic(summary_path, next_text)
+
+
+# 函数用途: 这条任务记录写进过内容没有；断电后剩下的空文件等于没建过。
+def _record_written(path: Path) -> bool:
+    try:
+        return path.stat().st_size > 0
+    except FileNotFoundError:  # absent: 还没有这个任务的记录
+        return False
 
 
 # LLM: 重复绑定保留终态/身份/已发布路径及选择marker；typed pending只传给真正新建分支，不为旧任务补资格。
@@ -1250,7 +1260,7 @@ class TaskStore:
                     thread_id=thread.thread_id,
                     task_id=task_id,
                     current=current,
-                    path_exists=path.exists(),
+                    path_exists=_record_written(path),
                     capability_selection=capability_selection,
                     pack_origin=pack_origin,
                 ), host_channel_actor, thread), host_message_context).to_dict()

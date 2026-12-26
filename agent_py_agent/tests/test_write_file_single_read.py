@@ -124,6 +124,8 @@ def _install_read_meter(
     original_os_pread = getattr(os, "pread", None)
     original_os_close = os.close
     tracked_fds: dict[int, Path] = {}
+    # 只核对路径的打开不读正文；“第一次读完”只认真正读到过正文的那一次。
+    read_fds: set[int] = set()
     in_io_open = False
     first_hook_armed = on_first_read_close is not None
 
@@ -190,12 +192,14 @@ def _install_read_meter(
         resolved = tracked_fds.get(fd)
         if resolved is not None and data:
             meter[resolved] += len(data)
+            read_fds.add(fd)
         return data
 
     def counted_os_close(fd: int) -> None:
-        was_tracked = tracked_fds.pop(fd, None) is not None
+        was_read = tracked_fds.pop(fd, None) is not None and fd in read_fds
+        read_fds.discard(fd)
         original_os_close(fd)
-        if was_tracked:
+        if was_read:
             hook = _consume_first_close_hook()
             if hook is not None:
                 hook()
@@ -211,6 +215,7 @@ def _install_read_meter(
             resolved = tracked_fds.get(fd)
             if resolved is not None and data:
                 meter[resolved] += len(data)
+                read_fds.add(fd)
             return data
 
         monkeypatch.setattr(os, "pread", counted_os_pread)

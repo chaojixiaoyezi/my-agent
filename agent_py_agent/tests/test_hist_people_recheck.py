@@ -65,7 +65,8 @@ def test_early_wake_between_two_regular_rounds(tmp_path, monkeypatch, count):
         assert len(probe._settled) == len(owners) and not probe._sweep_failed
         first = _round(hints, clock, probe.next_sweep_at - clock.tick, wake=False)
         planned = probe.next_sweep_at
-        assert planned - clock.tick == len(owners) * discovery._SWEEP_REST_PER_QUIET_OWNER_SECONDS > hints.rescan
+        rest = len(owners) * discovery._SWEEP_REST_PER_QUIET_OWNER_SECONDS
+        assert planned - clock.tick == pytest.approx(rest) and rest > hints.rescan
         key = owners[-1]
         hints.index.note_deadline(key, "runtime_wake", clock.now - 1, revision=activity.next_hint_revision())
         early, calls = _file_operations(monkeypatch, lambda: _round(hints, clock, 1, wake=True))

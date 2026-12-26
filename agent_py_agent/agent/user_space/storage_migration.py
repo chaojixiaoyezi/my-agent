@@ -19,6 +19,7 @@ from ..common.json_io import (
     locked_json_path,
     read_json_object_report,
     write_json_file_atomic_unlocked,
+    write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
     NoFollowPathError,
@@ -162,7 +163,9 @@ def update_manifest(owner_root: Path, mutate: Callable[[dict], None]) -> dict:
         mutate(current)
         current["revision"] = int(current.get("revision") or 0) + 1
         current["updated_at"] = time.time()
-        write_json_file_atomic_unlocked(path, current)
+        # 第一份清单等到真正落盘再算写好：断电后留个空清单，这个人的归档会一直停着。以后的更新沿用原来的整份替换。
+        write = write_private_json_file_atomic_unlocked if current["revision"] == 1 else write_json_file_atomic_unlocked
+        write(path, current)
     return current
 
 

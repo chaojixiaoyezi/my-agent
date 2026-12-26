@@ -46,7 +46,7 @@ def test_raw_exec_lock_getter_does_not_turn_read_error_into_no_lock(tmp_path, mo
     def unavailable():
         raise error
 
-    monkeypatch.setattr(repo, '_runtime_connection', unavailable)
+    monkeypatch.setattr(repo, '_read_leaf', unavailable)
     with pytest.raises(OSError) as caught:
         repo.get_agent_run_exec_lock('missing-run')
     assert caught.value is error
