@@ -1065,7 +1065,7 @@ class RuntimeRepository(
         return json.loads(row["value"]) if row else None
 
     def curator_compact_wake_generation(self) -> int:
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             row = conn.execute("SELECT value FROM metadata WHERE key='curator.compact.wake'").fetchone()
         return int(row["value"]) if row else 0
 
@@ -1108,7 +1108,7 @@ class RuntimeRepository(
 
     def records_lost(self) -> str:
         """坏库抢救不全又还没告诉本人时，返回另存的坏库文件名。"""
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             row = conn.execute("SELECT value FROM metadata WHERE key=?", (RECORDS_LOST_KEY,)).fetchone()
         return row["value"] if row else ""
 
@@ -1325,7 +1325,7 @@ class RuntimeRepository(
 
     def parent_execution_ref(self, *, owner_id: str, run_id: str,
                              attempt_id: str | None = None) -> HostParentExecutionRef:
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             row = conn.execute("SELECT agent_run_id,task_run_id FROM agent_runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None:
                 raise ValueError("host parent execution missing")
@@ -1335,7 +1335,7 @@ class RuntimeRepository(
 
     def business_context_for_execution(self, *, owner_id: str, run_id: str,
                                         attempt_id: str) -> BusinessExecutionContext | None:
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             row = conn.execute(
                 "SELECT tr.metadata_json,t.owner_id,ar.agent_run_id,ar.current_attempt_id "
                 "FROM agent_attempts aa JOIN agent_runs ar ON ar.agent_run_id=aa.agent_run_id "
@@ -1409,7 +1409,7 @@ class RuntimeRepository(
     # LLM: RuntimeDB 按准确 task_id 查权威行，不创建业务记录；连接模式由仓储决定，缺失返回 None 不能误当已完成。
     # 函数用途: 读取一个任务登记，供任务链和授权调用方继续核验。
     def get_task(self, task_id: str) -> sqlite3.Row | None:
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             return conn.execute(
                 "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -1442,7 +1442,7 @@ class RuntimeRepository(
     # LLM: RuntimeDB 精确读取 TaskRun，缺失保持 None；不得用最新行或 task-only 查询替代本入口的执行身份。
     # 函数用途: 按执行总账 ID 取回一条记录，不修改任务状态。
     def get_task_run(self, task_run_id: str) -> sqlite3.Row | None:
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             return conn.execute(
                 "SELECT * FROM task_runs WHERE task_run_id = ?", (task_run_id,)
             ).fetchone()
@@ -1650,7 +1650,7 @@ class RuntimeRepository(
     # LLM: RuntimeDB 以规范 agent_run_id 读取唯一节点，缺失返回 None；修改须保持调用方准确执行链而非投影身份。
     # 函数用途: 读取一个逻辑代理节点的状态与 current 指针。
     def get_agent_run(self, agent_run_id: str) -> sqlite3.Row | None:
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             return conn.execute(
                 "SELECT * FROM agent_runs WHERE agent_run_id = ?", (agent_run_id,)
             ).fetchone()
@@ -1659,7 +1659,7 @@ class RuntimeRepository(
     # 函数用途: 把外层 runner 的 run_id 映射到权威逻辑代理行。
     def agent_run_for_run_id(self, run_id: str) -> sqlite3.Row | None:
         """按既有 subagent run_id 找权威 AgentRun（新旧对账键，B.6 重算链路）。"""
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             return conn.execute(
                 "SELECT * FROM agent_runs WHERE run_id = ?", (run_id,)
             ).fetchone()
@@ -2319,7 +2319,7 @@ class RuntimeRepository(
         generation），禁止同一 task 分裂第二棵 run 树（真机实证：unfinished
         任务续跑分裂出 taskrun 双份，挂载闸被绕过）。无权威记录 → None。
         """
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             return self._main_agent_run_for_task_conn(conn, task_id)
 
     @staticmethod
@@ -3451,7 +3451,7 @@ class RuntimeRepository(
     # LLM: RuntimeDB 精确读取 attempt 行，含历史代次；读取到记录不代表 current，执行或回写前仍须核指针。
     # 函数用途: 按 attempt_id 查一轮执行的状态和元数据。
     def get_attempt(self, attempt_id: str) -> sqlite3.Row | None:
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             return conn.execute(
                 "SELECT * FROM agent_attempts WHERE attempt_id = ?", (attempt_id,)
             ).fetchone()
@@ -5042,7 +5042,7 @@ class RuntimeRepository(
     # LLM: RuntimeDB 只按准确 event_id 读取事件行，缺失保持 None；与 append_event 的提交后回读配套，不自行补写。
     # 函数用途: 取得已保存的单条权威事件原始数据库行。
     def _fetch_event(self, event_id: str) -> sqlite3.Row | None:
-        with self._runtime_connection() as conn:
+        with self._read_leaf() as conn:
             return conn.execute(
                 "SELECT * FROM runtime_events WHERE event_id = ?", (event_id,)
             ).fetchone()

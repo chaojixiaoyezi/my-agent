@@ -1,0 +1,147 @@
+"""合成会话的大库里，数一次读取和整次问答进了几笔 SQLite 读事务。"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing, contextmanager
+
+import pytest
+
+from agent_py_agent.agent.contracts.optimization_contracts import StoreSchemaNewerError
+from agent_py_agent.agent.conversation import ConversationStore, usage_index
+from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+from agent_py_agent.agent.runtime_db.schema import one_read_snapshot, runtime_db_path
+from agent_py_agent.agent.user_space import kept_files
+
+KEPT_VIEW = False
+
+
+# 函数用途: 同时覆盖本地与飞书独立工作区，先写一条当前记录再批量加入已归档会话。
+@pytest.fixture(params=["local", "feishu"])
+def person(tmp_path, request):
+    if request.param == "local":
+        owner = tmp_path / "owners/local/main"
+        root = owner / "conversations"
+    else:
+        owner = tmp_path / "owners/providers/feishu/users/ou_borrow"
+        root = owner / "workspace/runtime/workspaces/blue/conversations"
+    owner.mkdir(parents=True)
+    store = ConversationStore(root)
+    thread = store.threads.create(owner_id="local/main" if request.param == "local" else "feishu/ou_borrow", title="起点")
+    path = store.storage.thread_path(thread.thread_id)
+    _history(path, 0, 5_000)
+    return owner, store, path
+
+
+# 函数用途: 用本类的键和存储格式加入旧记录，造数不计在测量里。
+def _history(path, start, end):
+    ref = kept_files.active_ref(path)
+    prefix = ref.key.removesuffix(path.name)
+    with kept_files.transaction(ref.root, scope="user") as conn:
+        conn.executemany(
+            "INSERT INTO kept_files(family,key,body,mtime_ns,revision) VALUES(?,?,?,?,?)",
+            ((ref.family.name, f"{prefix}old-{i}.json",
+              ref.family.stored(json.dumps({"thread_id": f"old-{i}", "archived": True}).encode()), i, i + 1)
+             for i in range(start, end)),
+        )
+        kept_files._bump_family_changes_in_tx(conn, ref.family.name, end - start)
+
+
+# 函数用途: 显式读事务只算一次，自动提交的查询和版本核验各算一次，写事务内的读取不另计。
+def _reads(statements):
+    active = False
+    count = 0
+    for sql in statements:
+        sql = sql.strip().upper()
+        if sql.startswith("BEGIN"):
+            active = True
+            count += int(sql == "BEGIN" or sql == "BEGIN DEFERRED")
+        elif sql in ("ROLLBACK", "COMMIT", "END"):
+            active = False
+        elif not active and sql.startswith(("SELECT", "WITH ", "PRAGMA DATA_VERSION")):
+            count += 1
+    return count
+
+
+# 函数用途: 在同一物理连接上跟踪借出前的检查到最后一行，不带出已归还的租约。
+@contextmanager
+def _trace(owner):
+    statements = []
+    with kept_files._borrow_read_connection(owner, "user") as conn:
+        physical = conn._connection._target
+    physical.set_trace_callback(statements.append)
+    try:
+        yield physical, statements
+    finally:
+        physical.set_trace_callback(None)
+
+
+# 函数用途: 记录、目录、用量和运行账本点查都只占一笔读，读取量不随已结会话数增长。
+def test_leaf_reads(person):
+    owner, _, path = person
+    repo = kept_files._user_repo(owner, writable=True)
+    samples = []
+    with sqlite_connection_scope(True), _trace(owner) as (physical, sql):
+        for start, end in ((0, 5_000), (5_000, 50_000)):
+            if start:
+                _history(path, start, end)
+            counts = []
+            for look in (
+                lambda: kept_files.read(path),
+                lambda: kept_files.read_with_stat(path),
+                lambda: kept_files.stat_file(path),
+                lambda: kept_files.read_within(path, 1024),
+                lambda: kept_files.exists(path),
+                lambda: kept_files.lookup_version(path),
+                lambda: kept_files.change_token(path.parent),
+                lambda: kept_files.listing(path.parent, limit=1),
+                lambda: usage_index.query_thread_revision(owner, "conversations/model_usage", path.stem),
+                lambda: repo.agent_run_for_run_id("absent"),
+            ):
+                sql.clear()
+                look()
+                counts.append(_reads(sql))
+                assert not physical.in_transaction
+            samples.append(counts)
+        with closing(sqlite3.connect(runtime_db_path(owner), timeout=0)) as peer:
+            with peer:
+                peer.execute("INSERT INTO metadata(key,value) VALUES('proof','ok')")
+            assert peer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+    print("leaf", samples)
+    assert samples == [[1] * len(counts)] * 2
+
+
+# 函数用途: 开着写事务时看到本事务的行，回滚后恢复原值，已有只读快照仍由外层结束。
+def test_nested_reads(person):
+    owner, _, path = person
+    original = kept_files.read(path)
+    with sqlite_connection_scope(True):
+        with pytest.raises(ValueError, match="撤销"):
+            with kept_files.transaction(owner, scope="user") as writer:
+                kept_files.write(path, b"uncommitted")
+                assert kept_files.read_with_stat(path)[0] == b"uncommitted"
+                assert writer.in_transaction
+                raise ValueError("撤销")
+        assert kept_files.read(path) == original
+        with kept_files.readonly_snapshot(owner) as outer:
+            with one_read_snapshot(outer):
+                assert kept_files.read(path) == original
+            assert outer.in_transaction
+
+
+# 函数用途: 另一进程提高代际，下一次借同一条连接就拒绝，失败路径也不能留下读锁。
+def test_generation_fence(person):
+    owner, _, path = person
+    with sqlite_connection_scope(True), _trace(owner) as (physical, sql):
+        assert kept_files.read(path)
+        subprocess.run([sys.executable, "-I", "-c",
+                        "import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db:\n"
+                        "    db.execute(\"INSERT OR REPLACE INTO metadata VALUES('schema_generation','999')\")",
+                        str(runtime_db_path(owner))], check=True)
+        sql.clear()
+        with pytest.raises(StoreSchemaNewerError):
+            kept_files.read(path)
+        assert not physical.in_transaction
+        assert not any("FROM kept_files" in s for s in sql)

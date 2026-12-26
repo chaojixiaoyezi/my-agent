@@ -868,7 +868,7 @@ def audit_window_sources(owner_root, space, since):
 
 def query_thread_revision(owner_root: Path, space: str, thread_id: str) -> tuple[int, ...]:
     fam_key = _family_cache_key(owner_root, space)
-    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+    with kept_files.read_leaf(owner_root, "user") as conn:
         _require_thread_source(conn, space, thread_id)
         if fam_key not in kept_files._ENABLED_FAMILIES and not table_exists(conn, "model_usage_events"):
             return ()
@@ -898,7 +898,7 @@ def find_existing_event_readonly(
         db_path = kept_files.db_path_for_root(owner_root, "user")
         if not os.path.exists(db_path):
             return None
-    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+    with kept_files.read_leaf(owner_root, "user") as conn:
         _require_thread_source(conn, space, thread_id)
         if fam_key not in kept_files._ENABLED_FAMILIES and not table_exists(conn, "model_usage_events"):
             return None
@@ -1017,7 +1017,7 @@ def collect_events_report_from_db(
     events: list[ThreadModelUsageEvent] = []
     errors: list[dict[str, Any]] = []
     fam_key = _family_cache_key(owner_root, space)
-    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+    with kept_files.read_leaf(owner_root, "user") as conn:
         try:
             _require_thread_source(conn, space, thread_id)
         except LegacyUsageConflict as exc:
@@ -1172,7 +1172,7 @@ def iter_window_events_from_db(
 ) -> Iterator[ThreadModelUsageEvent]:
     if type(limit) is not int or not 0 < limit <= 128 or until < since:
         raise ValueError("invalid model usage window")
-    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+    with kept_files.read_leaf(owner_root, "user") as conn:
         _require_thread_source(conn, space, thread_id)
         if table_exists(conn, "model_usage_events"):
             corrupt = conn.execute(

@@ -26,7 +26,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import partial
@@ -720,6 +720,7 @@ def _borrow_read_connection(
     scope: KeptScope,
     *,
     writable_hint: bool | None = None,
+    read_scope=nullcontext,
 ) -> Iterator[sqlite3.Connection]:
     db_path = db_path_for_root(root, scope)
     db_key = str(db_path)
@@ -750,8 +751,15 @@ def _borrow_read_connection(
             yield conn
         return
     repo = _user_repo(root, writable=True)
-    with repo._kept_read_connection() as conn:
+    with repo._kept_read_connection(read_scope=read_scope) as conn:
         yield conn
+
+
+# 函数用途: 只有在借用内取完结果的短读才把个人库版本核验和查询放进同一快照。
+def read_leaf(root: Path, scope: KeptScope):
+    from ..runtime_db.schema import one_read_snapshot
+
+    return _borrow_read_connection(root, scope, read_scope=one_read_snapshot)
 
 
 @contextmanager
@@ -1443,7 +1451,7 @@ def read(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             "SELECT body, revision FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1470,7 +1478,7 @@ def read_with_stat(
         columns, params = "body, mtime_ns, revision", ()
     else:
         columns, params = "substr(body, -?, ?), mtime_ns, revision, length(body)", (tail_bytes, tail_bytes)
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             f"SELECT {columns} FROM kept_files WHERE family=? AND key=?",
             (*params, ref.family.name, ref.key),
@@ -1498,7 +1506,7 @@ def read_within(
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
     size = ref.family.size_sql()
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             f"SELECT {size}, mtime_ns, revision, CASE WHEN {size}<=? THEN body END FROM kept_files WHERE family=? AND key=?",
             (int(max_bytes), ref.family.name, ref.key),
@@ -1529,7 +1537,7 @@ def read_slice(
         body = read(path, families=families)
         start = start if start <= len(body) else 0
         return body[start:start + limit], start
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         size_row = conn.execute(
             "SELECT length(body) FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1715,7 +1723,7 @@ def exists(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             "SELECT revision FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1745,7 +1753,7 @@ def stat_file(
     ref = _require_ref(path, families=families)
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             f"SELECT {ref.family.size_sql()}, mtime_ns, revision FROM kept_files WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1769,7 +1777,7 @@ def lookup_version(path: Path) -> int:
     if _WRITABLE_PROCESS:
         _ensure_family_active(ref.root, ref.family)
     # revision 在大正文后面，旧库为读它会逐页追到末尾。只从主键确认存在，变更号从小表取。
-    with _borrow_read_connection(ref.root, ref.family.scope) as conn:
+    with read_leaf(ref.root, ref.family.scope) as conn:
         row = conn.execute(
             "SELECT changes FROM kept_families JOIN kept_files USING(family) WHERE family=? AND key=?",
             (ref.family.name, ref.key),
@@ -1797,7 +1805,7 @@ def change_token(
         return _family_token(probe.conn, resolved.family, changes_map[resolved.family.name])
     if not _ensure_family_active(resolved.root, resolved.family):
         return None
-    with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
+    with read_leaf(resolved.root, resolved.family.scope) as conn:
         row = conn.execute(
             "SELECT changes FROM kept_families WHERE family=?",
             (resolved.family.name,),
@@ -1812,7 +1820,7 @@ def change_tokens(directories: Sequence[Path]) -> tuple[int, ...] | None:
         return None
     root, first = refs[0]
     names = [family.name for _root, family in refs]
-    with _borrow_read_connection(root, first.scope) as conn:
+    with read_leaf(root, first.scope) as conn:
         found = dict(conn.execute(
             f"SELECT family, changes FROM kept_families WHERE family IN ({','.join('?' * len(names))})", names).fetchall())
         return tuple(_family_token(conn, family, int(found.get(family.name, 0))) for _root, family in refs)
@@ -1869,7 +1877,7 @@ def listing_page(
         raise ValueError(f"directory is not a registered kept family directory: {directory}")
     if _WRITABLE_PROCESS and _in_readonly_probe(resolved.root, resolved.family.scope) is None:
         _ensure_family_active(resolved.root, resolved.family)
-    with _borrow_read_connection(resolved.root, resolved.family.scope) as conn:
+    with read_leaf(resolved.root, resolved.family.scope) as conn:
         matched, next_after, eof = _page_of_ref(conn, resolved, pattern, after, limit)
     return tuple(matched), next_after, eof
 
@@ -1911,7 +1919,7 @@ def listing(
         for item in selected:
             _ensure_family_active(item.root, item.family)
     matched: list[str] = []
-    with _borrow_read_connection(root, scope) as conn:
+    with read_leaf(root, scope) as conn:
         for item in selected:
             after, eof = "", False
             while not eof and (limit is None or len(matched) < limit):
@@ -2347,7 +2355,7 @@ def dir_stats(
     scope = selected[0].family.scope
     total = 0
     oldest: int | None = None
-    with _borrow_read_connection(root, scope) as conn:
+    with read_leaf(root, scope) as conn:
         for item in selected:
             prefix = item.key_prefix
             upper = (prefix[:-1] + chr(ord(prefix[-1]) + 1)) if prefix else None
