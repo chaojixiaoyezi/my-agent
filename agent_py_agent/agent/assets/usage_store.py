@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+from ..common.cache_freshness import cache_stat_signature
 from ..common.home_paths import owner_run_storage_key
 from .usage_fingerprints import SHELL_TOOL_NAMES, classify_shell_call, command_mix_bucket
 
@@ -487,45 +488,61 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
 # LLM: 只哈希常规文件且不跟随最后一级链接；超过上限、疑似凭据路径、读不到都返回空串；同一遍维护内缓存。
 # 函数用途: 生成带缓存的文件内容 sha256 计算器，供指纹抽取使用。
 def file_hasher(*, max_bytes: int = 4 * 1024 * 1024):
-    cache: dict[str, str] = {}
+    cache = {}
 
-    # LLM: 先查缓存；只打开常规文件，读满上限即放弃。
     # 函数用途: 返回单个路径的内容 sha256，失败为空串。
     def digest(path: str, *, registered=None) -> str:
-        if path in cache:
-            return cache[path]
-        value = ""
-        if path and not _SECRET_PATH.search(path):
+        if not path or _SECRET_PATH.search(path):
+            return ""
+        try:
+            info = os.stat(path, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+                return ""
+            signature = cache_stat_signature(info)
+            if registered is not None:
+                known = registered(path, signature)
+                if known is not None:
+                    return known
+            if path in cache and cache[path][0] == signature:
+                return cache[path][1]
+            # absent: 系统可能不提供禁止跟随链接或非阻塞标志，仍在打开前后核实文件身份
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
             try:
-                if registered is not None:
-                    known = registered(path, max_bytes)
-                    if known is not None:
-                        cache[path] = known
-                        return known
-                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-                try:
-                    info = os.fstat(descriptor)
-                    if stat.S_ISREG(info.st_mode) and info.st_size <= max_bytes:
-                        hasher = hashlib.sha256()
-                        while chunk := os.read(descriptor, 1 << 20):
-                            hasher.update(chunk)
-                        value = hasher.hexdigest()
-                finally:
-                    os.close(descriptor)
-            except OSError:
-                value = ""
-        cache[path] = value
-        return value
+                if cache_stat_signature(os.fstat(descriptor)) != signature:
+                    return ""
+                hasher = hashlib.sha256()
+                while chunk := os.read(descriptor, 1 << 20):
+                    hasher.update(chunk)
+                if cache_stat_signature(os.fstat(descriptor)) != signature:
+                    return ""
+                value = hasher.hexdigest()
+                cache[path] = signature, value
+                return value
+            finally:
+                os.close(descriptor)
+        # keep: 文件已删除或不可读时保留命令路径，不沿用旧内容指纹
+        except OSError:
+            return ""
 
     return digest
 
 
 # 函数用途: 只在确有脚本内容可比时才枚举登记项，目录读失败不影响原始指纹。
-def _script_hashes(owner_home):
+def _script_hashes(owner_home, *, observed=None):
     from .script_store import ScriptStore
 
+    class ObservedScripts(ScriptStore):
+        # 函数用途: 在原锁内记录正文代次，分页预读后再交给调用者时文件可能已经变化。
+        def _script_digest(self, view, name):
+            entry = super()._script_digest(view, name)
+            if entry is not None and entry[1] is not None:
+                path = entry[1]
+                observed[path] = view, cache_stat_signature(os.lstat(path))
+            return entry
+
     try:
-        yield from ScriptStore(owner_home).iter_code_hashes()
+        store = ScriptStore if observed is None else ObservedScripts
+        yield from store(owner_home).iter_code_hashes()
     # keep: 仅登记归属不可用，保留本轮工具调用、内容指纹和此前已核验的条目
     except (OSError, ValueError, TypeError, KeyError) as exc:
         _LOGGER.warning("ASSET_USAGE_SCRIPT_REGISTRY_UNAVAILABLE error=%s", type(exc).__name__)
@@ -543,8 +560,8 @@ class _PassScripts:
     # 函数用途: 一次维护内各批共享同一个惰性迭代器，下一拍从新文件重新取证。
     def __init__(self, owner_home):
         self.owner = Path(owner_home).absolute()
-        self.seen, self.files = {}, {}
-        self.entries = _script_hashes(self.owner)
+        self.seen, self.files, self.observed = {}, {}, {}
+        self.entries = _script_hashes(self.owner, observed=self.observed)
         self._hash_file = file_hasher()
 
     # 函数用途: 查单个命令文件时才绑定本轮登记表，维护结束不循环引用整张表。
@@ -553,37 +570,67 @@ class _PassScripts:
 
     # 函数用途: 命令直接指向登记入口时，按完整路径共用同一份已核验指纹。
     def _advance(self):
-        for digest, asset_id, path, size in self.entries:
-            self.seen.setdefault(digest, asset_id)
+        for digest, asset_id, path, _size in self.entries:
+            self.seen.setdefault(digest, {})[asset_id] = path
             if path is not None:
-                self.files[path] = digest, size
+                view, signature = self.observed.pop(path)
+                self.files[path] = digest, asset_id, view, signature
             yield digest, asset_id
 
+    # 函数用途: 入口变化时撤销旧摘要的归属，用原来源重新核验这一项，保留同内容的其他登记。
+    def _current(self, path, signature=None):
+        digest, asset_id, view, previous = self.files[path]
+        current = ""
+        try:
+            if signature is None:
+                signature = cache_stat_signature(os.lstat(path))
+            if previous == signature:
+                return digest
+            with view._hash_read():
+                entry = view._script_digest(view, asset_id)
+                if entry is not None and entry[1] == path and cache_stat_signature(os.lstat(path)) == signature:
+                    current = entry[0]
+        # keep: 入口变更后无法重新读取时保留脚本和命令，撤去过期归属并记录原因
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            _LOGGER.warning("ASSET_USAGE_SCRIPT_CHANGED id=%s error=%s", asset_id, type(exc).__name__)
+        self.observed.pop(path, None)
+        self.files[path] = current, asset_id, view, signature
+        if current != digest:
+            if digest:
+                self.seen[digest].pop(asset_id)
+            if current:
+                matches = self.seen.setdefault(current, {})
+                matches[asset_id] = path
+                # 原枚举按 ID 有序，只有改写加入已有组时才可能打乱顺序。
+                if len(matches) > 1:
+                    self.seen[current] = dict(sorted(matches.items()))
+        return current
+
     # 函数用途: 路径形状只用于提前查找，只有原存储安全读出的确切入口才能省去一次打开。
-    def _registered_file(self, path, max_bytes):
+    def _registered_file(self, path, signature):
         directory = Path(path).parent
         if directory.parent.name != "scripts":
             return None
-        info = os.stat(path, follow_symlinks=False)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
-            return ""
         if path not in self.files:
             for _digest, asset_id in self._advance():
                 if asset_id >= directory.name:
                     break
-        known = self.files.get(path)
-        if known is None:
-            return None
-        digest, size = known
-        return digest if size <= max_bytes else ""
+        return self._current(path, signature) if path in self.files else None
 
-    # 函数用途: 命中即停，另一轮需要新指纹时从停下的地方继续。
+    # 函数用途: 副本按摘要命中也需复核原件，失效后继续找下一个同内容的登记。
     def lookup(self, digest):
-        if digest not in self.seen:
-            for code_hash, _asset_id in self._advance():
-                if code_hash == digest:
-                    break
-        return self.seen.get(digest, "")
+        candidates = self.seen.get(digest)
+        while candidates:
+            asset_id = next(iter(candidates))
+            path = candidates[asset_id]
+            if path is None or self._current(path) == digest:
+                return asset_id
+        for code_hash, asset_id in self._advance():
+            if code_hash == digest:
+                path = self.seen[digest][asset_id]
+                if path is None or self._current(path) == digest:
+                    return asset_id
+        return ""
 
 
 # 函数用途: 在使用账事务外完成命令分类与脚本归属，事务内再补同一快照的技能事件。

@@ -1,19 +1,26 @@
 """按领取、交付和任务目录逐项核对，历史增至十倍不多扫。"""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from agent_py_agent.agent.assets import asset_usage
 from agent_py_agent.agent.assets import usage_store as usage
-from agent_py_agent.agent.conversation import BackgroundMainAgentRuntime, BackgroundMainAgentScheduler, killed_turns
+from agent_py_agent.agent.conversation import (
+    BackgroundMainAgentRuntime,
+    BackgroundMainAgentScheduler,
+    killed_turns,
+)
 from agent_py_agent.agent.conversation.background_delivery import cached_owner_delivery
 from agent_py_agent.agent.conversation.models import ThreadTaskLink
 from agent_py_agent.agent.conversation.run_claim import detached_task_claim_scope_id
@@ -279,3 +286,71 @@ def test_bad_round_dates(tmp_path, provider):
     print(provider, "坏日期隔离", costs, results)
     assert results == [(True, [(first, "error", 0), (second, "error", 0), (good, "complete", 1)])] * 2
     assert costs[1] <= costs[0] + 4
+
+
+# 函数用途: 另一进程同长度原地写或换名发布，并保留原修改时间。
+def _edit_scripts(paths):
+    subprocess.run([sys.executable, "-I", "-c", """
+import os, sys
+from pathlib import Path
+for number, name in enumerate(sys.argv[1:]):
+    path = Path(name)
+    original = path.stat()
+    dest = path.with_suffix('.staging') if number == 1 else path
+    dest.write_bytes(path.read_bytes().replace(b'print', b'float'))
+    os.utime(dest, ns=(original.st_atime_ns, original.st_mtime_ns))
+    if dest != path:
+        dest.replace(path)
+""", *map(str, paths)], check=True)
+
+
+# 函数用途: 同一拍三批分别读取登记脚本、普通脚本和未变化的副本，验证正反两种归属都换代。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_changed_scripts(tmp_path, provider):
+    results, costs = [], []
+    now = time.time()
+    for count in (5000, 50000):
+        home = history._home(tmp_path / str(count), provider)
+        root = home.owner_home_dir
+        history._seed_usage(home, count, now)
+        scripts = history._assets(root, "script", count // 25)
+        registered = scripts / "item00001/main.py"
+        unchanged = scripts / "item00002/main.py"
+        duplicate = scripts / "item00003/main.py"
+        plain, copy = root / "plain.py", root / "copy.py"
+        plain.write_bytes(registered.read_bytes())
+        copy.write_bytes(registered.read_bytes())
+        duplicate.write_bytes(copy.read_bytes())
+        for path in (registered, plain, unchanged, copy, duplicate):
+            os.utime(path, (now - 600, now - 600))
+        paths = (registered, plain, unchanged, copy)
+        command = " && ".join(f"python3 {path}" for path in paths)
+        ids = [history._pending(root, i, now, command)["run_id"] for i in range(50001, 50004)]
+        original = usage.extract_rounds
+        reads = []
+
+        # 函数用途: 只在前一批事务提交后改写，逐批统计实际打开的脚本正文。
+        def extract(owner_home, rounds, *, now, allow_full_scan, pending_only, scripts):
+            with _file_calls() as calls:
+                result = original(owner_home, rounds, now=now, allow_full_scan=allow_full_scan,
+                                  pending_only=pending_only, scripts=scripts)
+            reads.append(sum(event == "open" and Path(name).suffix == ".py" for event, name in calls))
+            if len(reads) == 1:
+                _edit_scripts((registered, plain))
+            return result
+
+        with patch.object(usage, "extract_rounds", extract):
+            outcome = usage.run_owner_usage_maintenance(home, now=now, max_rounds=1)
+        assert outcome["rounds"] == 3
+        with usage.usage_connection(root) as db:
+            batches = [[tuple(row) for row in db.execute(
+                "SELECT content_sha256,asset_id FROM usage_invocations WHERE run_id=? ORDER BY seq", (run,))]
+                       for run in ids]
+        expected = [(hashlib.sha256(path.read_bytes()).hexdigest(), asset) for path, asset in
+                    zip(paths, ("item00001", "item00001", "item00002", "item00003"), strict=True)]
+        assert [row[1] for row in batches[0]] == ["item00001", "item00001", "item00002", "item00001"]
+        results.append([batch == expected for batch in batches[1:]])
+        costs.append(reads)
+    print(provider, "三批脚本正文", costs, results)
+    assert results == [[True, True]] * 2
+    assert costs[0] == costs[1] and costs[0][1:] == [2, 0]
