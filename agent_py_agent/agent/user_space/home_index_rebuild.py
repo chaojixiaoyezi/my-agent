@@ -634,6 +634,21 @@ def _day_stamp(owner_root, day):
     return json.dumps(("weekly", present, stamp))
 
 
+# 函数用途: 新户两份发布文件都可读且为零字节时没有位置要记录，缺失或不安全仍由原分页入口逐份报告。
+def _empty_workspace_sources(root, paths):
+    for path in paths:
+        try:
+            info = path.lstat()
+            if info.st_size or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return False
+            if read_bytes_beneath(root, path.relative_to(root).parts, max_bytes=0) != b"":
+                return False
+        # keep: 不能证明为空时仍对账，保留另一份来源的处理和原有分项回执。
+        except (ValueError, OSError):
+            return False
+    return True
+
+
 class _WorkspaceChecks:
     """本拍只保留一批增量和一页结果。跨拍续点由原维护通道带回，跨日覆盖由投影保存。"""
 
@@ -935,6 +950,10 @@ class _WorkspaceChecks:
                 raise ValueError("invalid_index_cursor")
         except ValueError as exc:
             return dict(cursor={}, complete=True, items=0, bytes=0, errors=[dict(code="INVALID_INDEX_CURSOR", reason=str(exc))])
+        # 已有投影仍须识别截短、换代并回收旧行。只有从未建库的首轮可以省掉空写。
+        if (not self.cursor and not os.path.lexists(home_indexes.workspace_checks_path(self.home))
+                and _empty_workspace_sources(self.home.root, paths)):
+            return dict(cursor={}, complete=True, items=0, bytes=0, protected=0, errors=[])
         self.cursor.update(phase=phase, owner=self.owner)
         with home_indexes.workspace_checks(self.request) as conn:
             while phase < len(paths) and not self.spent():
