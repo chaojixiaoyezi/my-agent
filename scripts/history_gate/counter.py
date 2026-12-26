@@ -14,8 +14,8 @@ from pathlib import Path
 _HEADER = struct.Struct("=4Q")
 # 与 C 的 Place 对齐，每个槽 1 KiB。同一调用路径只保存一份路径样例。
 _SLOT = struct.Struct("=4Q64s24s168s736s")
-# 阶段编号 0 关闭记录，1 到 4 写入各自的槽。
-_PHASES = ("idle", "plain", "tool", "terminal")
+# 阶段编号 0 关闭记录，预热窗口独立保存，不混入四个正式窗口。
+_PHASES = ("idle", "plain", "tool", "terminal", "warm", "feishu")
 
 
 # 函数用途: 用当前平台的动态加载约定构建计数库。
@@ -90,6 +90,7 @@ class CounterFile:
             self.totals[group] += calls
             # 调度到同池的不同工位不应造成回归。原生线程编号、全名和调用种类保留在明细。
             pool = re.sub(r"[-_]\d+$", "", thread) or "(主线程)"
+            counts[group][pool, "(全部调用)"] += calls
             for place in set(frames) or {"(原生)/" + _label(op)}:
                 counts[group][pool, place] += calls
         if seen != self.totals.total():

@@ -18,6 +18,10 @@ def _tally(profile: dict) -> tuple[int, Counter]:
     if set(phases) != {"idle", "plain", "tool", "terminal"}:
         raise ValueError(f"counts 应包含 idle、plain、tool、terminal 四个阶段，收到 {list(phases)!r}")
     result = Counter()
+    # 旧的离线四窗口输入仍独立可用。实测的飞书和预热明细不能只给一边。
+    phases = dict(phases)
+    if "feishu" in profile or "warm" in profile:
+        phases.update(feishu=profile["feishu"], warm=profile["warm"])
     for phase, rows in phases.items():
         if not rows:
             raise ValueError(f"{phase} 没有计数行；零次调用请显式填 0")
@@ -35,6 +39,8 @@ def _tally(profile: dict) -> tuple[int, Counter]:
 def write_comparison(one: dict, ten: dict, max_extra_calls: int, out: TextIO) -> int:
     small_size, small = _tally(one)
     large_size, large = _tally(ten)
+    if {key[0] for key in small} != {key[0] for key in large}:
+        raise ValueError("两档的采样窗口不同，不能比较")
     if large_size != 10 * small_size:
         raise ValueError(f"第二份的 conversations 应是第一份的十倍，收到 {small_size} 和 {large_size}")
     if type(max_extra_calls) is not int or max_extra_calls < 0:
@@ -42,8 +48,18 @@ def write_comparison(one: dict, ten: dict, max_extra_calls: int, out: TextIO) ->
     writer = csv.writer(out, delimiter="\t", lineterminator="\n")
     writer.writerow(("阶段", "位置", "范围", "线程", "1×", "10×", "增量", "超额"))
     exceeded = False
-    for key in sorted(small.keys() | large.keys()):
+    phases = ("idle", "plain", "tool", "terminal", "feishu", "warm")
+
+    # 函数用途: 同一窗口先看真实总量，再看增量最大的调用位置及各线程的明细。
+    def order(key):
+        return (phases.index(key[0]), key[1] != "(全部调用)", key[2], small[key] - large[key], key)
+
+    for key in sorted(small.keys() | large.keys(), key=order):
         delta = large[key] - small[key]
+        # 启动期包含首次建索引和迁移，单列在表尾，绝不并入稳态开销。
+        if key[0] == "warm":
+            writer.writerow((*key, small[key], large[key], delta, "仅观察"))
+            continue
         over = delta > max_extra_calls
         writer.writerow((*key, small[key], large[key], delta, "是" if over else "否"))
         exceeded |= over
