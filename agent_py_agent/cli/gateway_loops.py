@@ -6798,7 +6798,14 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             record_discovery_page(self._registry, page)
         next_cursor = page.next_cursor
         self._wake_discovery_cursor = next_cursor
-        self._next_wake_rescan_at = _next_owner_discovery_at(time.monotonic(), interval, next_cursor)
+        now = time.monotonic()
+        self._next_wake_rescan_at = _next_owner_discovery_at(now, interval, next_cursor)
+        hints = getattr(self, "_wake_hints", None)
+        if hints is not None and next_cursor is None:
+            # 提前通知及其续页不重置常规检查。已过期的故障页仍由原退避负责，不能据此空转。
+            regular = min(hints.discovery.next_sweep_at, hints.discovery.next_review_at)
+            if now < regular < self._next_wake_rescan_at:
+                self._next_wake_rescan_at = regular
         if records.seeded:
             print(f"[gateway-background-main] wake-pending owners seeded from disk: {records.seeded}", flush=True)
 

@@ -262,6 +262,7 @@ class _ActivityDiscovery:
         self.note_owner = note_owner
         self.forget_owner = forget_owner
         self.next_sweep_at = 0.0
+        self.next_review_at = math.inf
         self.on_sweep_complete = on_sweep_complete
         self._sweep_failed = False
         # 只有同一 Gateway 的两条播种车道共用游标。独立调用者仍各自按传入位置翻页。
@@ -408,17 +409,23 @@ class _ActivityDiscovery:
         now = time.time()
         priority_cursor = self._priority_cursor
         tail = None
+        review = False
         if self._shared_sweep:
             # 最后一页也可能分拍，不能只校验 SQL 续点而沿用旧库剩余的提示。
             database = self.index.wake_database_identity()
             changes = self._changes(database, started, limit)
+            # 无目录通知时，常规两次扫盘之间仍按原间隔复核已知户。提前通知只取有信号、
+            # 未判定和到期的户。磁盘页本身已覆盖安静户，不能再按旧的完整判定时间重排一遍。
+            review = (self.revisions is None and after_cursor is None
+                      and self.next_review_at <= started < self.next_sweep_at)
             if self._priority_tail and self._priority_tail[0] == database:
                 priorities = self._priority_tail[1]
             else:
                 priorities, priority_cursor = self.index.wake_priority_page(
                     now=now, facts_before=now - self.freshness_seconds, limit=limit,
                     after=priority_cursor, expected_database=database,
-                    include_stale=self.revisions is None or self.revisions.topology is None)
+                    # 订阅尚未签完首轮目录时，变更队列还不能消费，保留原有的首轮复核。
+                    include_stale=review or (self.revisions is not None and self.revisions.topology is None))
                 priorities = list(dict.fromkeys((*priorities, *changes)))
         else:
             priorities = self.index.priority_owners(now=now, facts_before=now - self.freshness_seconds, limit=limit)
@@ -495,7 +502,9 @@ class _ActivityDiscovery:
             self._sweep_cursor = cursor
             self._priority_cursor = priority_cursor
         if page is not None and cursor is None:
-            self.next_sweep_at = time.monotonic() + self.sweep_seconds
+            completed = time.monotonic()
+            self.next_sweep_at = completed + self.sweep_seconds
+            self.next_review_at = completed + self.freshness_seconds if self.revisions is None else math.inf
             if self.revisions is not None:
                 if self._sweep_failed or self._scan_stamp != _quiet_topology(self.revisions.owners):
                     self._drop_revisions()
@@ -510,6 +519,8 @@ class _ActivityDiscovery:
         # 仅余提示时也让消费方下一拍续取；不能把提示续点当成新一轮磁盘发现。
         pending = bool(self._priority_tail or self._priority_cursor
                        or (self.revisions and self.revisions.pending(started, time.time())))
+        if review and not pending:
+            self.next_review_at = time.monotonic() + self.freshness_seconds
         if cursor is None and (pending or self._priority_refresh):
             cursor = ("", "", "")
         if not pending:

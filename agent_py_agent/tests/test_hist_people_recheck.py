@@ -1,0 +1,105 @@
+"""无目录通知的网关复查，跨进程调度和单户损坏隔离。"""
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent import owner_activity_index as activity
+from agent_py_agent.agent import owner_wake_discovery as discovery
+from agent_py_agent.agent.common import cache_freshness, settled_files
+from agent_py_agent.agent.user_space import owner_directory_index
+from agent_py_agent.tests.test_hist_people import _gateway
+from agent_py_agent.tests.test_quiet_owner_probe import _file_operations
+
+KEPT_VIEW = False
+
+
+# 函数用途: 让同一页内的墙钟和单调时钟一致，按原间隔推进，不依赖宿主负载和目录订阅。
+def _clock(patch):
+    clock = SimpleNamespace(now=time.time(), tick=time.monotonic(), perf_counter=time.perf_counter)
+    clock.time = lambda: clock.now
+    clock.time_ns = lambda: int(clock.now * 1e9)
+    clock.monotonic = lambda: clock.tick
+    for module in (discovery, activity, cache_freshness, settled_files, owner_directory_index):
+        patch.setattr(module, "time", clock)
+    patch.setattr(discovery.QuietOwnerRevisions, "create", lambda owners: None)
+    return clock
+
+
+# 函数用途: 走完本次通知或定时扫描的所有续页，统计真正检查的用户数。
+def _round(hints, clock, seconds, *, wake):
+    clock.now += seconds
+    clock.tick += seconds
+    cursor, visits = None, 0
+    for page_number in range(1, 512):
+        page = hints.discovery.page(hints.home.owners_dir, limit=16, after_cursor=cursor,
+                                    priority_wake=wake and page_number == 1)
+        visits += page.scanned
+        cursor = page.next_cursor
+        if cursor is None:
+            return visits
+    raise AssertionError("优先续页未结束")
+
+
+# 函数用途: 没有目录订阅时也只在常规轮次复核全部安静户，中间来的提前通知不重启全量扫描。
+@pytest.mark.parametrize("count", (200, 2_000))
+def test_early_wake_between_two_regular_rounds(tmp_path, monkeypatch, count):
+    with _gateway(tmp_path, count, 1_144) as (hints, owners, _):
+        history = "".join('{"run_id":"r%d","job_id":"closed","status":"succeeded","finished_at":1}\n' % i
+                          for i in range(count))
+        for key in owners:
+            folder = tmp_path / "owners/providers/feishu/users" / key[-1] / "data/scheduler"
+            folder.mkdir(parents=True)
+            (folder / "history.jsonl").write_text(history)
+            (folder / "store.json").write_text('{"jobs":{},"runs":{}}')
+        clock = _clock(monkeypatch)
+        probe = hints.discovery
+        probe.activate_revisions(hints._source_current)
+        assert probe.revisions is None
+        for _ in range(2):
+            _round(hints, clock, hints.rescan + 1, wake=False)
+        assert len(probe._settled) == len(owners) and not probe._sweep_failed
+        first = _round(hints, clock, hints.rescan + 1, wake=False)
+        planned = probe.next_sweep_at
+        key = owners[-1]
+        hints.index.note_deadline(key, "runtime_wake", clock.now - 1, revision=activity.next_hint_revision())
+        early, calls = _file_operations(monkeypatch, lambda: _round(hints, clock, 1, wake=True))
+        assert probe.next_sweep_at == planned
+        hints.index.note_deadline(key, "runtime_wake", None, revision=activity.next_hint_revision())
+        hints.index.note_activity(owners[1], clock.now)
+        hints.index.note_facts(owners[2], None, None, revision=activity.next_hint_revision())
+        changed = _round(hints, clock, 1, wake=True)
+        second = _round(hints, clock, planned - clock.tick, wake=False)
+        print("no-subscription", count, first, early, changed, second, "early-calls", sum(calls.values()))
+        assert (first, early, changed, second) == (1_144, 1, 1, 1_144)
+        assert sum(calls.values()) < 256
+
+
+# 函数用途: 上一页收割得晚或中间收到通知，都不把下一次定时复核推到一个新间隔以后。
+def test_wake_keeps_regular_review_deadline(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    from agent_py_agent.cli import gateway_loops as loops
+
+    clock = _clock(monkeypatch)
+    monkeypatch.setattr(loops, "time", clock)
+    checks = []
+    for count in (200, 2_000):
+        with _gateway(tmp_path / str(count), count) as (hints, owners, _):
+            assert _round(hints, clock, 121, wake=False) == len(owners)
+            deadline = clock.tick + hints.backstop
+            supervisor = object.__new__(loops._BackgroundMainSupervisor)
+            supervisor._registry = hints.base._active_owner_registry
+            supervisor._next_wake_rescan_at = deadline
+            hints.bind_controller("runtime_wake", supervisor)
+            clock.tick += 30
+            clock.now += 30
+            future = Future()
+            future.set_result(hints.discovery.page(hints.home.owners_dir, limit=16, after_cursor=None, priority_wake=True))
+            supervisor._apply_owner_discovery(future, None, hints.backstop)
+            checks.append(supervisor._next_wake_rescan_at - deadline)
+            assert _round(hints, clock, deadline - clock.tick, wake=False) == len(owners)
+    print("regular-drift", checks)
+    assert checks == [0, 0]
