@@ -423,8 +423,8 @@ class SchedulerTickProgress:
                 return
             due = job.get("next_run_at")
             if isinstance(due, (int, float)) and math.isfinite(due):
-                if due < min_due:
-                    min_due = float(due)
+                # 连续失败的监控退避期里不会到点；它停在过去的应跑时刻不能让空拍证明永远不成立。
+                min_due = min(min_due, max(float(due), float(job.get("backoff_until") or 0.0)))
             else:
                 return
         try:
