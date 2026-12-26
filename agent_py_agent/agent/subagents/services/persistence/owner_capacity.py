@@ -550,6 +550,7 @@ class _CapacityIndex(SubagentRunIndex):
             raise OwnerCapacityUnavailable("owner 容量库存尚未初始化")
         db.executescript("""
             PRAGMA auto_vacuum=INCREMENTAL;
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS projects (
                 path TEXT PRIMARY KEY, generation TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
                 after_run TEXT NOT NULL DEFAULT '', retirement_registered INTEGER NOT NULL DEFAULT 0,
@@ -606,32 +607,34 @@ class _CapacityIndex(SubagentRunIndex):
         ):
             if name not in columns:
                 db.execute(f"ALTER TABLE projects ADD COLUMN {name} {declaration}")
-        db.executescript("""
-            CREATE INDEX IF NOT EXISTS occupancy_capacity_active_key ON occupancy(project,run_id) WHERE active=1;
-            CREATE INDEX IF NOT EXISTS occupancy_tombstones ON occupancy(project,tombstone_at,run_id)
-                WHERE deleted=1 AND active=0 AND intent IS NULL;
-            CREATE INDEX IF NOT EXISTS projects_capacity_unproven ON projects(path)
-                WHERE complete=0 AND capacity_slots IS NULL;
-            CREATE TABLE IF NOT EXISTS residual_total (value INTEGER NOT NULL);
-            INSERT INTO residual_total SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM residual_total);
-            CREATE TRIGGER IF NOT EXISTS capacity_residual_insert AFTER INSERT ON projects
-                WHEN NEW.capacity_slots>0
-                BEGIN UPDATE residual_total SET value=value+NEW.capacity_slots; END;
-            CREATE TRIGGER IF NOT EXISTS capacity_residual_update AFTER UPDATE OF capacity_slots ON projects
-                WHEN coalesce(NEW.capacity_slots,0)!=coalesce(OLD.capacity_slots,0)
-                BEGIN UPDATE residual_total SET value=value+coalesce(NEW.capacity_slots,0)
-                    -coalesce(OLD.capacity_slots,0); END;
-            CREATE TRIGGER IF NOT EXISTS capacity_residual_delete AFTER DELETE ON projects
-                WHEN OLD.capacity_slots>0
-                BEGIN UPDATE residual_total SET value=value-OLD.capacity_slots; END;
-            CREATE TABLE IF NOT EXISTS capacity_maintenance_progress (
-                only_row INTEGER PRIMARY KEY CHECK(only_row=1), after_project TEXT NOT NULL DEFAULT '',
-                retry_pass INTEGER NOT NULL DEFAULT 0
-            );
-            INSERT OR IGNORE INTO capacity_maintenance_progress(only_row) VALUES(1);
-            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            PRAGMA user_version=4;
-        """)
+        # 后半段含触发器，逐条执行以免第二次 executescript 提前提交表和补列。
+        for statement in (
+            "CREATE INDEX IF NOT EXISTS occupancy_capacity_active_key ON occupancy(project,run_id) WHERE active=1",
+            "CREATE INDEX IF NOT EXISTS occupancy_tombstones ON occupancy(project,tombstone_at,run_id) "
+            "WHERE deleted=1 AND active=0 AND intent IS NULL",
+            "CREATE INDEX IF NOT EXISTS projects_capacity_unproven ON projects(path) "
+            "WHERE complete=0 AND capacity_slots IS NULL",
+            "CREATE TABLE IF NOT EXISTS residual_total (value INTEGER NOT NULL)",
+            "INSERT INTO residual_total SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM residual_total)",
+            "CREATE TRIGGER IF NOT EXISTS capacity_residual_insert AFTER INSERT ON projects "
+            "WHEN NEW.capacity_slots>0 "
+            "BEGIN UPDATE residual_total SET value=value+NEW.capacity_slots; END",
+            "CREATE TRIGGER IF NOT EXISTS capacity_residual_update AFTER UPDATE OF capacity_slots ON projects "
+            "WHEN coalesce(NEW.capacity_slots,0)!=coalesce(OLD.capacity_slots,0) "
+            "BEGIN UPDATE residual_total SET value=value+coalesce(NEW.capacity_slots,0) "
+            "-coalesce(OLD.capacity_slots,0); END",
+            "CREATE TRIGGER IF NOT EXISTS capacity_residual_delete AFTER DELETE ON projects "
+            "WHEN OLD.capacity_slots>0 "
+            "BEGIN UPDATE residual_total SET value=value-OLD.capacity_slots; END",
+            "CREATE TABLE IF NOT EXISTS capacity_maintenance_progress ( "
+            "only_row INTEGER PRIMARY KEY CHECK(only_row=1), after_project TEXT NOT NULL DEFAULT '', "
+            "retry_pass INTEGER NOT NULL DEFAULT 0 "
+            ")",
+            "INSERT OR IGNORE INTO capacity_maintenance_progress(only_row) VALUES(1)",
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+            "PRAGMA user_version=4",
+        ):
+            db.execute(statement)
         self._ensure_capacity_generation_id(db)
         return True
 

@@ -455,7 +455,9 @@ class SubagentRunIndex:
     # LLM: 只复用原DDL和八项旧源采样，原始运行目录保留且partial不得冒充完整覆盖。
     # 函数用途: 在当前连接重装查找表与原覆盖元数据，不同步扫描历史。
     def _install(self, db):
+        # executescript 会先提交已有事务，故在脚本内开始，交给连接池复核身份后统一提交。
         db.executescript("""
+                    BEGIN IMMEDIATE;
                     CREATE TABLE IF NOT EXISTS runs (
                         run_id TEXT PRIMARY KEY, active INTEGER NOT NULL,
                         audit_epoch INTEGER, updated REAL NOT NULL, pending INTEGER NOT NULL DEFAULT 0
