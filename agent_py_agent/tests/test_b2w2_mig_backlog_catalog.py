@@ -145,18 +145,22 @@ def test_backlog_seals_segments_by_byte_target_and_bounds_manifest_writes(tmp_pa
     manifest_path, checkpoint_path = sm.manifest_path(root), root / "data/storage-migration/checkpoint.json"
     writes = collections.Counter()
     sizes = {"checkpoint": 0}
-    real_write = sm.write_json_file_atomic_unlocked
 
-    def counting(path, payload, *args):
-        result = real_write(path, payload, *args)
-        name = "manifest" if Path(path) == manifest_path else "checkpoint"
-        writes[name] += 1
-        writes[name + "_bytes"] += os.stat(path).st_size
-        if Path(path) == checkpoint_path:
-            sizes["checkpoint"] = max(sizes["checkpoint"], os.stat(path).st_size)
-        return result
+    def counted(real_write):
+        def counting(path, payload, *args):
+            result = real_write(path, payload, *args)
+            name = "manifest" if Path(path) == manifest_path else "checkpoint"
+            writes[name] += 1
+            writes[name + "_bytes"] += os.stat(path).st_size
+            if Path(path) == checkpoint_path:
+                sizes["checkpoint"] = max(sizes["checkpoint"], os.stat(path).st_size)
+            return result
 
-    monkeypatch.setattr(sm, "write_json_file_atomic_unlocked", counting)
+        return counting
+
+    # 清单走带落盘等待的私有写入，检查点走普通写入，两个入口都要数到。
+    for entry in ("write_private_json_file_atomic_unlocked", "write_json_file_atomic_unlocked"):
+        monkeypatch.setattr(sm, entry, counted(getattr(sm, entry)))
     slices = _drain(root, _BUDGET)
     manifest = sm.read_manifest(root)
     errors, missing, duplicates = _oracle(root, expected)
@@ -174,7 +178,7 @@ def test_backlog_seals_segments_by_byte_target_and_bounds_manifest_writes(tmp_pa
         segments += len(listed)
     assert slices > 5 * segments  # many more productive slices than sealed segments
     # one catalog write per sealed segment or state transition, never one per slice
-    assert writes["manifest"] <= segments + 2 * len(sm.DOMAIN_ORDER)
+    assert 0 < writes["manifest"] <= segments + 2 * len(sm.DOMAIN_ORDER)
     assert manifest_path.stat().st_size < 64 * 1024 and sizes["checkpoint"] < 16 * 1024
     assert _archive_files(root) == {item["relative_path"] for domain in ("runtime", "audit")
                                     for item in manifest["domains"][domain]["sealed_segments"]}
@@ -380,10 +384,14 @@ def test_two_idle_owners_rotate_without_reading_a_full_manifest(tmp_path, monkey
 
     cycle()  # first visit of each domain sets the caught-up baseline
     reads, writes = [], []
-    real_read, real_write = sm.read_manifest, sm.write_json_file_atomic_unlocked
+    real_read = sm.read_manifest
     monkeypatch.setattr(sm, "read_manifest", lambda root: (reads.append(root), real_read(root))[1])
-    monkeypatch.setattr(sm, "write_json_file_atomic_unlocked",
-                        lambda path, *args: (writes.append(path), real_write(path, *args))[1])
+
+    def noted(real_write):
+        return lambda path, *args: (writes.append(path), real_write(path, *args))[1]
+
+    for entry in ("write_private_json_file_atomic_unlocked", "write_json_file_atomic_unlocked"):
+        monkeypatch.setattr(sm, entry, noted(getattr(sm, entry)))
     identities = [os.stat(sm.manifest_path(owner)) for owner in owners]
     receipts = cycle() + cycle() + cycle()
     assert len(receipts) == 24 and not any(receipt["rows"] or receipt["segments"] for receipt in receipts)

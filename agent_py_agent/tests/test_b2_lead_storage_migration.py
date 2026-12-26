@@ -300,8 +300,9 @@ def test_quiet_passes_leave_the_manifest_untouched_and_a_later_append_still_resu
     assert {entry["state"] for entry in settled["domains"].values()} == {"verified"}
     before = os.stat(path)
     writes, reads = [], []
-    real_write, real_read = sm.write_json_file_atomic_unlocked, sm.read_manifest
-    monkeypatch.setattr(sm, "write_json_file_atomic_unlocked",
+    # 清单每次整份替换都走带落盘等待的私有写入，数清单要看这一个入口。
+    real_write, real_read = sm.write_private_json_file_atomic_unlocked, sm.read_manifest
+    monkeypatch.setattr(sm, "write_private_json_file_atomic_unlocked",
                         lambda *args: (writes.append(1) if args[0] == path else None, real_write(*args))[1])
     monkeypatch.setattr(sm, "read_manifest", lambda root: (reads.append(1), real_read(root))[1])
     receipts = [_run(tmp_path) for _ in range(3 * len(sm.DOMAIN_ORDER))]  # three idle passes over four domains
