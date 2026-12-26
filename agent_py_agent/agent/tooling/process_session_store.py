@@ -53,6 +53,7 @@ from .process_session_commit import (
     ProcessSessionCommitReceipt,
     _checked_process_list_path,
     _process_list_path,
+    _read_process_list_db,
     _record_digest,
     _validate_redo,
     commit_process_records,
@@ -1537,6 +1538,51 @@ class ProcessSessionStore:
         )
         return None if errors else len(records)
 
+    # 函数用途: 只返回有本任务通知目标的非终态，局部错误随已核实的下限一起交给调用者。
+    def active_task_records(self, task_id: str) -> ProcessSessionListReport:
+        if not task_id:
+            raise ValueError("后台命令计数需要任务编号")
+        records, errors = self._load_records_projection_cached(active_only=True, task_id=task_id)
+        return ProcessSessionListReport(
+            [deepcopy(r) for r in records if not r.get("activation_scope") and process_completion_task(r) == task_id],
+            [deepcopy(error) for error in errors],
+        )
+
+    # 函数用途: 按任务索引选出仍在运行的候选，逐件按原文件核验，绝不将子集发布成完整列表。
+    def _indexed_active_task(self, task_id: str, deadline: float):
+        stamp = _process_list_stamp(self.root)
+        try:
+            with _read_process_list_db(self.root) as db:
+                db.execute("BEGIN")
+                if not db.execute("SELECT 1 FROM publication JOIN completion_coverage USING(generation) "
+                                  "WHERE stamp=?", (stamp,)).fetchone():
+                    return None
+                rows = db.execute(
+                    "SELECT c.session_id,s.digest FROM completion_tasks c LEFT JOIN sessions s USING(session_id) "
+                    "WHERE c.task_id=? AND (s.terminal=0 OR s.terminal IS NULL) LIMIT ?",
+                    (task_id, _PROCESS_SESSION_SCAN_MAX_ENTRIES + 1),
+                ).fetchall()
+        # absent: 老目录还没有本代任务索引，沿用原有界活动投影，保留其中的逐条错误。
+        except (FileNotFoundError, sqlite3.Error):
+            return None
+        records, errors = [], []
+        for sid, digest in rows:
+            if time.monotonic() >= deadline or len(records) + len(errors) >= _PROCESS_SESSION_SCAN_MAX_ENTRIES:
+                errors.extend(self._incomplete_list("task_page")[1])
+                break
+            try:
+                record = _read_completion_candidate(self.root, sid)
+                if (record is None or _record_digest(record) != digest or process_completion_task(record) != task_id
+                        or record["status"] in PROCESS_TERMINAL_STATUSES or record.get("activation_scope")):
+                    raise ProcessSessionScanIncomplete("source_changed")
+                records.append(record)
+            except (OSError, TypeError, ValueError, RecursionError, ProcessSessionScanIncomplete) as exc:
+                errors.append(process_session_error_report(exc, "process_session_store.task", path=self.root))
+        _raise_if_process_redo_pending(self.root)
+        if stamp != _process_list_stamp(self.root):
+            errors.extend(self._incomplete_list("source_changed")[1])
+        return records, errors
+
     def list_projection_current(self) -> bool:
         try:
             published = process_list_publication(self.root)
@@ -1818,6 +1864,10 @@ class ProcessSessionStore:
             max_ms = budget.pop("max_ms", _PROCESS_SESSION_SCAN_BASE_MS)
             if not math.isfinite(max_ms) or max_ms <= 0:
                 raise ValueError("invalid process record scan budget")
+            if active_only and task_id:
+                selected = self._indexed_active_task(task_id, started + max_ms / 1000)
+                if selected is not None:
+                    return selected
             if pending_only:
                 candidates = self._indexed_pending_records(task_id, started + max_ms / 1000)
                 if candidates is not None:

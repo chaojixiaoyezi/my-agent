@@ -807,8 +807,8 @@ class ProcessRegistry:
     # LLM: 枚举先刷新权威；业务范围显式排除共享激活，redo 故障不能回退到旧成功视图。
     #   每次枚举顺带非阻塞reap待退出host，即使原会话已经被移除或已发完成通知。
     # 函数用途: 列出当前范围的后台会话，并单列损坏或恢复错误。
-    def list_report(self, access_scope: ProcessAccessScope | None = None,
-                    store_root: str | Path | None = None) -> tuple[list[dict[str, Any]], list[dict[str, object]]]:
+    def list_report(self, access_scope: ProcessAccessScope | None = None, store_root: str | Path | None = None,
+                    *, active_task_id: str | None = None) -> tuple[list[dict[str, Any]], list[dict[str, object]]]:
         self._drain_pending_reap()
         if store_root:
             roots = (str(Path(store_root).expanduser().resolve(strict=False)),)
@@ -818,7 +818,12 @@ class ProcessRegistry:
         errors = []
         records = []
         for root in roots:
-            payloads, read_errors = ProcessSessionStore(root).list_records()
+            store = ProcessSessionStore(root)
+            if active_task_id is None:
+                payloads, read_errors = store.list_records()
+            else:
+                active = store.active_task_records(active_task_id)
+                payloads, read_errors = active.records, active.load_errors
             errors.extend(read_errors)
             for payload in payloads:
                 record = BackgroundProcess.from_record(payload, store_root=Path(root))
