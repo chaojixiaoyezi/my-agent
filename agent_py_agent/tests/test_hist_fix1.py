@@ -21,6 +21,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_store.curator_inputs import _audit_input
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.home_indexes import task_ref_projection
+from agent_py_agent.tests import test_hist_usage as history
 from agent_py_agent.tests import test_killed_background_turn as killed
 from agent_py_agent.tests import test_scheduled_round_after_sudden_death as lives
 from agent_py_agent.tests.test_hist_memory import _file_calls, _publish
@@ -242,3 +243,39 @@ def test_task_folders(tmp_path, channel):
     print(channel, "任务目录（使用账、策展）", costs, outcomes)
     assert outcomes == [(2, [old, reused], 2, 0, 1, 1, False)] * 2
     assert all(b <= a + 4 for a, b in zip(*costs, strict=True))
+
+
+# 函数用途: 一条不可转换的本地日期只标坏该轮，原值原位保留，同批和下批都能照常结算。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_bad_round_dates(tmp_path, provider):
+    costs, results = [], []
+    now = time.time()
+    for count in (5000, 50000):
+        home = history._home(tmp_path / str(count), provider)
+        root = home.owner_home_dir
+        history._seed_usage(home, count, now)
+        first, second, good = [history._pending(root, i, now, "pwd")["run_id"] for i in range(50001, 50004)]
+        with usage.usage_connection(root) as db:
+            db.execute("UPDATE usage_rounds SET started_at=? WHERE run_id=?", ("bad", first))
+            db.execute("UPDATE usage_rounds SET ended_at=? WHERE run_id=?", (1e30, second))
+        with _file_calls() as calls:
+            result = usage.run_owner_usage_maintenance_isolated(home, now=now)
+        costs.append(len(calls))
+        with usage.usage_connection(root) as db:
+            rows = db.execute("SELECT run_id,coverage,tool_calls FROM usage_rounds WHERE run_id IN (?,?,?) "
+                              "ORDER BY run_id", (first, second, good)).fetchall()
+            assert db.execute("SELECT started_at FROM usage_rounds WHERE run_id=?", (first,)).fetchone()[0] == "bad"
+            assert db.execute("SELECT ended_at FROM usage_rounds WHERE run_id=?", (second,)).fetchone()[0] == 1e30
+            assert not db.execute("SELECT 1 FROM usage_invocations WHERE run_id IN (?,?)", (first, second)).fetchone()
+            if result["executed"]:
+                for task, field in ((first, "started_at"), (second, "ended_at")):
+                    error = usage._state(db, "lookup_retry:" + task, {})
+                    assert error["reason"] == f"invalid_{field}" and error["error_type"]
+        results.append((result["executed"], list(map(tuple, rows))))
+        if result["executed"]:
+            assert result["calls"] == 1 and not result["partial"]
+            assert {error.split(":")[0] for error in result["unreadable"]} == {"invalid_started_at", "invalid_ended_at"}
+            assert usage.run_owner_usage_maintenance(home, now=now + 1)["rounds"] == 0
+    print(provider, "坏日期隔离", costs, results)
+    assert results == [(True, [(first, "error", 0), (second, "error", 0), (good, "complete", 1)])] * 2
+    assert costs[1] <= costs[0] + 4

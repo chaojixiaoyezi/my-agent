@@ -233,8 +233,30 @@ def _sealed_before(name: str, floor: float) -> bool:
     return last + 2 * 86400.0 < floor
 
 
+# 函数用途: 在计算整批时间下限前逐行转换，不能让坏时间混入比较或日期运算。
+def _round_days(rounds, errors):
+    days = {}
+    for item in rounds:
+        run_id = item["run_id"]
+        field = "started_at"
+        try:
+            start = item[field]
+            first = date.fromtimestamp(start) - timedelta(days=1)
+            field = "ended_at"
+            # 单独查调用的读者允许只给起始时刻，待办表始终同时提供两个值。
+            end = item.get(field, start)
+            last = date.fromtimestamp(end) + timedelta(days=1)
+            if end < start:
+                raise ValueError("轮次结束时间早于开始时间")
+        except (OSError, ValueError, OverflowError, TypeError) as exc:
+            errors[run_id] = {"reason": f"invalid_{field}", "error_type": type(exc).__name__}
+            continue
+        days[run_id] = first, last
+    return days
+
+
 # 函数用途: 一批只读一次公共来源，优先取实际绑定的工作区，未定位的再按轮次日期找。
-def _round_index_paths(owner_home: Path, rounds, bound) -> tuple[Path, ...]:
+def _round_index_paths(owner_home: Path, days, bound) -> tuple[Path, ...]:
     from ..common.tool_output_paths import (
         check_tool_output_index_deadline,
         task_tool_output_index,
@@ -243,14 +265,13 @@ def _round_index_paths(owner_home: Path, rounds, bound) -> tuple[Path, ...]:
 
     check_tool_output_index_deadline()
     runs, own = owner_home / "runs", []
-    for item in rounds:
-        if item["run_id"] in bound:
-            own.append(bound[item["run_id"]])
+    for run_id, (first, last) in days.items():
+        if run_id in bound:
+            own.append(bound[run_id])
             continue
-        first = date.fromtimestamp(item["started_at"]) - timedelta(days=1)
-        last = date.fromtimestamp(item.get("ended_at") or item["started_at"]) + timedelta(days=1)
+        key = owner_run_storage_key(run_id)
         for offset in range((last - first).days + 1):
-            folder = runs / (first + timedelta(days=offset)).isoformat() / owner_run_storage_key(item["run_id"])
+            folder = runs / (first + timedelta(days=offset)).isoformat() / key
             if (index := task_tool_output_index(owner_home, folder)) is not None:
                 own.append(index)
     return (*tool_output_index_paths_for_lookup(owner_home, include_history=False), *dict.fromkeys(own))
@@ -358,20 +379,23 @@ def _page_rows(owner_home, path, run_ids, deadline):
 #   deadline 到期时同样不再读并记 deferred。返回 (各轮调用, unreadable, 新扫描标记, deferred)。
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
 def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
-                        margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None):
+                        margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None,
+                        date_errors=None):
     from ..common.nofollow_fs import open_readonly_file_beneath
     from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
     from ..memory_archive.control_plane import bound_tool_indexes
     from ..user_space import read_packed_run_file
 
-    wanted = frozenset(item["run_id"] for item in rounds)
+    errors = {} if date_errors is None else date_errors
+    days = _round_days(rounds, errors)
+    wanted = frozenset(days)
     found: dict[str, dict[str, dict]] = {run_id: {} for run_id in wanted}
-    unreadable: list[str] = []
+    unreadable = [f"{error['reason']}:{error['error_type']}" for error in errors.values()]
     observed: dict[str, dict] = {}
     deferred: set[str] = set()
     if not wanted:
         return {}, unreadable, observed, deferred
-    floor = min(item["started_at"] for item in rounds) - margin_seconds
+    floor = min(item["started_at"] for item in rounds if item["run_id"] in wanted) - margin_seconds
     wanted_bytes = frozenset(run_id.encode() for run_id in wanted)
     anchor = Path(owner_home).expanduser().resolve(strict=False)
     marks = marks if isinstance(marks, dict) else {}
@@ -404,7 +428,7 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
 
     bound = bound_tool_indexes(anchor, wanted)
     by_path = {path: run_id for run_id, path in bound.items()}
-    for path in _round_index_paths(anchor, rounds, bound):
+    for path in _round_index_paths(anchor, days, bound):
         if _sealed_before(path.name, floor):
             continue
         run_id = by_path.get(path)
@@ -726,10 +750,10 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
         raise ValueError("脚本指纹属于其他用户，未开始抽取，请按本轮用户重新建立指纹表")
     with usage_connection(owner_home) as conn:
         marks = _state(conn, "index_marks", {})
-    timed_out = set()
+    timed_out, date_errors = set(), {}
     calls, unreadable, observed, deferred = collect_round_calls(
         owner_home, rounds, marks, allow_full_scan=allow_full_scan, deadline=deadline,
-        timed_out=timed_out if pending_only else None)
+        timed_out=timed_out if pending_only else None, date_errors=date_errors)
     timeouts = errors = 0
     if pending_only and any(calls.values()):
         # 工具索引读取期间另一拍可能已结算。先排除失效轮，再在落账时复核一次。
@@ -738,7 +762,7 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
     prepared, failed = {}, set()
     for item in rounds:
         run_id = item["run_id"]
-        if run_id in deferred or run_id in timed_out:
+        if run_id in deferred or run_id in timed_out or run_id in date_errors:
             continue
         try:
             prepared[run_id] = build_round_rows(item, calls.get(run_id, []), scripts, now=current)
@@ -758,6 +782,15 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
         built = []
         for item in rounds:
             run_id = item["run_id"]
+            if run_id in date_errors:
+                # 保留原值和行号，沿用本轮查找状态保存原因，不再排队、不生成调用或技能结果。
+                if not pending_only:
+                    _insert_pending(conn, item, now=current)
+                changed = conn.execute("UPDATE usage_rounds SET coverage='error',extracted_at=? "
+                                       "WHERE run_id=? AND coverage='pending'", (current, run_id))
+                if changed.rowcount:
+                    _save_state(conn, "lookup_retry:" + run_id, date_errors[run_id])
+                continue
             if run_id in deferred and run_id not in timed_out:
                 _insert_pending(conn, item, now=current)
                 continue
