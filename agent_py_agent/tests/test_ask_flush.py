@@ -12,9 +12,9 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.agent_core import runtime_mixin
 from agent_py_agent.agent.agent_core.orchestration.pending_inbox import _child_ids
-from agent_py_agent.agent.gateway_parts import read_json_file, recovery, request_worker
-from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
+from agent_py_agent.agent.gateway_parts import queue_service, read_json_file, recovery, request_worker
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
@@ -22,6 +22,7 @@ from agent_py_agent.agent.gateway_parts.request_continuation import GatewayReque
 from agent_py_agent.agent.llm_scale.cost_ledger import CostLedger
 from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity, run_index
+from agent_py_agent.agent.tooling._filesystem_write import WriteFileTool
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.test_decisive_gateway_stop_restart import _ask, _owner_agent, _Wire, http
 from agent_py_agent.tests.test_gateway_restart_resume import _drive
@@ -191,10 +192,12 @@ def test_waits_in_order(tmp_path, monkeypatch, owner):
                     ("runtime", "record_run_creation"), ("runtime", "settle_run_and_task_together"),
                     ("gateway", "_commit_gateway_terminal_request")]
         for number, waiting in enumerate(results):
+            if number == 1:
+                expected.insert(3, ("gateway", "persist_gateway_request_task_binding"))
             if number == 2:
-                expected.insert(3, ("runtime", "claim_tool_operation"))
+                expected.insert(4, ("runtime", "claim_tool_operation"))
                 # 原子发布后另存文件身份。缺少这份证明时，原子追加不能自动确认成功。
-                expected.insert(4, ("runtime", "record_publication"))
+                expected.insert(5, ("runtime", "record_publication"))
             assert len(waiting) == len(expected), [(store, stack[:12]) for store, stack in waiting]
             for (db, stack), (store, caller) in zip(waiting, expected, strict=True):
                 assert db == store and caller in stack
@@ -231,7 +234,32 @@ def _capture_run(root, owner, tool, stop):
         mark("accepted")
         claim = claim_request(paths, pending)
         mark("claimed")
-        model.hold = tool
+        if tool == "append":
+            model = _Append(["A"])
+            execute = WriteFileTool.execute
+            promote = GatewayTaskBindingWriter.__call__
+
+            # 函数用途: 记录任务目录和原执行代次都已挂回网关的时刻。
+            def promoted(writer, link):
+                result = promote(writer, link)
+                assert result
+                mark("promoted")
+                return result
+
+            patch.setattr(GatewayTaskBindingWriter, "__call__", promoted)
+
+            # 函数用途: 文件和原子发布凭据都已生效，工具还没交回结果。
+            def written(writer, params):
+                result = execute(writer, params)
+                assert result.ok
+                target = writer.resolve_write_path("fixture.txt")
+                (root / "destination").write_text(str(target.relative_to(root)))
+                mark("published")
+                return result
+
+            patch.setattr(WriteFileTool, "execute", written)
+        else:
+            model.hold = tool
         model.main_calls = 0
 
         bind = GatewayTaskBindingWriter.bind_runtime_authority
@@ -250,6 +278,16 @@ def _capture_run(root, owner, tool, stop):
             return model(request)
 
         patch.setattr(http, "post_json", on_model)
+        settle = runtime_mixin.settle_run_and_task_together
+
+        # 函数用途: 在个人库真正提交后计长，不能把投递时才写出的后续页算进去。
+        def settled(settle_run, repo, store, *, run_id, task_id):
+            result = settle(settle_run, repo, store, run_id=run_id, task_id=task_id)
+            assert result
+            mark("settled")
+            return result
+
+        patch.setattr(runtime_mixin, "settle_run_and_task_together", settled)
         publish = request_worker._publish_claimed_terminal_projections
 
         # 函数用途: 终态已发布而投影尚未写入的时刻。
@@ -266,38 +304,52 @@ def _capture_run(root, owner, tool, stop):
 
 @pytest.mark.parametrize(("owner", "gw_cut", "user_cut"), [
     ("tui", "claimed", "accepted"), ("tui", "bound", "created"), ("feishu", "claimed", "created"),
-    ("tui", "claimed", "delivered"), ("feishu", "delivered", "delivered"),
+    ("tui", "claimed", "settled"), ("feishu", "delivered", "settled"),
+    ("tui", "promoted", "created"), ("feishu", "promoted", "created"),
+    ("tui", "promoted", "published"), ("feishu", "promoted", "published"),
+    ("tui", "published", "published"), ("feishu", "published", "published"),
 ])
 # 函数用途: 切掉断电丢失的尾巴，新进程按原请求号恢复，只能有一份成功终答。
 def test_restart_after_cut(tmp_path, monkeypatch, owner, gw_cut, user_cut):
     cmd = ("from pathlib import Path; from agent_py_agent.tests.test_ask_flush import _capture_run; "
-           "import sys; _capture_run(Path(sys.argv[1]), sys.argv[2], 'tool', sys.argv[3])")
-    stop = "bound" if user_cut != "delivered" else "end"
-    child = subprocess.run([sys.executable, "-c", cmd, str(tmp_path), owner, stop], timeout=45)
+           "import sys; _capture_run(Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4])")
+    append = user_cut == "published"
+    stop = "published" if append else "end" if user_cut == "settled" else "bound"
+    if gw_cut == "promoted" and user_cut == "created":
+        stop = "promoted"
+    tool = "append" if append or stop == "promoted" else "tool"
+    child = subprocess.run([sys.executable, "-c", cmd, str(tmp_path), owner, tool, stop],
+                           timeout=45)
     assert child.returncode == 71
     rid, gateway, runtime, cuts = json.loads((tmp_path / "cuts.json").read_text())
     _cut_wal(Path(gateway), cuts[gw_cut][0])
     _cut_wal(Path(runtime), cuts[user_cut][1])
-    model = _Model(None)
+    model = _Append(["A"], offset=100) if append else _Model(None)
     monkeypatch.setattr(http, "post_json", model)
     successor = _owner_agent(tmp_path, owner)
     paths = gateway_paths(successor)
     with kept_files.writable_process_scope(True), ThreadPoolExecutor(max_workers=4) as pool:
         kept_files.enable_gateway_on_startup(paths.root)
         ensure_gateway_folders(paths)
-        if gw_cut == "bound":
+        if gw_cut in {"bound", "promoted"}:
             row = read_json_file(paths.processing / f"{rid}.json")
             assert row["runtime_authority"]["request_id"] == rid
         report = recovery.recover_gateway_processing_requests(paths, startup=True, agent=successor)
         pending = paths.inbox / f"{rid}.json"
         if report["requeued"]:
-            update_json_file_atomic(pending, lambda row: {**row, "not_before_at": 0})
+            eligible = read_json_file(pending)["not_before_at"]
+            monkeypatch.setattr(queue_service, "_claim_wall_now", lambda now=None: eligible if now is None else now)
         if kept_files.exists(pending):
             _drive(successor, paths, claim_request(paths, pending), GatewayRequestContinuations(pool))
         terminal = read_json_file(paths.terminal / pending.name)
         assert terminal["terminal_response"]["ok"], terminal["terminal_response"]
         assert "RESUMED" in terminal["terminal_response"]["response"], terminal["terminal_response"]
-        assert model.main_calls == int(user_cut != "delivered")
+        if append:
+            target = tmp_path / (tmp_path / "destination").read_text()
+            assert target.is_relative_to(tmp_path) and target.read_text() == "A\n"
+            assert model.main_calls == 2
+        else:
+            assert model.main_calls == int(user_cut != "settled")
         assert not kept_files.exists(pending)
         assert not kept_files.exists(paths.processing / pending.name)
         assert recovery.repair_gateway_terminal_projections(paths, agent=successor, full_scan=True)[1] == []
