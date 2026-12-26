@@ -47,7 +47,7 @@ def test_finish_started_owner(history, monkeypatch, product_clock):
 
 
 # 函数用途: 损坏的调度记录留在池内，复查越等越久，收到活动立即再核实。
-def test_retire_stalled_owner(history, product_clock):
+def test_retire_stalled_owner(history, product_clock, capsys):
     ledger = history / "data/scheduler/store.json"
     ledger.parent.mkdir(parents=True, exist_ok=True)
     ledger.write_bytes(b"{")
@@ -74,6 +74,8 @@ def test_retire_stalled_owner(history, product_clock):
     ledger.unlink()
     activity[key] = product_clock.now
     assert step() == (1, 1)
+    with capsys.disabled():
+        print("retirement", len(calls))
     assert 2 <= len(calls) <= 24
     assert calls[-1] - calls[-2] > calls[1] - calls[0]
 
@@ -196,7 +198,7 @@ def test_storage_stalled(stores, product_clock, capsys):
 
 
 # 函数用途: 升级完结后冷页不再交办。外部进程写入后，重启要重新拿到这个人。
-def test_storage_current(stores):
+def test_storage_current(stores, capsys):
     import subprocess
     import sys
 
@@ -218,4 +220,69 @@ def test_storage_current(stores):
                     " db.execute(\"UPDATE task_runs SET closed_at=0 WHERE task_run_id='r1'\")",
                     str(home / "runtime.db")], check=True)
     assert StorageLaneProofs("upgrade").begin(home, policy) is not None
+    with capsys.disabled():
+        print("current", checks)
     assert checks == 0
+
+
+# 函数用途: 原有复核节拍上不空转，五分钟对账和新唤醒仍然逐一进入规划。
+def test_idle_step(paths, monkeypatch, product_clock, capsys):
+    import time
+    from threading import Event
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.conversation.models import ConversationThread
+    from agent_py_agent.agent.conversation.runtime import BackgroundMainAgentScheduler
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.cli import gateway_loops as loops
+    from agent_py_agent.tests.support.slice_clock import module_clock
+
+    home = paths.owner_home_dir
+    part = "conversations" if home.name == "main" else "workspace/runtime/workspaces/ws_feishu/conversations"
+    start = time.time() + 60
+    module_clock(monkeypatch, cache_freshness, time=lambda: start)
+    with kept_files.writable_process_scope(True):
+        store = ConversationStore(home / part)
+        store.threads.write(ConversationThread(thread_id="t", canonical_user_id="u"))
+        agent = SimpleNamespace(home_paths=paths, conversation_store=store,
+                                subagents=SimpleNamespace(runtime_db=RuntimeRepository(home / "runtime.db")),
+                                config=AgentConfig(background_idle_owner_max_backoff_seconds=10))
+        scheduler = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
+        scheduler._wake_reconcile_last_at = scheduler._orphan_reclaim_last_at = start
+        supervisor = object.__new__(loops._BackgroundMainSupervisor)
+        supervisor._base_agent = agent
+        supervisor._wake_event = Event()
+        supervisor._lane_retry = loops.BackgroundLaneRetry()
+        key = id(agent)
+        supervisor._leftovers_checked = {key: scheduler}
+        origin = product_clock.now
+
+        # 函数用途: 每次都走到上一轮规划确定的复查点。
+        def step(tick):
+            product_clock.now = origin + tick
+            return supervisor._plan_owner_threads(key, scheduler, 2, active_threads=set(), active_agents=set(),
+                                                  planned_at=start + tick, planned_mono=product_clock.now,
+                                                  deadline=product_clock.now + 2)
+
+        try:
+            for i in range(6):
+                step(i * 10)
+            with (patch.object(scheduler, "prepare_tick", wraps=scheduler.prepare_tick) as prepare,
+                  patch.object(scheduler, "ready_thread_ids", wraps=scheduler.ready_thread_ids) as ready,
+                  patch.object(loops, "owner_wake_schedule", wraps=loops.owner_wake_schedule) as schedule):
+                for i in range(6, 18):
+                    step(i * 10)
+                counts = prepare.call_count, ready.call_count, schedule.call_count
+                with capsys.disabled():
+                    print("idle", counts)
+                assert not scheduler.gateway_ready_planning_incomplete()
+                store.wakes.raise_signal({"thread_id": "t", "urgency": "normal", "reason": "timer_due", "summary": "tick"})
+                assert step(173) == ["t"]
+                # 两次原定的整分钟重验保留，其他十拍不重复打开规划。
+                assert counts == (2, 2, 2)
+        finally:
+            supervisor._drop_owner_planner_scope(key)
+            scheduler.close_gateway_ready_planning()

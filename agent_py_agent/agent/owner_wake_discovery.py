@@ -3591,11 +3591,38 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
     return (True, *_schedule_view(pending, due, backoff, time.time())) if source == len(parts) else (False, False, None)
 
 
+# 函数用途: 快速复核和完整分页共用同一组日程来源。
+def _schedule_sources():
+    return (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",))
+
+
+# 函数用途: 库和进程内代次未动时，只核对上次空日程覆盖的旧目录，保留原重验期限。
+def owner_schedule_still_empty(home, owner_id, root, log):
+    key = (home.absolute(), owner_id, root.absolute())
+    with _OWNER_FACT_LOCK:
+        known = _PLANNER_SCHEDULES.get(key)
+    sources = _schedule_sources()
+    if (known is None or log is None or log != known.log or known.source != len(sources)
+            or known.pending or known.backoff is not None or known.due is not None
+            or time.monotonic() >= known.expires or known.stamp[1] != pending_schedule_stamp(root)):
+        return False
+    paths = (root.joinpath(*part) for part in (*sources, (*sources[0][:-1], "attempts")))
+    for path, saved in zip(paths, known.stamp[0], strict=True):
+        disk = saved[4:] if saved is not None and len(saved) == 10 else saved
+        info = step_looks.entry_if_there(path)
+        if info is None:
+            if disk is not None and disk[0] != -1:
+                return False
+        elif not S_ISDIR(info.st_mode) or disk != _directory_metadata(info) or not _directory_stamp_trusted(disk):
+            return False
+    return True
+
+
 def owner_wake_schedule(owner_home, owner_id, store_root, *, planner_deadline=None, advance=True):
     """仅以覆盖完整的会话队列缩短规划；原消费入口继续验证信号资格。"""
     owner_home, store_root = Path(owner_home), Path(store_root)
     key = (owner_home.absolute(), owner_id, store_root.absolute())
-    sources = (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",))
+    sources = _schedule_sources()
     try:
         relative = store_root.relative_to(owner_home)
         if ".." in relative.parts:

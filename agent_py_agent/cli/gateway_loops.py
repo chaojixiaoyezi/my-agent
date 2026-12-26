@@ -137,6 +137,7 @@ from ..agent.owner_wake_discovery import (
     discover_owner_home_page,
     discover_wake_pending_owner_page,
     owner_needs_orphan_probe,
+    owner_schedule_still_empty,
     owner_wake_schedule,
     record_discovery_page,
     scheduler_warm_candidate,
@@ -6016,6 +6017,11 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 max(int(more_due), settling, remaining - visited) if len(self._inflight) < global_limit else settling
             )
 
+    # 函数用途: 空闲复核与完整规划共用同一个退避节拍。
+    def _idle_plan_interval(self, owner_key, cap):
+        streak = self._owner_idle_streaks.get(owner_key, 0) + 1
+        return min(cap, 0.5 * (2 ** min(2 * streak - 1, 5)))
+
     def _plan_owner_threads(
         self,
         owner_key: object,
@@ -6053,6 +6059,14 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 with changing_loop_tables():
                     checked[owner_key] = scheduler
             with self._planner_sqlite_scope(owner_key), nonblocking_sqlite_checkout():
+                # 复核点照旧到达。没有续页、失败或信号，且每个准备步骤仍然空闲，才续用原节拍。
+                if (not reset and not retries and self._owner_idle_streaks.get(owner_key, 0) >= 3
+                        and self._plans_by_facts(owner_key) and isinstance(scheduler, BackgroundMainAgentScheduler)
+                        and scheduler.gateway_step_idle(planned_at)
+                        and owner_schedule_still_empty(agent.home_paths.owner_home_dir, agent.home_paths.owner_id,
+                                                      scheduler.store.storage.root, signature.database)):
+                    self._note_owner_plan(owner_key, signature, self._idle_plan_interval(owner_key, cap), planned_mono)
+                    return None
                 partial = False
                 try:
                     # 给持久唤醒留一个存储分片。窗口较短时平分余量，保持同一轮的全局截止时间。
@@ -6088,8 +6102,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                         delay = cap
                     elif not reset or retries:
                         # 新事实由每2秒一次的签名复核带来，到期点由下面的日程给出；空规划只是兜底，按 1、4、16 秒拉开。
-                        streak = self._owner_idle_streaks.get(owner_key, 0) + 1
-                        delay = min(cap, retry_delay, 0.5 * (2 ** min(2 * streak - 1, 5)))
+                        delay = min(retry_delay, self._idle_plan_interval(owner_key, cap))
                     if delay:
                         delay = self._owner_plan_idle_delay(
                             scheduler, delay, planned_at, vetoed, paged=callable(incomplete), deadline=deadline,
