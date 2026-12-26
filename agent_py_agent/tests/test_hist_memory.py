@@ -45,10 +45,10 @@ staged.replace(path)
 _observations = []
 
 
-# 函数用途: 忽略已打开描述符的包装，避免把一次打开算成两次。
+# 函数用途: 忽略已打开描述符的包装，避免把一次打开算成两次；进程定时数自己的句柄表也不是读历史。
 def _record(event, args):
     if _observations and event in ("open", "os.scandir", "os.listdir", "sqlite3.connect") and args:
-        if event != "open" or not isinstance(args[0], int):
+        if args[0] != "/dev/fd" and (event != "open" or not isinstance(args[0], int)):
             _observations[-1].append((event, str(args[0])))
 
 

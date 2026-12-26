@@ -69,6 +69,10 @@ class CounterFile:
         finally:
             struct.pack_into("=Q", self.mapping, 0, 0)
 
+    # 函数用途: 网关还在运行时读到目前为止的总调用数，只用来看它是否已经静下来。
+    def so_far(self):
+        return _HEADER.unpack_from(self.mapping)[3]
+
     # 函数用途: 进程退出后核实每次调用只入账一次，再按函数汇总含子调用的次数。
     def rows(self):
         phase, pid, lost, seen = _HEADER.unpack_from(self.mapping)

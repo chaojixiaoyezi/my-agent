@@ -21,6 +21,25 @@ from scripts.history_gate.counter import CounterFile, compile_counter
 from scripts.history_gate.gateway import gateway, isolate
 from scripts.history_gate.seed import answered, check_log, check_tools, people
 
+# 静下来的标准与验收线相同：连续一分钟，每秒不到 50 次文件调用。
+_REST_CALLS_PER_MINUTE = 3000
+# 整理旧资料的时间上限（秒）。到点照样往下量，还没停手的位置会在空闲窗口的增量里现形。
+_REST_LIMIT_SECONDS = 1800
+
+
+# 函数用途: 合成旧家第一次要转换和整理，等这些只做一次的活做完，空闲窗口才代表平时。
+def settle(calls):
+    start = time.monotonic()
+    before = calls.so_far()
+    while time.monotonic() - start < _REST_LIMIT_SECONDS:
+        threading.Event().wait(60)
+        now = calls.so_far()
+        if now - before <= _REST_CALLS_PER_MINUTE:
+            print(f"旧资料整理完，用时 {time.monotonic() - start:.0f} 秒", file=sys.stderr)
+            return
+        before = now
+    print(f"{_REST_LIMIT_SECONDS} 秒后仍未静下来，最近一分钟 {now - before} 次", file=sys.stderr)
+
 
 # 函数用途: 启动、预热及保护期独立归因，正式窗口不交叠，最后另测飞书首问。
 def windows(stack, root, calls):
@@ -34,6 +53,7 @@ def windows(stack, root, calls):
         answered(client.ask(), 0)
         client.control("/new")
         threading.Event().wait(STARTUP_GRACE_WINDOW_SECONDS)
+        settle(calls)
     durations["warm"] = time.monotonic() - boot
     start = time.monotonic()
     with calls.phase("idle"):
