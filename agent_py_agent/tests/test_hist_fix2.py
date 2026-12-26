@@ -118,3 +118,56 @@ def test_legacy_read_without_write(tmp_path, monkeypatch, capsys, owner):
             kept_files.close_connections(home)
     _show(capsys, "缺证及有证的写事务/叶目录枚举", owner, costs)
     assert costs == [(0, 1, 0, 0)] * 2
+
+
+# 函数用途: 同一冻结身份留在当前、移入历史或遇到损坏的无关历史时，退出类别和占用条件不变。
+@pytest.mark.parametrize("owner", sweep._OWNERS)
+def test_frozen_evidence(tmp_path, monkeypatch, capsys, owner):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.subagents import cancellation
+    from agent_py_agent.agent.subagents.services.persistence.service import SubAgentPersistenceService
+    from agent_py_agent.tests import test_hist_quiet as quiet
+
+    costs = []
+    for count in (5000, 50000):
+        home = tmp_path / str(count) / "owners" / owner
+        quiet._history(home, count)
+        run = "frozen"
+        manager = SimpleNamespace(workspace=home / "workspace/subagents")
+        locator = manager.workspace / run / "task.json"
+        canonical = home / "runs/task/work/agents" / run / "canonical_state.json"
+        locator.parent.mkdir(parents=True)
+        canonical.parent.mkdir(parents=True)
+        locator.write_text(json.dumps(dict(schema_version="subagent-state-locator.v1", run_id=run,
+                                          task_workspace_dir=str(home / "runs/task"),
+                                          agent_run_workspace_dir=str(canonical.parent))))
+        observed = dict(schema_version="runner_session_pool.v1", run_id=run, attempt_id="attempt",
+                        session_id="first", started_at=10, status="failed", ended_at=20,
+                        exit_evidence="worker_identity_gone")
+        other = dict(observed, session_id="other", status="completed", exit_evidence="")
+        receipt = dict(schema="runner-stop.v1", run_id=run, attempt_id="attempt", runner_session_ids=["first", "other"])
+
+        # 函数用途: 每次重新读真实定位文件和规范正文，避免沿用上一轮的进程缓存。
+        def check(current, history, sid):
+            attrs = dict(runner_session=current, runner_session_history=history, cancel_subagents={"stop_receipt": receipt})
+            canonical.write_text(json.dumps(dict(id=run, goal="任务", thought="", plan=[], status="CANCELLED",
+                                                 attributes=attrs)))
+            manager.persistence = SubAgentPersistenceService(manager, read_only=True)
+            return cancellation.checkpoint_stopped_runner(manager, run, "attempt", sid, now=30)
+
+        with sweep._measure(monkeypatch, home) as (cost, _):
+            proofs = (check(observed, [], "first"), check(other, [observed], "first"),
+                      check(observed, "坏历史", "first"), check(other, "坏历史", "other"),
+                      check(other, [observed], ""))
+        costs.append((cost["total"], proofs))
+        assert check(observed, [other], "other") == "original"
+        assert check(observed, "坏历史", "") == "unknown"
+        assert check(observed, [dict(other, status="running")], "") == "unknown"
+        assert check(other, [dict(observed, attempt_id="wrong")], "first") == "unknown"
+        with patch.object(cancellation, "runner_attempt_occupies_slot", return_value=True):
+            assert check(other, [observed], "first") == "unknown"
+    _show(capsys, "冻结取证", owner, costs)
+    assert all(proofs == ("observed", "observed", "observed", "original", "observed") for _, proofs in costs)
+    assert costs[1][0] <= costs[0][0] + 4

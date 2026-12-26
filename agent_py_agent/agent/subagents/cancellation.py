@@ -809,27 +809,36 @@ def _recorded_runner_exit(task, attempt, sid, receipt):
         wanted = receipt.get("runner_session_ids")
         if not isinstance(wanted, list) or any(not isinstance(key, str) or not key for key in wanted):
             return "unknown"
-    attrs = task.attributes or {}
-    history = attrs.get("runner_session_history", [])
-    if not isinstance(history, list):
-        return "unknown"
+    current = runner_session_of(task)
     sessions = {}
-    for item in [*history, runner_session_of(task)]:
-        if isinstance(item, dict) and item.get("run_id") == task.id and item.get("attempt_id") == attempt:
-            sessions[item.get("session_id")] = item
+    if (current.get("run_id") == task.id and current.get("attempt_id") == attempt
+            and current.get("session_id") in wanted):
+        sessions[current["session_id"]] = current
+    missing = set(wanted).difference(sessions)
+    if missing or not wanted:
+        history = (task.attributes or {}).get("runner_session_history", [])
+        if not isinstance(history, list):
+            return "unknown"
+        for item in history:
+            if (isinstance(item, dict) and item.get("run_id") == task.id and item.get("attempt_id") == attempt
+                    and isinstance(item.get("session_id"), str) and item["session_id"] in missing):
+                sessions[item["session_id"]] = item
+    observed = False
     for key in wanted:
         item = sessions.get(key)
         if (not item or item.get("schema_version") != "runner_session_pool.v1"
-                or item.get("status") not in {"completed", "failed"}):
+                or item.get("status") not in ("completed", "failed")):
             return "unknown"
         ended = item.get("ended_at")
-        if not (type(ended) in (int, float) and math.isfinite(ended)
-                and ended > 0 and ended >= item.get("started_at", 0)):
+        started = item.get("started_at", 0)
+        if not (type(ended) in (int, float) and math.isfinite(ended) and type(started) in (int, float)
+                and math.isfinite(started) and ended > 0 and ended >= started):
             return "unknown"
+        observed |= item.get("exit_evidence") == "worker_identity_gone"
     if (runner_attempt_occupies_slot(task.id, attempt)
             or is_interruptible_registered(f"subagent-runner-attempt:{task.id}:{attempt}")):
         return "unknown"
-    return "original"
+    return "observed" if observed else "original"
 
 
 # 函数用途: 按定位文件和规范正文的两份代次读取原任务，未退出者每次照常核对物理身份。
@@ -842,17 +851,14 @@ def checkpoint_stopped_runner(manager, run_id, attempt, sid, *, now):
     if task.id != run_id:
         return "unknown"
     attrs = task.attributes or {}
-    session = attrs.get("runner_session") or {}
+    session = runner_session_of(task)
     receipt = (attrs.get("cancel_subagents") or {}).get("stop_receipt") or {}
     pid, birth = session.get("worker_pid"), session.get("worker_birth_token")
     if (session.get("schema_version") != "runner_session_pool.v1" or session.get("run_id") != run_id
             or session.get("attempt_id") != attempt or sid and session.get("session_id") != sid
-            or not sid and session.get("session_id") not in (receipt.get("runner_session_ids") or ())):
+            or not sid and session.get("session_id") not in (receipt.get("runner_session_ids") or ())
+            or session.get("status") in ("completed", "failed")):
         return _recorded_runner_exit(task, attempt, sid, receipt)
-    if session.get("status") in {"completed", "failed"}:
-        if _recorded_runner_exit(task, attempt, sid, receipt) != "original":
-            return "unknown"
-        return "observed" if session.get("exit_evidence") == "worker_identity_gone" else "original"
     if (task.status != "CANCELLED" or session.get("session_id") not in (receipt.get("runner_session_ids") or ())
             or receipt.get("pid") and (receipt["pid"], receipt.get("birth_token")) != (pid, birth)
             or receipt.get("launch_id") and receipt["launch_id"] != session.get("launch_id")
