@@ -9,6 +9,7 @@ import sqlite3
 import stat
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.bounded_read import read_at_most
@@ -468,23 +469,39 @@ def _run_payload(owner, workspace, run_id, remaining, costs):
     return payload
 
 
+@dataclass(frozen=True)
+class RunLinkProof:
+    record: dict
+    generation: tuple
+
+    @property
+    def status(self):
+        return self.record["status"]
+
+
 def link_from_run(store, thread, run_id: str, remaining, costs):
     """日常整理只核实已登记的活动编号，不领取执行，也不按目标或相邻任务补身份。"""
     from ..common.opaque_id import is_opaque_id
     from ..contracts.protocol_status import SUBAGENT_TASK_STATUSES, SUBAGENT_TERMINAL_STATUSES
     from ..runtime_db.repository import RuntimeRepository
     from ..user_space.kept_file_families import extract_user_owner_root
-    from .models import ThreadTaskLink
 
     root = store.storage.root
-    owner = Path(thread.owner_home)
-    if (not thread.owner_id or not owner.is_absolute() or not is_opaque_id(run_id, kind="run_id")
+    scope = extract_user_owner_root(root.parts)
+    if thread is None and not scope:
+        return None
+    owner = Path(thread.owner_home) if thread is not None else scope[0]
+    if (not owner.is_absolute() or not is_opaque_id(run_id, kind="run_id")
             or not root.is_relative_to(owner) or owner.resolve() != owner):
         return None
     relative = root.relative_to(owner).parts
-    scope = extract_user_owner_root(root.parts)
-    identity = ("owners", *Path(thread.owner_id).parts)
-    if scope and (scope[0] != owner or owner.parts[-len(identity):] != identity):
+
+    def same_owner(member):
+        identity = ("owners", *Path(member.owner_id).parts)
+        return (member.owner_id and member.owner_home == str(owner)
+                and (not scope or (scope[0] == owner and owner.parts[-len(identity):] == identity)))
+
+    if thread is not None and not same_owner(thread):
         return None
     if relative != ("conversations",) and not (
         len(relative) == 5 and relative[:3] == ("workspace", "runtime", "workspaces")
@@ -500,6 +517,30 @@ def link_from_run(store, thread, run_id: str, remaining, costs):
            if db.is_file() else None)
     if row is None and payload is None:
         return None
+    attrs = payload.get("attributes") if payload is not None else None
+    if thread is None:
+        # 正常收尾也可能先遇到缺链。只沿本户该次运行里的精确会话号点查。
+        if row is None and not isinstance(attrs, dict):
+            return None
+        thread_id = row["thread_id"] if row is not None else attrs.get("conversation_thread_id")
+        if not isinstance(thread_id, str) or not thread_id:
+            return None
+        thread, error = store._load_thread_report(thread_id)
+        if (error or thread is None or not same_owner(thread)
+                or thread.thread_id != thread_id or run_id not in thread.active_task_ids):
+            return None
+
+    def proof(status, goal, created_at, task_path=""):
+        # 只保留原账能证明的字段，代次只供本次单链接写入核对。
+        record = {"thread_id": thread.thread_id, "task_id": run_id, "status": status}
+        if goal:
+            record["goal"] = goal
+        if created_at:
+            record["created_at"] = created_at
+        if task_path:
+            record["task_path"] = task_path
+        return RunLinkProof(record, (tuple(row) if row is not None else None, payload))
+
     ended = False
     if row is not None:
         if (row["owner_id"], row["thread_id"]) != (thread.owner_id, thread.thread_id):
@@ -514,8 +555,7 @@ def link_from_run(store, thread, run_id: str, remaining, costs):
     if payload is None:
         # 子运行共用父任务的目标，无独立正文时不能把父任务的目标抄给子运行。
         goal = "" if row["parent_agent_run_id"] else row["goal"]
-        return ThreadTaskLink(thread.thread_id, run_id, goal, row["status"] if ended else "active", row["created_at"])
-    attrs = payload.get("attributes")
+        return proof(row["status"] if ended else "active", goal, row["created_at"])
     status = payload.get("status")
     if (payload.get("id") != run_id or payload.get("owner") != thread.owner_id
             or not isinstance(attrs, dict) or attrs.get("conversation_thread_id") != thread.thread_id
@@ -524,9 +564,8 @@ def link_from_run(store, thread, run_id: str, remaining, costs):
     terminal = status in SUBAGENT_TERMINAL_STATUSES
     if (terminal and payload.get("runner_active_attempt_id") != "") or (row is not None and ended != terminal):
         return None
-    return ThreadTaskLink(thread.thread_id, run_id, str(payload.get("goal") or ""),
-                          status.lower() if terminal else "active", float(payload.get("created_at") or 0),
-                          str(payload.get("task_dir") or ""))
+    return proof(status.lower() if terminal else "active", str(payload.get("goal") or ""),
+                 float(payload.get("created_at") or 0), str(payload.get("task_dir") or ""))
 
 
 def _canonical_subagent_loader(agent, budget):

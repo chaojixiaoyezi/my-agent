@@ -26,7 +26,6 @@ from ..common.json_io import (
     locked_json_path,
     workspace_pin_owner,
     workspace_pin_publication,
-    write_private_json_file_atomic_no_newline_unlocked,
     write_private_text_file_atomic,
 )
 from ..gateway_parts.io import (
@@ -1108,10 +1107,11 @@ class TaskStore:
 
                 try:
                     def repair():
+                        version = _file_fingerprint(self.storage.task_path(task_id))
                         proof = link_from_run(self, thread, task_id, max_bytes, result)
                         if proof is None:
                             return "unresolved_task_links"
-                        return self._repair_missing_link(thread, proof)
+                        return self._repair_missing_link(thread, proof, version, max_bytes, result)
 
                     outcome = write(repair)
                 # keep: 原始记录损坏或暂不可读时保留这一项，记录未能核实的编号并继续同页其他任务。
@@ -1153,28 +1153,27 @@ class TaskStore:
         result["complete"] = next_cursor is None
         return result
 
-    def _repair_missing_link(self, thread: ConversationThread, proof: ThreadTaskLink) -> str:
+    def _repair_missing_link(self, thread: ConversationThread, evidence, version, max_bytes, costs) -> str:
+        from .runtime_reconciliation import link_from_run
+
+        proof = ThreadTaskLink.from_dict(evidence.record)
         path = self.storage.task_path(proof.task_id)
 
         def same_member(latest):
             return (latest.thread_id == thread.thread_id and latest.owner_id == thread.owner_id
                     and latest.owner_home == thread.owner_home and proof.task_id in latest.active_task_ids)
 
-        latest, error = self._load_thread_report(thread.thread_id)
-        if error or latest is None or not same_member(latest):
-            return "unresolved_task_links"
-        # 先留下可读的历史原件。运行账没有证明的绑定信息一律不补。
-        record = {"thread_id": proof.thread_id, "task_id": proof.task_id, "status": proof.status}
-        if proof.goal:
-            record["goal"] = proof.goal
-        if proof.created_at:
-            record["created_at"] = proof.created_at
-        if proof.task_path:
-            record["task_path"] = proof.task_path
-        with locked_json_path(path, blocking=False):
-            if path.is_symlink() or not _no_task_link(_read_task_link(path, proof.task_id)):
-                return "unresolved_task_links"
-            write_private_json_file_atomic_no_newline_unlocked(path, record, durable=True)
+        def publish(data):
+            if (_record_written(path) or _current_link_payload(path, data)
+                    or _file_fingerprint(path) != version):
+                raise ValueError(f"补链前原件已变化 task={proof.task_id}")
+            latest, error = self._load_thread_report(thread.thread_id)
+            if (error or latest is None or not same_member(latest)
+                    or link_from_run(self, latest, proof.task_id, max_bytes, costs) != evidence):
+                raise ValueError(f"补链前会话成员或运行代次已变化 task={proof.task_id}")
+            return evidence.record
+
+        update_json_file_atomic(path, publish, blocking=False, durable=True)
         if proof.status not in THREAD_TASK_LINK_INACTIVE_STATUSES:
             return "rebuilt_task_links"
 
@@ -1724,17 +1723,21 @@ def _close_terminal_task_effects(store: TaskStore, link: ThreadTaskLink, current
         close_task_creation_root(store._subagent_workspace, store, link)
 
 
+class _UnconfirmedTaskEnd(Exception):
+    """缺链时没有足够的终态证据，撤销本次写入。"""
+
+
 # LLM: 仅供TaskStore.update_status，保原JSON锁/CAS；两个幂等路径也补工作区及终态策略，全部一致才零写返回。
 # 函数用途: 提交状态、修复线程成员并补偿中断的终态副作用，不把链接已完成误当作所有收尾均完成。
 def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | None:
     task_id = str(request.get("task_id") or "")
     path = store.storage.task_path(task_id)
     cached_link = store.load(task_id)
-    if cached_link is None:
-        return None
-    current = now(request.get("now"))
     requested_status = str(request.get("status") or "active")
     expected_status = str(request.get("expected_status") or "").strip().lower()
+    if cached_link is None and (expected_status or requested_status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES):
+        return None
+    current = now(request.get("now"))
     if (cached_link is not None and str(cached_link.status or "") == requested_status
             and (not expected_status or str(cached_link.status or "").strip().lower() == expected_status)):
         thread, _ = store._load_thread_report(cached_link.thread_id)
@@ -1775,10 +1778,38 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         return replace(link_current, status=requested_status).to_dict()
 
     # 重开顺序：先摘已中断标记，再写链接，最后更新索引；中途崩溃只留下未标记的已中断链接，状态查询照常核读。
-    released = (requested_status.strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES
+    released = (cached_link is not None and requested_status.strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES
                 and str(cached_link.status or "") == "interrupted"
                 and store.release_interrupted_index(cached_link.thread_id, task_id))
-    payload = update_task_link_file(path, updater)
+    if cached_link is None:
+        from ..settings.defaults import default_config_int
+        from .runtime_reconciliation import link_from_run
+
+        def finish(data):
+            nonlocal updated
+            # 先读缺失、后取得写权时，维护可能已经发表活动链接。仍按本次原账收口。
+            proof = link_from_run(store, None, task_id, default_config_int("retention_scan_slice_bytes"), {"bytes": 0})
+            if proof is None or (request.get("thread_id") and request["thread_id"] != proof.record["thread_id"]):
+                raise _UnconfirmedTaskEnd
+            status = requested_status.lower()
+            if proof.status != status and (proof.status, status) != ("done", "completed"):
+                raise _UnconfirmedTaskEnd
+            if data:
+                if data.get("thread_id") != proof.record["thread_id"] or data.get("status") != "active":
+                    raise _UnconfirmedTaskEnd
+                return updater(data)
+            if _record_written(path) or _current_link_payload(path, data):
+                raise _UnconfirmedTaskEnd
+            updated = True
+            return {**proof.record, "status": status}
+
+        try:
+            payload = update_json_file_atomic(path, finish, durable=True)
+        except _UnconfirmedTaskEnd:  # keep: 运行未结算或链接另有原件时退出写入，不能发表空对象
+            _STORE_LOGGER.info("TASK_END_UNCONFIRMED task=%s status=%s", task_id, requested_status)
+            return None
+    else:
+        payload = update_task_link_file(path, updater)
     if not updated and not already_satisfied:
         if released:
             # CAS 未命中：按链接现状重新推导，补回刚摘掉的标记。

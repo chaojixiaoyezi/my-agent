@@ -169,8 +169,13 @@ class RunnerCompletionNotifier:
         try:
             thread = parent_thread or self.tasks.thread_for(task_id)
             if thread is None:
-                return "skipped"
-            if status == TaskStatus.BLOCKED.value and self.load_task is not None:
+                # 掉电可能只丢失关联。由原收尾入口核实本户原账，补成后再按原关联找父级。
+                if self.tasks.update_status({"task_id": task_id, "status": status}) is None:
+                    return "skipped"
+                thread = self.tasks.thread_for(task_id)
+                if thread is None:
+                    return "skipped"
+            elif status == TaskStatus.BLOCKED.value and self.load_task is not None:
                 self._project_blocked_attempt(task_id)
             else:
                 self.tasks.update_status({"task_id": task_id, "status": status})

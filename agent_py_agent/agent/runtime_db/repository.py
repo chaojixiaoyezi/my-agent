@@ -1672,7 +1672,7 @@ class RuntimeRepository(
         with self._read_leaf() as conn:
             rows = conn.execute(
                 """SELECT t.owner_id,t.thread_id,t.conversation_task_id,t.goal,a.created_at,a.parent_agent_run_id,
-                          a.status,b.status AS attempt_status,b.ended_at
+                          a.status,b.status AS attempt_status,b.ended_at,a.current_attempt_id,a.current_attempt_generation
                    FROM agent_runs a
                    LEFT JOIN task_runs r ON r.task_run_id=a.task_run_id
                    LEFT JOIN tasks t ON t.task_id=r.task_id
