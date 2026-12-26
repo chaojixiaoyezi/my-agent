@@ -19,7 +19,6 @@ from ..common.cancellation import ToolCancelled
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
-    _STORE_PAYLOAD_CACHE_MAX_BYTES,
     _TERMINAL_RUN_STATUSES,
     SchedulerCancelCleanupProof,
     SchedulerHistoryIndexPending,
@@ -151,11 +150,10 @@ class _PhaseIndex:
 
     @classmethod
     def select(cls, source, jitter, previous):
-        """每代只索引一片以内的账本；大账本继续按各阶段现有分页续点推进。"""
+        """每代账本只看一遍。正文刚解析完，这一遍比解析便宜得多，账本多长都不再退回逐阶段翻页。"""
         store = source.store
         runs, jobs = store["runs"], store["jobs"]
-        if (source.generation is None or source.content is None or len(source.content) > _STORE_PAYLOAD_CACHE_MAX_BYTES
-                or len(runs) + len(jobs) > STORAGE_LANE_SLICE_ENTRIES):
+        if source.generation is None or source.content is None:
             return None
         # 时间戳不代替正文。跨拍只留下微型判空索引，不保留 owner 账本和运行上下文。
         trusted = source.trusted_at_read
@@ -469,12 +467,14 @@ class SchedulerTickProgress:
         supervisor = getattr(service, "round_supervision", None)
         if self.phase == 0:
             self._history_offered = False
-            self._attention_start_generation = None
-            if (not idle and supervisor is not None and callable(getattr(service, "_gateway_history_repair", None))
-                    and self.after.get("attention") is None and time.monotonic() < deadline
-                    and (self.attention_request is not self._attention_seen
-                         or time.monotonic() >= self._attention_scan_after)):
-                self._attention_start_generation = self._trusted_attention_start(repo)
+            if self.after.get("attention") is None:
+                # 提醒要分几片看完时，开头认下的那一代留到最后一片。中途换代，收尾比对就不相等。
+                self._attention_start_generation = None
+                if (not idle and supervisor is not None and callable(getattr(service, "_gateway_history_repair", None))
+                        and time.monotonic() < deadline
+                        and (self.attention_request is not self._attention_seen
+                             or time.monotonic() >= self._attention_scan_after)):
+                    self._attention_start_generation = self._trusted_attention_start(repo)
         # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
         # 自己的监督写入把到期预留送进锁忙退避。其它 owner 仍可继续。
         future = getattr(supervisor, "future", None)

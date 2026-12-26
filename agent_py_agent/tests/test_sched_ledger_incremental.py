@@ -580,7 +580,7 @@ def test_renewed_run_only_conflicts_with_its_own_reservation(ledger):
 
 def test_cross_tick_content_allows_phase_selection_and_write_on_coarse_clock(ledger, monkeypatch):
     repo, store, job_id, run_id = ledger
-    # 正好一片，超过此数时 _PhaseIndex 按合同不参与判空。
+    # 正好一片的账本。
     jobs = store["jobs"]
     store["jobs"] = {job_id: jobs.pop(job_id)}
     store["jobs"].update(list(jobs.items())[:repository.STORAGE_LANE_SLICE_ENTRIES - 2])
