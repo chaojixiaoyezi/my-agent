@@ -1121,14 +1121,14 @@ def _r3_run_owner_event_slices(home, *stores, until_idle=False):
 
 @pytest.mark.parametrize("layout", ["data", "workspace"])
 def test_b2_r3_owner_background_maintenance_prunes_existing_events(tmp_path, owner_event_slice_clock, layout):
-    from agent_py_agent.agent.local_storage.maintenance import _EVENT_PRUNE_SQL_ROWS_PER_SLICE
+    from agent_py_agent.agent.local_storage.maintenance import STEADY_STATE_EVENTS_MAX_DELETE
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 
     home, store = _r3_owner_store(tmp_path, layout)
     result, marker, settled, completed_at = _r3_run_owner_event_slices(home, store, until_idle=True)
     assert result.status == marker["status"] == "success" and result.apply_outcome == "applied"
     effect = marker["local_store_events_maintenance"]
-    assert effect["executed"] is True and effect["deleted_db"] == _EVENT_PRUNE_SQL_ROWS_PER_SLICE
+    assert effect["executed"] is True and effect["deleted_db"] == STEADY_STATE_EVENTS_MAX_DELETE
     assert effect["deleted_jsonl"] == 0
     assert len(store.events_path.read_bytes().splitlines()) == 25005
     assert marker["maintenance_partial"] is True
@@ -1170,18 +1170,18 @@ def test_b2_r3_events_only_store_keeps_original_bytes(tmp_path):
 
 # 兼容 data 库和 workspace 库各自按真实事务额度推进。
 def test_b2_r3_owner_maintenance_covers_multiple_existing_stores(tmp_path, owner_event_slice_clock):
-    from agent_py_agent.agent.local_storage.maintenance import _EVENT_PRUNE_SQL_ROWS_PER_SLICE
+    from agent_py_agent.agent.local_storage.maintenance import STEADY_STATE_EVENTS_MAX_DELETE
 
     home, first = _r3_owner_store(tmp_path, "data")
     second = LocalStore(home.owner_workspace_dir / "runtime" / "workspaces" / "other-scope" / "local_store" / "local.db")
     _b2_seed_events(second, 20001)
     _, marker, _, _ = _r3_run_owner_event_slices(home, first, second)
     effect = marker["local_store_events_maintenance"]
-    assert effect["executed"] is True and effect["deleted_db"] == _EVENT_PRUNE_SQL_ROWS_PER_SLICE + 1
+    assert effect["executed"] is True and effect["deleted_db"] == STEADY_STATE_EVENTS_MAX_DELETE + 1
     assert effect["deleted_jsonl"] == 0
     assert len(effect["stores"]) == 2 and all(row["executed"] for row in effect["stores"])
     assert {row["database"]: row["deleted_db"] for row in effect["stores"]} == {
-        str(first.db_path.relative_to(home.owner_home_dir)): _EVENT_PRUNE_SQL_ROWS_PER_SLICE,
+        str(first.db_path.relative_to(home.owner_home_dir)): STEADY_STATE_EVENTS_MAX_DELETE,
         str(second.db_path.relative_to(home.owner_home_dir)): 1,
     }
 
@@ -1269,7 +1269,7 @@ def test_b2_r3_partial_event_failure_reports_unknown_and_recovers(tmp_path, owne
 # 函数用途: 验证workspace枚举或单个候选故障不会阻止正常兼容库维护。
 @pytest.mark.parametrize("fault", ["workspace", "candidate"])
 def test_b2_r3_event_discovery_fault_is_isolated(tmp_path, monkeypatch, owner_event_slice_clock, fault):
-    from agent_py_agent.agent.local_storage.maintenance import _EVENT_PRUNE_SQL_ROWS_PER_SLICE
+    from agent_py_agent.agent.local_storage.maintenance import STEADY_STATE_EVENTS_MAX_DELETE
 
     home, store = _r3_owner_store(tmp_path, "data")
     workspaces = home.owner_workspace_dir / "runtime" / "workspaces"
@@ -1293,7 +1293,7 @@ def test_b2_r3_event_discovery_fault_is_isolated(tmp_path, monkeypatch, owner_ev
     monkeypatch.setattr(os, "lstat", lstat)
     _, marker, _, _ = _r3_run_owner_event_slices(home, store)
     effect = marker["local_store_events_maintenance"]
-    assert effect["executed"] is True and effect["deleted_db"] == _EVENT_PRUNE_SQL_ROWS_PER_SLICE
+    assert effect["executed"] is True and effect["deleted_db"] == STEADY_STATE_EVENTS_MAX_DELETE
     assert effect["counts_complete"] is False
     assert effect.get("ok") is False
     assert len(effect["discovery_errors"]) == 1 and effect["discovery_errors"][0]["error_type"] == "PermissionError"

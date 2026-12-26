@@ -1,14 +1,38 @@
 """只为可完整观察的安静目录签发可丢票据。所有方法由发现器已有页锁串行。"""
 from __future__ import annotations
 
+import logging
 import os
 import select
 import stat
 import sys
 from collections import OrderedDict
+from dataclasses import dataclass, field
 
+from ..common.cache_freshness import cache_stat_signature
 from ..common.keyed_heap import KeyedHeap
 from ..common.nofollow_fs import open_directory_beneath
+
+
+@dataclass(eq=False, slots=True)
+class SourceWatch:
+    """原安静依据的一部分。一次通知即撤销，不能据此授权、打开文件或跨重启复用。"""
+
+    feed: QuietOwnerRevisions
+    owner: tuple[str, str, str]
+    paths: tuple[str, ...]
+    stamp: bytes
+    root: tuple[int, int]
+    descriptors: list[int] = field(default_factory=list)
+    valid: bool = True
+
+    def close(self):
+        self.valid = False
+        while self.descriptors:
+            fd = self.descriptors.pop()
+            if self.feed.handles.get(fd) is self:
+                del self.feed.handles[fd]
+                os.close(fd)
 
 
 class QuietOwnerRevisions:
@@ -37,7 +61,7 @@ class QuietOwnerRevisions:
     def __init__(self, owners, capacity, *, queue=None):
         self.owners = owners
         self.capacity = capacity
-        self.handles = {}
+        self.handles = OrderedDict()
         self.watched = OrderedDict()
         self.retry = OrderedDict()
         self.storage = OrderedDict()
@@ -54,7 +78,9 @@ class QuietOwnerRevisions:
             self.queue.close()
         finally:
             while self.handles:
-                fd, _key = self.handles.popitem()
+                fd, key = self.handles.popitem()
+                if isinstance(key, SourceWatch):
+                    key.valid = False
                 try:
                     os.close(fd)
                 except OSError:
@@ -77,15 +103,82 @@ class QuietOwnerRevisions:
         self.storage.pop(key, None)
         self.dirty.pop(key, None)
 
+    def _reserve_wake(self, count):
+        # 同一张句柄表中可选订阅排在最前面。只按缺额归还，不遍历其他户。
+        if count > self.capacity:
+            return False
+        while len(self.handles) + count > self.capacity:
+            watch = next(iter(self.handles.values()))
+            if not isinstance(watch, SourceWatch):
+                return False
+            # 关闭会连同未取的通知一起撤销，即使先取再关也有空隙。只将让位户交回原优先队列。
+            self.dirty[watch.owner] = None
+            watch.close()
+        return True
+
     def _subscribe(self, fd, key):
-        self.watched[key].append(fd)
         self.handles[fd] = key
+        if isinstance(key, SourceWatch):
+            key.descriptors.append(fd)
+            self.handles.move_to_end(fd, last=False)
+        else:
+            self.watched[key].append(fd)
         flags = (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
                  | select.KQ_NOTE_ATTRIB | select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_LINK)
         change = select.kevent(fd, filter=select.KQ_FILTER_VNODE,
                                flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR, fflags=flags)
         self.queue.control([change], 0, 0)
         return os.fstat(fd)
+
+    def cover(self, key, home, paths, live, stamp, *, local_volume, entry):
+        """同一个零等待队列、同一份句柄额度。订阅后重新核每一级，防止把新名字签给旧内容。"""
+        if len(paths) + len(self.handles) > self.capacity:
+            return None
+        info = entry(home)
+        if info is None:
+            return None
+        watch = SourceWatch(self, key, live, stamp, (info.st_dev, info.st_ino))
+        complete = False
+        try:
+            home_fd = open_directory_beneath(self.owners, home.relative_to(self.owners).parts, require_dir_fd=True)
+            try:
+                root = os.fstat(home_fd)
+                if not local_volume(home_fd) or not os.path.samestat(info, root):
+                    return None
+                parents = {(): home_fd}
+                for relative in paths:
+                    parts = tuple(relative.split(os.sep))
+                    for depth in range(1, len(parts) + 1):
+                        prefix = parts[:depth]
+                        if prefix in parents:
+                            continue
+                        if len(self.handles) >= self.capacity or prefix[-1] in ("", ".", ".."):
+                            return None
+                        path = home.joinpath(*prefix)
+                        before = entry(path)
+                        if before is None or before.st_dev != root.st_dev:
+                            return None
+                        flags = os.O_EVTONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+                        if stat.S_ISDIR(before.st_mode):
+                            flags |= os.O_DIRECTORY
+                        elif depth != len(parts) or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                            return None
+                        fd = os.open(prefix[-1], flags, dir_fd=parents[prefix[:-1]])
+                        after = self._subscribe(fd, watch)
+                        if cache_stat_signature(after) != cache_stat_signature(before):
+                            return None
+                        parents[prefix] = fd
+                complete = True
+                return watch
+            finally:
+                os.close(home_fd)
+        # keep: OWNER_SOURCE_WATCH_FAILED 记录订阅失败，保留该户全路径复核，不能据此排除待办。
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("OWNER_SOURCE_WATCH_FAILED home=%s reason=%r 已保留逐路径检查，请检查目录权限", home, exc)
+            return None
+        finally:
+            if not complete:
+                watch.close()
 
     def _observe_layout(self, key, directory, name, metadata, children):
         # 目录本身已订阅。只略过不承载唤醒事实的已知旁件，不能略过运行库、影子库、未知目录或链接。
@@ -98,7 +191,7 @@ class QuietOwnerRevisions:
                     continue
                 self.storage[key] = None
                 if entry.name in children:
-                    if len(self.handles) >= self.capacity:
+                    if not self._reserve_wake(1):
                         raise ValueError("owner revision capacity")
                     status = entry.stat(follow_symlinks=False)
                     if not stat.S_ISDIR(status.st_mode) or status.st_dev != os.fstat(directory).st_dev:
@@ -122,7 +215,7 @@ class QuietOwnerRevisions:
         self.watched[key] = []
         try:
             parts = home.relative_to(self.owners).parts
-            if len(self.handles) + 4 > self.capacity:
+            if not self._reserve_wake(4):
                 return False
             # 只认完全可观察的无运行库布局。任何未知项都保留原复查，不遍历未知子树。
             directory = open_directory_beneath(self.owners, parts, require_dir_fd=True)
@@ -147,7 +240,7 @@ class QuietOwnerRevisions:
                     if key in self.storage:
                         return False
                     break
-                if len(self.handles) >= self.capacity:
+                if not self._reserve_wake(1):
                     return False
                 status = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 if name == "store.json":
@@ -178,6 +271,10 @@ class QuietOwnerRevisions:
             if event.flags & select.KQ_EV_ERROR or event.ident not in self.handles:
                 raise OSError("owner revision stream unavailable")
             key = self.handles[event.ident]
+            if isinstance(key, SourceWatch):
+                key.valid = False
+                self.dirty[key.owner] = None
+                continue
             self.dirty[key] = None
             self.storage[key] = None
 

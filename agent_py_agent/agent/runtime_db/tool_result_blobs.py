@@ -868,6 +868,10 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                                    "SET grace=excluded.grace", (unlink_grace_seconds,))
                         _refresh_index_busy_timeout(db, deadline)
             scan.watch(home.joinpath(*ROOT))
+            # 已观察根目录的代次。只在一页确实列完时合并缺席分片，未读完仍逐个核对。
+            names, _, listed = directory_page(home, ROOT, {}, min(max_entries, 256),
+                                              require_dir_fd=False, deadline=deadline)
+            present = {name.casefold() for name in names} if listed else None
             # 只接受本页首次打开分片锁带来的目录变化，不为已有锁目录的普通写入放宽判定。
             try:
                 first_lock = idle_sweep is not None and scan._stamp(home.joinpath(*ROOT, ".locks")) is None
@@ -885,6 +889,9 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                     try:
                         # 发现期间每片最多用前半预算回收，剩余预算始终留给目录推进。
                         if shard < 256 and (facts["scanned"] >= due_limit or time.monotonic() >= due_until):
+                            if present is not None and not cursor and f"{shard:02x}" not in present:
+                                shard += 1
+                                continue
                             shard, cursor = _discover(home, db, shard, cursor, now, bucket, max_bytes, facts,
                                                       deadline=deadline, scan=scan)
                             continue

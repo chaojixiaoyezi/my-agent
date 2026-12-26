@@ -649,6 +649,8 @@ class _ControlRetentionProof:
 
 @dataclass
 class _ControlRetentionScan:
+    # 复核与只读核对使用相同的原有单片上限。
+    recheck_page_size = 8
     stamp: tuple
     audit_after: float
     calendar: _ReceiptCalendar
@@ -702,7 +704,8 @@ def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadli
         if proof is not None and proof.stamp == stamp:
             scan = _ControlRetentionScan(stamp, proof.audit_after, proof.calendar, oldest=proof.oldest,
                                          registration_stamp=proof.registration_stamp,
-                                         remaining=min(8, len(proof.recheck)), recheck=proof.recheck)
+                                         remaining=min(_ControlRetentionScan.recheck_page_size, len(proof.recheck)),
+                                         recheck=proof.recheck)
         else:
             from .stop_convergence import registered_stop_proofs
 

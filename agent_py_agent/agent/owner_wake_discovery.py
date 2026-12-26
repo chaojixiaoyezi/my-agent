@@ -118,7 +118,7 @@ from .user_space import kept_files
 from .user_space.directory_paging import directory_page
 from .user_space.kept_file_families import FAMILIES, resolve_kept_dir_ref, resolve_kept_path
 from .user_space.owner_directory_index import OwnerDirectoryProjection
-from .user_space.owner_quiet_revisions import QuietOwnerRevisions
+from .user_space.owner_quiet_revisions import QuietOwnerRevisions, SourceWatch
 from .user_space.run_workspace import FinishRunWorkspaceRequest, finish_run_workspace
 
 _LOGGER = logging.getLogger(__name__)
@@ -229,18 +229,47 @@ class _WatchedSources:
     soft_revision: str
     absent: tuple[str, ...]  # 主文件夹里还没有的名字
     folder: tuple[int, ...]  # 确认这些名字都不在时主文件夹的代次；还没放稳时为空
+    # 只代替部分路径的逐次核对，冷启动摘要仍由原有的全部路径生成。
+    subscription: SourceWatch | None = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnerProof:
+    """按读源划分同一份签名。运行库、工作区、任务关联是多个判据的共同输入。"""
+
+    shared: bytes
+    scheduler: bytes
+    process: bytes
+    curator: bytes
+    maintenance: bytes
 
 
 @dataclass(frozen=True, slots=True)
 class _SettledOwner:
     """上次完整探测留下的可丢依据：读源签名没变、也没到重判时刻，才不必逐份重读。"""
 
-    stamp: str
+    stamp: _OwnerProof
     since: float  # 单调时钟：首次见到这份签名
     kind: str
     until: float  # 墙钟：结论可能随时间改变的最早时刻
     expires: float  # 单调时钟：此后轮到时复核维护期限
     watched: _WatchedSources | None = None
+
+
+@dataclass
+class _FactReview:
+    home: Path
+    previous: _SettledOwner | None
+    current: _OwnerProof | None
+    until: float | None = None
+    selective: bool = False
+
+    def validation_paths(self, observing):
+        # 新签全目录订阅必须在订阅之后读原件。其余只有已完整判定且未过期的来源可免复读。
+        if not self.selective or observing or self.previous.stamp.scheduler != self.current.scheduler:
+            yield "data/scheduler/store.json"
+        if not self.selective or observing or self.previous.stamp.curator != self.current.curator:
+            yield "memory/curator/state.json"
 
 
 @dataclass
@@ -281,6 +310,8 @@ class _ActivityDiscovery:
         self.renew_maintenance = renew_maintenance
         self._settled = {}
         self.revisions = None
+        self._source_feed = None
+        self._can_subscribe = shared_sweep and sys.platform == "darwin"
         self._scan_stamp = None
         self._page_lock = threading.Lock()
         self._closed = threading.Event()
@@ -297,7 +328,7 @@ class _ActivityDiscovery:
         try:
             with self._page_lock:
                 if (self._shared_sweep and not self._closed.is_set() and self.revisions is None
-                        and self._sweep_cursor is None and self.next_sweep_at == 0):
+                        and self._source_feed is None and self._sweep_cursor is None and self.next_sweep_at == 0):
                     self.source_current = source_current
                     self.revisions = QuietOwnerRevisions.create(Path(self.key))
         finally:
@@ -308,6 +339,9 @@ class _ActivityDiscovery:
         if self._closed.is_set() and self._page_lock.acquire(blocking=False):
             try:
                 self._drop_revisions()
+                if self._source_feed is not None:
+                    self._source_feed.close()
+                    self._source_feed = None
             finally:
                 self._page_lock.release()
 
@@ -316,10 +350,64 @@ class _ActivityDiscovery:
         if old is not None:
             old.close()
 
+    def _cover_sources(self, key, home, watched):
+        # 共享目录、外部目录与 SQLite 文件照旧现查。打开再关掉 SQLite 文件可能撤销本进程的锁。
+        if watched is None or not self._can_subscribe or len(watched.paths) <= 4:
+            return watched
+        feed = self.revisions
+        if feed is None:
+            if self._source_feed is None:
+                self._source_feed = QuietOwnerRevisions.create(Path(self.key))
+                self._can_subscribe = self._source_feed is not None
+            feed = self._source_feed
+        if feed is None or not feed.capacity:
+            return watched
+        paths, live = [], []
+        # 给本人目录留一眼，另四眼直接核对。优先订阅浅层，少占嵌套目录句柄。
+        for name in sorted(watched.paths, key=lambda path: path.count(os.sep)):
+            if (os.path.isabs(name) or name.endswith((".db", ".sqlite3", "-wal"))
+                    or ".." in name.split(os.sep) or len(paths) >= len(watched.paths) - 4):
+                live.append(name)
+            else:
+                paths.append(name)
+        if not paths:
+            return watched
+        from .user_space.admin_binding_publication import _darwin_local_volume
+
+        stamp = _stamps_digest(_watched_stamp(os.path.join(home, path)) for path in live)
+        subscription = feed.cover(key, home, paths, tuple(live), stamp, local_volume=_darwin_local_volume,
+                                  entry=step_looks.entry)
+        return replace(watched, subscription=subscription) if subscription is not None else watched
+
+    def _forget_settled(self, key):
+        old = self._settled.pop(key, None)
+        if old and old.watched and old.watched.subscription:
+            old.watched.subscription.close()
+        return old
+
+    def _poll_sources(self, feed):
+        try:
+            feed.poll()
+        except OSError as exc:
+            # keep: 队列不完整时撤销全部订阅，本页就按原代次逐个核对。
+            if feed is self.revisions:
+                self._drop_revisions()
+                self.next_sweep_at = 0.0
+            else:
+                feed.close()
+                self._source_feed = None
+            self._can_subscribe = False
+            _LOGGER.warning("OWNER_SOURCE_EVENTS_UNAVAILABLE root=%s reason=%r 已恢复逐路径检查，请检查文件系统事件队列", self.key, exc)
+
     def _changes(self, database, started, limit):
         feed = self.revisions
         if feed is None:
-            return []
+            # 目录布局无法整体订阅时，文件通知也要进入同一条优先路径。
+            feed = self._source_feed
+            if feed is None:
+                return []
+            self._poll_sources(feed)
+            return [] if self._priority_tail else feed.take(started, limit, time.time())
         try:
             feed.poll()
             if feed.database is not None and database != feed.database:
@@ -400,7 +488,7 @@ class _ActivityDiscovery:
                 self._priority_refresh = True
             # 一页就是一步：大家共用的上级文件夹只看一次，同一个库只开一次。
             with step_looks.one_step(), sqlite_request_scope():
-                if str(step_real_path(owners_dir)) != self.key:
+                if str(step_looks.step_real_directory(owners_dir)) != self.key:
                     raise ValueError(f"发现目录已换址，未使用旧登记表，请核对目录和上级链接后重新登记 {owners_dir}")
                 return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
 
@@ -524,7 +612,8 @@ class _ActivityDiscovery:
                     pass  # 辅助恢复失败不能抹掉本页已证明的原hard/soft事实。
         # 仅余提示时也让消费方下一拍续取；不能把提示续点当成新一轮磁盘发现。
         pending = bool(self._priority_tail or self._priority_cursor
-                       or (self.revisions and self.revisions.pending(started, time.time())))
+                       or (self.revisions and self.revisions.pending(started, time.time()))
+                       or (self._source_feed and self._source_feed.dirty))
         if review and not pending:
             self.next_review_at = time.monotonic() + self.freshness_seconds
         if cursor is None and (pending or self._priority_refresh):
@@ -558,7 +647,8 @@ class _ActivityDiscovery:
         if not self._renew_checked(key, home):
             return False
         now = time.monotonic()
-        self._settled[key] = _SettledOwner(stamp, now, "none", math.inf, now + _SETTLED_RECHECK_SECONDS, watched)
+        self._settled[key] = _SettledOwner(stamp, now, "none", math.inf, now + _SETTLED_RECHECK_SECONDS,
+                                           self._cover_sources(key, home, watched))
         return True
 
     # 函数用途: 冷恢复和定期复核共用单户故障边界，不能让维护异常抹掉本页已发现的其他待办。
@@ -567,7 +657,7 @@ class _ActivityDiscovery:
             self.renew_maintenance(key, home)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             self._sweep_failed = True
-            self._settled.pop(key, None)
+            self._forget_settled(key)
             _LOGGER.warning("OWNER_MAINTENANCE_RECHECK_FAILED home=%s reason=%r "
                             "本轮未签收，本户恢复完整登记，请检查维护记录和库权限", home, exc)
             return False
@@ -580,15 +670,23 @@ class _ActivityDiscovery:
         if old is not None or key in looks.digests:
             if looks.registered is None:
                 looks.registered = self.note_quiet(looks.proven)  # 到期行整页只读一次，第一次用到才读
-            if (key in looks.registered and key in looks.digests
+            if (old is None and key in looks.registered and key in looks.digests
                     and self._restore_quiet(key, target.home_dir, looks.digests[key])):
                 looks.rows[key] = "none"
                 return "none"
             if old is not None and key in looks.registered:
                 sources, started = None, time.time_ns() - step_looks.looked_ago_ns()
+                if old.watched and (watch := old.watched.subscription):
+                    # 页首之后也可能有外部提交。只消费即将核对的本人，其他通知保留在原优先队列。
+                    if watch.valid:
+                        self._poll_sources(watch.feed)
+                    watch.feed.dirty.pop(key, None)
                 watched = _sources_unchanged(target.home_dir, old.watched) if old.watched is not None else None
                 if watched is not None:
                     stamp = old.stamp
+                    if watched.subscription and not watched.subscription.valid:
+                        watched.subscription.close()
+                        watched = self._cover_sources(key, target.home_dir, replace(watched, subscription=None))
                     if watched is not old.watched:
                         old = self._settled[key] = replace(old, watched=watched)
                 else:
@@ -609,8 +707,9 @@ class _ActivityDiscovery:
                     due = False
                 if stamp == old.stamp and time.time() < old.until and not due:
                     if sources is not None:
-                        old = self._settled[key] = replace(old, watched=_watch_sources(
-                            target.home_dir, sources, started, soft=old.kind == "soft"))
+                        self._forget_settled(key)
+                        watched = _watch_sources(target.home_dir, sources, started, soft=old.kind == "soft")
+                        old = self._settled[key] = replace(old, watched=self._cover_sources(key, target.home_dir, watched))
                     if old.watched is not None:
                         looks.soft_revisions[key] = old.watched.soft_revision
                     looks.rows[key] = old.kind
@@ -620,6 +719,12 @@ class _ActivityDiscovery:
             return self._probe(key, target, stamp, digest=digest)
 
     def _note_quiet_facts(self, looks):
+        feed = self.revisions or self._source_feed
+        if looks.rows and feed is not None:
+            # 最后一户核完到整页登记之间也可能有写入。只过滤本页，晚到的通知留给下一页。
+            self._poll_sources(feed)
+            if feed.dirty:
+                looks.rows = {key: kind for key, kind in looks.rows.items() if key not in feed.dirty}
         if looks.rows:
             try:
                 self.index.note_facts_page([(key, False, kind == "soft") for key, kind in looks.rows.items()],
@@ -633,7 +738,7 @@ class _ActivityDiscovery:
 
     def _settle(self, key, home, old, stamp, started, kind):
         """只留下能证明的安静结论。签名须隔着读缓存的最长复用时间见过两次：判定所用的旧快照、同一刻度内的后续写入都不会漏掉。"""
-        until = min(_FACTS_VALID_UNTIL.get(), default=None)
+        until = _FACTS_VALID_UNTIL.get().until
         same = old is not None and old.stamp == stamp
         if until is None:
             if same and old.kind == ("none" if kind == "unknown" else kind):
@@ -669,7 +774,7 @@ class _ActivityDiscovery:
                 return None
             if target is not None:
                 return target
-            self._settled.pop(key, None)
+            self._forget_settled(key)
             if self.revisions is not None:
                 self.revisions.discard(key)
             try:
@@ -742,17 +847,18 @@ class _ActivityDiscovery:
                 observed = self.revisions.begin(key, target.home_dir, local_volume=_darwin_local_volume)
             except (OverflowError, OSError):
                 self._drop_revisions()
-        old = self._settled.pop(key, None)
+        old = self._forget_settled(key)
         if old is not None and stamp is None:
             # 先取签名再读事实：读期间的改写只会让下一轮对不上，不会留下过时的安静依据。
             stamp = _owner_fact_signature_or_none(target.home_dir, _owner_proof_digest)
         started = time.monotonic()
-        validity = _FACTS_VALID_UNTIL.set([])
+        review = _FactReview(target.home_dir, old, stamp)
+        validity = _FACTS_VALID_UNTIL.set(review)
         try:
             kind = _owner_fact_kind(target.home_dir)
             # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
             scheduled = None
-            for relative in ("data/scheduler/store.json", "memory/curator/state.json"):
+            for relative in review.validation_paths(observed):
                 try:
                     value = json.loads((target.home_dir / relative).read_text(encoding="utf-8"))
                 except FileNotFoundError:
@@ -772,7 +878,7 @@ class _ActivityDiscovery:
             if kind == "unknown":
                 self.index.note_facts(key, None, None, revision=revision)
             else:
-                if digest is not None and kind == "none" and _FACTS_VALID_UNTIL.get() == [math.inf]:
+                if digest is not None and kind == "none" and review.until == math.inf:
                     self.index.note_facts(key, False, False, revision=revision, digest=digest)
                 else:
                     self.index.note_facts(key, kind in ("hard", "settling"), kind == "soft", revision=revision)
@@ -1389,9 +1495,19 @@ def _owner_fact_kind(owner_home: Path) -> str:
             validity = _FACTS_VALID_UNTIL.get()
             if validity is not None or _has_task_discovery_sources(owner_home):
                 deadlines = []
-                kind = _evaluate_owner_fact_kind(owner_home, deadlines)
-                if validity is not None and kind in ("none", "soft") and not _FACTS_UNSETTLED.get():
-                    validity.append(min(deadlines, default=math.inf))
+                review = validity if validity is not None and owner_home == validity.home else None
+                previous = review.previous if review else None
+                current = review.current if review else None
+                if (previous and previous.watched and isinstance(current, _OwnerProof)
+                        and current != previous.stamp and current.shared == previous.stamp.shared
+                        and time.time() < previous.until):
+                    deadlines.append(previous.until)
+                    kind = _changed_owner_facts(owner_home, deadlines, previous, current)
+                    review.selective = True
+                else:
+                    kind = _evaluate_owner_fact_kind(owner_home, deadlines)
+                if review is not None and kind in ("none", "soft") and not _FACTS_UNSETTLED.get():
+                    review.until = min(deadlines, default=math.inf)
             else:
                 kind = _owner_fact_kind_cached(owner_home)
         return kind
@@ -1485,12 +1601,28 @@ def _probe_owner_fact_kind(owner_home: Path) -> tuple[str, float]:
 
 
 # 函数用途: 取 owner home 的结构签名摘要;读不到签名时返回 None,由调用方决定是否还能缓存。
-def _owner_fact_signature_or_none(owner_home: Path, sign=None) -> str | None:
+def _owner_fact_signature_or_none(owner_home: Path, sign=None) -> str | _OwnerProof | None:
     try:
         digest, _files = (sign or _owner_fact_signature_digest)(owner_home)
     except Exception:  # noqa: BLE001 签名不可读: 调用方按"不能绑定快照"处理
         return None
     return digest
+
+
+def _changed_owner_facts(home, deadlines, previous, current):
+    """仅在共有来源一致且原结论未过期时使用。保留旧截止，最晚按原时间完整复核。"""
+    from .conversation.process_events import owner_has_pending_process_completions
+
+    old = previous.stamp
+    if current.process != old.process and owner_has_pending_process_completions(home):
+        return "hard"
+    if current.scheduler != old.scheduler:
+        scheduler = _has_due_scheduler_fact(home, deadline_out=deadlines, classify_settlement=True)
+        if scheduler:
+            return "settling" if scheduler == "settling" else "hard"
+    if current.curator != old.curator:
+        return "soft" if _owner_has_soft_facts(home, deadline_out=deadlines) else "none"
+    return previous.kind
 
 
 def _evaluate_owner_fact_kind(owner_home: Path, deadlines: list[float]) -> str:
@@ -1618,7 +1750,7 @@ _PROOF_FILE_NAMES = (
 #   不逐个核对历史消息。已入库的记录不另问库：提交必改 runtime.db 或它的 -wal。记录过多或一片时间内走不完就没有签名，
 #   该户照旧完整探测。这里新增读源时必须同时交给 sources，下一轮就靠它们判断签名变没变。
 # 函数用途: 计算安静依据的签名；读不出或走不完时抛错，由调用方按没有依据处理。
-def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) -> tuple[str, int]:
+def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) -> tuple[_OwnerProof, int]:
     from .tooling.process_session_store import process_session_store_root
 
     deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
@@ -1627,13 +1759,18 @@ def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) 
     else:
         sources.see_layout(owner_home)
     see = sources.see
-    parts = [
+    files = {name: _home_file_stamp(owner_home, name, see) for name in _PROOF_FILE_NAMES}
+    process = _entries_stamp(process_session_store_root(owner_home, owner_home), "bg-", deadline, sources)
+    scheduler = files.pop("data/scheduler/store.json")
+    curator = [
         _curator_settings_revision(),
-        _entries_stamp(process_session_store_root(owner_home, owner_home), "bg-", deadline, sources),
-        _pending_subagent_signature(owner_home, sources),
         _entries_stamp(owner_home / "audit", "", deadline, sources),
         _dir_own_signature(see(owner_home / "compact" / "archive")),
-        *(_home_file_stamp(owner_home, name, see) for name in _PROOF_FILE_NAMES),
+        *(files.pop(name) for name in _PROOF_FILE_NAMES if name.startswith(("memory/", "memory_policy."))),
+    ]
+    parts = [
+        _pending_subagent_signature(owner_home, sources),
+        *(files.pop(name) for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
         *(_home_file_stamp(owner_home, f"{name}-wal", see) for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
     ]
     # 两个入口都没有时，后来新建任意一个都会启用任务核对。已启用时看关联目录，
@@ -1651,8 +1788,9 @@ def _owner_proof_digest(owner_home: Path, sources: _ProofSources | None = None) 
                           "wake_queue/attempts", "progress_policies")),
                       _task_entries_stamp(owner_home, root / "tasks", deadline, sources)))
     if step_looks.kind(owner_home / "memory/curator/state.json") is not None:
-        parts.append(_soft_revision(owner_home))
-    return hashlib.blake2b(repr(parts).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest(), len(parts)
+        curator.append(_soft_revision(owner_home))
+    return _OwnerProof(_stamps_digest(parts), _stamps_digest(scheduler), _stamps_digest(process),
+                       _stamps_digest(curator), _stamps_digest(files.items())), len(parts)
 
 
 def _curator_settings_revision() -> str:
@@ -1741,7 +1879,7 @@ def _settled_folder_stamp(owner_home: Path, settled: int) -> tuple[int, ...]:
 
 
 def _stamps_digest(stamps) -> bytes:
-    return hashlib.blake2b(repr(list(stamps)).encode("ascii"), digest_size=16).digest()
+    return hashlib.blake2b(repr(list(stamps)).encode("utf-8", "surrogatepass"), digest_size=16).digest()
 
 
 def _memory_revisions(roots) -> tuple:
@@ -1754,7 +1892,12 @@ def _sources_unchanged(owner_home: Path, watched: _WatchedSources) -> _WatchedSo
     if watched.revisions != _memory_revisions(watched.roots):
         return None
     try:
-        if watched.stamp != _stamps_digest(_watched_stamp(os.path.join(owner_home, path)) for path in watched.paths):
+        proof = watched.subscription
+        if proof is None or not proof.valid:
+            proof = watched
+        elif proof.root != _watched_stamp(os.fspath(owner_home))[:2]:
+            return None
+        if proof.stamp != _stamps_digest(_watched_stamp(os.path.join(owner_home, path)) for path in proof.paths):
             return None
         if not watched.absent:
             return watched
@@ -2283,6 +2426,11 @@ def _retirement_links_present(home, root, read):
                 and not cached.live_names
                 and time.monotonic() - cached.verified_at < _HISTORY_REVERIFY_SECONDS
                 and before == read.stamp(directory, directory=True)):
+            return False
+    # 只用原生目录的六元代次，混合库目录仍由原分页核实。核过回执和最终退席前都要现查。
+    if len(before) == 6 and directory.is_relative_to(home):
+        coverage = _closed_link_receipt(home, directory, before)
+        if coverage is not None and coverage.complete and before == read.stamp(directory, directory=True):
             return False
     incomplete = False
     with closing(read.names(directory)) as names:
@@ -3531,18 +3679,20 @@ def _schedule_evidence(home, root, parts, known=None):
     log = _kept_db_family_stamp(kept_files.db_path_for_root(home, "user"))
     quiet = known is not None and known.log is not None and known.log == log
     stamps = tuple(
-        known.stamp[0][index] if quiet and _generation_of_rows(home, part, known.stamp[0][index])
+        known.stamp[0][index] if quiet and _same_schedule_directory(home.joinpath(*part), known.stamp[0][index])
         else _schedule_stamp(home, part)
         for index, part in enumerate(sources)
     )
     return (stamps, pending_schedule_stamp(root)), log if _kept_stamp_trustworthy(log) else None
 
 
-# 函数用途: 这个代次是不是库里的（见 kept_files.probe_dir_generation：开头是 1），而且磁盘上没有剩下的旧文件夹。
-def _generation_of_rows(home, part, generation):
-    return (resolve_kept_dir_ref(home.joinpath(*part)) is not None
-            and generation is not None and generation[0] == 1 and generation[4] == -1
-            and step_looks.entry_if_there(home.joinpath(*part)) is None)
+# 已核对同代库，含尚未接管的类。只剩旧目录可能有新记录，目录缺失也须查新建。
+def _same_schedule_directory(path, saved):
+    disk = saved[4:] if saved is not None and len(saved) == 10 else saved
+    info = step_looks.entry(path)
+    if info is None:
+        return disk is None or disk[0] == -1
+    return S_ISDIR(info.st_mode) and disk == _directory_metadata(info) and _directory_stamp_trusted(disk)
 
 
 def _schedule_view(pending, due, backoff, now):
@@ -3655,15 +3805,7 @@ def owner_schedule_still_empty(home, owner_id, root, log):
             or time.monotonic() >= known.expires or known.stamp[1] != pending_schedule_stamp(root)):
         return False
     paths = (root.joinpath(*part) for part in (*sources, (*sources[0][:-1], "attempts")))
-    for path, saved in zip(paths, known.stamp[0], strict=True):
-        disk = saved[4:] if saved is not None and len(saved) == 10 else saved
-        info = step_looks.entry_if_there(path)
-        if info is None:
-            if disk is not None and disk[0] != -1:
-                return False
-        elif not S_ISDIR(info.st_mode) or disk != _directory_metadata(info) or not _directory_stamp_trusted(disk):
-            return False
-    return True
+    return all(_same_schedule_directory(path, saved) for path, saved in zip(paths, known.stamp[0], strict=True))
 
 
 def owner_wake_schedule(owner_home, owner_id, store_root, *, planner_deadline=None, advance=True):
@@ -5834,11 +5976,18 @@ def _link_receipt_error(home, receipt, exc):
 
 # 函数用途: 两代关联写者都在原目录内原子换名。刚改过、带链接或缺少完整目录证据时仍逐条核实。
 def _closed_links(home, directory, info):
-    if (os.name == "nt" or info is None or not S_ISDIR(info.st_mode)
-            or not cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns) + step_looks.looked_ago_ns())):
+    if info is None or not S_ISDIR(info.st_mode):
+        return None
+    return _closed_link_receipt(home, directory, _directory_metadata(info))
+
+
+def _closed_link_receipt(home, directory, generation):
+    if os.name == "nt" or not _directory_stamp_trusted(generation):
         return None
     relative = directory.relative_to(home)
-    if relative.parts[:3] != _TASK_DISCOVERY_WORKSPACE or _owner_directory_status(home, directory) is None:
+    if relative.parts[:3] != _TASK_DISCOVERY_WORKSPACE:
+        return None
+    if not step_looks.directory_without_links(directory) and _owner_directory_status(home, directory) is None:
         return None
     name = hashlib.sha256(os.fsencode(relative)).hexdigest()
     receipt = (*_OWNER_SCAN_RECEIPT_DIR, f"links-{name}.json")
@@ -5847,7 +5996,7 @@ def _closed_links(home, directory, info):
     except (OSError, ValueError, RecursionError) as exc:
         _link_receipt_error(home, receipt, exc)
         return None
-    coverage = _ClosedLinks(receipt, relative.parts, _directory_metadata(info), old)
+    coverage = _ClosedLinks(receipt, relative.parts, generation, old)
     if old and isinstance(old.get("cursor"), dict) and type(old.get("complete")) is bool:
         if old == coverage.payload(old["cursor"], old["complete"]):
             coverage.cursor, coverage.complete = old["cursor"], old["complete"]

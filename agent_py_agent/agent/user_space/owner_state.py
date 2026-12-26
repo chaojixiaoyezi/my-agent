@@ -1403,6 +1403,7 @@ def _route(owner_root, domain):
     hit = _MOVED.get(key)
     if hit and item in hit[1]:
         return True
+    # 另一进程可能刚把新域提交到 WAL，主文件身份不变也不能沿用“未迁移”。
     epoch = _moved_epoch(root, domain)
     if epoch is None and domain.unversioned_delta is not None:
         _legacy_source(root, domain.sources[0].pattern)

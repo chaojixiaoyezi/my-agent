@@ -308,6 +308,22 @@ def _pending_rowids(domain_state: object) -> list[int] | None:
     return sorted(set(rowids))
 
 
+def _pending_archive_rows(conn, select, pending, entries):
+    # 旧续点可能大于本片上限。按升序主键分组点查，只保留当前正文，缺行也占原待补表的一个位置。
+    query = f"{select} WHERE t.rowid IN (SELECT value FROM json_each(?)) ORDER BY t.rowid"
+    size = max(1, entries)
+    for offset in range(0, len(pending), size):
+        page = pending[offset:offset + size]
+        with closing(conn.execute(query, (json.dumps(page),))) as rows:
+            row = rows.fetchone()
+            for rowid in page:
+                if row is None or row[0] != rowid:
+                    yield None
+                else:
+                    yield row
+                    row = rows.fetchone()
+
+
 # 函数用途: 解析域状态里待补封的外置正文映射 (rowid -> blob_ref)；结构不符时返回 None。
 def _missing_blobs_map(domain_state: object) -> dict[int, str] | None:
     if not isinstance(domain_state, dict):
@@ -430,22 +446,23 @@ def prepare_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
         if pending and not stop:
             # 先复查待补表：已结算的补封存并移出；行已不在热库的没有可封存的内容，同样移出；其余原样保留。
             kept = []
-            for index, rowid in enumerate(pending):
-                if stop or stop_requested():
-                    kept.extend(pending[index:])
-                    stop = True
-                    break
-                row = conn.execute(f"{select} WHERE t.rowid=?", (rowid,)).fetchone()
-                if row is None:
-                    continue
-                payload = dict(zip(_COLUMNS, row[1:-1], strict=True))
-                if stop or not _immutable(payload["status"], payload["settled_at"], payload["outcome_json"]):
-                    kept.append(rowid)
-                elif not take(rowid, payload, row[-1]):
-                    kept.append(rowid)
-                    stop = True
-                else:
-                    stop = receipt["rows"] >= max_rows or receipt["bytes"] >= max_bytes
+            with closing(_pending_archive_rows(conn, select, pending, entries)) as rows:
+                for index, rowid in enumerate(pending):
+                    if stop or stop_requested():
+                        kept.extend(pending[index:])
+                        stop = True
+                        break
+                    row = next(rows)
+                    if row is None:
+                        continue
+                    payload = dict(zip(_COLUMNS, row[1:-1], strict=True))
+                    if not _immutable(payload["status"], payload["settled_at"], payload["outcome_json"]):
+                        kept.append(rowid)
+                    elif not take(rowid, payload, row[-1]):
+                        kept.append(rowid)
+                        stop = True
+                    else:
+                        stop = receipt["rows"] >= max_rows or receipt["bytes"] >= max_bytes
             pending = kept
         query = f"{select} WHERE t.rowid>? AND t.rowid<=? ORDER BY t.rowid LIMIT ?"
         batch = max(1, min(max_rows, entries))
