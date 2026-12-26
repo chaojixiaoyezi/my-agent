@@ -356,7 +356,7 @@ class PathAccessPolicy:
         return self._check_target(path)[1]
 
     def _resolve_target(self, path: str | Path) -> Path:
-        return _canonical_host_path(Path(path).expanduser().resolve(strict=False), self.agent_home_root)
+        return _canonical_host_path(resolve_access_path(Path(path).expanduser()), self.agent_home_root)
 
     def _check_target(self, path: str | Path) -> tuple[Path | None, PathAccessDecision]:
         """保留读门核验的同一目标，写门和墙外授权不再用原拼写重新解析。"""
@@ -745,6 +745,39 @@ def real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
     return target if is_real_path(target, strict=strict) else target.resolve(strict=strict)
 
 
+# 函数用途: 现场解析权限目标。macOS 只打开目录，核实目录的磁盘拼写，再从同一句柄看末级是不是链接。
+def resolve_access_path(target: Path) -> Path:
+    if (_F_GETPATH is None or target.anchor != "/" or not target.name or ".." in target.parts
+            or os.stat not in os.supports_dir_fd or os.stat not in os.supports_follow_symlinks):
+        return real_path(target)
+    parent = target.parent
+    try:
+        descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if directory_real_path(descriptor) == os.fsencode(parent):
+                try:
+                    leaf = os.stat(target.name, dir_fd=descriptor, follow_symlinks=False)
+                except FileNotFoundError:  # absent: 已核实父目录，缺少末级时非严格解析保留原拼写。
+                    return target
+                if not stat.S_ISLNK(leaf.st_mode):
+                    return target
+        finally:
+            os.close(descriptor)
+    except OSError:  # keep: 无法直接证明目录和末级时，仍由原解析逐级给出结果或错误。
+        return target.resolve(strict=False)
+    return target.resolve(strict=False)
+
+
+# 函数用途: 同批声明只解析一次相同拼写。大小写和别名必须解析后再按原 Path 语义合并，保留首次顺序。
+def resolve_access_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
+    resolved: dict[str, Path] = {}
+    for path in paths:
+        name = str(path)
+        if name not in resolved:
+            resolved[name] = resolve_access_path(path)
+    return tuple(dict.fromkeys(resolved.values()))
+
+
 def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
@@ -840,7 +873,7 @@ def _resolve_root_path(raw: Path, _memo: dict[str, Path] | None = None) -> Path:
                 if _memo is not None:
                     _memo[key] = resolved
                 return resolved
-    resolved = raw.resolve(strict=False)
+    resolved = resolve_access_path(raw) if deep_posix and _F_GETPATH is not None else raw.resolve(strict=False)
     if deep_posix and resolved == raw:
         raw_bytes = os.fsencode(key)
         location = _verified_dir_location(raw)
@@ -870,8 +903,11 @@ def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) ->
             paths[str(raw)] = raw
 
     # 独立插件 SDK 只携带本文件；宿主已加载目录核验模块时才可借用它的可信目录戳。
+    links: set[str] = set()
     settled = sys.modules.get(f"{__package__}.common.settled_files")
     if settled is not None and "kinds_now" in vars(settled) and os.name == "posix":
+        if NAME_ONLY:
+            memo.setdefault("/", Path("/"))
         groups: dict[Path, list[Path]] = {}
         for raw in paths.values():
             if raw.anchor == "/" and raw.name and ".." not in raw.parts:
@@ -887,9 +923,14 @@ def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) ->
                 for raw, mode in zip(members, modes, strict=True):
                     if mode != stat.S_IFLNK:
                         memo[str(raw)] = folder / raw.name
+                    else:
+                        # 已经确认是链接，直接逐级解析；不再先打开一次来判断是否没有链接。
+                        links.add(str(raw))
     result = []
     for key, raw in paths.items():
         try:
+            if key in links and key not in memo:
+                memo[key] = _system_root_path(key) if key in UNINHERITABLE_ROOT_DIRS else raw.resolve(strict=False)
             result.append(memo[key] if key in memo else _resolve_root_path(raw, memo))
         # absent: 当前声明没有可解析的位置，其他声明继续有效。
         except (OSError, RuntimeError, ValueError):
@@ -1061,24 +1102,31 @@ def host_exclusive_paths(home_paths: object, config: object | None) -> tuple[Pat
 
 def custom_hidden_paths(config: object | None) -> list[Path]:
     """配置里点名要藏起来的路径，已换成真实路径。"""
-    paths = []
-    for value in getattr(config, 'host_exclusive_path_roots', ()) or ():
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
-        paths.append(real_path(path))
-    return paths
+    memo: dict[str, Path] = {}
+    # absent: 配置可缺席，未显式声明额外隐藏根时只应用宿主固有边界。
+    return [_host_source_path(value, memo) for value in getattr(config, 'host_exclusive_path_roots', ()) or ()]
+
+
+# 函数用途: 按原声明次序验证绝对路径；同批出现多次的同名来源只查一次，下一批重新核实。
+def _host_source_path(value: str | Path, memo: dict[str, Path]) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
+    key = str(path)
+    if key not in memo:
+        memo[key] = resolve_access_path(path)
+    return memo[key]
 
 
 def configured_host_source_paths(config: object | None) -> tuple[Path, ...]:
     """同一来源解析叶；在 SecretRef 解析前冻结文件名，上界随 config replace 保留，不含凭据值。"""
-    paths = custom_hidden_paths(config)
+    memo: dict[str, Path] = {}
+    # absent: 配置没有额外隐藏根时，配置文件和配置字段中的来源仍独立核对。
+    for value in getattr(config, 'host_exclusive_path_roots', ()) or ():
+        _host_source_path(value, memo)
     config_path = getattr(config, 'config_path', '')
     if isinstance(config_path, (str, Path)) and str(config_path):
-        path = Path(config_path).expanduser()
-        if not path.is_absolute():
-            raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
-        paths.append(real_path(path))
+        _host_source_path(config_path, memo)
     if is_dataclass(config) and not isinstance(config, type):
         sources = getattr(config, 'config_sources', {}) or {}
         for item in fields(config):
@@ -1088,11 +1136,8 @@ def configured_host_source_paths(config: object | None) -> tuple[Path, ...]:
             values = (getattr(config, item.name), source.get('source') if isinstance(source, dict) else None)
             for value in values:
                 if isinstance(value, str) and value.strip().startswith('file:'):
-                    path = Path(value.strip()[5:].strip()).expanduser()
-                    if not path.is_absolute():
-                        raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
-                    paths.append(real_path(path))
-    return tuple(dict.fromkeys(paths))
+                    _host_source_path(value.strip()[5:].strip(), memo)
+    return tuple(dict.fromkeys(memo.values()))
 
 
 def _host_source_contains(path: Path, source: Path) -> bool:
@@ -1569,23 +1614,30 @@ def inheritable_declared_work_roots(
 ) -> list[str]:
     if not isinstance(raw_roots, (list, tuple)) or not raw_roots:
         return []
-    home = _normalized_root(owner_home)
+    return _inheritable_root_names(raw_roots, owner_home, {})
+
+
+# 函数用途: 同一批声明和 owner 使用同一份路径解析记录。原始拼写不同的链接必须先分别解析。
+def _inheritable_root_names(raw_roots: Iterable[object], owner_home: object, memo: dict[str, Path]) -> list[str]:
+    # 非 POSIX 的目录联接不一定报告为符号链接，不借父级解析结果推断末级。
+    batch = memo if os.name == "posix" else None
+    home = _resolve_normalized_root(owner_home, batch)
     agent_home = _data_root_above(home) if home is not None else None
-    roots: list[str] = []
+    excluded = _uninheritable_root_forms()
+    roots: dict[str, None] = {}
     for raw in raw_roots:
-        path = _normalized_root(raw)
+        path = _resolve_normalized_root(raw, batch)
         if path is None:
             continue
         text = str(path)
-        if text in _uninheritable_root_forms():
+        if text in excluded:
             continue
         if agent_home is not None and _is_relative_to(path, agent_home):
             if home is None or not _is_relative_to(path, home):
                 # 数据根里只有这个 owner 自己的家算工作区；其余是宿主控制面。
                 continue
-        if text not in roots:
-            roots.append(text)
-    return roots
+        roots[text] = None
+    return list(roots)
 
 
 # LLM: "墙外已授权工作根"是宿主事实：只从写边界的 allowed_write_roots / product_write_roots 派生，
@@ -1603,14 +1655,27 @@ def granted_external_work_roots(write_boundary: object, owner_scope: object) -> 
             values.extend(raw)
     if not values:
         return ()
-    owner_root = real_path(Path(str(owner_scope)).expanduser())
+    owner_path = Path(str(owner_scope)).expanduser()
+    owner_root = resolve_access_path(owner_path)
+    memo = {str(owner_path): owner_root} if os.name == "posix" else {}
     granted: list[Path] = []
-    for item in inheritable_declared_work_roots(values, owner_home=owner_root):
-        root = real_path(Path(str(item)).expanduser())
+    for item in _inheritable_root_names(values, owner_root, memo):
+        root = memo.get(item)
+        if root is None:
+            root = resolve_access_path(Path(item).expanduser())
         if root == owner_root or _is_relative_to(root, owner_root) or root in granted:
             continue
         granted.append(root)
     return tuple(granted)
+
+
+# 函数用途: 不可继承的系统目录同时出现在危险根时，同一步共用它的真实位置。独立 SDK 仍直接解析。
+def _system_root_path(item: str) -> Path:
+    step = sys.modules.get(f"{__package__}.common.step_looks")
+    resolve = Path(item).resolve
+    if step is not None and "once" in vars(step) and os.name == "posix":
+        return step.once(("system work root", item), resolve)
+    return resolve()
 
 
 # LLM: 唯一权威常量仍是 UNINHERITABLE_ROOT_DIRS；这里只补每个常量当前宿主上的解析形态，供归一化后的路径比对。
@@ -1619,7 +1684,7 @@ def _uninheritable_root_forms() -> frozenset[str]:
     forms = set(UNINHERITABLE_ROOT_DIRS)
     for item in UNINHERITABLE_ROOT_DIRS:
         try:
-            forms.add(str(Path(item).resolve(strict=False)))
+            forms.add(str(_system_root_path(item)))
         except (OSError, RuntimeError, ValueError):
             continue
     return frozenset(forms)

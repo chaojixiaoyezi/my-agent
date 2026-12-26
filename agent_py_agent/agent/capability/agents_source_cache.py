@@ -13,6 +13,7 @@ from .agents_source_contract import (
 )
 from .agents_source_files import (
     AGENTS_CONTROL_MAX_BYTES,
+    checked_default_source,
     read_source_bytes,
     source_configuration_lock,
     write_control_json,
@@ -38,8 +39,14 @@ def _activation_metadata(repository, snapshot):
     repository.require_permission(current)
     metadata = {"snapshot": snapshot.to_dict(), "identity": "", "checked_urls": []}
     if snapshot.kind != "url":
-        raw, identity = _activation_local_bytes(repository, current, record)
-        if sha256(raw).hexdigest() != snapshot.content_sha256:
+        checked = (checked_default_source(Path(current.locator))
+                   if current.kind == "owner_default" and record is None else None)
+        if checked is None:
+            raw, identity = _activation_local_bytes(repository, current, record)
+            digest = sha256(raw).hexdigest()
+        else:
+            identity, digest = checked
+        if digest != snapshot.content_sha256:
             raise AgentsContractError("AGENTS_SOURCE_CONTENT_MISMATCH", "content_sha256")
         validate_source_snapshot(repository.configuration(), repository.owner, snapshot.configuration_cas)
         repository.require_permission(current)
@@ -97,7 +104,10 @@ def _require_active_permission(repository, metadata):
         raise AgentsContractError("AGENTS_SOURCE_RESULT_INVALID", "activation")
     if identity:
         require_digest(identity, "identity")
-        read_source_bytes(Path(snapshot.locator), expected_identity=identity)
+        path = Path(snapshot.locator)
+        checked = checked_default_source(path) if snapshot.kind == "owner_default" else None
+        if checked is None or checked[0] != identity:
+            read_source_bytes(path, expected_identity=identity)
 
 
 # LLM: 安全失败不消费缓存；HTTP技术失败进入唯一同owner/CAS/当前许可缓存验证路径。

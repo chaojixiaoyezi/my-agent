@@ -14,6 +14,7 @@ from .agents_source_contract import (
 )
 from .agents_source_files import (
     AGENTS_SOURCE_MAX_BYTES,
+    note_default_source,
     read_source_bytes,
     source_configuration_lock,
 )
@@ -145,8 +146,11 @@ class AgentsSourceRepository:
             if snapshot.kind == "url":
                 return snapshot
             self.require_permission(snapshot)
-            raw, _ = self._read_local(snapshot, record)
-            return self._ready(snapshot, raw)
+            raw, identity = self._read_local(snapshot, record)
+            result = self._ready(snapshot, raw)
+            if identity and record is None and snapshot.kind == "owner_default":
+                note_default_source(Path(snapshot.locator), identity, result.snapshot.content_sha256)
+            return result
         except AgentsContractError as error:
             return self._unavailable(snapshot, error.code)
         except FileNotFoundError:

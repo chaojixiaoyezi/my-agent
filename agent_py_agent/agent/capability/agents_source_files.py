@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 
+from ..common import step_looks
+from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.nofollow_fs import (
     NoFollowPathError,
     _openat_directory,
@@ -41,8 +43,8 @@ def _try_open_verified_nofollow_dir(target: Path) -> int:
     return -1
 
 
-def _ancestor_chain_identities(path: Path, parent_fd: int) -> list[tuple[int, int]] | None:
-    expected = os.fsencode(str(path.parent))
+# 函数用途: 核对路径上每一级当前的目录身份，不能只认最近的父目录。
+def _path_ancestor_identities(path: Path) -> list[tuple[int, int]] | None:
     current = Path(path.anchor)
     chain: list[tuple[int, int]] = []
     try:
@@ -56,8 +58,20 @@ def _ancestor_chain_identities(path: Path, parent_fd: int) -> list[tuple[int, in
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
                 return None
             chain.append((info.st_dev, info.st_ino))
-        actual = os.fstat(parent_fd)
     except OSError:
+        return None
+    return chain
+
+
+# 函数用途: 对照用于打开叶子的目录句柄，确保身份链终点仍是这一目录。
+def _ancestor_chain_identities(path: Path, parent_fd: int) -> list[tuple[int, int]] | None:
+    expected = os.fsencode(str(path.parent))
+    chain = _path_ancestor_identities(path)
+    if chain is None:
+        return None
+    try:
+        actual = os.fstat(parent_fd)
+    except OSError:  # absent: 无法确认目录句柄时由原逐级打开流程重核路径。
         return None
     if chain[-1] != (actual.st_dev, actual.st_ino) or _directory_real_path(parent_fd) != expected:
         return None
@@ -75,6 +89,43 @@ def _identity_digest(records: list[tuple[int, int]]) -> str:
     return sha256(json.dumps(records, separators=(",", ":")).encode()).hexdigest()
 
 
+# 函数用途: 只对本步开始前就已放稳的单链接普通文件提供代次，改写或换名后立即回到完整读取。
+def _stable_source_stamp(path: Path):
+    try:
+        info = path.lstat()
+    except OSError:  # absent: 缺失或失去访问权都不能复用，原来源读取负责给出具体错误。
+        return None
+    if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and cache_entry_trustworthy(max(info.st_ctime_ns, info.st_mtime_ns) + step_looks.looked_ago_ns())):
+        return cache_stat_signature(info)
+    return None
+
+
+# 函数用途: 默认来源完成正文读取后，每条路径只记本步最后一次读取的身份、摘要及文件代次，不保存正文。
+def note_default_source(path: Path, identity: str, digest: str) -> None:
+    if os.name == "posix" and step_looks.looked_ago_ns():
+        step_looks.look_again(("default source", str(path)), lambda: (identity, digest, _stable_source_stamp(path)))
+
+
+# 函数用途: 当前权限已重核；只有原件和完整目录身份仍与本步读取一致时才能复用原摘要。
+def checked_default_source(path: Path) -> tuple[str, str] | None:
+    if os.name != "posix" or not step_looks.looked_ago_ns():
+        return None
+    previous = step_looks.once(("default source", str(path)), lambda: None)
+    if previous is None:
+        return None
+    identity, digest, stamp = previous
+    if stamp is None or _stable_source_stamp(path) != stamp:
+        return None
+    chain = _path_ancestor_identities(path)
+    if chain is None or _identity_digest([*chain, stamp[:2]]) != identity:
+        return None
+    if (os.geteuid() == os.getuid() and os.getegid() == os.getgid()
+            and os.access(path.parent, os.R_OK | os.X_OK) and os.access(path, os.R_OK)):
+        return identity, digest
+    return None
+
+
 # LLM: 从根逐段nofollow打开；create排他创建，expected_parent绑定预先冻结父FD，核验后仍以该同一目录FD开叶子。
 # 函数用途: 把绝对来源路径变成已核验FD及整条身份链，调用方不再普通open。
 @contextmanager
@@ -87,7 +138,10 @@ def source_descriptor(path: Path, *, writable: bool = False, create: bool = Fals
             parent = fast_parent
             _verify_parent_descriptor(parent, expected_parent)
             if not create:
-                descriptor = _openat_file(parent, path.name, _source_open_flags(writable, False), 0o600)
+                # 只读不创建：本次不跟随链接的预检已经确认缺失时，不再打开空名字。
+                # 存在时仍由同一父句柄打开，并与这次预检的文件身份比对。
+                observed = None if writable else os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                descriptor = _openat_file(parent, path.name, _source_open_flags(writable, False), 0o600, observed=observed)
                 chain = _ancestor_chain_identities(path, parent)
                 if chain is not None:
                     value = os.fstat(descriptor)

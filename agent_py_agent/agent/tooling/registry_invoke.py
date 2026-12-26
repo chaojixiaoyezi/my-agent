@@ -29,6 +29,8 @@ from ..path_access_policy import (
     frozen_tool_external_roots,
     in_delegation_owner_root,
     recorded_delegable_scope,
+    resolve_access_path,
+    resolve_access_paths,
 )
 from .controlled_exec import ControlledExecToolRequest, execute_controlled_exec_tool
 from .models import (
@@ -575,33 +577,35 @@ def _invocation_context(request: RegistryToolInvokeRequest) -> ToolInvocationCon
                                          agent_home_root=data_root_from_boundary(request.write_boundary),
                                          business_aggregate_roots=business_aggregate_paths_from_boundary(request.write_boundary),
                                          foreground_admin_full_access=(request.write_boundary or {}).get("foreground_admin_full_access") is True)
+    snapshot = _invocation_snapshot(request)
+    exact = exact_read_roots(request.write_boundary, request.workspace_root)
+    external = frozen_tool_external_roots(request.write_boundary, request.owner_scope_root, purpose="write")
     return ToolInvocationContext(
         host_output_redaction=request.host_output_redaction,
-        runtime_snapshot=_invocation_snapshot(request), cancellation_token=request.cancellation_token,
+        runtime_snapshot=snapshot, cancellation_token=request.cancellation_token,
         pending_input_probe=request.pending_input_probe,
         execution_authority_check=request.execution_authority_check, tool_dispatch=request.tool_dispatch,
         human_approval_check=request.human_approval_check,
-        execution_permission_context=_execution_permission_context(request),
+        execution_permission_context=_execution_permission_context(request, exact, external),
         workspace_read_context=build_workspace_read_context(
             cwd=request.workspace_root, write_boundary=request.write_boundary, path_policy=policy,
-            granted_external_roots=frozen_tool_external_roots(request.write_boundary, request.owner_scope_root, purpose="write"),
+            granted_external_roots=external,
         ),
         workspace_write_context=build_workspace_write_context(
             cwd=request.workspace_root, write_boundary=request.write_boundary, path_policy=policy,
         ),
         exact_process_state_only=(request.tool_name == 'process_session'
             and request.arguments.get('action') in ('status', 'wait')
-            and exact_read_roots(request.write_boundary, request.workspace_root) is not None),
+            and exact is not None),
     )
 
 
 # LLM: 只消费执行器本次请求；builtin读字段复用原exact/granted解析并与预检工作根求交，None和空根分开。
 #   tuple/MappingProxy只运输只读事实，不改变授权；F5须另标插件cwd范围，不得热读Agent当前参数。
 # 函数用途: 冻结网络、Shell及内置文件读取范围，供本人发现准确说明本次路径门，不执行文件操作。
-def _execution_permission_context(request: RegistryToolInvokeRequest):
+def _execution_permission_context(request: RegistryToolInvokeRequest, read_roots: tuple[Path, ...] | None,
+                                  external: tuple[Path, ...]):
     boundary = request.write_boundary if isinstance(request.write_boundary, dict) else {}
-    read_roots = exact_read_roots(boundary, request.workspace_root)
-    external = frozen_tool_external_roots(boundary, request.owner_scope_root, purpose="write")
     workspace = _normalized_roots(request.workspace_root, request.workspace_roots)
     external = tuple(dict.fromkeys(first if first.is_relative_to(second) else second
         for first in external for second in workspace
@@ -627,7 +631,7 @@ def _with_effective_registry_workspace(
     """Apply the typed per-run cwd before any path validation or execution."""
 
     selected = effective_registry_cwd(request.workspace_root, request.write_boundary)
-    if selected == Path(request.workspace_root).resolve(strict=False):
+    if selected == resolve_access_path(Path(request.workspace_root)):
         return request
     return replace(request, workspace_root=selected)
 
@@ -828,9 +832,8 @@ def _is_same_path(left: Path, right: Path) -> bool:
 
 # Keep the low-level filesystem tools aligned with the current task workspace roots.
 def _workspace_roots_for_invocation(request: RegistryToolInvokeRequest) -> list[Path] | None:
-    roots = _normalized_roots(request.workspace_root, request.workspace_roots)
     if not _uses_boundary_context(request) or not isinstance(request.write_boundary, dict):
-        return roots
+        return _normalized_roots(request.workspace_root, request.workspace_roots)
     # LLM: 文件写工具绝不能把 allowed_read_roots 当可写 workspace。进程工具可以把
     #   只读根作为 cwd/输入，但真实写权限仍只由传给 bwrap 的 write roots 决定。
     # 人类: shell 可以在只读源码目录里跑测试，却不能因为能 cd 进去就改写源码。
@@ -844,9 +847,10 @@ def _workspace_roots_for_invocation(request: RegistryToolInvokeRequest) -> list[
     ]
     if _request_file_write_policy(request) is None:
         keys[:0] = ["allowed_read_roots", "owner_workspace_dir"]
+    roots = list(request.workspace_roots or ())
     for key in keys:
         _append_boundary_roots(roots, request.write_boundary.get(key), request.workspace_root)
-    return roots
+    return _normalized_roots(request.workspace_root, roots)
 
 
 def _sandbox_read_roots_for_invocation(
@@ -872,14 +876,14 @@ def _sandbox_read_roots_for_invocation(
         external = frozen_tool_external_roots(request.write_boundary, owner, purpose="shell")
         # exact只能收窄owner墙；目录授权也不能包含其它owner或宿主数据根。
         return tuple(root for root in exact if policy.check_with_external_roots(root, external).allowed)
-    roots = _normalized_roots(request.workspace_root, request.workspace_roots)
+    roots = list(request.workspace_roots or ())
     for key in ("allowed_read_roots", "owner_workspace_dir"):
         _append_boundary_roots(
             roots,
             request.write_boundary.get(key),
             request.workspace_root,
         )
-    return tuple(roots)
+    return tuple(_normalized_roots(request.workspace_root, roots))
 
 
 # LLM: 本次网络授权只叠加到请求副本的临时字段或静态配置，finally 必须恢复原对象，不能把已撤回的动态配置重新写回。
@@ -928,9 +932,7 @@ def _append_boundary_roots(roots: list[Path], value: object, workspace_root: Pat
         path = Path(str(raw))
         if not path.is_absolute():
             path = workspace_root / path
-        resolved = path.resolve(strict=False)
-        if resolved not in roots:
-            roots.append(resolved)
+        roots.append(path)
 
 
 # LLM: 记录缺失 = 不收窄（None）；记录存在但不合法时按“全部拒绝”的 allowlist 失败关闭，不能退回放行。
@@ -1413,12 +1415,7 @@ def _truncate(text: str, max_chars: int) -> str:
 
 
 def _normalized_roots(primary: Path, roots: list[Path] | None) -> list[Path]:
-    resolved: list[Path] = []
-    for raw in [primary, *(roots or [])]:
-        path = Path(raw).resolve(strict=False)
-        if path not in resolved:
-            resolved.append(path)
-    return resolved
+    return list(resolve_access_paths(Path(raw) for raw in (primary, *(roots or ()))))
 
 
 # LLM: 只认宿主接口错误类型上的结构化 outcome 字段，不从异常文本推断；其他异常保持原未知口径。

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..capability.persona_repository import PersonaRepository, PersonaRepositoryError
-from ..common import agent_time
+from ..common import agent_time, step_looks
 from ..common.step_looks import step_real_path
 from ..common.text_spans import replace_spans
 from ..settings import AgentConfig
@@ -1177,7 +1177,16 @@ def _thread_persona_context(builder: PromptBuilder, request: PromptBuildRequest,
     # LLM: 先读失效代次再渲染（2905）：清理迁移在两步之间推进代次时，冻结写入会在锁内核对里
     #   被拒，旧渲染不会写回快照；代次读取必须发生在渲染之前，不能事后补读。
     epoch = _read_persona_epoch(repository.owner_home)
-    rendered = _owner_persona_projection(builder, repository, epoch)
+    stamp = (repository.projection_stamp() if isinstance(repository, PersonaRepository)
+             and step_looks.looked_ago_ns() else None)
+    if stamp is None:
+        rendered = _owner_persona_projection(builder, repository, epoch)
+    else:
+        # 只复用已渲染的原件。冻结、撤权复核、迁移屏障和线程差分仍由下面的锁内流程逐次处理。
+        key = "persona projection", repository, scope, epoch, stamp
+        rendered = step_looks.once(key, lambda: _owner_persona_projection(builder, repository, epoch))
+        if rendered.unavailable_targets or rendered.agents_source_metadata is None:
+            step_looks.forget(key)
     return freeze_thread_persona(repository.owner_home, scope, rendered, source_repository=repository.agents_source)
 
 

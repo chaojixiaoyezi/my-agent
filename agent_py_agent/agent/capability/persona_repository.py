@@ -23,6 +23,7 @@ from ..common.json_io import (
     locked_json_path,
 )
 from ..common.step_looks import step_real_path
+from ..path_access_policy import resolve_access_path
 from ..user_space.owner_quota import (
     OwnerQuotaAdmission,
     OwnerQuotaChange,
@@ -354,6 +355,10 @@ class PersonaRepository:
     # LLM: admin_locked只认宿主治理及owner canonical AGENTS；其余保显式来源原生API和owner边界。
     # 函数用途: 解析人格路径，管理员锁定不能被旧agents_path或自定义来源覆盖。
     def path_for(self, target: str) -> Path:
+        return self._document_paths(target)[0]
+
+    # 函数用途: 一次校验同时给出原路径和缓存标识使用的真实路径，读取仍沿原路径执行防链接检查。
+    def _document_paths(self, target: str) -> tuple[Path, Path]:
         _require_legacy_persona_target(self, target)
         if target not in self.paths:
             raise ValueError(f"unknown persona target: {target}")
@@ -365,15 +370,46 @@ class PersonaRepository:
                 path = self.owner_home / "AGENTS.md"
         if not str(path):
             raise PersonaRepositoryError(f"{target} path is unavailable")
-        resolved = path.resolve(strict=False)
+        resolved = resolve_access_path(path)
         try:
             resolved.relative_to(self.owner_home)
         except ValueError as exc:
             raise PersonaSecurityError(f"{target} path escapes owner home") from exc
-        return path
+        return path, resolved
 
     def snapshot(self) -> dict[str, PersonaDocumentSnapshot]:
         return {target: self.load(target) for target in ("agents", "soul", "user")}
+
+    # 函数用途: 给同一步的线程渲染核对原件。显式来源、管理员底稿或刚写过的文档仍逐次加载。
+    def projection_stamp(self) -> tuple | None:
+        from .agents_source_repository import AgentsSourceRepository
+
+        source = self.agents_source
+        if (not isinstance(source, AgentsSourceRepository) or source.owner_home != self.owner_home
+                or source.default_path != self.paths["agents"] or source.config_path != self.versions_path.parent / "agents_source.json"):
+            return None
+        governance, _ = _get_managed_governance()
+        if governance(self.owner_home) is not None:
+            return None
+        try:
+            if resolve_access_path(self.owner_home) != self.owner_home:
+                return None
+            stamps = []
+            for path in self.paths.values():
+                if path.parent != self.owner_home:
+                    return None
+                info = path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or not cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns))):
+                    return None
+                stamps.append((str(path), cache_stat_signature(info)))
+        except (OSError, ValueError, RuntimeError):  # absent: 无法核实原件时交还原加载流程给出准确诊断。
+            return None
+        factory = _agents_factory_cache_stamp(self)
+        if factory is None or not (factory == ("no_persona_dir",)
+                                   or (factory[0] == "default_path" and factory[2] == ("missing",))):
+            return None
+        return source, self._explicit_prompt_max_chars, factory, tuple(stamps)
 
     # LLM: 只汇总既有安全加载诊断，不暴露正文或私有路径。
     # 函数用途: 返回运行时人格来源健康状态。
@@ -388,12 +424,12 @@ class PersonaRepository:
         if target == "agents" and self.agents_source is not None:
             return prepend_managed_persona_base(self, target, _load_agents_source_document(self))
         try:
-            path = self.path_for(target)
+            path, resolved = self._document_paths(target)
             try:
                 info = path.lstat()
             except FileNotFoundError:
                 return prepend_managed_persona_base(self, target, _empty_persona_snapshot(target, "missing"))
-            resolved_key = str(path.resolve(strict=False))
+            resolved_key = str(resolved)
             max_chars_key = getattr(self, "_explicit_prompt_max_chars", self.prompt_max_chars)
             factory_stamp: tuple[object, ...] | None = _agents_factory_cache_stamp(self) if target == "agents" else ()
             cached: PersonaDocumentSnapshot | None = None
