@@ -163,11 +163,18 @@ def test_the_unfinished_task_look_proves_each_folder_in_one_step(tmp_path, monke
     assert found.complete and found.task_ids == ()
 
 
-def test_the_unfinished_task_look_still_follows_a_linked_folder(tmp_path):
+# 函数用途: 指向户外的工作区不能充当空目录证明，换回本人目录后可以重新完成核对。
+def test_the_unfinished_task_look_refuses_a_linked_folder(tmp_path):
     home, real = tmp_path / "home", tmp_path / "real"
     (real / "w" / "conversations" / "tasks").mkdir(parents=True)
     (home / "workspace" / "runtime").mkdir(parents=True)
-    (home / "workspace" / "runtime" / "workspaces").symlink_to(real)
+    workspaces = home / "workspace" / "runtime" / "workspaces"
+    workspaces.symlink_to(real)
+    refused = discovery.unfinished_task_ids_slice(home, entry_limit=500, time_budget=5.0)
+    assert not refused.complete and refused.stop_reason == "source_unreadable"
+    assert refused.cursor is None and refused.task_ids == ()
+    workspaces.unlink()
+    real.rename(workspaces)
     found = discovery.unfinished_task_ids_slice(home, entry_limit=500, time_budget=5.0)
     assert found.complete and found.task_ids == ()
 

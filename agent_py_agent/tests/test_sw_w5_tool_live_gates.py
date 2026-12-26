@@ -575,16 +575,14 @@ def test_nested_mcp_configuration_does_not_mutate_applied_snapshot(tmp_path, mon
 # LLM: 经真实 PluginMCPClient 构造与关闭路径；wide 固定授权不进沙箱，构造与关闭都不启动插件进程。
 # 函数用途: 未启动插件的旧资源核对失败后，关闭仍确认清理、清空凭据会话，重复关闭保持幂等。
 def test_unstarted_plugin_check_failure_has_confirmed_cleanup(tmp_path, monkeypatch):
-    from contextlib import nullcontext
-
     from agent_py_agent.agent import plugin_runtime
+    from agent_py_agent.agent.tooling.process_session_store import ProcessSessionTransaction
     from agent_py_agent.tests.test_plugin_legacy_launch_guard import restricted_activation
 
     _, owner, entry, _ = restricted_activation(tmp_path, mode="wide")
     client = plugin_runtime.PluginMCPClient(owner, entry, process_sandbox=False)
-    transaction = SimpleNamespace(list_records=lambda: ([], ["unreadable"]))
-    monkeypatch.setattr(plugin_runtime, "ProcessSessionStore", lambda root: SimpleNamespace(
-        transaction=lambda: nullcontext(transaction)))
+    # 只替换目录读取，让真实事务按激活范围判断这份清单能否使用。
+    monkeypatch.setattr(ProcessSessionTransaction, "list_records", lambda self: ([], [{"error": "unreadable"}]))
     with pytest.raises(ValueError, match="原资源目录不可读"):
         client.require_settled_previous_resources()
     assert client._transport is None and client._starting is False and client._launch_failure is None

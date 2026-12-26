@@ -181,14 +181,21 @@ def test_real_gateway_maintenance_tick_and_restart(tmp_path, monkeypatch):
     # 池里按需缓存的空闲连接不是泄漏（首次装配是否已缓存取决于之前走过哪条写路径）；两次快照前都先回收空闲连接，只比真正留下的 FD。
     sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
     fd_before = len(os.listdir("/dev/fd"))
-    for current in (agent, SimpleAgent(config, tmp_path)):
+    for turn in range(2):
+        current = agent if turn == 0 else SimpleAgent(config, tmp_path)
         context = GatewayRunContext(agent=current, paths=None, config_path=tmp_path / "config.yaml")
         controller = _GatewayOwnerMaintenanceController(context)
+        # 全是终态时只读预检会省去写连接。每次装配都放入一个过期孤儿，证明清理确实运行。
+        orphan = f"orphan-{turn}"
+        with current.subagents.runtime_db.transaction() as conn:
+            conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,status,created_at,updated_at) "
+                         "VALUES(?, 'task', 'created', 1, 1)", (orphan,))
         before = totals["steps"]
         for _ in range(3):
             assert controller.tick()["failed"] == 0
         measurements.append(totals["steps"] - before)
         with current.subagents.runtime_db._runtime_connection() as conn:
+            assert conn.execute("SELECT status FROM agent_runs WHERE agent_run_id=?", (orphan,)).fetchone()[0] == "cancelled"
             assert conn.execute("SELECT count(*) FROM agent_runs WHERE status='done'").fetchone()[0] == 100000
     assert all(0 < steps < 20000 for steps in measurements)
     sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
