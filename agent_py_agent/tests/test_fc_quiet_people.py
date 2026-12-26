@@ -13,6 +13,7 @@ import pytest
 from agent_py_agent.agent.common import settled_files
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+from agent_py_agent.agent.owner_wake_discovery import _SETTLED_RECHECK_SECONDS
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.owner_maintenance import owner_maintenance_due
@@ -111,11 +112,11 @@ def test_the_deadline_reads_nothing_beside_its_listed_sources(rig, monkeypatch):
 
 
 @RIG
-def test_the_deadline_is_computed_again_after_half_an_hour(rig, monkeypatch):
+def test_the_deadline_is_computed_again_after_the_recheck_interval(rig, monkeypatch):
     _maintained(rig, monkeypatch)
     assert _settled(rig)
     generation, until = rig.hints._deadline_proofs[rig.key]
-    assert until - time.monotonic() <= 1800
+    assert until - time.monotonic() <= _SETTLED_RECHECK_SECONDS
     rig.hints._deadline_proofs[rig.key] = generation, time.monotonic()
     assert not _settled(rig)
 
