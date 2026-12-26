@@ -7,7 +7,8 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -25,7 +26,7 @@ from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
 from agent_py_agent.cli.chat_parts.tui_threading import _refresh_background_watch
 from agent_py_agent.tests.support.slice_clock import slice_clock
 from agent_py_agent.tests.test_background_tick_cheap_checks import _age_path, _running
-from agent_py_agent.tests.test_hist_commands import _scheduler, _sweep
+from agent_py_agent.tests.test_hist_commands import _publish, _scheduler, _sweep
 
 
 # 函数用途: 分别数原记录的属性核验和正文读取，含只读视图与后台单条读口。
@@ -187,4 +188,110 @@ def test_scoped_observers(tmp_path, kind):
         with _measure(cost, "221.1 unchanged"):
             _refresh_background_watch(agent, nav, thread_id=thread)
         assert len(nav._background_rows) == 128
+    _bounded(cost)
+
+
+@pytest.mark.parametrize("kind", ["local", "feishu"])
+# 函数用途: 另一个写者发布自然退出，重启后回执不重复，原地增长的日志在搬家前后都能读到。
+def test_external_exit_and_handled_notice(tmp_path, monkeypatch, kind):
+    clock = slice_clock(monkeypatch, process_events)
+    cost = defaultdict(list)
+    for count in (200, 2000):
+        scheduler, authority, live, agent, params, thread = _fixture(tmp_path, kind, count)
+        home = agent.home_paths.owner_home_dir
+        log = Path(live["output_file"])
+        log.write_text("第一行\n", encoding="utf-8")
+        _project(authority)
+        assert view.list_background_processes(home, thread_id=thread, active_only=True)["active_count"] == 1
+        _publish(authority.root, dict(live, status="exited", exit_code=0, finished_at=time.time()))
+        with _measure(cost, "external exit"):
+            report = view.list_background_processes(home, thread_id=thread, active_only=True)
+            assert report["items"][0]["wake_pending"] and not report["items"][0]["alive"]
+            assert completion._active_wake_backed_process_count(agent, params) == 0
+        assert process_events.reconcile_process_completions(agent) == 1
+        assert process_events.reconcile_process_completions(agent) == 0
+        restart = _scheduler(agent.home_paths)
+        _sweep(restart, count)
+        signal, = restart.store.wakes.pending(limit=0)
+        assert signal.metadata["process_completion"]["session_id"] == "bg-live"
+        assert authority.load("bg-live").record["completion_notice_id"] == signal.wake_signal_id
+        clock.now += 300
+        with _measure(cost, "pending notice"):
+            process_events._prune_consumed_process_records(restart.store, authority)
+        assert authority.record_path("bg-live").is_file()
+        assert view.inspect_background_process(home, "bg-live", thread_id=thread)["log_tail"] == ["第一行"]
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write("最后一行\n")
+        scheduler.store.wakes.mark_handled(signal.wake_signal_id)
+        clock.now += 300
+        with _measure(cost, "handled notice"):
+            process_events._prune_consumed_process_records(restart.store, authority)
+        assert not authority.record_path("bg-live").exists()
+        assert (authority.root / "finished" / "bg-live.json").exists()
+        assert view.inspect_background_process(home, "bg-live", thread_id=thread)["log_tail"] == ["第一行", "最后一行"]
+        assert not restart.store.wakes.pending(limit=0)
+    _bounded(cost)
+
+
+@pytest.mark.parametrize("kind", ["local", "feishu"])
+# 函数用途: 接管期间发生目录外写与重启，坏件之后的过期项仍能删除，已核实的健康件不重新开文件。
+def test_resume_changed_directory(tmp_path, kind):
+    cost = defaultdict(list)
+    for count in (200, 2000):
+        _, authority, live, _, _, _ = _fixture(tmp_path, kind, count)
+        broken = authority.record_path("bg-000-broken")
+        broken.write_text("{", encoding="utf-8")
+        expired = authority.record_path("bg-zz-expired")
+        record = dict(live, session_id=expired.stem, status="exited", exit_code=0,
+                      finished_at=time.time() - 90000, completion_target={}, output_file="")
+        expired.write_text(json.dumps(record), encoding="utf-8")
+        _age_path(authority.root)
+        with _measure(cost, "changed foreground"):
+            assert not authority.prune_finished(due=sessions.ProcessPruneSweep())
+        assert cost["changed foreground"][-1] == 0
+        reads, removed = [], []
+        for step in range(64):
+            store = sessions.ProcessSessionStore(authority.root)
+            due = sessions.ProcessPruneSweep()
+            with sessions.process_completion_deadline(float("inf")), patch.object(
+                sessions, "read_bytes_beneath", wraps=sessions.read_bytes_beneath,
+            ) as probe:
+                removed.extend(store.prune_finished(due=due))
+                reads.append(probe.call_count)
+            if step == 0:
+                late = dict(record, session_id="bg-000-added")
+                authority.record_path(late["session_id"]).write_text(json.dumps(late), encoding="utf-8")
+                _age_path(authority.root)
+            if due.complete:
+                break
+        assert due.complete and sorted(removed) == ["bg-000-added", "bg-zz-expired"]
+        assert broken.read_text() == "{" and authority.record_path("bg-live").is_file()
+        cost["largest takeover slice"].append(max(reads))
+        assert sum(reads) <= count + 20, reads
+        with _measure(cost, "restart after takeover"):
+            assert not sessions.ProcessSessionStore(authority.root).prune_finished(due=sessions.ProcessPruneSweep())
+        assert cost["restart after takeover"][-1] == 0
+    _bounded(cost)
+
+
+# 函数用途: 在无统计信息的五万行真表上记录裁剪查询计划与虚拟机指令数，覆盖同刻结束的大组。
+def test_due_query_plans(tmp_path):
+    cost = defaultdict(list)
+    for count in (5000, 50000):
+        root = tmp_path / str(count)
+        root.mkdir()
+        with closing(sessions.open_budgeted_sqlite(sessions._new_list_build(root), timeout=0)) as db, db:
+            db.executemany("INSERT INTO prune_candidates VALUES(?,?,90000,'digest','','')",
+                           ((f"bg-{i:06}", "archive" if i % 2 else "activation") for i in range(count)))
+            queries, steps = [], []
+            db.set_trace_callback(queries.append)
+            db.set_progress_handler(lambda: steps.append(1), 1)
+            rows, complete = sessions._prune_page(db, sessions.ProcessPruneSweep(), 128, 86400, 90001, None)
+            db.set_progress_handler(None, 0)
+            db.set_trace_callback(None)
+            assert not complete and len(rows) == sessions.DEFAULT_RETENTION_SCAN_SLICE_ENTRIES + 128
+            plans = [row[3] for query in queries for row in db.execute("EXPLAIN QUERY PLAN " + query)]
+            print(count, plans, len(steps))
+            assert not any("TEMP B-TREE" in plan for plan in plans)
+            cost["prune VM"].append(len(steps))
     _bounded(cost)
