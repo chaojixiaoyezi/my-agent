@@ -7,7 +7,7 @@ import time
 import pytest
 
 from agent_py_agent.agent import owner_activity_index as activity
-from agent_py_agent.agent.common import settled_files
+from agent_py_agent.agent.common import cache_freshness, settled_files
 from agent_py_agent.agent.gateway_parts import queue_service, status_publication
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.status_publication import GatewayStatusPublisher
@@ -85,6 +85,8 @@ def _wake_look(hints, key, path):
 @RIG
 def test_nothing_to_wake_holds_until_the_database_of_this_person_moves(rig, monkeypatch):
     path = rig.home / "runtime.db"
+    # 这个用例测已经放稳的库，同一时间刻度的写入另测。
+    monkeypatch.setattr(cache_freshness, "cache_entry_trustworthy", lambda _changed: True)
     _wake_look(rig.hints, rig.key, path)
     rig.hints.index.note_facts(("feishu", "user", "somebody-else"), False, False, revision=activity.next_hint_revision())
     _, seen = _file_operations(monkeypatch, lambda: _wake_look(rig.hints, rig.key, path))

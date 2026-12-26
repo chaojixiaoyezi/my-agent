@@ -2,15 +2,26 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
 from unittest.mock import patch
 
 import pytest
 
+from agent_py_agent.agent import owner_activity_index
 from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import automatic_storage_upgrade as upgrade
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
+from agent_py_agent.cli import gateway_loops as loops
+from agent_py_agent.tests.test_s2w4_due_wakeup import context_for
 
+HISTORY = pytest.mark.parametrize("finished", [5000, 50000])
 OWNERS = pytest.mark.parametrize("relative", ["local/main", "providers/feishu/users/person"])
 
 
@@ -53,3 +64,67 @@ def test_backup_policy_once_per_page(tmp_path, relative, finished):
             prune.assert_not_called()
         assert reads == 1
         assert visits == 5 and load.call_count == 4
+
+
+# 函数用途: 在本户的正式运行库中放入已经结束的任务轮。
+def _history(home, finished):
+    path = home / "runtime.db"
+    RuntimeRepository(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(
+            "INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at,closed_at) "
+            "WITH RECURSIVE past(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM past WHERE n<?) "
+            "SELECT 'run-'||n,'task-'||n,'completed',1,2,2 FROM past", (finished,))
+    return path
+
+
+# 函数用途: 模拟一次磁盘发现送来的本人到期核对，仍由原库和原布防入口处理。
+def _look(hints, path):
+    key = hints._runtime_owner(path)
+    revision = owner_activity_index.next_hint_revision()
+    hints._runtime_notice_inflight = key, revision
+    try:
+        assert hints._refresh_runtime(key, loops._RuntimeWakeNotice(path, revision), False, 1) is None
+    finally:
+        hints._runtime_notice_inflight = None
+    return key
+
+
+# 函数用途: 冷户的空证明不能随着活跃实例池轮转而丢失，旧进程只写日志也要准时布防。
+@OWNERS
+@HISTORY
+def test_wake_proof_outlives_live_pool(tmp_path, relative, finished):
+    context, _, _ = context_for(tmp_path, owner_agent_pool_max_agents=1)
+    home = tmp_path / "owners" / relative
+    path = _history(home, finished)
+    other = tmp_path / "owners/providers/feishu/users/other/runtime.db"
+    hints = loops._OwnerWakeHints(context)
+    try:
+        with patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=False):
+            recent = _look(hints, path)
+            assert recent not in hints._runtime_verified
+        with patch("agent_py_agent.agent.common.cache_freshness.cache_entry_trustworthy", return_value=True):
+            key = _look(hints, path)
+            _look(hints, other)
+            with (patch.object(os, "stat", wraps=os.stat) as stats,
+                  patch.object(os, "lstat", wraps=os.lstat) as links,
+                  patch.object(sqlite3, "connect", wraps=sqlite3.connect) as opens):
+                _look(hints, path)
+            counts = (opens.call_count, stats.call_count + links.call_count)
+        due = time.time() + 600
+        with closing(sqlite3.connect(path)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT 1 FROM wake_queue LIMIT 1").fetchone()
+            subprocess.run([sys.executable, "-I", "-c", """
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+with conn:
+    conn.execute("INSERT INTO wake_queue(wake_id,root_task_id,next_due_at,created_at,updated_at)"
+                 " VALUES('next','waiting',?,1,1)", (float(sys.argv[2]),))
+conn.close()
+""", str(path), str(due)], check=True)
+            _look(hints, path)
+            assert hints.index.row(key)["next_wake_at"] == due
+        assert counts == (0, 2)
+    finally:
+        hints.close()

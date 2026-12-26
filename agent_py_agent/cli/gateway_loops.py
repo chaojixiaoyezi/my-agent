@@ -3162,6 +3162,32 @@ def _attach_shared_owner_registry(agent: SimpleAgent, context: GatewayRunContext
         _print_gateway_loop_error("gateway_request_worker.owner_registry", "owner-registry", exc)
 
 
+# 函数用途: 只核对主库与写前日志。空日志没有提交，正常开关连接也会让它出现、消失。
+def _runtime_file_version(path):
+    from ..agent.common.cache_freshness import cache_stat_signature, wal_stat_signature
+
+    # 函数用途: 不跟随末级链接，不能把异常的日志文件视为没有日志。
+    def identity(target):
+        try:
+            info = target.lstat()
+        except FileNotFoundError:  # absent: 还没有这个库或日志，下次出现时重新取证
+            return None
+        if not stat_mode.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"运行库或写前日志不是独立普通文件: {target}")
+        if target == path:
+            return cache_stat_signature(info)
+        return wal_stat_signature(info) if info.st_size else None
+
+    return identity(path), identity(path.with_name(path.name + "-wal"))
+
+
+# 函数用途: 只在读取前已经过了文件系统同一时间刻度的保护期时保留空闲结论。
+def _runtime_version_settled(version):
+    from ..agent.common.cache_freshness import cache_entry_trustworthy
+
+    return all(item is None or cache_entry_trustworthy(item[3]) for item in version)
+
+
 @dataclass(frozen=True, slots=True)
 class _RuntimeWakeNotice:
     path: Path
@@ -3620,17 +3646,7 @@ class _OwnerWakeHints:
         pending[owner] = continuation
         self._runtime_work_event.set()
 
-    @staticmethod
-    def _runtime_source_version(path):
-        from ..agent.common.cache_freshness import cache_stat_signature, wal_stat_signature
-
-        def identity(target, signature):
-            try:
-                return signature(target.stat())
-            except FileNotFoundError:  # absent: 库或它的 -wal 不在，本身就是可比的样子
-                return None
-
-        return identity(path, cache_stat_signature), identity(path.with_name(path.name + "-wal"), wal_stat_signature)
+    _runtime_source_version = staticmethod(_runtime_file_version)
 
     def _refresh_runtime(self, owner, notice, changed, budget):
         from ..agent.io.projection_read_error import ProjectionReadUnavailableError
@@ -3643,11 +3659,14 @@ class _OwnerWakeHints:
         path, revision = notice.path, notice.revision
         version = self._runtime_source_version(path)
         proof = None
-        if not changed and notice.cursor is None and not notice.restarted:
-            # 本人的库没变，“没有要叫醒的”就还成立；新提交、被忘记或分页中断都必须重新读取。
+        if notice.cursor is None and not notice.restarted and _runtime_version_settled(version):
+            # 已布防的将来到期项由原时钟叫醒。新提交、被忘记或分页中断都必须重新读取。
             proof = (path, version)
             with self._due_work_lock:
-                if self._runtime_verified.get(owner) == proof:
+                armed = self._runtime_armed.get(owner)
+                if (not changed and self._runtime_verified.get(owner) == proof
+                        and (armed is None or armed > time.time())):
+                    self._runtime_verified.move_to_end(owner)
                     return
         source_version = notice.source_version or version
         source_identity = source_version[0][:2] if source_version[0] is not None else None
@@ -3712,15 +3731,17 @@ class _OwnerWakeHints:
             if self._closed_event.is_set() or self._runtime_notice_inflight != (owner, revision):
                 return
             self.timer.schedule((owner, "runtime_wake"), due)
+            self._runtime_verified.pop(owner, None)
             if due is None:
                 self._runtime_armed.pop(owner, None)
-                if proof is not None and version == source_version:
-                    self._runtime_verified[owner] = proof
-                    self._runtime_verified.move_to_end(owner)
-                    if len(self._runtime_verified) > self._due_work_limit:
-                        self._runtime_verified.popitem(last=False)
             else:
                 self._runtime_armed[owner] = due
+            if proof is not None and version == source_version:
+                self._runtime_verified[owner] = proof
+                self._runtime_verified.move_to_end(owner)
+                # 这里只保存两份文件指纹。按活跃实例池淘汰会让冷户每轮刚好全失效。
+                if len(self._runtime_verified) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
+                    self._runtime_verified.popitem(last=False)
 
     def refresh_scheduler(self, *, made_progress=False):
         # 全局最小值只重建一个提示，不全表取快照；原claim分页仍是唯一领取路径。
