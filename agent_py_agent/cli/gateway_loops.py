@@ -191,6 +191,7 @@ from .models import GatewayRunContext
 
 if TYPE_CHECKING:
     from ..agent.core import SimpleAgent
+    from ..agent.gateway_parts.older_data_pass import OlderDataPass
 
 # 参数减量第 3 批 B 组（2026-09-27）：后台车道的三个节奏不再是配置项（原 gateway_request_poll_interval /
 # background_main_error_backoff_seconds / background_owner_wake_rescan_seconds），值不变；心跳节奏见 lease_service。
@@ -4575,14 +4576,18 @@ def _start_storage_migration_loop(
     return start_gateway_loop_thread("gateway-storage-migration", controller.run, (stop_event,))
 
 
-# 函数用途: 起一个线程，替大家把旧版留下的数据先转好；转完线程就结束。开始、大家都不用等了、全部转完，各在日志里写一行。
-def _start_older_data_pass(context: GatewayRunContext, stop_event: threading.Event) -> threading.Thread:
+# 函数用途: 替大家转旧版数据的那件活；每个阶段在日志里写一行。
+def older_data_pass(context: GatewayRunContext) -> OlderDataPass:
     from ..agent.gateway_parts.older_data_pass import OlderDataPass
 
     home = _gateway_agent_from_context(context).home_paths
-    older = OlderDataPass(context.paths.root, home.owners_dir, home.owner_home_dir,
-                          lambda line: print(f"[gateway-older-data] {line}", flush=True))
-    return start_gateway_loop_thread("gateway-older-data", older.run, (stop_event,))
+    return OlderDataPass(context.paths.root, home.owners_dir, home.owner_home_dir,
+                         lambda line: print(f"[gateway-older-data] {line}", flush=True))
+
+
+# 函数用途: 起一个线程，把开门以前没转完的旧数据接着转完；转完线程就结束。
+def _start_older_data_pass(context: GatewayRunContext, stop_event: threading.Event) -> threading.Thread:
+    return start_gateway_loop_thread("gateway-older-data", older_data_pass(context).run, (stop_event,))
 
 
 # 存储迁移线程的错误落点：计数进 loop_health 的 "storage-migration"，打印以 storage-migration 的名义限流。

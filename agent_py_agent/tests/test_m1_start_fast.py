@@ -110,6 +110,9 @@ def test_standalone_dispatches_inventory_only_on_successful_publication(tmp_path
     generation = object()
     phases = []
 
+    def older_data(_context):
+        return SimpleNamespace(before_opening=lambda checkpoint: checkpoint() or phases.append("older data"))
+
     def publish(request):
         assert not request.context.cold_start_ready_event.is_set()
         if not bind_ok:
@@ -127,6 +130,7 @@ def test_standalone_dispatches_inventory_only_on_successful_publication(tmp_path
     monkeypatch.setattr(process, "_gateway_run_context_from_args", lambda _: context)
     monkeypatch.setattr(process, "_preflight_required_local_credential", lambda _: None)
     monkeypatch.setattr(process, "take_restart_marker", lambda _: None)
+    monkeypatch.setattr(process, "older_data_pass", older_data)
     monkeypatch.setattr(process, "_cmd_gateway_run_threads", publish)
     monkeypatch.setattr(io, "start_gateway_lock_inventory", inventory)
     # 发布后即终止模拟，避免安装宿主信号处理器或启动服务。
@@ -143,4 +147,4 @@ def test_standalone_dispatches_inventory_only_on_successful_publication(tmp_path
             process._run_standalone_gateway(args, generation)
     else:
         assert process._run_standalone_gateway(args, generation) == 2
-    assert phases == (["published", "inventory"] if bind_ok else [])
+    assert phases == ["older data", *(["published", "inventory"] if bind_ok else [])]

@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import ExitStack, closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -110,6 +111,131 @@ def test_everybody_is_ready_after_the_first_start_and_the_next_start_only_looks_
     assert _run(gateway, owners, main) == []
 
 
+def _open(gateway, owners, main, checkpoint=lambda: None):
+    said = []
+    OlderDataPass(gateway, owners, main, said.append).before_opening(checkpoint)
+    return said
+
+
+def test_everybody_is_converted_before_the_door_opens_and_the_background_has_nothing_left(homes, monkeypatch):
+    gateway, owners, main, others = homes
+    monkeypatch.setattr(kept_files, "_OLDER_REMOVED_AT_ONCE_COUNT", 1)
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 16)
+    made = {path: body for home in (main, *others) for path, body in _old_home(home, 30).items()}
+    together, take = threading.Barrier(4), older_data_pass._needed_to_answer
+
+    def needed(home):
+        together.wait(20)  # 四个人真的是一起转的
+        return take(home)
+
+    monkeypatch.setattr(older_data_pass, "_needed_to_answer", needed)
+    said = _open(gateway, owners, main)
+    assert said[0].startswith("status=before_opening people=4 ") and said[1].endswith("left_for_later=0")
+    assert not kept_files.originals_waiting() and not any(path.exists() for path in made)  # 原件也当场收走了
+    assert {path: kept_files.read(path) for path in made} == made
+    monkeypatch.setattr(OlderDataPass, "_people", lambda *_args: pytest.fail("looked at the people again"))
+    assert _run(gateway, owners, main) == _open(gateway, owners, main) == []
+
+
+def test_the_door_opens_in_time_and_the_rest_is_converted_afterwards(homes, monkeypatch):
+    gateway, owners, main, others = homes
+    monkeypatch.setattr(os, "process_cpu_count", lambda: 1)
+    made = {path: body for home in (main, *others) for path, body in _old_home(home).items()}
+    clock, take, taken = [0.0], older_data_pass._needed_to_answer, []
+
+    def needed(home):
+        yield from take(home)
+        taken.append(home)
+        clock[0] += 200.0  # 每个人算 200 秒：转完两个就到点
+
+    monkeypatch.setattr(older_data_pass.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(older_data_pass, "_needed_to_answer", needed)
+    said = _open(gateway, owners, main)
+    assert len(taken) == 2 and said[1].endswith("left_for_later=6")
+    monkeypatch.undo()
+    assert _run(gateway, owners, main)[-1].endswith("left_for_first_use=0")
+    assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
+
+
+def test_a_start_that_is_called_off_leaves_whole_files_and_free_databases(homes, monkeypatch):
+    gateway, owners, main, others = homes
+    made = {path: body for home in (main, *others) for path, body in _old_home(home, 60).items()}
+    read, begun = kept_files.OlderFiles.read, threading.Event()
+
+    class CalledOff(Exception):
+        pass
+
+    def slowly(older, path):
+        begun.set()
+        time.sleep(0.01)
+        return read(older, path)
+
+    def checkpoint():
+        if begun.is_set():
+            raise CalledOff
+
+    monkeypatch.setattr(kept_files.OlderFiles, "read", slowly)
+    with pytest.raises(CalledOff):
+        _open(gateway, owners, main, checkpoint)
+    assert not [one for one in threading.enumerate() if one.name.startswith("older-data")]
+    for home in (main, *others):
+        with kept_files.transaction(home, scope="user", wait_ms=0) as conn:
+            kept = {key for (key,) in conn.execute("SELECT key FROM kept_files WHERE family='user_ws_wake_handled'")}
+        assert len(kept) in (0, 60)  # 一类要么整笔接进去，要么一份不少地留在原处
+        assert kept or all(path.exists() for path in made if home in path.parents)
+    monkeypatch.setattr(kept_files.OlderFiles, "read", read)
+    assert _open(gateway, owners, main)[-1].endswith("left_for_later=0")
+    assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
+
+
+def test_one_whose_data_cannot_be_read_does_not_keep_the_door_shut(homes, monkeypatch):
+    gateway, owners, main, others = homes
+    made = {path: body for home in (main, *others) for path, body in _old_home(home).items()}
+    take = older_data_pass._needed_to_answer
+
+    def needed(home):
+        if home == others[1]:
+            raise sqlite3.DatabaseError("database disk image is malformed")
+        return take(home)
+
+    monkeypatch.setattr(older_data_pass, "_needed_to_answer", needed)
+    assert _open(gateway, owners, main)[-1].endswith("left_for_later=1")
+    assert {path for path in made if path.exists()} == {path for path in made if others[1] in path.parents}
+    monkeypatch.setattr(older_data_pass, "_needed_to_answer", take)
+    assert _run(gateway, owners, main)[-1].endswith("left_for_first_use=0")
+    assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
+
+
+def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_be_written(tmp_path, monkeypatch, capsys):
+    from agent_py_agent.agent.common.startup_checkpoint import startup_checks
+    from agent_py_agent.cli import gateway_process
+
+    clock, said, broken = [100.0], [], []
+
+    def heartbeat(paths, agent, **facts):
+        if broken:
+            raise OSError(28, "No space left on device")
+        said.append((clock[0], facts["status"], facts["pid"]))
+
+    monkeypatch.setattr(gateway_process, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(gateway_process, "_write_gateway_heartbeat", heartbeat)
+    starting = gateway_process._StartingHeartbeat(SimpleNamespace(paths=None), None, 77)
+    for _ in range(50):  # 每半秒看一次，十秒报一次
+        starting.checkpoint()
+        clock[0] += 0.5
+    assert said == [(100.0, "starting", 77), (110.0, "starting", 77), (120.0, "starting", 77)]
+    broken.append(True)
+    clock[0] += 20
+    starting.checkpoint()
+    assert "No space left" in "".join(capsys.readouterr())
+
+    def called_off(paced=False):
+        raise KeyboardInterrupt
+
+    with startup_checks(called_off), pytest.raises(KeyboardInterrupt):
+        starting.checkpoint()
+
+
 def test_the_last_one_to_speak_comes_first_and_the_bulky_rest_comes_after_everybody(homes, monkeypatch):
     gateway, owners, main, others = homes
     done = []
@@ -156,8 +282,8 @@ def test_one_who_begins_to_speak_gets_his_database_at_once_and_is_finished_after
             speaking.enter_context(foreground_activity(main))
         return read(older, path)
 
-    def looked(self, home, work, stop):
-        result = look(self, home, work, stop)
+    def looked(self, one, leaving, rest):
+        (home, _work), result = one, look(self, one, leaving, rest)
         if home == main and not result and is_speaking(main):
             assert all(path.exists() for path in made if main in path.parents)
             with kept_files.transaction(main, scope="user", wait_ms=0) as conn:  # 他这句话马上就能写
