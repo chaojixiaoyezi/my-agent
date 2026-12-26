@@ -1115,7 +1115,8 @@ class _GatewayViewMaintenance:
             settled = self._refresh_owner(identity, stop_event)
             return settled
         finally:
-            if not settled and not stop_event.is_set():
+            # 首访虽不能算无事，已从同一代库核实完成的名单也没有待续的页。
+            if not settled and self._kept_lists.get(identity) is None and not stop_event.is_set():
                 self._owner_retry[identity] = time.monotonic() + _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
                 if len(self._owner_retry) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
                     self._owner_retry.popitem(last=False)
@@ -1350,12 +1351,16 @@ class _GatewayViewMaintenance:
         self._view_marks[root] = marks
         if len(self._view_marks) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
             self._view_marks.popitem(last=False)
-        settled = (bool(marks) and not stop_event.is_set() and previous == marks
-                   and all(mark is not None and mark[0] == "complete" for mark in marks))
+        complete = (bool(marks) and not stop_event.is_set()
+                    and all(mark is not None and mark[0] == "complete" for mark in marks))
+        settled = complete and previous == marks
         if identity is not None:
             # 任务和名单在同一个事务里写进库，他再说话名单也不会落后，不用每句话都来看一趟；轮转照旧会来，发布失败也照旧马上叫醒。
             self._kept_lists.pop(identity, None)
-            if settled and kept_files.active_dir(store.storage.session_tasks_dir) is not None:
+            if complete and (settled or proof is not None) and kept_files.active_dir(store.storage.session_tasks_dir) is not None:
+                # 接管回退遗留的旧件可能写库。只保留读快照之前就稳定、接管以后也没动的那一代。
+                if proof is not None and _runtime_file_version(database) != version:
+                    return False
                 self._kept_lists[identity] = proof
                 if len(self._kept_lists) > _GATEWAY_VIEW_MARKS_MAX_COUNT:
                     self._kept_lists.popitem(last=False)
