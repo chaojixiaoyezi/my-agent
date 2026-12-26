@@ -378,3 +378,83 @@ with closing(sqlite3.connect(sys.argv[1])) as db, db:
         assert _pending_foreground_recovery_attempts(reopened, current, params) == ("at-2",)
     print("one thread recovery VM", owner, counts)
     assert counts[1] <= counts[0] + 30
+
+
+# 函数用途: 复现旧账本两个分页索引和十三种筛选组合，由真实 SQLite 维护每个索引。
+def _legacy_ledger(conn):
+    from itertools import combinations
+
+    columns = ("task_id", "role", "model", "status")
+    definitions = {"task_keyset": ("task_id",), "model_keyset": ("model",)}
+    for width in range(1, len(columns) + 1):
+        for keys in combinations(columns, width):
+            if keys not in {("task_id",), ("model",)}:
+                definitions["filter_" + "_".join(keys)] = keys
+    for suffix, keys in definitions.items():
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_llm_records_" + suffix + " ON llm_call_records(owner_id,"
+                     + ",".join(keys) + ",created_at DESC,record_id DESC)")
+    return {"idx_llm_records_" + key for key in definitions}
+
+
+# 函数用途: 老账本升级及回退重建后再升级，逐次核对账本总数、用量和热写 SQL。
+@pytest.mark.parametrize("owner", ["local/main", "feishu/person"])
+def test_retired_ledger_indexes(tmp_path, monkeypatch, owner):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.model import llm_metrics
+    from agent_py_agent.agent.contracts.model_call_ledger import ModelCallRecord
+    from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+
+    observed = []
+    connect = sqlite_pool.open_budgeted_sqlite
+    for n in (5_000, 50_000):
+        home = tmp_path / str(n) / owner
+        path = runtime_db_path(home)
+        RuntimeRepository(path)
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute(
+                "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?) "
+                "INSERT INTO llm_call_records(record_id,call_id,owner_id,status,started_at,created_at,input_tokens) "
+                "SELECT 'old-'||i,'old-'||i,?,'completed',0,i,2 FROM ids", (n, owner))
+            conn.execute("DELETE FROM metadata WHERE key='sqlite_schema_fingerprint'")
+            previous = _legacy_ledger(conn)
+            assert len(previous) == 15
+        remaining = []
+        for turn in range(2):
+            RuntimeRepository(path)
+            with closing(sqlite3.connect(path)) as conn, conn:
+                indexes = {row[1] for row in conn.execute("PRAGMA index_list(llm_call_records)")}
+                remaining.append(len(previous & indexes))
+                assert "idx_llm_records_owner_created" in indexes
+                assert conn.execute("SELECT count(*),sum(input_tokens) FROM llm_call_records").fetchone() == (
+                    n + turn, n * 2 + turn * 7)
+                if not turn:
+                    # 1208 扩展可以单独接管，补旧索引时不会改运行库结构摘要。
+                    _legacy_ledger(conn)
+                    conn.execute("INSERT INTO llm_call_records(record_id,call_id,owner_id,status,started_at,created_at,"
+                                 "input_tokens) VALUES('back','back',?,'completed',0,1,7)", (owner,))
+        statements = []
+
+        # 函数用途: 独立记账入口也不能每次都重发建表建索引语句。
+        def tracked(path, *, timeout):
+            db = connect(path, timeout=timeout)
+            db.set_trace_callback(statements.append)
+            return db
+
+        agent = SimpleNamespace(config=SimpleNamespace(llm_call_records_enabled=True, llm_call_records_max_rows=n * 2),
+                                home_paths=SimpleNamespace(owner_id=owner, owner_home_dir=home))
+        sink = llm_metrics.make_record_sink(agent)
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite_pool, "open_budgeted_sqlite", tracked)
+            for call_id in ("new", "new", "next"):
+                sink(ModelCallRecord(call_id=call_id, backend="echo", model="m", status="finished", started_at=10.,
+                                     finished_at=11., input_tokens=3, accounted_input_tokens=3))
+        with closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("SELECT count(*),sum(input_tokens) FROM llm_call_records").fetchone() == (n + 3, n * 2 + 13)
+        ddl = sum(stmt.lstrip().startswith(("CREATE", "DROP", "ALTER")) for stmt in statements)
+        observed.append((remaining, ddl, statements.count("COMMIT")))
+    print("retired after upgrades / DDL / commits", owner, observed)
+    assert observed == [([0, 0], 0, 3)] * 2

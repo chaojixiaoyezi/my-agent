@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 
 from ...observability.metrics import record_cost_accounting_issue
 from ...runtime_context import current_task_attributes
-from ...runtime_db.schema import runtime_db_path
+from ...runtime_db.schema import ensure_model_record_schema, runtime_db_path
 from ...settings.parameter_changes import mask_value
 from .usage import input_token_usage, normalize_usage, output_token_usage
 
@@ -204,22 +204,6 @@ LLM_RECORDS_METADATA_MAX_BYTES = 4096
 # 每批清理过期模型调用记录的最大行数。
 LLM_RECORDS_PRUNE_BATCH_ROWS = 500
 
-_table_ddl = """CREATE TABLE IF NOT EXISTS llm_call_records (
-record_id TEXT PRIMARY KEY, call_id TEXT NOT NULL UNIQUE, owner_id TEXT NOT NULL,
-request_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '',
-task_id TEXT NOT NULL DEFAULT '', role TEXT NOT NULL DEFAULT '', thread_id TEXT NOT NULL DEFAULT '',
-model TEXT NOT NULL DEFAULT '', backend TEXT NOT NULL DEFAULT '', profile_id TEXT NOT NULL DEFAULT '',
-purpose TEXT NOT NULL DEFAULT '', status TEXT NOT NULL,
-input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
-cached_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0,
-error_code TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}',
-started_at REAL NOT NULL, finished_at REAL, created_at REAL NOT NULL)"""
-_indexes = (
-    'CREATE INDEX IF NOT EXISTS idx_llm_records_owner_created ON llm_call_records(owner_id, created_at DESC, record_id DESC)',
-    'CREATE INDEX IF NOT EXISTS idx_llm_records_owner_task ON llm_call_records(owner_id, task_id, created_at DESC)',
-    'CREATE INDEX IF NOT EXISTS idx_llm_records_owner_model ON llm_call_records(owner_id, model, created_at DESC)',
-)
-
 
 @contextmanager
 def _record_database(owner_home):
@@ -239,9 +223,7 @@ def _record_database(owner_home):
     with close_sqlite_on_error(open_budgeted_sqlite(path, timeout=5)) as conn, conn:
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN IMMEDIATE")
-        conn.execute(_table_ddl)
-        for statement in _indexes:
-            conn.execute(statement)
+        ensure_model_record_schema(conn)
         yield conn
     conn.close()
 
