@@ -15,14 +15,19 @@ import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as wake
 from agent_py_agent.agent.memory_store.curator_models import MemoryCuratorConfig, MemoryCuratorState
-from agent_py_agent.agent.memory_store.curator_state import MemoryCuratorStateStore, curator_source_revision
+from agent_py_agent.agent.memory_store.curator_state import (
+    MemoryCuratorStateStore,
+    curator_source_revision,
+)
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.cli import gateway_loops as loops
-from agent_py_agent.tests.test_curator_soft_facts import _submit
+from agent_py_agent.tests.test_curator_soft_facts import _Lane, _submit
+from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
+from agent_py_agent.tests.test_memory_curator_v2 import _conversation
 
 MAIN = OwnerIdentity.local_main()
 IM = OwnerIdentity.provider_user("feishu", "ou_hist")
@@ -75,7 +80,23 @@ def _database(home, count):
                        "VALUES('user_conv_thread',?,?,1,?)",
                        ((f"t-{i}.json", json.dumps({"thread_id": f"t-{i}"}).encode(), i + 1)
                         for i in range(count)))
+        db.executemany("INSERT INTO metadata(key,value) VALUES(?, 'done')",
+                       ((f"history.{i}",) for i in range(count)))
     return path
+
+
+# 函数用途: 对实际只读探针执行过的查询逐句检查，禁止退化成扫大表。
+def _plans(path):
+    from agent_py_agent.agent.memory_store.curator_dispatch import runtime_work
+
+    sql = []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.set_trace_callback(sql.append)
+        assert runtime_work(db) == (0, False)
+        db.set_trace_callback(None)
+        plans = [db.execute("EXPLAIN QUERY PLAN " + query).fetchone()[3] for query in sql]
+    assert len(plans) == 2 and all("SEARCH metadata" in plan for plan in plans)
+    return plans
 
 
 # 函数用途: 验证只看实际来源，清理的写入及 WAL 回收不生成新票，旧写者仍能唤醒。
@@ -100,8 +121,10 @@ def test_input_revision_ignores_housekeeping_and_detects_rows(tmp_path, owner):
             writer.commit()
             assert curator_source_revision(home) == before
             writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        with _meter() as calls:
+        with _count_owner_fs_calls(home) as local, _meter() as calls:
             assert curator_source_revision(home) == before
+        print("用户目录来源调用", owner.provider, count, len(local))
+        assert len(local) <= 15
         costs.append(calls.total() - calls["writable"])
         writable.append(calls["writable"])
         _append_audit(audit)
@@ -121,6 +144,7 @@ def test_input_revision_ignores_housekeeping_and_detects_rows(tmp_path, owner):
     assert not any(writable)
     assert costs[1] <= costs[0] + 2
     assert all(all(row) for row in changes)
+    print("五万行查询计划", _plans(path))
 
 
 # 函数用途: 在同一本地日期里跑完所有到期页，时钟由调用者推进，避免机器繁忙影响计数。
@@ -226,3 +250,116 @@ def test_restart_and_1144_people(tmp_path, monkeypatch):
         assert base_count == 0
         assert cost <= 572 * 60 + 572 * 15
     assert results[1][1] <= results[0][1] + 3
+
+
+# 函数用途: 有运行库、会话和审计的老用户各验一次，按原有用户目录口径另列进程全部事件。
+@pytest.mark.parametrize("owner", [MAIN, IM])
+def test_resident_and_cold_daily_budget(tmp_path, owner, monkeypatch):
+    clock = datetime(2026, 12, 25, 23, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(loops, "time", NS(time=clock.timestamp, monotonic=lambda: 1000))
+    measurements = []
+    for count in (5000, 50000):
+        root = tmp_path / str(count)
+        location = resolve_owner_home(root, owner)
+        home = location.home_dir
+        rows = b"".join(b'{"event_id":"e-%d","event":"tool"}\n' % i for i in range(count))
+        audit = _finished(home, clock, rows, count, daily=True)
+        _database(home, count)
+        store, thread, message = _conversation(home, message_at=clock.timestamp() - 86400)
+        raw = json.loads(location.curator_state_json.read_text())
+        raw["per_thread_cursors"] = {thread.thread_id: message.message_id}
+        location.curator_state_json.write_text(json.dumps(raw))
+        built, runs = [], []
+        costs = []
+        for limit in (60, 15):
+            supervisor = _supervisor(root, [IM] if owner == IM else [], built, runs)
+            if owner == IM:
+                supervisor._curator_base_due = 2000
+            with _meter() as all_calls, _count_owner_fs_calls(home) as calls:
+                _drain(supervisor)
+            print("单人", owner.provider, count, limit, len(calls), all_calls)
+            costs.append(len(calls))
+            assert not built and not runs
+            assert len(calls) <= limit
+            assert not all_calls["writable"]
+            current = json.loads(location.curator_state_json.read_text())
+            assert current["last_daily_finalize_date"] == "2026-12-25"
+            assert current["last_success_at"] == raw["last_success_at"]
+            assert current["per_thread_cursors"] == raw["per_thread_cursors"]
+        measurements.append(costs)
+        before = wake._soft_revision(home)
+        store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "新消息"})
+        assert wake._soft_revision(home) != before
+        audit.write_bytes(b"damaged\n" + rows)
+        _append_audit(audit)
+        supervisor = _supervisor(root, [IM] if owner == IM else [], built, runs)
+        if owner == IM:
+            supervisor._curator_base_due = 2000
+        _drain(supervisor)
+        assert len(built if owner == IM else runs) == 1
+    assert all(b <= a + 2 for a, b in zip(*measurements, strict=True))
+
+
+# 函数用途: 原预热线程核对后新请求抢先落盘，不能越过它签旧日终，也不能写穿链接。
+def test_idle_state_race_and_link(tmp_path, monkeypatch):
+    clock = datetime(2026, 12, 25, 23, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(loops, "time", NS(time=clock.timestamp, monotonic=lambda: 1000))
+    costs = []
+    for count in (200, 2000):
+        root = tmp_path / str(count)
+        location = resolve_owner_home(root, IM)
+        rows = b"".join(b'{"event_id":"e-%d","event":"tool"}\n' % i for i in range(count))
+        _finished(location.home_dir, clock, rows, count, daily=True)
+        state = MemoryCuratorStateStore(location.curator_state_json)
+
+        # 函数用途: 与实际请求同一把锁，确定性交错在短提交前。
+        def changed(operation):
+            state.request("task_complete")
+            return operation()
+
+        with _meter() as calls:
+            assert MemoryCuratorStateStore.settle_idle(
+                location.home_dir, config=MemoryCuratorConfig(), timezone_name="UTC",
+                now=clock.timestamp(), commit=changed) is None
+        assert state.load().pending_reasons == ["task_complete"]
+        assert state.load().last_daily_finalize_date == "2026-12-24"
+        costs.append(calls.total())
+        other = resolve_owner_home(root, MAIN)
+        _finished(other.home_dir, clock, rows, count, daily=True)
+        state.path.unlink()
+        state.path.symlink_to(other.curator_state_json)
+        assert MemoryCuratorStateStore.settle_idle(
+            location.home_dir, config=MemoryCuratorConfig(), timezone_name="UTC",
+            now=clock.timestamp(), commit=lambda operation: operation()) is None
+        assert json.loads(other.curator_state_json.read_text())["last_daily_finalize_date"] == "2026-12-24"
+    assert costs[1] <= costs[0] + 2
+
+
+# 函数用途: 真实登记、消费、游标和额度路径在两档历史后都能提交，重启不能再消费同一条消息。
+def test_new_item_consumed_once(tmp_path, monkeypatch):
+    measures = []
+    for count in (200, 2000):
+        lane = _Lane(tmp_path / str(count), monkeypatch, model="synthetic")
+        for data in lane.owners.values():
+            audit = data.home / "audit/2026-01-01.jsonl"
+            audit.parent.mkdir(exist_ok=True)
+            audit.write_bytes(b"".join(b'{"event_id":"e-%d","event":"tool"}\n' % i for i in range(count)))
+            payload = json.loads(data.state.path.read_text())
+            payload.update(processed_count=count, last_processed_audit_event_id=f"e-{count-1}",
+                           last_daily_finalize_date="2026-01-01",
+                           last_success_at=(lane.now() - timedelta(hours=2)).isoformat())
+            data.state.path.write_text(json.dumps(payload))
+        lane.tick(0)
+        for data in lane.owners.values():
+            current = data.state.load()
+            assert not current.pending_reasons and current.processed_count == count + 1
+            assert current.per_thread_cursors[data.thread.thread_id] == data.store.messages.after_report(
+                data.thread.thread_id, after_message_id="", limit=1)[0][0].message_id
+        lane.supervisor._registry = ActiveOwnerRegistry(max_owners=2)
+        with _meter() as calls:
+            lane.tick(60)
+        measures.append(calls.total())
+        for data in lane.owners.values():
+            assert data.state.load().processed_count == count + 1
+    print("真实消费后重查", measures)
+    assert measures[1] <= measures[0] + 4
