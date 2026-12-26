@@ -642,3 +642,28 @@ def test_closeout_tool_calls(homes, monkeypatch):
         counts.append(len(snapshots))
     _bounded("两次收口", totals, 175)
     assert counts == [2, 2]
+
+
+# 函数用途: 声明中相同的配置来源只解析一次，链接切换后仍按当前实际位置保护。
+def test_host_source_calls(homes, monkeypatch):
+    from agent_py_agent.agent.path_access_policy import configured_host_source_paths, custom_hidden_paths
+
+    totals = []
+    for home in homes:
+        monkeypatch.setenv("HOME", str(home.root.parent))
+        primary = home.root / "scope-config"
+        primary.write_text("{}", encoding="utf-8")
+        config = SimpleNamespace(config_path=primary, host_exclusive_path_roots=(str(primary), primary))
+        with step_looks.one_step(), _count_calls(monkeypatch) as calls:
+            assert configured_host_source_paths(config) == (primary,)
+            print(home.owner_id, "配置来源", calls)
+            totals.append(calls.total())
+        assert custom_hidden_paths(config) == [primary, primary]
+        saved = primary.rename(primary.with_name("scope-original"))
+        primary.symlink_to(saved)
+        with step_looks.one_step():
+            assert configured_host_source_paths(config) == (saved,)
+            config.config_path = "local"
+            with pytest.raises(ValueError, match="HOST_EXCLUSIVE_SOURCE_INVALID"):
+                configured_host_source_paths(config)
+    _bounded("配置来源", totals, 3)

@@ -1102,24 +1102,29 @@ def host_exclusive_paths(home_paths: object, config: object | None) -> tuple[Pat
 
 def custom_hidden_paths(config: object | None) -> list[Path]:
     """配置里点名要藏起来的路径，已换成真实路径。"""
-    paths = []
-    for value in getattr(config, 'host_exclusive_path_roots', ()) or ():
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
-        paths.append(real_path(path))
-    return paths
+    memo: dict[str, Path] = {}
+    return [_host_source_path(value, memo) for value in getattr(config, 'host_exclusive_path_roots', ()) or ()]
+
+
+# 函数用途: 按原声明次序验证绝对路径；同批出现多次的同名来源只查一次，下一批重新核实。
+def _host_source_path(value: str | Path, memo: dict[str, Path]) -> Path:
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
+    key = str(path)
+    if key not in memo:
+        memo[key] = resolve_access_path(path)
+    return memo[key]
 
 
 def configured_host_source_paths(config: object | None) -> tuple[Path, ...]:
     """同一来源解析叶；在 SecretRef 解析前冻结文件名，上界随 config replace 保留，不含凭据值。"""
-    paths = custom_hidden_paths(config)
+    memo: dict[str, Path] = {}
+    for value in getattr(config, 'host_exclusive_path_roots', ()) or ():
+        _host_source_path(value, memo)
     config_path = getattr(config, 'config_path', '')
     if isinstance(config_path, (str, Path)) and str(config_path):
-        path = Path(config_path).expanduser()
-        if not path.is_absolute():
-            raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
-        paths.append(real_path(path))
+        _host_source_path(config_path, memo)
     if is_dataclass(config) and not isinstance(config, type):
         sources = getattr(config, 'config_sources', {}) or {}
         for item in fields(config):
@@ -1129,11 +1134,8 @@ def configured_host_source_paths(config: object | None) -> tuple[Path, ...]:
             values = (getattr(config, item.name), source.get('source') if isinstance(source, dict) else None)
             for value in values:
                 if isinstance(value, str) and value.strip().startswith('file:'):
-                    path = Path(value.strip()[5:].strip()).expanduser()
-                    if not path.is_absolute():
-                        raise ValueError('HOST_EXCLUSIVE_SOURCE_INVALID')
-                    paths.append(real_path(path))
-    return tuple(dict.fromkeys(paths))
+                    _host_source_path(value.strip()[5:].strip(), memo)
+    return tuple(dict.fromkeys(memo.values()))
 
 
 def _host_source_contains(path: Path, source: Path) -> bool:
