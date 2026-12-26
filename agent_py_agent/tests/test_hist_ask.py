@@ -281,3 +281,86 @@ def test_notice_tree(tmp_path, monkeypatch):
         assert set(_ids(LocalStore(store.db_path), {"task"})) == {"child", "next"}
     print("notice decoded", counts)
     assert max(counts) <= 1
+
+
+# 函数用途: 按真实自学目录写活动正文、不可变版本和注册表，保留同名历史版本。
+def _learned(home, n):
+    from agent_py_agent.agent.capability.skill_learning_store import (
+        LearnedSkill,
+        SkillLearningRegistry,
+        SkillLearningStore,
+    )
+    from agent_py_agent.agent.capability.skill_snapshot import skill_content_sha256
+
+    store = SkillLearningStore.for_home(home)
+    skills = {}
+    for i in range(n):
+        name = f"manual-{i}"
+        body = f"---\nname: {name}\ndescription: 旧记录\n---\n逐条核对。\n"
+        skills[name] = LearnedSkill(name, 2, skill_content_sha256(body), "2025", "2026", revision=2)
+        for path in (store.skill_path(name, record=skills[name]), store.versions_dir / name / "v2.md"):
+            path.parent.mkdir(parents=True)
+            path.write_text(body)
+            _old(path)
+        (path.parent / "v1.md").write_text("过去的版本")
+        _old(path.parent)
+        _old(store.learned_root / name)
+    with store.state_lock():
+        store.save_registry(SkillLearningRegistry(skills=skills))
+    for path in (store.learned_root, store.skills_root, store.registry_path, store.versions_dir):
+        _old(path)
+    return store
+
+
+# 函数用途: 分开计入每步首次核验和同一步的二次发现，下步看见其他进程直接改的深层正文。
+def test_learned_step(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.capability import skill_service
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.user_space import kept_files
+
+    first, repeated, visits = [], [], []
+    lstat = Path.lstat
+
+    # 函数用途: 用真实路径核对两个签名函数的总次数。
+    def counted(path):
+        visits.append(path)
+        return lstat(path)
+
+    for n in (200, 2_000):
+        owner = tmp_path / str(n)
+        home = SimpleNamespace(owner_home_dir=owner, owner_skill_learning_dir=owner / "learning",
+                               shared_skills_dir=owner / "shared", shared_builtin_dir=owner / "builtin")
+        policy = SimpleNamespace(owner_id="local/main", skills_enabled=True, enabled_skill_sources=("owner",),
+                                 disabled_skills=(), enabled_shared_skills=())
+        store = _learned(home, n)
+        service = skill_service.SkillsService(home_paths=home, workspace_root=owner, policy_provider=lambda: policy)
+        with kept_files.writable_process_scope():
+            kept_files._user_repo(owner, writable=True)
+            warm = service.snapshot_for(primary_workspace_root=owner)
+            assert len(warm.entries) == n
+            # 大根的冷发现会把根本身从有界目录表逐出，按真实入口再取一次。
+            assert service.snapshot_for(primary_workspace_root=owner) is warm
+        with step_looks.one_step(), monkeypatch.context() as watch:
+            watch.setattr(Path, "lstat", counted)
+            visits.clear()
+            assert service.snapshot_for(primary_workspace_root=owner) is warm
+            first.append(len(visits))
+            visits.clear()
+            assert service.snapshot_for(primary_workspace_root=owner) is warm
+            repeated.append(len(visits))
+        name = f"manual-{n - 1}"
+        changed = store.learned_root / name / "SKILL.md"
+        _other_writer(changed, changed.read_bytes().replace("旧记录".encode(), "新记录".encode()))
+        with step_looks.one_step():
+            assert service.snapshot_for(primary_workspace_root=owner).resolve(name).description == "新记录"
+        damaged = store.versions_dir / "manual-0" / "v2.md"
+        damaged.write_bytes(b"\xff")
+        with step_looks.one_step():
+            assert not service.snapshot_for(primary_workspace_root=owner).resolve("manual-0").frozen_path
+    print("skill step first", first, "repeat", repeated)
+    assert max(repeated) <= 20
+    if hasattr(os, "O_NOFOLLOW_ANY"):
+        assert max(first) <= 20
