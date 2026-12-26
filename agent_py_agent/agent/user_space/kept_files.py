@@ -1487,21 +1487,39 @@ def _gateway_places(root: Path, key: str, names: list[str]) -> set[str]:
             (*names, key)).fetchall()}
 
 
-def gateway_record_in_any(paths: tuple[Path, ...]) -> bool:
-    """在同一份最新快照中核对同一请求，未接管的旧目录仍读原件。"""
+def gateway_request_records(paths: tuple[Path, ...], *, max_bytes: int) -> list[bytes]:
+    """一次按主键读出同一请求各位置的原件，不能用位置存在代替归属。"""
+    from ..common.nofollow_fs import read_bytes_beneath
+
     refs = []
+    records = []
     for path in paths:
         ref = active_ref(path)
         if ref is not None:
             refs.append(ref)
         elif path.is_file():
-            return True
+            path = path.absolute()
+            raw = read_bytes_beneath(path.anchor, path.parts[1:], max_bytes=max_bytes)
+            if raw is not None:
+                records.append(raw)
     if not refs:
-        return False
+        return records
     first = refs[0]
     if any(ref.family.scope != "gateway" or ref.root != first.root or ref.key != first.key for ref in refs):
         raise ValueError("核对请求位置需要同一网关和同一请求编号")
-    return bool(_gateway_places(first.root, first.key, [ref.family.name for ref in refs]))
+    families = {ref.family.name: ref.family for ref in refs}
+    with read_leaf(first.root, "gateway") as conn:
+        rows = conn.execute(
+            "SELECT family,CASE WHEN length(body)<=? THEN body END FROM kept_files "
+            f"WHERE family IN ({','.join('?' * len(families))}) AND key=?",
+            (max_bytes, *families, first.key),
+        ).fetchall()
+    for name, body in rows:
+        family = families[name]
+        if body is None or family.plain_size(body[:PACKED_HEAD_SIZE_BYTES], len(body)) > max_bytes:
+            raise ValueError(f"请求原件超过读取上限 family={name} limit={max_bytes}")
+        records.append(family.plain(body))
+    return records
 
 
 # LLM: 一条请求按主键一次查齐在哪几处，只看覆盖索引。答案只供挨着的几眼用，每处只回答一次；中间读写过别的网关记录

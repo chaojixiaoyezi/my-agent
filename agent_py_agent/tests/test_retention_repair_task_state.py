@@ -4,7 +4,11 @@ import json
 import pytest
 
 from agent_py_agent.agent.memory_store.candidates import CandidateService
-from agent_py_agent.agent.memory_store.retention import MemoryRetentionService, apply_owner_retention, plan_owner_retention
+from agent_py_agent.agent.memory_store.retention import (
+    MemoryRetentionService,
+    apply_owner_retention,
+    plan_owner_retention,
+)
 from agent_py_agent.agent.user_space import run_workspace as ws
 from agent_py_agent.tests.test_fr_monitor_task_record_pack import CHANNELS, _home
 from agent_py_agent.tests.test_memory_retention_runs import set_policy
