@@ -10,6 +10,7 @@ import pytest
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory, MemoryRecord
 from agent_py_agent.agent.memory_store.read_index import MemoryReadIndex
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaEnforcer
+from agent_py_agent.tests.test_takeover_p1_notice_wire import gateway as gateway
 
 
 # 函数用途: 给早期项目留下多于一页的记录，此后只向另一项目追加，走正常迁移与索引发布。
@@ -458,3 +459,108 @@ def test_retired_ledger_indexes(tmp_path, monkeypatch, owner):
         observed.append((remaining, ddl, statements.count("COMMIT")))
     print("retired after upgrades / DDL / commits", owner, observed)
     assert observed == [([0, 0], 0, 3)] * 2
+
+
+# 函数用途: 同一用户另一会话改动时仍能复用本页，另一个进程等长同时间改本行时必须作废。
+@pytest.mark.parametrize("kind", ["local", "feishu"])
+def test_notice_row_isolation(tmp_path, kind):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.gateway_parts import http_handlers as handlers
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space.kept_file_families import resolve_kept_path
+    from agent_py_agent.tests.test_asset_usage_store import _owners
+
+    costs, invalidations = [], []
+    for n in (5_000, 50_000):
+        root = _owners(tmp_path / str(n))[kind].owner_home_dir
+        store = ConversationStore(root / "conversations", initialize=False)
+        selected = store.storage.thread_path("thread-a")
+        other = store.storage.thread_path("thread-b")
+        ref = resolve_kept_path(selected)
+        body = b'{"thread_id":"thread-a","title":"first"}'
+        try:
+            with kept_files.writable_process_scope():
+                kept_files.write(selected, body, mtime_ns=17)
+                kept_files.write(other, body.replace(b"thread-a", b"thread-b"), mtime_ns=17)
+                with kept_files.transaction(root, scope="user") as conn:
+                    conn.execute("""WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
+                        INSERT INTO kept_files(family,key,body,mtime_ns,revision)
+                        SELECT ?, 'history-'||i||'.json', ?, i, i FROM seq""",
+                                 (n, ref.family.name, ref.family.stored(body)))
+                    conn.execute("UPDATE kept_families SET changes=changes+? WHERE family=?", (n, ref.family.name))
+                before = handlers._capture_notice_path_stamps((selected,))
+                assert before is not None
+                kept_files.write(other, b"{", mtime_ns=17)
+                with kept_files.transaction(root, scope="user") as conn:
+                    cost = [0]
+                    conn.set_progress_handler(lambda: cost.__setitem__(0, cost[0]+1), 1)
+                    try:
+                        after = handlers._capture_notice_path_stamps((selected,))
+                    finally:
+                        conn.set_progress_handler(None, 0)
+                    assert cost[0] > 0
+                    costs.append(cost[0])
+                    invalidations.append(int(after != before))
+                subprocess.run([sys.executable, "-B", "-c", """
+from pathlib import Path
+import sys
+from agent_py_agent.agent.user_space import kept_files
+with kept_files.writable_process_scope():
+    kept_files.write(Path(sys.argv[1]), sys.stdin.buffer.read(), mtime_ns=17)
+""", str(selected)], input=body.replace(b"first", b"other"), check=True)
+                changed = handlers._capture_notice_path_stamps((selected,))
+                assert changed is not None and changed != after
+                kept_files.remove(selected)
+                assert handlers._capture_notice_path_stamps((selected,)) != changed
+        finally:
+            kept_files.close_connections(root)
+    print("notice", kind, "other invalidations", invalidations, "VM", costs)
+    assert invalidations == [0, 0]
+    assert costs[1] <= costs[0] + 20
+
+
+# 函数用途: 通过真实长询首读和到期回包，逐次统计另一会话更新造成的完整重读。
+def test_notice_other_conversation_over_http(gateway):
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.gateway_parts import http_handlers as handlers
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space.kept_file_families import resolve_kept_path
+    from agent_py_agent.tests.kept_helpers import use_every_family
+    from agent_py_agent.tests.test_r5_w51_notice_concurrency_and_ui import _idling
+    from agent_py_agent.tests.test_takeover_p1_notice_wire import begin, bind, eventually, finish
+
+    server, agent, client = gateway
+    selected, other = bind(agent, "this-page"), bind(agent, "other-page")
+    root = agent.home_paths.owner_home_dir
+    kept_files.enable_gateway_on_startup(server.paths.root)
+    use_every_family(root)
+    path = agent.conversation_store.storage.thread_path(other)
+    ref = resolve_kept_path(path)
+    payload = kept_files.read(path)
+    counts = []
+    for n in (5_000, 50_000):
+        with kept_files.transaction(root, scope="user") as conn:
+            conn.execute("""WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
+                INSERT OR IGNORE INTO kept_files(family,key,body,mtime_ns,revision)
+                SELECT ?, 'past-'||i||'.json', ?, i, i FROM seq""", (n, ref.family.name, ref.family.stored(payload)))
+            conn.execute("UPDATE kept_families SET changes=changes+changes() WHERE family=?", (ref.family.name,))
+        seed = client.request_background_notices("this-page", after=0, cursor_thread_id=selected)
+        assert seed["ok"] and seed["thread_id"] == selected
+        with ExitStack() as stack:
+            reader = stack.enter_context(patch.object(handlers, "read_gateway_client_notices",
+                                                      wraps=handlers.read_gateway_client_notices))
+            sock = begin(server, stack, "this-page", selected, cursor=seed["cursor"],
+                         stream=seed["event_stream_id"], wait=0.6)
+            eventually(lambda: _idling(server.server._deferred) == 1 and reader.call_count == 1)
+            kept_files.write(path, payload + b" ")
+            status, page = finish(sock)
+            assert status == 200 and page["ok"] and page["thread_id"] == selected
+            assert page["cursor"] == seed["cursor"] and not page["notices"]
+            counts.append(reader.call_count)
+    print("notice HTTP page reads", counts)
+    assert counts == [1, 1]

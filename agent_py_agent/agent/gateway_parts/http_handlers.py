@@ -26,7 +26,7 @@ import threading
 import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from functools import partial
@@ -2658,12 +2658,24 @@ def _notice_path_stamp(path: Path | None) -> tuple | None:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
 
 
-def _capture_notice_path_stamps(paths: tuple[Path, ...]) -> tuple[tuple, ...] | None:
+@dataclass(frozen=True, slots=True)
+class _NoticeRowStamp:
+    path: Path
+    database: tuple[int, int]
+    revision: int
+    # 同类的别行变化只要求复核本行，不能直接使本页失效。
+    family_version: int = field(compare=False)
+
+
+# 函数用途: 对多行一类的记录先保留所选行的版本，后续仅在类变动时复核这一行。
+def _capture_notice_path_stamps(
+    paths: tuple[Path, ...], *, previous: tuple[tuple | _NoticeRowStamp, ...] = (),
+) -> tuple[tuple | _NoticeRowStamp, ...] | None:
     stamps = []
     # 首读已有只读探针；复核和长询到期也在每个库内共用同一份类变更号。
     with ExitStack() as stack:
         opened = set()
-        for path in paths:
+        for position, path in enumerate(paths):
             ref = resolve_kept_path(path) or resolve_kept_dir_ref(path)
             if ref is not None and (ref.root, ref.family.scope) not in opened:
                 stack.enter_context(kept_files.readonly_probe_scope(ref.root, scope=ref.family.scope))
@@ -2671,6 +2683,19 @@ def _capture_notice_path_stamps(paths: tuple[Path, ...]) -> tuple[tuple, ...] | 
             stamp = _notice_path_stamp(path)
             if stamp is None:
                 return None
+            if (ref is not None and stamp[0] == "kept_file" and stamp[-1] < 0
+                    and (ref.family.wildcard_count or ref.family.filename_suffix.startswith("."))):
+                old = previous[position] if position < len(previous) else None
+                if (isinstance(old, _NoticeRowStamp) and old.path == path
+                        and old.database == stamp[1:3] and old.family_version == stamp[-1]):
+                    stamp = old
+                else:
+                    try:
+                        revision = kept_files.stat(path).revision
+                    # absent: 复核时记录已消失或不可读，不能用等待前的旧快照。
+                    except (OSError, TypeError, ValueError, sqlite3.Error):
+                        return None
+                    stamp = _NoticeRowStamp(path, stamp[1:3], revision, stamp[-1])
             stamps.append(stamp)
     return tuple(stamps)
 
@@ -2778,13 +2803,13 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
     if (watch is not None and binding is not None and owner_id
             and pre_reuse_paths is not None and pre_reuse_stamps is not None
             and _notice_page_reusable_activity(page, thread)):
-        after_stamps = _capture_notice_path_stamps(pre_reuse_paths)
+        after_stamps = _capture_notice_path_stamps(pre_reuse_paths, previous=pre_reuse_stamps)
         watermark_unchanged = (
             view is None or view.scope_write_watermark(scope_view_key, owner=scope_owner_key) == watermark_before
         )
         if after_stamps == pre_reuse_stamps and watermark_unchanged:
             expected_paths = pre_reuse_paths
-            expected_stamps = pre_reuse_stamps
+            expected_stamps = after_stamps
             expected_watermark = watermark_before
 
             def reuse_watermark_check() -> bool:
@@ -2798,7 +2823,7 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
             def reuse_check() -> bool:
                 if not reuse_watermark_check():
                     return False
-                current_stamps = _capture_notice_path_stamps(expected_paths)
+                current_stamps = _capture_notice_path_stamps(expected_paths, previous=expected_stamps)
                 return current_stamps is not None and current_stamps == expected_stamps
 
     return NoticePage.freeze(page, owner_id=owner_id, watch=watch, options=read_options,
