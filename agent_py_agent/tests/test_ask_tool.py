@@ -266,3 +266,30 @@ def test_workspace_root_calls(homes, monkeypatch):
             assert _workspace_roots_for_invocation(request) == [base, right, left, left / "output", left / "work"]
     # 链接与含 .. 的名字仍逐级解析，两条特殊路径在深目录下都要计入。
     _bounded("工作区根", totals, 72)
+
+
+# 函数用途: 工作根的系统别名同一步只读一遍，下一步重看链接。真实 owner 和外部声明仍单独归一。
+def test_inherited_root_calls(homes, monkeypatch):
+    from agent_py_agent.agent import path_access_policy as policy
+
+    totals = []
+    for home in homes:
+        base = home.root.parent
+        old, new, alias = (base / name for name in ("first", "second", "system-link"))
+        old.mkdir()
+        new.mkdir()
+        alias.symlink_to(old, target_is_directory=True)
+        monkeypatch.setattr(policy, "UNINHERITABLE_ROOT_DIRS", ("/", str(alias)))
+        declared = [old, new, home.owner_workspace_dir, home.root / "owners/local/elsewhere"]
+        with step_looks.one_step(), _count_calls(monkeypatch) as calls:
+            for _ in range(3):
+                assert policy.inheritable_declared_work_roots(
+                    declared, owner_home=home.owner_home_dir) == [str(new), str(home.owner_workspace_dir)]
+            print(home.owner_id, "继承", calls)
+            totals.append(calls.total())
+        alias.unlink()
+        alias.symlink_to(new, target_is_directory=True)
+        with step_looks.one_step():
+            assert policy.inheritable_declared_work_roots(
+                declared, owner_home=home.owner_home_dir) == [str(old), str(home.owner_workspace_dir)]
+    _bounded("系统目录别名", totals, 90)

@@ -873,7 +873,7 @@ def _resolve_root_path(raw: Path, _memo: dict[str, Path] | None = None) -> Path:
                 if _memo is not None:
                     _memo[key] = resolved
                 return resolved
-    resolved = raw.resolve(strict=False)
+    resolved = resolve_access_path(raw) if deep_posix and _F_GETPATH is not None else raw.resolve(strict=False)
     if deep_posix and resolved == raw:
         raw_bytes = os.fsencode(key)
         location = _verified_dir_location(raw)
@@ -903,8 +903,11 @@ def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) ->
             paths[str(raw)] = raw
 
     # 独立插件 SDK 只携带本文件；宿主已加载目录核验模块时才可借用它的可信目录戳。
+    links: set[str] = set()
     settled = sys.modules.get(f"{__package__}.common.settled_files")
     if settled is not None and "kinds_now" in vars(settled) and os.name == "posix":
+        if NAME_ONLY:
+            memo.setdefault("/", Path("/"))
         groups: dict[Path, list[Path]] = {}
         for raw in paths.values():
             if raw.anchor == "/" and raw.name and ".." not in raw.parts:
@@ -920,9 +923,14 @@ def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) ->
                 for raw, mode in zip(members, modes, strict=True):
                     if mode != stat.S_IFLNK:
                         memo[str(raw)] = folder / raw.name
+                    else:
+                        # 已经确认是链接，直接逐级解析；不再先打开一次来判断是否没有链接。
+                        links.add(str(raw))
     result = []
     for key, raw in paths.items():
         try:
+            if key in links and key not in memo:
+                memo[key] = raw.resolve(strict=False)
             result.append(memo[key] if key in memo else _resolve_root_path(raw, memo))
         # absent: 当前声明没有可解析的位置，其他声明继续有效。
         except (OSError, RuntimeError, ValueError):
@@ -1604,13 +1612,14 @@ def inheritable_declared_work_roots(
         return []
     home = _normalized_root(owner_home)
     agent_home = _data_root_above(home) if home is not None else None
+    excluded = _uninheritable_root_forms()
     roots: list[str] = []
     for raw in raw_roots:
         path = _normalized_root(raw)
         if path is None:
             continue
         text = str(path)
-        if text in _uninheritable_root_forms():
+        if text in excluded:
             continue
         if agent_home is not None and _is_relative_to(path, agent_home):
             if home is None or not _is_relative_to(path, home):
@@ -1650,9 +1659,14 @@ def granted_external_work_roots(write_boundary: object, owner_scope: object) -> 
 # 函数用途: 返回根级目录的字面与解析后两套字符串，避免符号链接（/bin→/usr/bin）绕过排除。
 def _uninheritable_root_forms() -> frozenset[str]:
     forms = set(UNINHERITABLE_ROOT_DIRS)
+    # 固定系统目录的链接目标每步重查。独立 SDK 没有步骤上下文，仍直接解析。
+    step = sys.modules.get(f"{__package__}.common.step_looks")
     for item in UNINHERITABLE_ROOT_DIRS:
         try:
-            forms.add(str(Path(item).resolve(strict=False)))
+            resolve = Path(item).resolve
+            path = (step.once(("system work root", item), resolve)
+                    if step is not None and "once" in vars(step) and os.name == "posix" else resolve())
+            forms.add(str(path))
         except (OSError, RuntimeError, ValueError):
             continue
     return frozenset(forms)
