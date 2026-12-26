@@ -1,17 +1,29 @@
 """文件成功后登记拒写的回执，以及仅剩不完整末行的原登记。"""
 import errno
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.agent_core.tool_call_archive_record import (
+    archive_tool_call_record,
+    archive_tool_output_projection,
+)
+from agent_py_agent.agent.agent_core.tool_context.reducer import render_tool_result_for_live_prompt
+from agent_py_agent.agent.agent_core.tool_loop.round_execution import ToolCallRecordParams
 from agent_py_agent.agent.artifacts import registry
 from agent_py_agent.agent.artifacts import registry_locator as locator
 from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
+from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
+from agent_py_agent.agent.tooling.runtime_contracts import ToolResult, ToolSuccessFacts
 from agent_py_agent.tests import test_ask_flush as ask
+from agent_py_agent.tests._tool_runtime_harness import canonical_history_call
 from agent_py_agent.tests.test_artifact_locator_flush import _OWNERS, _request
+from agent_py_agent.tests.test_artifact_registry import _empty_tool_loop_params
 
 
 def _disk_full(monkeypatch, *, partial, short=False):
@@ -53,6 +65,47 @@ def test_registration_refusal_reaches_tool_answer(tmp_path, monkeypatch, channel
         assert "ARTIFACT_REGISTRATION_FAILED" in answer
         assert "文件已写" in answer and "未登记" in answer and reason in answer
         assert "不要重复" in answer
+
+
+@pytest.mark.parametrize("owner", _OWNERS)
+@pytest.mark.parametrize("kind", ["read_artifact", "path", "source_ref", "deleted"])
+def test_registration_reports_only_the_effect_on_this_path(tmp_path, monkeypatch, owner, kind):
+    request = _request(tmp_path / "owners" / owner, owner, "prior")
+    path = request.path
+    original = path.stat()
+    agent = SimpleNamespace(root=request.workspace_root, config=SimpleNamespace())
+    params = _empty_tool_loop_params()
+    tool = "read_artifact" if kind == "read_artifact" else "file_operation"
+    call = canonical_history_call(tool, {}, run_id=params.run_id)
+    output = "检查文件"
+    details = {}
+    if kind == "read_artifact":
+        output = json.dumps({"reads_artifact_body": True, "artifact_ref": str(path)})
+    elif kind == "deleted":
+        path.unlink()
+        details["artifact_refs"] = [{"path": str(path), "status": "deleted"}]
+    elif kind == "source_ref":
+        target = path.with_name("copy")
+        size = target.write_bytes(path.read_bytes())
+        details.update(source_ref=str(path), target_path=str(target), bytes_written=size)
+    else:
+        details.update(path=str(path))
+    outcome = ToolHandlerOutcome(tool, True, output, result_envelope=details)
+    projection = archive_tool_output_projection(agent, params, call, outcome)
+    result = ToolResult.succeeded(call, output, facts=ToolSuccessFacts(
+        refs=projection.refs, metadata={**projection.metadata, "handler_details": details}))
+    _disk_full(monkeypatch, partial=False)
+    row = archive_tool_call_record(agent, ToolCallRecordParams(
+        params=params, tool_rounds=1, idx=1, call=call, result=result))
+    answer = render_tool_result_for_live_prompt(result, row)
+    effects = [item["effect_outcome"] for item in row["artifact_registration_failures"]]
+    assert "ENOSPC" in answer
+    if kind == "deleted":
+        assert effects == ["deleted"] and "文件已删除" in answer
+    else:
+        assert effects == (["reference_only", "file_written"] if kind == "source_ref" else ["reference_only"])
+        assert "引用登记未确认" in answer and "文件已写" not in answer and "文件已删除" not in answer
+        assert path.stat().st_mtime_ns == original.st_mtime_ns and path.read_text() == "prior"
 
 
 @pytest.mark.parametrize("owner", _OWNERS)

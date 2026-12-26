@@ -72,8 +72,9 @@ def render_tool_result_for_live_prompt(result: ToolResult, archive_record: dict[
     failures = archive_record.get("artifact_registration_failures")
     if failures:
         first = failures[0]
-        effect = "文件已删除" if first["effect_outcome"] == "deleted" else "文件已写"
-        rendered += (f"\n{first['error_code']} 引用[{first['ref_index']}] {effect}，未登记或登记未确认"
+        effect = {"deleted": "文件已删除，未登记或登记未确认", "file_written": "文件已写，未登记或登记未确认",
+                  "reference_only": "引用登记未确认"}[first["effect_outcome"]]
+        rendered += (f"\n{first['error_code']} 引用[{first['ref_index']}] {effect}"
                      f"（{first['error_type']}，{first['reason']}，共 {len(failures)} 项）。"
                      "不要重复执行原操作，请排除登记错误后核对原登记簿，仅补缺失的登记。")
     return rendered
