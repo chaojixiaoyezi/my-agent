@@ -48,6 +48,10 @@ def _serve(fd: int) -> None:
     # 函数用途: 按试验进程明确提供的结构化计划请求一次工具，续问和子代理都正常结束。
     def generate(self, prompt, on_chunk=None, tools=None, tool_choice=None, messages=None,
                  on_thinking_delta=None, request_options=None):
+        import re
+        for name in set(re.findall(r"WATCH-(ou_[a-z]+_[0-9]+)", str(prompt)[-6000:] + str(messages)[-6000:])):
+            with open(os.path.join(os.environ["HOME"], "watch.log"), "a", encoding="utf-8") as out:
+                out.write(f"{time.time():.2f} {name}\n")
         calls = [pending.popleft()] if pending else []
         return ModelResponse("" if calls else "合成回合已完成。", self.name, tool_use_blocks=calls,
                              usage={"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110})

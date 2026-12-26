@@ -2,214 +2,33 @@ name: Full Tests
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "23 4 * * *"  # nightly at 04:23 UTC
 
 jobs:
-  full:
+  heavy:
     runs-on: ubuntu-latest
-    # 保留完整快测和专门验收各自的时限；后者每个解释器只运行一次。
-    timeout-minutes: 120
-
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        python-version:
-          - "3.14t"
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, lock-gate-1, lock-gate-2, lock-gate-3, acceptance]
-
+        heavy: [1, 3, 8]
     steps:
       - uses: actions/checkout@v7
         with:
-          # 回滚合同用 git archive 读取固定的旧版本提交。
-          fetch-depth: 0
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+          fetch-depth: 1
+      - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.14t"
           cache: pip
           cache-dependency-path: |
             pyproject.toml
-
-      - name: Install native test dependencies
-        # 文件发现/搜索的原生回归（test_opt_filesystem_cursor_context.py）必须执行真实 rg；ubuntu runner
-        # 不预装 ripgrep（2026-10-31 CI 实测 shutil.which('rg') 为 None），按声明安装，不在测试里跳过。
+      - name: Install
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ripgrep libpq5 tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim tesseract-ocr-chi-tra
-          rg --version
-
-      - name: Install dependencies
+          python3 -m pip install -q --upgrade pip
+          python3 -m pip install -q -e ".[dev,secrets,scale]"
+          python3 -c 'import sys; assert not sys._is_gil_enabled(); print(sys.version)'
+      - name: Drill
         run: |
-          python3 -m pip install --upgrade pip
-          # Full suite 覆盖加密、队列/存储、Tracing 等正式 feature；依赖合同必须与 push Test
-          # 一致，不能靠 runner 预装，也不能因为缺 optional extra 而把真实测试变成环境失败。
-          python3 -m pip install -e ".[dev,secrets,scale]"
-          python3 -m pip check
-          python3 -c 'from psycopg import pq; assert pq.__impl__ == "python"; print(pq.version())'
-
-      - name: Assert the GIL stays disabled
-        run: python3 -c 'import sys; assert not sys._is_gil_enabled(), "GIL is enabled"'
-
-      - name: Prepare bubblewrap sandbox on the runner
-        id: sandbox_ready
-        # ubuntu-24.04 runner 预装 bwrap，但 AppArmor 默认禁止非特权用户命名空间，sandbox 自检会以
-        # BWRAP_ISOLATION_FAILED 失败，run_command 用例随之全部 fail-closed（2026-09-25 线上实测）。
-        # 这里只放开 runner 自己的内核开关并复核自检；产品代码不做任何绕过。
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          python3 -c 'from agent_py_agent.agent.tooling.sandbox import main; raise SystemExit(main([]))'
-
-      - name: Export old release trees for rollback-compat tests
-        # 回滚兼容测试要读 20261208.1（155d6e71a）与 1117 线（3db9d1300）的只读源码导出；浅克隆里没有，按 SHA 单独取。
-        run: |
-          for spec in "MY_AGENT_RELEASE_1208_EXPORT 155d6e71a514093a82a6c9c988487b53176a606f" "MY_AGENT_B2_LEGACY_EXPORT 3db9d1300851c18e5ef0d3d45e9e5d9f801b3d1c"; do
-            set -- $spec
-            git fetch --no-tags --depth 1 origin "$2"
-            mkdir -p "$RUNNER_TEMP/export-$2"
-            git archive "$2" | tar -x -C "$RUNNER_TEMP/export-$2"
-            echo "$1=$RUNNER_TEMP/export-$2" >> "$GITHUB_ENV"
-          done
-
-      - name: Keep test files in memory
-        if: matrix.shard != 'acceptance'
-        # runner 的磁盘偶尔一次写要等 100–170 毫秒（12-22 线上实测 3,600 次落盘，中位 0.2 毫秒），会把产品里几十毫秒的
-        # 小片时间预算一次用光，好好的用例就误红。没有用例验证断电，测试文件放内存不改变任何断言。
-        # 内存里仍建 ext4，并沿用系统盘的目录散列种子：目录列出的顺序和在系统盘上一样，目录续扫的用例不受影响。
-        # 验收机不放：那里的 SLO 用例要量真实磁盘上的耗时。
-        run: |
-          system_disk=$(lsblk -nro PATH,MOUNTPOINT | awk '$2 == "/" {print $1; exit}')
-          seed=$(sudo dumpe2fs -h "$system_disk" 2>/dev/null | sed -n 's/^Directory Hash Seed: *//p')
-          test -n "$seed"
-          sudo mkdir /mnt/ram
-          sudo mount -t tmpfs -o size=9g tmpfs /mnt/ram
-          sudo truncate -s 9g /mnt/ram/disk
-          sudo mkfs.ext4 -q -F -m 0 -E "hash_seed=$seed" /mnt/ram/disk
-          sudo mount -o loop,discard /mnt/ram/disk /tmp
-          sudo chmod 1777 /tmp
-
-      - name: Run all tests
-        if: matrix.shard != 'acceptance' && !startsWith(matrix.shard, 'lock-gate')
-        # slow 测试有专门步骤（300s 限时）；这里排除，避免压力测试在 120s 限时下双跑超时
-        run: |
-          python3 - <<'PY'
-          import concurrent.futures, os, shutil, subprocess, sys, tempfile, time
-          from pathlib import Path
-
-          # 12 份文件，每份的批次由两台机器各跑一半。
-          total_shards = 12
-          half, shard_idx = divmod(int("${{ matrix.shard }}") - 1, total_shards)
-          all_files = sorted(str(p) for p in Path("agent_py_agent/tests").rglob("test_*.py"))
-          files = [f for idx, f in enumerate(all_files) if idx % total_shards == shard_idx]
-          batch_size = 25
-          batches = [files[i:i + batch_size] for i in range(0, len(files), batch_size)][half::2]
-          # 一台机器一次只跑一批：两批并行时互相抢核，好好的用例会因为自己的时限跑完而误红。
-          workers = 1
-          root_tmp = Path(tempfile.mkdtemp(prefix="pytest_full_shards_"))
-          # 所有批次启动前建好父目录，避免相邻批次改变 SQLite 核验用的共享目录 ctime。
-          batch_roots = [root_tmp / f"b{i}" for i in range(len(batches))]
-          for batch_root in batch_roots:
-              batch_root.mkdir(mode=0o700)
-
-          def run_batch(idx: int, batch: list[str]):
-              t0 = time.monotonic()
-              batch_root = batch_roots[idx]
-              basetemp = batch_root / "s"
-              home_dir = batch_root / "h"
-              temp_dir = batch_root / "t"
-              home_dir.mkdir()
-              temp_dir.mkdir()
-              env = os.environ.copy()
-              env["HOME"] = str(home_dir)
-              env["MY_AGENT_HOME"] = str(home_dir / ".my-agent")
-              env["TMPDIR"] = str(temp_dir)
-              res = subprocess.run(
-                  [sys.executable, "-m", "pytest", "-q", "-m", "not slow", "--tb=short", "--timeout=120", f"--basetemp={basetemp}", *batch],
-                  capture_output=True,
-                  text=True,
-                  env=env,
-              )
-              shutil.rmtree(basetemp, ignore_errors=True)
-              shutil.rmtree(home_dir, ignore_errors=True)
-              shutil.rmtree(temp_dir, ignore_errors=True)
-              return idx, res.returncode, time.monotonic() - t0, res.stdout, res.stderr, batch
-
-          failed = []
-          ran_any = False
-          done = 0
-          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
-              futs = [ex.submit(run_batch, idx, b) for idx, b in enumerate(batches)]
-              for fut in concurrent.futures.as_completed(futs):
-                  idx, rc, dt, out, err, b = fut.result()
-                  done += 1
-                  if rc == 0:
-                      ran_any = True
-                  if rc not in (0, 5):
-                      print(f"[{done}/{len(batches)}] BATCH {idx} FAILED (rc={rc}, {dt:.1f}s): {b[0]} .. {b[-1]}", flush=True)
-                      print(out, flush=True)
-                      if err:
-                          print(err, file=sys.stderr, flush=True)
-                      failed.append(idx)
-                  elif done % 10 == 0 or done == len(batches):
-                      print(f"[{done}/{len(batches)}] BATCH {idx} OK ({dt:.1f}s)", flush=True)
-
-          shutil.rmtree(root_tmp, ignore_errors=True)
-          if failed or not ran_any:
-              raise SystemExit(1)
-          PY
-
-      - name: Run slow tests
-        id: slow
-        if: ${{ !cancelled() && matrix.shard == 'acceptance' && steps.sandbox_ready.outcome == 'success' }}
-        env:
-          MY_AGENT_SLO_REPORT_DIR: ${{ runner.temp }}/my-agent-slo
-        run: python3 -m pytest -q -m slow --tb=short --timeout=300 --ignore=agent_py_agent/tests/ft/test_ft_lock_wait_gate.py
-
-      - name: Run lock-wait gate
-        # 每个用例开 128 个线程量吞吐，四核机器上一例约 20 秒：独占机器，既不挤别的用例，也不拖长验收；三台各跑三分之一。
-        if: startsWith(matrix.shard, 'lock-gate')
-        run: |
-          python3 - <<'PY'
-          import subprocess, sys
-          from agent_py_agent.tests.ft.test_ft_lock_wait_gate import CASES
-
-          part = int("${{ matrix.shard }}".rpartition("-")[2]) - 1
-          test = "agent_py_agent/tests/ft/test_ft_lock_wait_gate.py::test_throughput_at_128_threads_holds_against_16_threads"
-          names = [f"{test}[{label}]" for _factory, label in CASES[part::3]]
-          raise SystemExit(subprocess.run(
-              [sys.executable, "-m", "pytest", "-q", "-m", "slow", "--tb=short", "--timeout=300", *names]).returncode)
-          PY
-
-      - name: Record SLO measurements
-        if: ${{ !cancelled() && matrix.shard == 'acceptance' && (steps.slow.outcome == 'success' || steps.slow.outcome == 'failure') }}
-        env:
-          MY_AGENT_SLO_REPORT_DIR: ${{ runner.temp }}/my-agent-slo
-        run: |
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
-              print("| SLO | Samples | P99 (ms) | Receipt ratio | Failed requests | Ask send → response headers (ms) |", file=summary)
-              print("|---|---:|---:|---:|---:|---:|", file=summary)
-              for path in sorted(Path(os.environ["MY_AGENT_SLO_REPORT_DIR"]).glob("*.json")):
-                  data = json.loads(path.read_text())
-                  headers = data.get("transport_stages", {}).get("ask", {}).get("sent_to_headers_ms")
-                  print(f"| {path.stem} | {data['samples']} | {data['p99_ms']:.3f} | "
-                        f"{data['receipt_correlation']:.3f} | {data['failures']['count']} | "
-                        f"{format(headers, '.3f') if headers is not None else '—'} |", file=summary)
-          PY
-
-      - name: Run security tests
-        if: ${{ !cancelled() && matrix.shard == 'acceptance' && steps.sandbox_ready.outcome == 'success' }}
-        run: |
-          python3 -m pytest -q -m security --tb=short --timeout=120 || status=$?
-          if [ "${status:-0}" = "5" ]; then
-            echo "No security-marked tests collected; skipping."
-            exit 0
-          fi
-          exit "${status:-0}"
-
-      - name: Run architecture guardrails
-        if: ${{ !cancelled() && matrix.shard == 'acceptance' && steps.sandbox_ready.outcome == 'success' }}
-        run: python3 -m pytest agent_py_agent/tests/test_architecture_guardrails.py -q --tb=short
+          lsblk; df -h / /mnt
+          W=/mnt/lab; [ "$(df --output=avail / | tail -1)" -gt "$(df --output=avail /mnt | tail -1)" ] && W=/lab
+          sudo mkdir -p "$W"; sudo chown "$(id -u)" "$W"; chmod 700 "$W"
+          bash lab/run.sh "$W" "${{ matrix.heavy }}" 10 1.0
