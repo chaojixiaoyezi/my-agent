@@ -9,9 +9,7 @@ import pytest
 
 from agent_py_agent.agent.conversation.run_claim import detached_task_claim_scope_id
 from agent_py_agent.agent.scheduler.repository import ARCHIVED_CANCEL_RETRY_LIMIT_COUNT
-from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.tooling import process_registry
-from agent_py_agent.agent.tooling.input_schema import validate_tool_input
 from agent_py_agent.tests.test_scheduler_cancel_resource_settlement import _cooperative_round
 from agent_py_agent.tests.test_scheduler_control_lifecycle import local_case
 from agent_py_agent.tests.test_scheduler_str3_review import _prepare
@@ -91,14 +89,12 @@ def test_scoped_cleanup_uses_same_eligibility_as_local(tmp_path, admin_entry, ca
                 rows = json.loads(outcome.output)["scheduler_cancellations"]
                 assert len(rows) == 1 and rows[0]["reason_code"] == blocked_reason
                 assert rows[0]["settled"] is False
+                row = rows[0]
+                assert row["run_id"] == run_id and row["job_id"] == job["job_id"]
+                assert row["status"] == "unknown" and row["age_seconds"] >= 0
+                assert "next_call" not in row and run_id in row["hint"] and "原因码" not in row["hint"]
                 if owner == "feishu-user":
-                    assert not outcome.ok
-                    assert "schedule" in outcome.next_action and "原因码" not in outcome.next_action
-                follow = rows[0]["next_call"]
-                assert follow == {"action": "history", "job_id": job["job_id"], "metadata_only": True}
-                assert validate_tool_input(follow, ScheduleTool(agent).model_spec.input_schema).ok
-                history = ScheduleTool(agent).execute(follow)
-                assert history.ok and run_id in history.output
+                    assert not outcome.ok and outcome.next_action == row["hint"]
                 assert repo.get_job(job["job_id"])["cancel_cleanup_checks"][run_id] == check
             else:
                 assert outcome.ok, (owner, outcome.output)

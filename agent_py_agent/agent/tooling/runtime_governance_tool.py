@@ -122,7 +122,7 @@ def _exempt_cursor(value):
 
 
 def _cancellation_guidance(row):
-    """只投影本轮已有事实。历史查询须在原属空间发起，不能代管理员切换身份。"""
+    """只用已核验的轮次证据。按监控查历史只能看到最近一页，不能指向指定旧轮。"""
     if row["reason_code"] == "SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED":
         outcome = row["settlement"]["cleanup_outcome"]
         state = "清理结果仍未知。" if outcome == "unknown" else f"清理结果为 {outcome}。"
@@ -134,10 +134,12 @@ def _cancellation_guidance(row):
         "SCHEDULER_CLAIM_LIVE_OR_UNKNOWN": "执行租约仍有效或无法核实，请等宿主确认退出。",
         "CHILD_RUNNER_STILL_ALIVE": "子代理进程仍在运行，请等它退出。",
     }.get(row["reason_code"], "尚不能确认该轮资源已释放，请先核对执行状态。")
-    call = ({"action": "history", "job_id": row["job_id"], "metadata_only": True}
-            if row.get("job_id") else {"action": "status"})
-    return {"hint": f"本次未结清。{reason}在原监控所属空间用 schedule 的 next_call 只读核对，不要重跑或强制结清。",
-            "next_call": call}
+    if not row.get("run_id"):
+        return {"hint": "未取得轮次清理证明，本次未结清。请核对本条 error_type 对应的调度账本读取错误。"}
+    subject = f"轮次 {row['run_id']}"
+    if row.get("child_run_id"):
+        subject += f" 的子代理 {row['child_run_id']}"
+    return {"hint": f"{subject} 本次未结清。{reason}不要重跑或强制结清。"}
 
 
 # LLM: 所有公开字段走工作流共用的递归脱敏；宿主结果使用现有ToolHandlerOutcome，不引入平行ToolResult协议。
