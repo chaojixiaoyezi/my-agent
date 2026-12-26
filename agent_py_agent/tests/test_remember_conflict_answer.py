@@ -1,10 +1,14 @@
 """从 remember 回执原样提交更正，仍走正式范围、证据和版本检查。"""
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.capability.memory_tool import RememberTool
+from agent_py_agent.agent.conversation.learning_source import user_dialogue_projection
+from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_store.recall import MemoryRecallScope
+from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.input_schema import validate_tool_input
 from agent_py_agent.tests.test_memory_tool import _agent_with_current_user
 
@@ -51,11 +55,10 @@ def test_conflict_answer_is_a_complete_visible_replace(tmp_path, batch):
 
 
 @pytest.mark.parametrize("boundary", ["task_local", "control_plane", "scope"])
-def test_conflict_never_projects_hidden_entry(tmp_path, monkeypatch, boundary):
+def test_conflict_never_projects_hidden_entry(tmp_path, boundary):
     tool, record, operation = _conflict(tmp_path)
     if boundary == "scope":
-        monkeypatch.setattr("agent_py_agent.agent.capability.memory_tool.model_long_term_scope",
-                            lambda agent, memory, frozen_only: MemoryRecallScope(()))
+        tool.agent._current_run_params.memory_recall_scope = MemoryRecallScope(())
     else:
         tool.agent._current_run_params.context_scope = boundary
     answer = tool.execute(operation).output
@@ -82,3 +85,36 @@ def test_conflict_replay_and_missing_evidence(tmp_path):
     blocked = json.loads(tool.execute(repeated["next_call"]).output)
     assert not blocked["saved"] and blocked["required_repairs"]
     assert tool.agent.memory.all() == [record]
+
+
+def test_feishu_same_subject_resolves_only_inside_callers_home(tmp_path):
+    for owner in ("ou_first", "ou_second"):
+        agent = SimpleAgent(AgentConfig(
+            my_agent_home=str(tmp_path / "home"), model_backend="echo", my_agent_owner_provider="feishu",
+            my_agent_owner_kind="user", my_agent_owner_id=owner, prompt_files=[]), tmp_path / owner)
+        try:
+            thread = agent.conversation_store.threads.get_or_create({
+                "owner_id": owner, "canonical_user_id": owner, "channel": "feishu",
+                "channel_user_id": owner, "channel_conversation_id": "chat-" + owner,
+                "learning_source": user_dialogue_projection(),
+            })
+            tool = RememberTool(agent)
+            original = "当前使用的目录是 " + owner
+            for request_id, text in (("old", original), ("new", "请更正为共享资料目录")):
+                agent.conversation_store.messages.append({
+                    "thread_id": thread.thread_id, "role": "user", "content": text,
+                    "metadata": {"gateway_request_id": request_id}})
+                agent._current_run_params = SimpleNamespace(
+                    request_id=request_id, run_id="run-" + request_id, task_id="task-" + request_id,
+                    task_attributes={"conversation_thread_id": thread.thread_id},
+                    memory_recall_scope=MemoryRecallScope.from_runtime())
+                answer = json.loads(tool.execute({"content": text, "origin": "user_explicit",
+                                                  "subject_key": "workspace.directory"}).output)
+                if request_id == "old":
+                    assert answer["saved"]
+                else:
+                    receipt, = answer["results"]
+                    assert receipt["conflicting_entry"]["content"] == original
+                    assert json.loads(tool.execute(receipt["next_call"]).output)["saved"]
+        finally:
+            agent.tools.close_mcp_clients()
