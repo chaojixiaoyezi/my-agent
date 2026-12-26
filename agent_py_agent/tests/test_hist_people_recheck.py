@@ -1,7 +1,9 @@
 """无目录通知的网关复查，跨进程调度和单户损坏隔离。"""
 from __future__ import annotations
 
+import sqlite3
 import time
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -108,9 +110,6 @@ def test_wake_keeps_regular_review_deadline(tmp_path, monkeypatch):
 # 函数用途: 两个持有者交错发表同一行，较新的同值观察不写库，较旧的单行及整页也不能倒写。
 @pytest.mark.parametrize("database", ("gateway_state.sqlite3", "owner_activity.sqlite3"))
 def test_same_value_prevents_late_observations(tmp_path, monkeypatch, database):
-    import sqlite3
-    from contextlib import closing
-
     costs = []
     for count in (5_000, 50_000):
         index = activity.OwnerActivityIndex(tmp_path / str(count) / database)
@@ -140,8 +139,6 @@ def test_same_value_prevents_late_observations(tmp_path, monkeypatch, database):
 
 # 函数用途: 旧写者已获准但还没开始事务时，后来的省写必须留下可持久比较的修订，不能刷新正文检查时间。
 def test_inflight_fact_writer_cannot_undo_later_page(tmp_path, monkeypatch):
-    from contextlib import contextmanager
-
     clock = _clock(monkeypatch)
     results = []
     for count in (200, 2_000):
@@ -167,3 +164,66 @@ def test_inflight_fact_writer_cannot_undo_later_page(tmp_path, monkeypatch):
         results.append((row["hard_facts"], row["facts_checked_at"] - before, index.quiet_digests([owner])))
     print("inflight-order", results)
     assert results == [(0, 0, {owner: "settled"})] * 2
+
+
+# 函数用途: 先让真实网关发现器把摘要签进活动库，再按同一路径重建两份索引的持有者。
+@contextmanager
+def _restarted(root, count, clock):
+    from agent_py_agent.cli import gateway_loops as loops
+    from agent_py_agent.tests.test_gateway_cold_wake_slices import _context
+
+    with _gateway(root, count, 32) as (first, owners, _):
+        for key in owners:
+            folder = root / "owners/providers/feishu/users" / key[-1] / "data/scheduler"
+            folder.mkdir(parents=True)
+            (folder / "store.json").write_text('{"jobs":{},"runs":{}}')
+        for _ in range(3):
+            assert _round(first, clock, first.rescan + 1, wake=False) == len(owners)
+        assert len(first.index.quiet_digests(owners)) == len(owners)
+    context = _context(root)
+    context.paths = SimpleNamespace(root=root / "gateway")
+    hints = loops._OwnerWakeHints(context)
+    try:
+        yield hints, owners
+    finally:
+        hints.close()
+
+
+# 函数用途: 一户的维护检查读不到时，只重查这一户，排在磁盘页之外的紧急唤醒仍要在本页返回。
+@pytest.mark.parametrize("fault", (OSError, sqlite3.OperationalError))
+def test_cold_maintenance_error_does_not_discard_the_priority_page(tmp_path, monkeypatch, fault):
+    clock = _clock(monkeypatch)
+    costs = []
+    for count in (200, 2_000):
+        root = tmp_path / str(count)
+        with _restarted(root, count, clock) as (hints, owners):
+            broken, due = owners[0], owners[-1]
+            pending = root / "owners/providers/feishu/users" / due[-1] / "conversations/wake_queue/urgent"
+            pending.mkdir(parents=True)
+            (pending / "work.json").write_text('{"status":"pending","root_task_id":"pending"}')
+            hints.index.note_deadline(due, "scheduler_due", clock.now - 1, revision=activity.next_hint_revision())
+            real = hints.discovery.renew_maintenance
+            renewals = []
+
+            # 函数用途: 一个用户的维护读出错，普通登记仍走生产实现。
+            def renew(key, home):
+                renewals.append(key)
+                if key == broken:
+                    raise fault("cold maintenance unreadable")
+                return real(key, home)
+
+            hints.discovery.renew_maintenance = renew
+
+            # 函数用途: 走最外层投影异常处理，不能用内部调用漏掉降级时被放弃的用户。
+            def first_page():
+                return discovery.discover_wake_pending_owner_page(hints.home.owners_dir, limit=16)
+
+            page, calls = _file_operations(monkeypatch, first_page)
+            costs.append(sum(calls.values()))
+            assert broken in renewals
+            assert [activity.owner_key(owner) for owner in page.hard_owners] == [due]
+            assert hints.discovery._sweep_failed
+            assert page.scanned == 17 and set(hints._runtime_discovered) == {broken, due}
+            assert len(renewals) == 16
+    print("cold-maintenance", fault.__name__, costs)
+    assert costs[1] <= costs[0] + 12

@@ -549,9 +549,22 @@ class _ActivityDiscovery:
         watched = _watch_sources(home, sources, started, soft=False)
         if watched is None or digest != self._quiet_digest(key, home, stamp, watched):
             return False
-        self.renew_maintenance(key, home)
+        if not self._renew_checked(key, home):
+            return False
         now = time.monotonic()
         self._settled[key] = _SettledOwner(stamp, now, "none", math.inf, now + _SETTLED_RECHECK_SECONDS, watched)
+        return True
+
+    # 函数用途: 冷恢复和定期复核共用单户故障边界，不能让维护异常抹掉本页已发现的其他待办。
+    def _renew_checked(self, key, home):
+        try:
+            self.renew_maintenance(key, home)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            self._sweep_failed = True
+            self._settled.pop(key, None)
+            _LOGGER.warning("OWNER_MAINTENANCE_RECHECK_FAILED home=%s reason=%r "
+                            "本轮未签收，本户恢复完整登记，请检查维护记录和库权限", home, exc)
+            return False
         return True
 
     def _look(self, key, target, looks):
@@ -582,14 +595,7 @@ class _ActivityDiscovery:
                 if (due and sources is None and self.renew_maintenance is not None
                         and stamp == old.stamp and time.time() < old.until):
                     # 定期复核仍每页一户。全部来源没变且事实还没到期，只剩进程内的维护提示要核对。
-                    try:
-                        self.renew_maintenance(key, target.home_dir)
-                    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                        self._sweep_failed = True
-                        self._settled.pop(key, None)
-                        _LOGGER.warning("OWNER_MAINTENANCE_RECHECK_FAILED home=%s reason=%r "
-                                        "本轮未签收，检查维护记录和库权限，下一轮重新登记", target.home_dir, exc)
-                    else:
+                    if self._renew_checked(key, target.home_dir):
                         self._settled[key] = replace(old, expires=current + _SETTLED_RECHECK_SECONDS)
                     due = False
                 if stamp == old.stamp and time.time() < old.until and not due:
