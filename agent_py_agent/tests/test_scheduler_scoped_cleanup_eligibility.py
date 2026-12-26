@@ -101,7 +101,11 @@ def test_scoped_cleanup_uses_same_eligibility_as_local(tmp_path, admin_entry, ca
                 assert after["admin_acknowledged_at"] >= now
                 row, = json.loads(outcome.output)["scheduler_cancellations"]
                 assert row["settled"] and row["settlement"]["cleanup_outcome"] == "unknown"
-                repeat = _governance(admin, args)
+                confirmed_at = after["admin_acknowledged_at"]
+                assert row["settlement"]["settled_at"] == confirmed_at
+                with monkeypatch.context() as later:
+                    later.setattr(time, "time", lambda: confirmed_at + 3600)
+                    repeat = _governance(admin, args)
                 assert repeat.ok and "tool-recovery" not in repeat.render_for_prompt()
                 payload = json.loads(repeat.output)
                 previous, = payload["scheduler_cancellations"]
@@ -111,3 +115,4 @@ def test_scoped_cleanup_uses_same_eligibility_as_local(tmp_path, admin_entry, ca
                 assert "next_call" not in previous and not repeat.next_action and "next_action" not in payload
                 assert "之前已确认，本次无新操作。" in previous["hint"]
                 assert "清理结果仍未知。" in previous["hint"] and "未结清" not in previous["hint"]
+                assert previous["settlement"]["settled_at"] == confirmed_at

@@ -1192,6 +1192,7 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     if review is not None:
         receipt.update(cleanup_outcome='unknown', stop_retry_attempts=review['attempts'])
         if review.get('admin_acknowledged_at'):
+            receipt['settled_at'] = review['admin_acknowledged_at']
             return {**item, 'eligible': False, 'reason_code': 'SCHEDULER_ROUND_CLEANUP_ACKNOWLEDGED'}
         item.update(reason_code='SCHEDULER_ROUND_CLEANUP_REVIEW', next_action='admin_chat_settle_stale_attempts')
         if apply:
