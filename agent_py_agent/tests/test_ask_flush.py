@@ -155,6 +155,8 @@ def _question(agent, paths, owner, pool, prompt):
 @pytest.mark.parametrize("owner", ["tui", "feishu"])
 # 函数用途: 两个渠道同样走真实网关和个人库，读工具不需要不可逆的操作凭证。
 def test_waits_in_order(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.conversation import task_history
+
     agent = _owner_agent(tmp_path, owner)
     agent.config.llm_call_records_enabled = True
     paths = gateway_paths(agent)
@@ -167,6 +169,15 @@ def test_waits_in_order(tmp_path, monkeypatch, owner):
         commits = []
         _observe_commits(monkeypatch, commits)
         results = []
+        members = []
+        write = task_history.write_private_json_file_atomic_unlocked
+
+        # 函数用途: 统计本轮真正落到独立文件的分页历史，避免只验证没有打包标记的直接调用。
+        def count_member(path, value):
+            members.append(path.name)
+            write(path, value)
+
+        monkeypatch.setattr(task_history, "write_private_json_file_atomic_unlocked", count_member)
         for model, prompt in [(_Model(None), "普通问题"), (_Model("tool"), "查看目录"),
                               (_Append(["一行"]), "在工作区 fixture.txt 追加一行")]:
             monkeypatch.setattr(http, "post_json", model)
@@ -187,6 +198,7 @@ def test_waits_in_order(tmp_path, monkeypatch, owner):
             assert len(waiting) == len(expected), [(store, stack[:12]) for store, stack in waiting]
             for (db, stack), (store, caller) in zip(waiting, expected, strict=True):
                 assert db == store and caller in stack
+        assert not members
 
 
 # 函数用途: 独立进程执行完整问答，在各提交后只记 WAL 长度，退出不走最后连接的检查点。

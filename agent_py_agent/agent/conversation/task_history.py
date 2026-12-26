@@ -175,8 +175,10 @@ def add_and_recent(thread_path, thread, task_id, link):
     from ..user_space import kept_files
 
     # 原版也能读写版本 0 的完整列表。只在持有这条会话的库内写事务时合并发布，
-    # 要打包的链接仍须独立成员。别的进程一旦发表清单，绝不从展示窗口倒推成员。
-    if (thread.task_history_version == 0 and link is not None and not link.pack_origin
+    # 随当前消息晋升的任务已在同一行登记请求，维护分页时再产生可打包成员。
+    # 独立派发的待打包链接仍立即建成员。已有清单时绝不从展示窗口倒推成员。
+    if (thread.task_history_version == 0 and link is not None
+            and (not link.pack_origin or (thread.last_user_message_id and thread.last_user_request_id == task_id))
             and len(thread.task_ids) <= PAGE_SIZE and len(thread.active_task_ids) <= PAGE_SIZE
             and kept_files.owns_write(thread_path)):
         ids = tuple(dict.fromkeys((*thread.task_ids, *thread.active_task_ids, task_id)))
