@@ -61,7 +61,7 @@ class QuietOwnerRevisions:
     def __init__(self, owners, capacity, *, queue=None):
         self.owners = owners
         self.capacity = capacity
-        self.handles = {}
+        self.handles = OrderedDict()
         self.watched = OrderedDict()
         self.retry = OrderedDict()
         self.storage = OrderedDict()
@@ -103,12 +103,26 @@ class QuietOwnerRevisions:
         self.storage.pop(key, None)
         self.dirty.pop(key, None)
 
+    def _reserve_wake(self, count):
+        # 同一张句柄表中可选订阅排在最前面。只按缺额归还，不遍历其他户。
+        if count > self.capacity:
+            return False
+        while len(self.handles) + count > self.capacity:
+            watch = next(iter(self.handles.values()))
+            if not isinstance(watch, SourceWatch):
+                return False
+            # 关闭会连同未取的通知一起撤销，即使先取再关也有空隙。只将让位户交回原优先队列。
+            self.dirty[watch.owner] = None
+            watch.close()
+        return True
+
     def _subscribe(self, fd, key):
+        self.handles[fd] = key
         if isinstance(key, SourceWatch):
             key.descriptors.append(fd)
+            self.handles.move_to_end(fd, last=False)
         else:
             self.watched[key].append(fd)
-        self.handles[fd] = key
         flags = (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_REVOKE
                  | select.KQ_NOTE_ATTRIB | select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_LINK)
         change = select.kevent(fd, filter=select.KQ_FILTER_VNODE,
@@ -177,7 +191,7 @@ class QuietOwnerRevisions:
                     continue
                 self.storage[key] = None
                 if entry.name in children:
-                    if len(self.handles) >= self.capacity:
+                    if not self._reserve_wake(1):
                         raise ValueError("owner revision capacity")
                     status = entry.stat(follow_symlinks=False)
                     if not stat.S_ISDIR(status.st_mode) or status.st_dev != os.fstat(directory).st_dev:
@@ -201,7 +215,7 @@ class QuietOwnerRevisions:
         self.watched[key] = []
         try:
             parts = home.relative_to(self.owners).parts
-            if len(self.handles) + 4 > self.capacity:
+            if not self._reserve_wake(4):
                 return False
             # 只认完全可观察的无运行库布局。任何未知项都保留原复查，不遍历未知子树。
             directory = open_directory_beneath(self.owners, parts, require_dir_fd=True)
@@ -226,7 +240,7 @@ class QuietOwnerRevisions:
                     if key in self.storage:
                         return False
                     break
-                if len(self.handles) >= self.capacity:
+                if not self._reserve_wake(1):
                     return False
                 status = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 if name == "store.json":

@@ -191,3 +191,63 @@ for path in sys.argv[1:]:
         assert pending.isdisjoint(published)
         assert current.next_cursor is not None
         assert {key[-1] for key in pending} <= {owner.owner_id for owner in page().hard_owners}
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机目录通知")
+@pytest.mark.parametrize("kind", ("main", "user"))
+@pytest.mark.parametrize("history,spare", ((45_000, 3), (450_000, 4)))
+def test_wake_subscriptions_reclaim_optional_handles(tmp_path, monkeypatch, kind, history, spare):
+    from agent_py_agent.agent.user_space.admin_binding_publication import _darwin_local_volume
+
+    rig = _Rig(tmp_path, kind, monkeypatch)
+    try:
+        _history(rig.home, history)
+        rig.curated()
+        probe = rig.hints.discovery
+        probe.activate_revisions(rig.hints._source_current)
+        feed = probe.revisions
+
+        def light(name):
+            home = feed.owners / "providers/feishu/users" / name
+            store = home / "data/scheduler/store.json"
+            store.parent.mkdir(parents=True)
+            store.write_text('{"jobs":{},"runs":{}}')
+            return ("feishu", "user", name), home, store
+
+        first, existing, _ = light("first")
+        assert feed.begin(first, existing, local_volume=_darwin_local_volume)
+        feed.finish(first, True, 0)
+        previous = tuple(feed.watched[first])
+        schedule = rig.home / "data/scheduler/store.json"
+        schedule.parent.mkdir(parents=True, exist_ok=True)
+        schedule.write_text('{"jobs":{},"runs":{}}')
+        rig.settle("none")
+        extra = probe._settled[rig.key].watched.subscription
+        assert extra.feed is feed and extra.valid and extra.descriptors
+        key, home, store = light("new")
+        if spare == 4:
+            (home / "memory").mkdir()  # 还要给布局内的额外目录让位。
+            # 归还句柄前刚写入的变化不能随旧注册被关闭而消失。
+            assert "data/scheduler/store.json" not in extra.paths
+            schedule.write_text('{"jobs":{},"runs":{"late":{"status":"queued"}}}')
+        feed.capacity = capacity = len(feed.handles) + spare
+        assert feed.begin(key, home, local_volume=_darwin_local_volume)
+        feed.finish(key, True, 0)
+        assert not extra.valid and not extra.descriptors
+        assert tuple(feed.watched[first]) == previous
+        assert len(feed.handles) <= feed.capacity == capacity
+        assert key in feed.watched and key not in feed.retry
+        # 失去订阅的只有这一户。即使没有变化，也须补核一次，不能挤掉新订阅。
+        assert feed.take(time.monotonic(), 16, time.time()) == [rig.key]
+        if spare == 3:
+            assert rig.look() == ("none", True)
+            assert probe._settled[rig.key].watched.subscription is None
+        store.write_text('{"jobs":{},"runs":{"new":{"status":"queued"}}}')
+        feed.poll()
+        assert feed.take(time.monotonic(), 1, time.time()) == [key]
+        if spare == 3:
+            schedule.write_text('{"jobs":{},"runs":{"late":{"status":"queued"}}}')
+        assert rig.look() == ("hard", False)
+    finally:
+        rig.hints.close()
+    assert feed.queue.closed and not feed.handles
