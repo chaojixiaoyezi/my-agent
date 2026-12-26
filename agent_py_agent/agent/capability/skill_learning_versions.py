@@ -445,6 +445,11 @@ def learning_recommendation_projection(
         return "learning-state-unavailable"
     if status == "absent" or memo is None:
         return ""
+    return _selection_digest(memo, recommended_limit, explore_percent)
+
+
+# 函数用途: 用已核对的登记表和本轮实际配额计算推荐摘要。
+def _selection_digest(memo: _LearningStateMemo, recommended_limit: int, explore_percent: int) -> str:
     from .skill_learning_maintenance import recommended_learning
 
     selected = sorted(recommended_learning(memo.registry, recommended_limit, explore_percent=explore_percent))
@@ -455,6 +460,20 @@ def learning_recommendation_projection(
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
+
+
+# 函数用途: 一次核对供本轮目录指纹、推荐与在役文件验证共用；链接和读错的路径仍由目录现场检查。
+def learning_catalog_projection(home_paths, *, recommended_limit: int, explore_percent: int):
+    _store, memo, status = _load_memo_or_state(home_paths)
+    if memo is None:
+        marker = "learning-state-unavailable" if status == "unavailable" else ""
+        return marker, marker, {}
+    signatures = {}
+    for path, sig, _marker in memo.active_facts.values():
+        if sig[0] == "ok" and stat.S_ISREG(sig[9]):
+            _, mtime, ctime, size, *identity = sig
+            signatures[str(path)] = (str(path), mtime, size, ctime, *identity)
+    return memo.default_fingerprint, _selection_digest(memo, recommended_limit, explore_percent), signatures
 
 
 # LLM: 只投影影响发现目录、版本绑定与默认推荐选集的语义事实；纯计数器与时间戳写入不触发失效，坏文件永不缓存。

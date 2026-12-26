@@ -453,3 +453,72 @@ def test_memory_search(tmp_path, monkeypatch):
     assert initial[1] <= initial[0] + 25 and different[1] <= different[0] + 25
     assert work[1] <= work[0] + 25
     assert searches == [1, 1]
+
+
+# 函数用途: 保持在役集合不变，历史版本放大十倍，核对每份在役正文和当前版本只取一次指纹。
+def test_skill_signatures(tmp_path, monkeypatch):
+    import os
+    from collections import Counter
+    from pathlib import Path
+
+    from agent_py_agent.agent.capability import skill_service
+    from agent_py_agent.agent.capability.skill_learning_store import (
+        LearnedSkill,
+        SkillLearningRegistry,
+        SkillLearningStore,
+    )
+    from agent_py_agent.agent.capability.skill_snapshot import skill_content_sha256
+
+    lstat = Path.lstat
+    seen = Counter()
+
+    # 函数用途: 记录两种签名函数对同一路径的实际读取。
+    def counted(path):
+        seen[path] += 1
+        return lstat(path)
+
+    counts = []
+    for n in (200, 2_000):
+        owner = tmp_path / str(n)
+        home = SimpleNamespace(owner_home_dir=owner, owner_skill_learning_dir=owner / "learning",
+                               shared_skills_dir=owner / "shared", shared_builtin_dir=owner / "builtin")
+        policy = SimpleNamespace(owner_id="local/main", skills_enabled=True, enabled_skill_sources=("owner",),
+                                 disabled_skills=(), enabled_shared_skills=())
+        store = SkillLearningStore.for_home(home)
+        skills = {}
+        active = set()
+        versions = set()
+        for i in range(119):
+            name = f"manual-{i}"
+            text = f"---\nname: {name}\ndescription: 核对旧记录\n---\n逐条核对。\n"
+            version = n + 1 if i == 0 else 1
+            record = LearnedSkill(name, version, skill_content_sha256(text), "2025", "2026", revision=version)
+            skills[name] = record
+            path = store.skill_path(name, record=record)
+            current = store.versions_dir / name / f"v{version}.md"
+            for target in (path, current):
+                target.parent.mkdir(parents=True)
+                target.write_text(text)
+                os.utime(target, (1, 1))
+                os.utime(target.parent, (1, 1))
+            active.add(path)
+            versions.add(current)
+        for i in range(n):
+            (store.versions_dir / "manual-0" / f"v{i + 1}.md").write_text(f"旧版本 {i}")
+        with store.state_lock():
+            store.save_registry(SkillLearningRegistry(skills=skills))
+        os.utime(store.learned_root, (1, 1))
+        os.utime(store.skills_root, (1, 1))
+        service = skill_service.SkillsService(home_paths=home, workspace_root=owner, policy_provider=lambda: policy)
+        warm = service.snapshot_for(primary_workspace_root=owner)
+        assert len(warm.entries) == 119
+        seen.clear()
+        with monkeypatch.context() as watch:
+            watch.setattr(Path, "lstat", counted)
+            assert service.snapshot_for(primary_workspace_root=owner) is warm
+        counts.append((sum(seen[p] for p in active), sum(seen[p] for p in versions), seen[store.registry_path]))
+        changed = store.learned_root / "manual-0" / "SKILL.md"
+        _other_writer(changed, changed.read_bytes().replace("旧记录".encode(), "新记录".encode()))
+        assert service.snapshot_for(primary_workspace_root=owner).resolve("manual-0").description == "核对新记录"
+    print("skill lstat", counts)
+    assert counts == [(119, 119, 1)] * 2
