@@ -402,3 +402,50 @@ def test_weekly_pass(tmp_path, monkeypatch, provider):
     print("检查点变化 七日合计/逐日片", provider, costs)
     assert all(not any(days[:6]) and days[-1] for _, days in costs)
     assert costs[1][0] <= costs[0][0] + 20
+
+
+# 函数用途: 逐户索引的另一端藏着马上到期的记录，重启读持久日期，真正到期时只删那条。
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+@pytest.mark.usefixtures("product_clock")
+def test_model_age(tmp_path, monkeypatch, provider):
+    import subprocess
+    import sys
+
+    from agent_py_agent.tests.test_fc_owner_idle_calls import _count_owner_fs_calls
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    now = time.time()
+    costs = []
+    for count in (5000, 50000):
+        home = maintenance._default_identity_home(usage._home(tmp_path / str(count), provider))
+        root = home.owner_home_dir
+        repo = RuntimeRepository(root / "runtime.db")
+        with repo.transaction() as db:
+            db.execute("INSERT INTO llm_call_records(record_id,call_id,owner_id,status,started_at,created_at) "
+                       "WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i+1<?) "
+                       "SELECT 'model-'||i,'call-'||i,?,'completed',?,? FROM ids", (count, home.owner_id, now, now))
+            db.execute("UPDATE llm_call_records SET started_at=?,created_at=? WHERE record_id='model-7'",
+                       (now - DAY_SECONDS * 178.5,) * 2)
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone()
+            for order in ("owner_id,created_at DESC,record_id DESC", "owner_id DESC,created_at,record_id"):
+                plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN SELECT owner_id,created_at,record_id "
+                                                    "FROM llm_call_records ORDER BY " + order + " LIMIT 1")]
+                assert any("idx_llm_records_owner_created" in item for item in plan)
+                assert not any("TEMP B-TREE" in item for item in plan)
+        assert _daily(home, now)
+        with _count_owner_fs_calls(root) as quiet:
+            idle = _daily(home, now + DAY_SECONDS)
+        restarted = subprocess.run([sys.executable, "-c", """
+import sys
+from agent_py_agent.agent.user_space.owner_maintenance import owner_maintenance_due
+print(owner_maintenance_due(sys.argv[1], now=float(sys.argv[2])))
+""", str(root), str(now + DAY_SECONDS)], capture_output=True, text=True, check=True)
+        with _count_owner_fs_calls(root) as charged:
+            changed = _daily(home, now + 2 * DAY_SECONDS)
+        with repo._runtime_connection() as db:
+            assert not db.execute("SELECT 1 FROM llm_call_records WHERE record_id='model-7'").fetchone()
+            assert db.execute("SELECT 1 FROM llm_call_records WHERE record_id='model-8'").fetchone()
+        costs.append((len(quiet), len(charged), len(idle), len(changed), restarted.stdout.strip()))
+    print("模型记录 静止/到龄/两日片/新进程首日到期", provider, costs, plan)
+    assert all(a <= 15 and not c and d and e == "False" for a, _, c, d, e in costs)
+    assert costs[1][1] <= costs[0][1] + 20
