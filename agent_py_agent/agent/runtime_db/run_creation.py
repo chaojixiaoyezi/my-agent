@@ -125,18 +125,13 @@ def _task_tree(conn: sqlite3.Connection, request: RunCreation, now: float) -> tu
         task_id = identity.task_id
     else:
         task_id = task_id or new_id("task_id")
-    existing = conn.execute("SELECT task_id FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-    if existing is None:
-        try:
-            conn.execute(
-                "INSERT INTO tasks(task_id, owner_id, thread_id, conversation_task_id, "
-                "title, goal, created_at, updated_at) VALUES(?, ?, ?, ?, '', ?, ?, ?)",
-                (task_id, request.owner_id, request.thread_id, request.conversation_task_id,
-                 request.goal, now, now),
-            )
-        except sqlite3.IntegrityError:
-            # 原普通入口允许另一事务先登记同一 conversation task；宿主命令总是新任务。
-            pass
+    # 主键冲突表示同一会话任务已登记，保留原任务正文；归属仍由创建事务核对。
+    conn.execute(
+        "INSERT INTO tasks(task_id, owner_id, thread_id, conversation_task_id, "
+        "title, goal, created_at, updated_at) VALUES(?, ?, ?, ?, '', ?, ?, ?) "
+        "ON CONFLICT(task_id) DO NOTHING",
+        (task_id, request.owner_id, request.thread_id, request.conversation_task_id, request.goal, now, now),
+    )
     task_run_id = identity.task_run_id if identity else new_id("task_run_id")
     conn.execute(
         "INSERT INTO task_runs(task_run_id, task_id, status, created_at, updated_at, metadata_json) "
