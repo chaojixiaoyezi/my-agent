@@ -392,15 +392,20 @@ def _pending_foreground_recovery_attempts(repo, row, params: RunParams) -> tuple
     if not agent_run_id and not thread_id:
         return ()
     with repo._runtime_connection() as conn:
+        # 主轮直接定位。子轮写入时已核对任务线程，先沿该线程取运行号，再核对原事件中的线程。
         rows = conn.execute(
             f"SELECT e.attempt_id FROM runtime_events e WHERE e.event_type='attempt_recovered' AND {rare_event('e.')} "
-            "AND json_extract(e.payload_json, '$.operator')='foreground-user-turn' "
+            "AND e.agent_run_id IN (SELECT ? WHERE ?!='' UNION ALL "
+            "SELECT ar.agent_run_id FROM tasks t CROSS JOIN task_runs tr ON tr.task_id=t.task_id "
+            "CROSS JOIN agent_runs ar ON ar.task_run_id=tr.task_run_id WHERE t.thread_id=? AND ?!='') "
+            "AND CASE WHEN json_valid(e.payload_json) THEN "
+            "json_extract(e.payload_json, '$.operator')='foreground-user-turn' "
             "AND ((e.agent_run_id=? AND ?!='') OR ("
             "json_extract(e.payload_json, '$.recovery_target')='child_agent_run' "
-            "AND json_extract(e.payload_json, '$.thread_id')=? AND ?!='')) "
+            "AND json_extract(e.payload_json, '$.thread_id')=? AND ?!='')) END "
             "AND NOT EXISTS (SELECT 1 FROM runtime_events d WHERE d.attempt_id=e.attempt_id "
-            "AND d.event_type='foreground_recovery_notice_delivered') ORDER BY e.rowid",
-            (agent_run_id, agent_run_id, thread_id, thread_id),
+            "AND d.event_type='foreground_recovery_notice_delivered') ORDER BY +e.rowid",
+            (agent_run_id, agent_run_id, thread_id, thread_id, agent_run_id, agent_run_id, thread_id, thread_id),
         ).fetchall()
     return tuple(str(item["attempt_id"]) for item in rows)
 

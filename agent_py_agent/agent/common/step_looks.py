@@ -119,6 +119,28 @@ def entry_if_there(path: str | os.PathLike[str]) -> os.stat_result | None:
     return entry(name)
 
 
+# 函数用途: 缺失的同级旧目录共用这一步看过的上级。缺的那一级仍现查；不能凭这里的结果打开文件。
+def missing_directory(root: Path, directory: Path) -> bool:
+    if _STEP.looks is None or os.name == "nt":
+        return False
+    parts = directory.relative_to(root).parts
+    if ".." in parts or entry_if_there(directory) is not None:
+        return False
+    current = root
+    for name in ("", *parts):
+        current /= name
+        info = entry(current)
+        if info is None:
+            try:
+                os.lstat(current)
+            except FileNotFoundError:  # absent: 本次再查仍缺这一层，整个子目录也不存在。
+                return True
+            return False
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+    return False
+
+
 # 函数用途: 文件夹里的名字；同一步里它自己只看一眼，和上次一样就不再列。没有这个文件夹是空的；多过 limit 个只保证多列出一个。
 def names(directory: str | os.PathLike[str], *, limit: int | None = None) -> tuple[str, ...]:
     info = entry_if_there(directory)

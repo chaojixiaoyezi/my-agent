@@ -93,6 +93,7 @@ from ..conversation.store_usage import unknown_purpose_key_counts
 from ..delivery.registry import NOTIFY_CHANNEL, notify_bot_facts
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_pool import sqlite_capacity_class
+from ..io.sqlite_scope import sqlite_connection_reuse
 from ..observability.concurrency_metrics import gateway_request_enqueued
 from ..owner_scoped_pool import _config_with_owner
 from ..owner_wake_discovery import existing_conversation_store_roots
@@ -103,7 +104,7 @@ from ..tooling.delegated_scope import delegated_read_only_scope, is_delegated_re
 from ..tooling.operation_verification import public_operation_verification
 from ..turn_end import TURN_END_REASONS, result_turn_end_reason
 from ..user_space import kept_files
-from ..user_space.kept_file_families import resolve_kept_path
+from ..user_space.kept_file_families import resolve_kept_dir_ref, resolve_kept_path
 from ..user_space.owner_resolver import (
     _owner_id,
     home_paths_with_owner,
@@ -2639,27 +2640,38 @@ def _notice_path_stamp(path: Path | None) -> tuple | None:
     if path is None:
         return None
     try:
-        if kept_files.active_ref(path) is not None:
-            st = kept_files.stat(path)
-            return ("kept_file", st.revision, st.st_size, st.st_mtime_ns)
+        ref = kept_files.active_ref(path)
+        if ref is not None:
+            # 大绑定正文的尾页才有单行版本。覆盖索引确认存在，类变更号和库身份确认是否可复用。
+            version = kept_files.lookup_version(path)
+            database = kept_files.db_path_for_root(ref.root, ref.family.scope).lstat()
+            return ("kept_file", database.st_dev, database.st_ino, version)
         tok = kept_files.change_token(path)
         if tok is not None:
             return ("kept_dir", int(tok))
         info = os.stat(path)
     except FileNotFoundError:
         return ("missing",)
-    except (OSError, TypeError, ValueError):
+    # absent: 取不到可信的通知版本时，放弃复用并走原有读取
+    except (OSError, TypeError, ValueError, sqlite3.Error):
         return None
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_mode)
 
 
 def _capture_notice_path_stamps(paths: tuple[Path, ...]) -> tuple[tuple, ...] | None:
     stamps = []
-    for path in paths:
-        stamp = _notice_path_stamp(path)
-        if stamp is None:
-            return None
-        stamps.append(stamp)
+    # 首读已有只读探针；复核和长询到期也在每个库内共用同一份类变更号。
+    with ExitStack() as stack:
+        opened = set()
+        for path in paths:
+            ref = resolve_kept_path(path) or resolve_kept_dir_ref(path)
+            if ref is not None and (ref.root, ref.family.scope) not in opened:
+                stack.enter_context(kept_files.readonly_probe_scope(ref.root, scope=ref.family.scope))
+                opened.add((ref.root, ref.family.scope))
+            stamp = _notice_path_stamp(path)
+            if stamp is None:
+                return None
+            stamps.append(stamp)
     return tuple(stamps)
 
 
@@ -2711,6 +2723,7 @@ def _notice_page_reusable_activity(page: dict[str, object], thread: object) -> b
 
 # LLM: Same authenticated notices and ownership projection; wait is optional and bounded, never a completion fact.
 # 函数用途: 返回原用户通知，可选等待提示后重读，不改变原请求与游标。
+@sqlite_connection_reuse()
 def _build_notice_page(agent, paths, scope, read_options, owner, version, *, publication, watch_enabled, view=None):
 
     watch = None
@@ -2780,6 +2793,8 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
                     or view.scope_write_watermark(scope_view_key, owner=scope_owner_key) == expected_watermark
                 )
 
+            # 等待期间不持连接。到期后另借一次，前后数据版本仍分别重新读取。
+            @sqlite_connection_reuse()
             def reuse_check() -> bool:
                 if not reuse_watermark_check():
                     return False

@@ -40,7 +40,7 @@ def monitors(base, owner, tasks, seed, count, now):
         repo.mark_run_running(rid, claim["claim_id"], now=at)
         end = repo.finish_run(rid, claim["claim_id"], SchedulerRunFinish(status="done", now=at + 1))
         facts = usage_store.round_facts(end)
-        rows.append(usage_store.build_round_rows(facts, [], [], {}, None, now=at + 1))
+        rows.append(usage_store.build_round_rows(facts, [], None, now=at + 1))
     deleted = repo.delete_job(job["job_id"], expected_version=None, now=at + 2)
     if deleted["run_count"] != count or deleted["status"] != "deleted":
         raise ValueError(f"监控计数或终态有误 {owner.owner_id} {job['job_id']}")

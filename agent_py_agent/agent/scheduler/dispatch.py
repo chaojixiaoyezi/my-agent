@@ -489,13 +489,15 @@ class SchedulerTickProgress:
         supervisor = getattr(service, "round_supervision", None)
         if self.phase == 0:
             self._history_offered = False
-            if (self.after.get("attention") is None and (self.attention_request is not self._attention_seen
-                    or time.monotonic() >= self._attention_scan_after)):
+            scan_attention = self.after.get("attention") is None and (
+                self.attention_request is not self._attention_seen or time.monotonic() >= self._attention_scan_after
+            )
+            if scan_attention:
                 # 下一次提醒扫描才换掉代次。历史晚几拍补齐也要能核对已经看完的同一代。
                 self._attention_start_generation = None
-                if (not idle and supervisor is not None and callable(getattr(service, "_gateway_history_repair", None))
-                        and time.monotonic() < deadline):
-                    self._attention_start_generation = self._trusted_attention_start(repo)
+            if (not idle and supervisor is not None and callable(getattr(service, "_gateway_history_repair", None))
+                    and scan_attention and time.monotonic() < deadline):
+                self._attention_start_generation = self._trusted_attention_start(repo)
         # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
         # 自己的监督写入把到期预留送进锁忙退避。其它 owner 仍可继续。
         future = getattr(supervisor, "future", None)

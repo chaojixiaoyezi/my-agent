@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import sqlite3
@@ -196,6 +197,8 @@ class MemoryReadIndex:
                     conn.execute("DELETE FROM entries_fts")
                 elif actual != before["watermark"]:
                     raise ValueError("MEMORY_INDEX_CURSOR_CONFLICT")
+                # 范围相等后按隐含 rowid 倒读。旧库只读时不建表，随下次索引发布补齐。
+                conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_recent ON entries(scope_type,scope_key)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_scope_subject ON entries(scope_type,scope_key,subject_key)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_content_hash ON entries(content_hash)")
                 conn.execute("CREATE INDEX IF NOT EXISTS entries_segment ON entries(segment_path)")
@@ -300,6 +303,9 @@ class MemoryReadIndex:
             coverage.pop("completed_paths", None)
             if coverage["status"] not in ("complete", "partial"):
                 return [], coverage
+            if scopes is not None:
+                # SQL 的 IN 忽略重复范围。语义分路也只取一次，且不能二次消费生成器。
+                scopes = tuple(dict.fromkeys(map(tuple, scopes)))
             scope_sql, scope_args = _scope_filter(scopes)
             now = time.time()
             # 每库每步各留一份词面、语义候选。正文、墓碑和增量仍在本次调用重核。
@@ -314,18 +320,16 @@ class MemoryReadIndex:
                     if (observed == request and now >= at and (expires is None or now < expires)
                             and (limit <= size or len(rows) <= size)):
                         return rows[:limit + 1]
+                # 分片仅作过滤，不能让分片索引抢走按行号、主键或相关性读取的顺序。
                 expiry = (" AND (e.expires_at IS NULL OR e.expires_at=0 OR e.expires_at>?)"
-                          " AND e.segment_path IN (SELECT value FROM json_each(?))")
+                          " AND +e.segment_path IN (SELECT value FROM json_each(?))")
                 coordinates = "e.id,e.version,e.content_hash,e.segment,e.row_no,e.segment_path,e.expires_at"
                 paths = json.dumps(list({
                     key for segment in root["segments"]
                     for key in (_segment_key(segment), *segment.get("index_previous_keys", ()))
                 }))
                 if semantic:
-                    rows = conn.execute(
-                        f"SELECT {coordinates} FROM entries e WHERE 1=1"
-                        + expiry + scope_sql + " ORDER BY e.rowid DESC LIMIT ?",
-                        (now, paths, *scope_args, limit + 1)).fetchall()
+                    rows = _recent_window(conn, coordinates, expiry, now, paths, scopes, limit + 1)
                 elif terms:
                     expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
                     # 范围索引能完整列出本页候选时，跳过区间外的倒排记录。区间内仍按原范围过滤、全库相关性排序。
@@ -338,9 +342,10 @@ class MemoryReadIndex:
                             return []
                         if count <= limit:
                             range_sql, bounds = " AND f.rowid BETWEEN ? AND ?", (low, high)
-                    order = " ORDER BY +f.rank LIMIT ?" if scopes is not None else " ORDER BY rank LIMIT ?"
+                    # 小范围保留行号约束；否则由倒排表按相关性吐出候选，取足即停。
+                    order = " ORDER BY +f.rank LIMIT ?" if bounds else " ORDER BY rank LIMIT ?"
                     rows = conn.execute(
-                        f"SELECT {coordinates} FROM entries_fts f JOIN entries e ON e.rowid=f.rowid WHERE entries_fts MATCH ?"
+                        f"SELECT {coordinates} FROM entries_fts f CROSS JOIN entries e ON e.rowid=f.rowid WHERE entries_fts MATCH ?"
                         + range_sql + expiry + scope_sql + order,
                         (expression, *bounds, now, paths, *scope_args, limit + 1)).fetchall()
                 else:
@@ -694,6 +699,30 @@ def record_index_scope(record):
         return kind, canonical_scope_key(kind, attrs.get("scope_key"))
     except ValueError:
         return None
+
+
+# 函数用途: 每个范围只取最新一页再按原行号合并，过滤到期和旧分片后才截断。
+def _recent_window(conn, coordinates, expiry, now, paths, scopes, size):
+    tail = expiry + " ORDER BY e.rowid DESC LIMIT ?"
+    if scopes is None:
+        return conn.execute("SELECT " + coordinates + " FROM entries e WHERE 1=1" + tail,
+                            (now, paths, size)).fetchall()
+    indexed = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='entries_scope_recent'").fetchone()
+    merged = []
+    for kind, key in scopes:
+        source = " FROM entries e"
+        if not indexed:
+            # 旧版范围索引在行号之前还按主题排序。小范围点查，大范围从表尾倒读，避免整段排序。
+            full_page = conn.execute(
+                "SELECT 1 FROM entries WHERE scope_type=? AND scope_key=? LIMIT 1 OFFSET ?",
+                (kind, key, size - 1)).fetchone()
+            if full_page:
+                source = " FROM entries e NOT INDEXED"
+        rows = conn.execute(
+            "SELECT e.rowid," + coordinates + source + " WHERE e.scope_type=? AND e.scope_key=?" + tail,
+            (kind, key, now, paths, size)).fetchall()
+        merged = list(heapq.merge(merged, rows, key=lambda row: row[0], reverse=True))[:size]
+    return [{key: row[key] for key in row.keys()[1:]} for row in merged]
 
 
 def _scope_filter(scopes):
