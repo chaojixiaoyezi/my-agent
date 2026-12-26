@@ -4339,7 +4339,8 @@ def _unfinished_task_scan_steps(cursor, queue):
                 if link is None or link["status"].strip().lower() != THREAD_TASK_LINK_ACTIVE_STATUS:
                     continue
                 yield
-                for state in _unfinished_task_states(cursor, task_id, link, candidates.get(task_id)):
+                stamps = _unfinished_task_dates(cursor, task_id, link, link_generation, candidates.get(task_id))
+                for state in _unfinished_task_states(cursor, task_id, link, stamps):
                     generation, ledger = _unfinished_task_record(home, state, "ledger", task_id)
                     if ledger is None:
                         yield
@@ -4402,6 +4403,7 @@ def _unfinished_task_scan_steps(cursor, queue):
     if queue is not None:
         # 只留缺少主执行行的未结任务和暂时无法核实的旧候选，下一轮仍须重读文件。
         revisit = (set(filtered) - main_tasks).union(busy_tasks)
+        revisit.update((matches.keys() & deferred) - main_tasks)
         if previous_sweep is not None:
             revisit.update(previous_sweep.revisit & deferred if complete else previous_sweep.revisit)
         queue.finished = _WakeSweep(
@@ -4434,8 +4436,20 @@ def _unfinished_task_record(home, path, mode, task_id):
     return generation, record
 
 
+# 函数用途: 已取消的主执行不在未结页里。旧关联缺时间时还可按任务登记时间和关联文件修改时间寻址。
+def _unfinished_task_dates(cursor, task_id, link, link_generation, created_at):
+    yield link.get("created_at")
+    yield created_at
+    if cursor.reader is not None:
+        task = cursor.reader.get_task(task_id)
+        if task is not None:
+            yield task["created_at"]
+    # 文件时间只用来找目录，内容仍须通过任务号、归属和状态核验。
+    yield link_generation[3] / 1_000_000_000
+
+
 # 函数用途: 优先按关联定位。旧关联按本地日期和任务键点查，跨午夜时也只查相邻两日。
-def _unfinished_task_states(cursor, task_id, link, created_at):
+def _unfinished_task_states(cursor, task_id, link, stamps):
     home = cursor.owner_home
     raw = link.get("task_path")
     checked = set()
@@ -4447,7 +4461,7 @@ def _unfinished_task_states(cursor, task_id, link, created_at):
         checked.add(path)
         yield path
     storage_key = owner_run_storage_key(task_id)
-    for stamp in (link.get("created_at"), created_at):
+    for stamp in stamps:
         if type(stamp) not in (int, float) or not 0 < stamp < math.inf:
             continue
         day = datetime.fromtimestamp(stamp).date()
@@ -4528,8 +4542,10 @@ def _unfinished_task_state_fp(path, mode):
 
 def _unfinished_task_dir_fp(directory):
     try:
-        info = directory.stat()
-        return _directory_metadata(info) if S_ISDIR(info.st_mode) else ()
+        info = directory.lstat()
+        if not S_ISDIR(info.st_mode) or os.name == "nt" and info.st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError(f"对账目录不是独立目录 {directory}")
+        return _directory_metadata(info)
     except (FileNotFoundError, NotADirectoryError):
         return ()
 
@@ -4565,11 +4581,12 @@ def _unfinished_task_names(
     workspace_coverage = namespace_coverage if link_dirs is None else None
     try:
         # 将分页锚定在初始目录；同一目录内的并发写入不抹掉已取得的名字。
-        resolved = real_path(directory, strict=True)
+        root = cursor.owner_home if directory.is_relative_to(cursor.owner_home) else directory
+        parts = directory.relative_to(root).parts
         page_cursor = {}
         while True:
             limit = max(1, min(cursor.remaining, STORAGE_LANE_SLICE_ENTRIES))
-            names, following, complete = directory_page(resolved, (), page_cursor, limit, require_dir_fd=False)
+            names, following, complete = directory_page(root, parts, page_cursor, limit, require_dir_fd=False)
             scanned = following.get("last_scanned", len(names))
             cursor.remaining -= scanned
             yield None
@@ -4685,7 +4702,7 @@ def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=Non
             snapshot = _task_run_link_snapshot(stores, task_id)
         else:
             snapshot = None
-            for snapshot in _task_run_link_snapshot_steps(stores, task_id):
+            for snapshot in _task_run_link_snapshot_steps(stores, task_id, home=repo.db_path.parent):
                 if snapshot is not None:
                     break
                 yield
@@ -4704,7 +4721,7 @@ def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=Non
             require_latest_terminal_main=not current_statuses,
         )
         return outcome["reason"] if not outcome["settled"] else None
-    except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError, sqlite3.Error, DataCorruptionError) as exc:
         if classify_sqlite_operational_error(exc) == "bounded_backoff":
             return "task_run_writer_busy"
         _LOGGER.warning("TASK_RUN_LINK_UNREADABLE task=%s path=%s error=%s", task_id, repo.db_path, exc)
@@ -4712,22 +4729,21 @@ def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=Non
 
 
 def _task_run_link_generation(path: Path) -> tuple[int, ...]:
-    """区分真正缺失、原关联文件及其原子替换，并核对现有符号链接的目标。"""
+    """补关不能拿别处的文件作终态证明，提交前仍须核对同一份原件。"""
     try:
         entry = path.lstat()
     except FileNotFoundError:
         return ()
-    generation = _directory_metadata(entry)
-    if S_ISLNK(entry.st_mode):
-        generation += _directory_metadata(path.stat())
-    return generation
+    if not S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+        raise OSError(f"补关关联不是独立普通文件 {path}")
+    return _directory_metadata(entry)
 
 
 def _task_run_link_snapshot(stores, task_id: str):
     return next((proof for proof in _task_run_link_snapshot_steps(stores, task_id) if proof is not None), None)
 
 
-def _task_run_link_snapshot_steps(stores, task_id: str):
+def _task_run_link_snapshot_steps(stores, task_id: str, *, home=None):
     """锁外完成规范关联解析。读期间换代或关联存在但无法读出时放弃本次补关。"""
     statuses: set[str] = set()
     generations = []
@@ -4737,7 +4753,16 @@ def _task_run_link_snapshot_steps(stores, task_id: str):
         generation = _task_run_link_generation(path)
         yield
         if generation:
-            link = store.tasks.load(task_id)
+            if home is None:
+                link = store.tasks.load(task_id)
+            else:
+                from .conversation.models import ThreadTaskLink
+
+                # 仅在补关页出现的任务也要核对原始归属，类型化的关联不保留 owner_id。
+                _, payload = _unfinished_task_record(home, path, "link", task_id)
+                if payload is None:
+                    return None
+                link = ThreadTaskLink.from_dict(payload)
             if link is None or _task_run_link_generation(path) != generation:
                 return None
             statuses.add(str(link.status))
