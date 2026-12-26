@@ -366,3 +366,90 @@ with kept_files.writable_process_scope():
             kept_files.close_connections(root)
     _bounded("binding table probes", probes)
     assert probes == [0, 0]
+
+
+# 函数用途: 同一步两个独立读取者查同一记忆，只运行一次全文排序；身份、范围、到期和查询变了都须重查。
+def test_memory_search(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.memory_store import read_index
+    from agent_py_agent.agent.memory_store.jsonl import JsonlMemory, MemoryRecord
+
+    searches, initial, work, different = [], [], [], []
+    connect = read_index.MemoryReadIndex._connect
+    seen = []
+    sql_steps = [0]
+
+    # 函数用途: 统计查询消耗的 SQLite 指令。
+    def tick():
+        sql_steps[0] += 1
+        return 0
+
+    # 函数用途: 在实际的索引读连接上记录全文检索次数。
+    def traced(index, *, write=False):
+        conn = connect(index, write=write)
+        if not write:
+            conn.set_trace_callback(lambda sql: seen.append(sql) if "entries_fts MATCH" in sql else None)
+            conn.set_progress_handler(tick, 1)
+        return conn
+
+    monkeypatch.setattr(read_index.MemoryReadIndex, "_connect", traced)
+    clock = SimpleNamespace(time=lambda: 2_000_000_000.)
+    monkeypatch.setattr(read_index, "time", clock)
+    scopes = frozenset({("project", "project:current")})
+    for n in (200, 2_000):
+        path = tmp_path / str(n) / "memory.jsonl"
+        path.parent.mkdir()
+        memory = JsonlMemory(path)
+        with path.open("w", encoding="utf-8") as stream:
+            for i in range(n + 1):
+                project = "project:current" if i == n else "project:other"
+                if i in (1, n // 2, n - 1):
+                    project = "project:rare"
+                fact = MemoryRecord(
+                    "user", "orchard pear" if i < n else "orchard orange", kind="fact", entry_id=f"fact-{i}",
+                    attributes={"scope_type": "project", "scope_key": project},
+                    expires_at=2_000_000_001. if i == n else 0.,
+                )
+                stream.write(fact.to_json() + "\n")
+        memory.migrate_tiers()
+        for _ in range(n // 1000 + 1):
+            coverage = memory.rebuild_read_index()
+        assert coverage["status"] == "complete"
+        seen.clear()
+        clock.time = lambda: 2_000_000_000.
+        with step_looks.one_step():
+            sql_steps[0] = 0
+            rows, first = read_index.MemoryReadIndex(path).query("orchard", scopes=scopes)
+            initial.append(sql_steps[0])
+            assert [item["id"] for item in rows] == [f"fact-{n}"]
+            rows[0]["id"] = "changed"
+            sql_steps[0] = 0
+            second, actual = read_index.MemoryReadIndex(path).query("orchard", scopes=scopes)
+            assert actual == first and [item["id"] for item in second] == [f"fact-{n}"]
+            searches.append(len(seen))
+            work.append(sql_steps[0])
+            index = read_index.MemoryReadIndex(path)
+            sql_steps[0] = 0
+            assert index.query("pear", scopes=scopes)[0] == []
+            different.append(sql_steps[0])
+            assert index.query("pear", limit=5)[1]["result_truncated"]
+            assert len(index.query("pear", limit=7)[0]) == 7
+            rare = frozenset({("project", "project:rare")})
+            prefix, report = index.query("orchard", limit=2, scopes=rare)
+            full, complete = index.query("orchard", limit=3, scopes=rare)
+            assert report["result_truncated"] and not complete["result_truncated"]
+            assert len(full) == 3 and full[:2] == prefix
+            assert {item["id"] for item in full} == {"fact-1", f"fact-{n // 2}", f"fact-{n - 1}"}
+            assert index.query("pear", limit=1, scopes=scopes)[0] == []
+            before_semantic = len(seen)
+            assert len(index.query("pear", limit=1, scopes=scopes, include_semantic=True)[0]) == 1
+            after_semantic = len(seen)
+            clock.time = lambda: 2_000_000_001.
+            assert not index.query("pear", limit=1, scopes=scopes, include_semantic=True)[0]
+        with step_looks.one_step():
+            assert not index.query("orchard", scopes=scopes)[0]
+    print("memory FTS", searches, "initial", initial, "repeat", work, "different", different)
+    assert before_semantic == after_semantic
+    assert initial[1] <= initial[0] + 25 and different[1] <= different[0] + 25
+    assert work[1] <= work[0] + 25
+    assert searches == [1, 1]

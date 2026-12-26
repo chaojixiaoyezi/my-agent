@@ -55,6 +55,8 @@ class MemoryReadIndex:
     def _connect(self, *, write=False):
         from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
         from ..io.sqlite_scope import ensure_private_sqlite_birth
+        if write:
+            step_looks.forget(("memory-index-window", self.path.absolute()))
         if write and not os.path.lexists(self.path):
             ensure_private_sqlite_birth(self.path)
         metadata = self.path.lstat()
@@ -294,41 +296,70 @@ class MemoryReadIndex:
             conn.execute("BEGIN")
             coverage = self.coverage(root, connection=conn, details=True)
             pending = coverage.pop("pending_deltas", ())
-            coverage.pop("watermark", None)
+            watermark = coverage.pop("watermark", None)
             coverage.pop("completed_paths", None)
             if coverage["status"] not in ("complete", "partial"):
                 return [], coverage
             scope_sql, scope_args = _scope_filter(scopes)
-            expiry = (" AND (e.expires_at IS NULL OR e.expires_at=0 OR e.expires_at>?)"
-                      " AND e.segment_path IN (SELECT value FROM json_each(?))")
-            coordinates = "e.id,e.version,e.content_hash,e.segment,e.row_no,e.segment_path"
-            paths = json.dumps(list({
-                key for segment in root["segments"]
-                for key in (_segment_key(segment), *segment.get("index_previous_keys", ()))
-            }))
             now = time.time()
-            if terms:
-                expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
-                # 有范围时让外层 SQL 排序，避免 FTS 在连接过滤之前对全部命中计算排名。
-                order = " ORDER BY +f.rank LIMIT ?" if scopes is not None else " ORDER BY rank LIMIT ?"
-                rows = conn.execute(
-                    f"SELECT {coordinates} FROM entries_fts f JOIN entries e ON e.rowid=f.rowid WHERE entries_fts MATCH ?"
-                    + expiry + scope_sql + order,
-                    (expression, now, paths, *scope_args, limit + 1)).fetchall()
-            else:
-                rows = conn.execute(
-                    f"SELECT {coordinates} FROM entries e WHERE instr(e.search_text,?) > 0"
-                    + expiry + scope_sql + " ORDER BY e.id LIMIT ?",
-                    (folded, now, paths, *scope_args, limit + 1)).fetchall()
-            semantic_rows = []
-            if include_semantic:
-                # A separate bounded window from the same snapshot supplies records without a lexical match.
-                semantic_rows = conn.execute(
-                    f"SELECT {coordinates} FROM entries e WHERE 1=1"
-                    + expiry + scope_sql + " ORDER BY e.rowid DESC LIMIT ?",
-                    (now, paths, *scope_args, limit + 1)).fetchall()
+            # 每库每步各留一份词面、语义候选。正文、墓碑和增量仍在本次调用重核。
+            windows = step_looks.once(("memory-index-window", self.path.absolute()), dict)
+
+            # 函数用途: 只有同代同范围且取够了本次窗口才复用。语义窗口按最新行选取，不依赖查询词。
+            def select_window(text):
+                semantic = text is None
+                request = (root["operation_id"], watermark, scope_args, text)
+                if semantic in windows:
+                    observed, at, expires, size, rows = windows[semantic]
+                    if (observed == request and now >= at and (expires is None or now < expires)
+                            and (limit <= size or len(rows) <= size)):
+                        return rows[:limit + 1]
+                expiry = (" AND (e.expires_at IS NULL OR e.expires_at=0 OR e.expires_at>?)"
+                          " AND e.segment_path IN (SELECT value FROM json_each(?))")
+                coordinates = "e.id,e.version,e.content_hash,e.segment,e.row_no,e.segment_path,e.expires_at"
+                paths = json.dumps(list({
+                    key for segment in root["segments"]
+                    for key in (_segment_key(segment), *segment.get("index_previous_keys", ()))
+                }))
+                if semantic:
+                    rows = conn.execute(
+                        f"SELECT {coordinates} FROM entries e WHERE 1=1"
+                        + expiry + scope_sql + " ORDER BY e.rowid DESC LIMIT ?",
+                        (now, paths, *scope_args, limit + 1)).fetchall()
+                elif terms:
+                    expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+                    # 范围索引能完整列出本页候选时，跳过区间外的倒排记录。区间内仍按原范围过滤、全库相关性排序。
+                    range_sql, bounds = "", ()
+                    if scopes is not None:
+                        low, high, count = conn.execute(
+                            "SELECT min(r),max(r),count(*) FROM (SELECT e.rowid AS r FROM entries e WHERE 1=1"
+                            + scope_sql + " LIMIT ?)", (*scope_args, limit + 1)).fetchone()
+                        if count == 0:
+                            return []
+                        if count <= limit:
+                            range_sql, bounds = " AND f.rowid BETWEEN ? AND ?", (low, high)
+                    order = " ORDER BY +f.rank LIMIT ?" if scopes is not None else " ORDER BY rank LIMIT ?"
+                    rows = conn.execute(
+                        f"SELECT {coordinates} FROM entries_fts f JOIN entries e ON e.rowid=f.rowid WHERE entries_fts MATCH ?"
+                        + range_sql + expiry + scope_sql + order,
+                        (expression, *bounds, now, paths, *scope_args, limit + 1)).fetchall()
+                else:
+                    rows = conn.execute(
+                        f"SELECT {coordinates} FROM entries e WHERE instr(e.search_text,?) > 0"
+                        + expiry + scope_sql + " ORDER BY e.id LIMIT ?",
+                        (text, now, paths, *scope_args, limit + 1)).fetchall()
+                nearest = None
+                for row in rows:
+                    expires = row["expires_at"]
+                    if isinstance(expires, (float, int)) and expires and (nearest is None or expires < nearest):
+                        nearest = expires
+                windows[semantic] = request, now, nearest, limit, rows
+                return rows
+
+            rows = select_window(folded)
+            semantic_rows = select_window(None) if include_semantic else []
         coverage = {**coverage, "result_truncated": len(rows) > limit}
-        candidates = {row["id"]: dict(row) for row in rows[:limit]}
+        candidates = {row["id"]: row for row in rows[:limit]}
         if include_semantic:
             coverage["semantic_window_truncated"] = len(semantic_rows) > limit
             for row in semantic_rows[:limit]:
@@ -348,7 +379,13 @@ class MemoryReadIndex:
             if include_semantic or not folded or any(term in text for term in terms or [folded]):
                 candidates[entry_id] = {"id": entry_id, "version": version, "content_hash": digest,
                                         "segment": number, "row_no": offset, "segment_path": _segment_key(segment)}
-        return [{**dict(row), "operation_id": root["operation_id"]} for row in candidates.values()], coverage
+        result = []
+        for row in candidates.values():
+            item = dict(row)
+            item.pop("expires_at", None)
+            item["operation_id"] = root["operation_id"]
+            result.append(item)
+        return result, coverage
 
     # LLM: 最终注入只点查已入选身份；缺/旧索引返回None交有界权威降级，不能全账或全live枚举。
     # 函数用途: 用本代索引定位最终确认的一小批正式事实。
@@ -609,6 +646,7 @@ class MemoryReadIndex:
                 if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
                     raise NoFollowPathError("invalid memory read index")
                 unlink_file_beneath(path.parent, (path.name,))
+        step_looks.forget(("memory-index-window", self.path.absolute()))
         erase()
 
 
