@@ -102,13 +102,35 @@ def test_what_this_step_wrote_itself_is_seen_after_forgetting(folder):
 def test_a_path_below_a_proven_folder_needs_no_opening(folder, monkeypatch):
     (folder / "memory/routing").mkdir()
     asked: list[Path] = []
-    real = step_looks.real_path
-    monkeypatch.setattr(step_looks, "real_path", lambda path, *, strict=False: asked.append(path) or real(path, strict=strict))
+    resolve, real = step_looks.resolve_access_path, step_looks.real_path
+
+    def check_target(path):
+        asked.append(path)
+        return resolve(path)
+
+    def check_real(path, *, strict=False):
+        asked.append(path)
+        return real(path, strict=strict)
+
+    # 只数步内发起的完整核验。不同平台可能在解析入口内部继续逐级确认路径。
+    monkeypatch.setattr(step_looks, "resolve_access_path", check_target)
+    monkeypatch.setattr(step_looks, "real_path", check_real)
     with step_looks.one_step():
         for name in ("memory/routing", "memory", "quota.json", "memory/routing/INDEX.md", "blobs/tool_outputs/index.jsonl"):
             assert step_looks.step_real_path(folder / name) == folder / name
         assert step_looks.step_real_path(folder / "memory", strict=True) == folder / "memory"
         assert asked == [folder / "memory/routing"], "上面证明过了，下面看名字是什么就够"
+
+
+@pytest.mark.parametrize("suffix", ["", "notes.md"])
+def test_first_path_resolves_a_link_at_or_above_the_target(folder, tmp_path, suffix):
+    away = tmp_path.resolve() / "away"
+    away.mkdir()
+    (away / "notes.md").touch()
+    link = folder / "memory/routing"
+    link.symlink_to(away)
+    with step_looks.one_step():
+        assert step_looks.step_real_path(link / suffix) == away / suffix
 
 
 def test_a_link_below_a_proven_folder_is_followed_as_before(folder, tmp_path):
