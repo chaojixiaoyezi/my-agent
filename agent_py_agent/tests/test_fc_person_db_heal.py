@@ -181,8 +181,10 @@ def _looks():
     counts = Counter()
     prior = sys.getprofile()
 
-    # 函数用途: 记录文件访问和 SQLite 语句，不替换读写函数。
+    # 函数用途: 记录文件访问、SQLite 语句和有没有走进找回会话的代码，不替换读写函数。
     def count(frame, event, func):
+        if event == 'call' and frame.f_code.co_filename.endswith(('binding_recovery.py', 'origin_recovery.py')):
+            counts['recovery'] += 1
         if event != 'c_call':
             return
         if func in (os.stat, os.lstat, os.fstat, os.open, open, os.listdir, os.scandir, os.readlink):
@@ -220,7 +222,8 @@ def test_healthy_access(tmp_path, kind):
         assert validate_delivery_origin(case.agent, request, context)
         with _looks() as sends:
             assert validate_delivery_origin(case.agent, request, context)
-        assert sends == Counter(files=14, sql=10)
+        # 摸文件的次数各系统不同（目录逐级打开的方式不一样），这里只认：库里 10 次，而且一步也没走进找回会话的代码。
+        assert (sends['sql'], sends['recovery']) == (10, 0)
     assert not validate_delivery_origin(case.agent, request, replace(context, target='ou_witness'))
 
 
@@ -448,7 +451,7 @@ def test_healthy_question_and_preparation(tmp_path, kind):
         with _looks() as preparation:
             prepared = prepare_execution(case.agent.scheduler_service, queued, now=due)
         assert prepared['origin_thread_id'] == current.thread_id
-    assert preparation == Counter(sql=15, files=34)
+    assert (preparation['sql'], preparation['recovery']) == (15, 0)
 
 
 # 函数用途: 在最后一行读完之后插入另一个窗口的绑定提交，旧扫描不能盖掉新表。
