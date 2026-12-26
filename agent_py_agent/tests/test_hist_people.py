@@ -17,12 +17,12 @@ KEPT_VIEW = False
 
 # 函数用途: 已完成来源恢复的网关，过往到期行留在同一张索引里。
 @contextmanager
-def _gateway(root, count):
+def _gateway(root, count, people=16):
     context = _context(root)
     context.paths = SimpleNamespace(root=root / "gateway")
     hints = loops._OwnerWakeHints(context)
     try:
-        homes = list(_homes(root, 16))
+        homes = list(_homes(root, people))
         owners = [("feishu", "user", home.name) for home in homes]
         scheduled = time.time() + 86400
         with closing(sqlite3.connect(hints.due_index.path)) as db, db:
@@ -390,3 +390,87 @@ def test_old_process_changes_seen_on_the_very_next_look(tmp_path, monkeypatch, e
                     rig.hints.close()
         print("1208-next", event, kind, costs)
         assert costs[1][0] <= costs[0][0] + 1 and costs[1][1] <= costs[0][1] + 4
+
+# 函数用途: 原样走网关的 16 户分片，计入读目录、优先提示、校验调度与活动索引的开销。
+@pytest.mark.parametrize("count", (200, 2_000))
+def test_idle_round_at_gateway_scale(tmp_path, monkeypatch, count):
+    import os
+    from collections import Counter
+    from pathlib import Path
+
+    from agent_py_agent.agent import owner_activity_index as activity
+    from agent_py_agent.agent.common import cache_freshness, settled_files
+    from agent_py_agent.agent.user_space import owner_directory_index
+    from agent_py_agent.tests.test_quiet_owner_probe import _file_operations
+
+    with _gateway(tmp_path, count, 1_144) as (hints, owners, _):
+        bucket = tmp_path / "owners/providers/feishu/users"
+        history = "".join('{"run_id":"past-%d","job_id":"closed","status":"succeeded","finished_at":2}\n'
+                          % i for i in range(count))
+        for key in owners:
+            folder = bucket / key[-1] / "data/scheduler"
+            folder.mkdir(parents=True)
+            (folder / "history.jsonl").write_text(history)
+            (folder / "store.json").write_text('{"jobs":{},"runs":{}}')
+        shift = 0
+        clock = SimpleNamespace(time=lambda: time.time() + shift, monotonic=lambda: time.monotonic() + shift,
+                                perf_counter=time.perf_counter, time_ns=lambda: time.time_ns() + int(1e9 * shift))
+        for module in (discovery, activity, cache_freshness, settled_files, owner_directory_index):
+            monkeypatch.setattr(module, "time", clock)
+        monkeypatch.setattr(discovery, "STORAGE_LANE_SLICE_MS", 60_000)
+        probe = hints.discovery
+
+        # 函数用途: 整轮只推进一次时钟，不在各页之间模拟用户写入。
+        def lap():
+            nonlocal shift
+            shift += 121
+            cursor, seen = None, 0
+            for number in range(1, 2 * len(owners)):
+                page = discovery.discover_wake_pending_owner_page(hints.home.owners_dir, limit=16, after_cursor=cursor)
+                assert not page.hard_owners and not page.soft_owners
+                seen += page.scanned
+                cursor = page.next_cursor
+                if cursor is None:
+                    assert not probe._sweep_failed
+                    return number, seen
+            raise AssertionError("发现未结束")
+
+        for _ in range(3):
+            lap()
+        paths, stat = Counter(), os.lstat
+        with discovery._owner_home_snapshot(hints.home.owners_dir / "providers") as projection:
+            changed_rows = projection.connection.total_changes
+
+        # 函数用途: 同一户即使被优先队列和磁盘页先后选中，也按实际读取次数计费。
+        def glance(path, *, dir_fd=None):
+            if str(path).startswith(str(bucket) + os.sep):
+                relative = Path(path).relative_to(bucket)
+                paths[relative.parts[0]] += 1
+            return stat(path, dir_fd=dir_fd)
+
+        with closing(sqlite3.connect(hints.index.path)) as db:
+            before = db.execute("PRAGMA data_version").fetchone()[0]
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "lstat", glance)
+                (pages, seen), calls = _file_operations(patch, lap)
+            writes = db.execute("PRAGMA data_version").fetchone()[0] - before
+        maximum = max(paths[key[-1]] for key in owners)
+        total = sum(calls.values())
+        rebuilt = projection.connection.total_changes - changed_rows
+        print("gateway-round", count, "pages", pages, "visits", seen, "max", maximum, "calls", total,
+              dict(calls), "writes", writes, "sorted", rebuilt)
+        assert seen == len(owners) and all(0 < paths[key[-1]] <= 3 for key in owners)
+        assert writes == rebuilt == 0 and calls["connect"] <= pages and total <= 6 * len(owners)
+        new = bucket / "z-new" / "agents/returning"
+        new.mkdir(parents=True)
+        (new / "state.json").write_text('{"run_id":"returning","status":"DONE","runtime_closeout_pending":true}')
+        shift += 121
+        cursor = None
+        for _ in range(pages + 1):
+            page = discovery.discover_wake_pending_owner_page(hints.home.owners_dir, limit=16, after_cursor=cursor)
+            if any(owner.owner_id == "z-new" for owner in page.hard_owners):
+                break
+            cursor = page.next_cursor
+            assert cursor is not None
+        else:
+            raise AssertionError("目录新增用户没有出现在本轮尾页")

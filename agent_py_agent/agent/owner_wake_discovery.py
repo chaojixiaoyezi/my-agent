@@ -886,8 +886,18 @@ def discover_owner_home_page(
         activity = _ACTIVITY_BINDINGS.get(str(step_real_path(owners_dir)))
     with _owner_home_snapshot(providers_root) as projection:
         read.projection = projection
+        signature = _owner_home_quick_signature(providers_root, read)
+        if activity is not None and activity._shared_sweep and os.name != "nt":
+            # 排序表只存身份和路径。粗时间片过去后须重新取一次完整名单，此后目录没变就只翻页。
+            # 每个返回项仍走下方逐级核对；中途换代的枚举保留原游标，结束后才接下一代。
+            trusted = not read.incomplete and all(_directory_stamp_trusted(stamp) for stamp in (
+                *signature[:3], *(stamp for _, stamp in signature[3])))
+            signature = (signature, trusted)
+            if (trusted and projection.ready and not projection.incomplete and projection.iterator is None
+                    and signature == projection.signature):
+                projection.next_scan = math.inf
         rows, cursor, _scanned = projection.page(
-            signature=_owner_home_quick_signature(providers_root, read),
+            signature=signature,
             stream=lambda: _canonical_owner_candidates(providers_root), cursor=after_cursor,
             limit=max(1, limit), scan_budget=128,
             rescan_seconds=activity.sweep_seconds if activity is not None else _SNAPSHOT_TTL_SECONDS,
@@ -940,7 +950,8 @@ class _OwnerDirectoryRead:
             return
         stamp = _directory_metadata(root)
         catalog = self.projection.provider_catalog if self.projection is not None else None
-        if catalog is not None and catalog[0] == stamp:
+        trusted = _directory_stamp_trusted(stamp)
+        if catalog is not None and catalog[0] == stamp and (not trusted or catalog[2]):
             providers = catalog[1]
         else:
             try:
@@ -950,7 +961,7 @@ class _OwnerDirectoryRead:
                 return
             if self.projection is not None:
                 # 缓存目录名而不是授权；逐段核对和 bucket 代次仍然检查。
-                self.projection.provider_catalog = (stamp, providers) if len(providers) <= 128 else None
+                self.projection.provider_catalog = (stamp, providers, trusted) if len(providers) <= 128 else None
         for provider in providers:
             if self.status(provider) is None:
                 continue
@@ -1035,6 +1046,11 @@ def _quiet_topology(owners):
             return None
     identities = tuple((str(path), stamp[:2]) for path, stamp in buckets)
     return identities, signature
+
+
+# 函数用途: 本页开头就已放稳的目录才能跨轮复用。缺失项仍每页检查有无新建。
+def _directory_stamp_trusted(stamp):
+    return stamp == (-1,) or cache_entry_trustworthy(max(stamp[2:4]) + step_looks.looked_ago_ns())
 
 
 def _directory_metadata(status) -> tuple[int, ...]:
