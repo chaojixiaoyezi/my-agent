@@ -266,6 +266,8 @@ class QuietOwnerRevisions:
             self.storage[key] = None
 
     def poll(self):
+        if not self.handles:
+            return  # 没有新通知来源，已入队的户仍由 take 正常取走。
         events = self.queue.control(None, self.batch, 0)
         if len(events) == self.batch:
             raise OSError("owner revision batch full")

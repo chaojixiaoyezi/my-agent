@@ -383,3 +383,43 @@ def test_insufficient_wake_slots_preserve_existing_subscriptions(tmp_path, peopl
         feed.poll()
         assert feed.take(time.monotonic(), 1, time.time()) == [donor]
     assert feed.queue.closed and not feed.handles
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="本机文件通知")
+@pytest.mark.parametrize("history", (45_000, 450_000))
+def test_empty_source_queue_keeps_pending_notices_without_polling(tmp_path, monkeypatch, history, capsys):
+    with _subscribed_page(tmp_path, monkeypatch, False, history) as (probe, feed, stores, page):
+        for store in stores.values():
+            store.write_text('{"jobs":{},"runs":{"late":{"status":"queued"}}}')
+        feed.poll()
+        assert set(feed.dirty) == stores.keys()
+        for key in stores:
+            probe._settled[key].watched.subscription.close()
+        assert not feed.handles
+        queue, take = feed.queue, feed.take
+        reads, picked = [], []
+
+        def control(changes, limit, timeout):
+            if changes is None:
+                reads.append(len(feed.handles))
+            return queue.control(changes, limit, timeout)
+
+        def consume(now, limit, wall):
+            keys = take(now, limit, wall)
+            picked.extend(keys)
+            return keys
+
+        with monkeypatch.context() as patch:
+            patch.setattr(feed, "queue", SimpleNamespace(control=control, close=queue.close))
+            patch.setattr(feed, "take", consume)
+            current = page()
+            assert set(picked) == stores.keys() and not feed.dirty
+            assert {owner.owner_id for owner in current.hard_owners} == {key[-1] for key in stores}
+            for _ in range(16):
+                if current.next_cursor is None:
+                    break
+                current = page()
+        with capsys.disabled():
+            print("no-handles", history, "reads", len(reads), "picked", len(picked), flush=True)
+        assert current.next_cursor is None and not feed.handles
+        assert not reads
