@@ -1,0 +1,332 @@
+"""五分钟唤醒对账只随未结任务增长，启动和每日自愈不催规划线程。"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent import owner_wake_discovery as discovery
+from agent_py_agent.agent.common.home_paths import owner_run_storage_key
+from agent_py_agent.agent.conversation import runtime
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.schema import RuntimeWriteFence
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.cli import gateway_loops as loops
+from agent_py_agent.cli.gateway_lane_retry import BackgroundLaneRetry
+
+_OWNERS = ("local/main", "providers/feishu/users/ou_sweep")
+_COUNTS = (200, 2000)
+_ACTIVE = []
+
+
+# 函数用途: 记录真实打开、列目录和 SQLite 连接，含相对目录句柄打开的账本。
+def _audit(event, args):
+    if not _ACTIVE or event not in ("open", "os.listdir", "os.scandir", "sqlite3.connect"):
+        return
+    home, calls = _ACTIVE[-1]
+    if isinstance(args[0], int):
+        return
+    name = os.fsdecode(args[0])
+    if not os.path.isabs(name) or name.startswith(home):
+        calls[event] += 1
+        if os.path.basename(name) == "state.json":
+            calls["ledger"] += 1
+
+
+sys.addaudithook(_audit)
+
+
+# 函数用途: 补计 CPython 不上报的 Path.stat 和原生目录页，收集实际查询的执行计划。
+@contextmanager
+def _measure(monkeypatch, home):
+    calls, plans = Counter(), set()
+    original, page, execute = Path.stat, discovery.directory_page, RuntimeWriteFence.execute
+
+    # 函数用途: 只计这一户的元数据调用。
+    def stat(path, *, follow_symlinks=True):
+        if path.is_relative_to(home):
+            calls["stat"] += 1
+        return original(path, follow_symlinks=follow_symlinks)
+
+    # 函数用途: 区分工作区枚举与任务历史枚举。
+    def read_page(root, parts, cursor, limit, *, require_dir_fd):
+        folder = Path(root).joinpath(*parts)
+        calls["page"] += 1
+        if folder.is_relative_to(home / "runs") or folder.is_relative_to(home / "tasks"):
+            calls["run_pages"] += 1
+        if folder.name == "tasks":
+            calls["task_pages"] += 1
+        return page(root, parts, cursor, limit, require_dir_fd=require_dir_fd)
+
+    # 函数用途: 用实际绑定参数查询优化器，不靠耗时判断有没有遍历历史。
+    def explained(connection, sql, parameters=()):
+        if sql.lstrip().startswith("SELECT") and any(
+            table in sql for table in ("agent_runs", "wake_queue", "task_runs")
+        ):
+            plans.update(row[3] for row in execute(connection, "EXPLAIN QUERY PLAN " + sql, parameters))
+        return execute(connection, sql, parameters)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", stat)
+        patch.setattr(discovery, "directory_page", read_page)
+        patch.setattr(RuntimeWriteFence, "execute", explained)
+        _ACTIVE.append((str(home), calls))
+        try:
+            yield calls, plans
+        finally:
+            _ACTIVE.pop()
+    calls["total"] = sum(calls[key] for key in ("open", "sqlite3.connect", "os.scandir", "os.listdir", "stat", "page"))
+
+
+# 函数用途: 按写入器的本地日期和目录键放入同户关联和运行状态。
+def _files(scheduler, task_id, status, *, address=True):
+    agent = scheduler.runtime.agent
+    home = agent.home_paths.owner_home_dir
+    relative = Path("runs", date.today().isoformat(), owner_run_storage_key(task_id))
+    work = home / relative / "work"
+    work.mkdir(parents=True, exist_ok=True)
+    active = status == "active"
+    body = {"task_id": task_id, "thread_id": "thread", "status": status}
+    if address:
+        body["task_path"] = str(relative)
+    path = agent.conversation_store.storage.task_path(task_id)
+    path.write_text(json.dumps(body), encoding="utf-8")
+    state = work / "state.json"
+    state.write_text(json.dumps({"task_id": task_id, "status": "RUNNING" if active else "DONE"}), encoding="utf-8")
+    return path, state
+
+
+# 函数用途: 重建调度器和数据库入口，继续用同户已落盘的事实。
+def _scheduler(home, owner):
+    store = ConversationStore(home / "workspace/runtime/workspaces/main/conversations", initialize=False)
+    store.storage.tasks_dir.mkdir(parents=True, exist_ok=True)
+    agent = SimpleNamespace(
+        home_paths=SimpleNamespace(owner_home_dir=home, owner_id=owner),
+        subagents=SimpleNamespace(runtime_db=RuntimeRepository(home / "runtime.db")),
+        conversation_store=store,
+        config=AgentConfig(retention_scan_slice_entries=128, retention_scan_slice_ms=1000,
+                           background_idle_owner_max_backoff_seconds=10),
+    )
+    scheduler = runtime.BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
+    scheduler._task_has_active_goal = lambda task_id: True
+    return scheduler
+
+
+# 函数用途: 两档散件历史同时配 5000 和 50000 条已关主执行，库中不生成统计信息。
+def _history(home, owner, count):
+    scheduler = _scheduler(home, owner)
+    for index in range(count):
+        _files(scheduler, f"old-{index}", "completed")
+    repo = scheduler.runtime.agent.subagents.runtime_db
+    with repo.transaction() as conn:
+        conn.execute(
+            "INSERT INTO tasks(task_id, owner_id, created_at, updated_at) "
+            "WITH RECURSIVE ids(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM ids WHERE i+1<?) "
+            "SELECT 'old-'||i, ?, 1, 1 FROM ids", (25 * count, owner),
+        )
+        conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at,closed_at) "
+                     "SELECT task_id,task_id,'done',1,2,2 FROM tasks")
+        conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,run_id,role,status,created_at,updated_at) "
+                     "SELECT task_id,task_id,task_id,'main','done',1,2 FROM tasks")
+        assert conn.execute("SELECT count(*) FROM agent_runs").fetchone()[0] == 25 * count
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='sqlite_stat1'").fetchone()
+    return scheduler
+
+
+# 函数用途: 沿真实调度口走到本轮结束，不用休眠等待切片。
+def _round(scheduler, now, gateway):
+    for _ in range(1024):
+        if gateway:
+            scheduler._advance_wake_reconcile(now=now, deadline=float("inf"))
+            job = vars(scheduler).get("_wake_reconcile_job")
+            if job is None:
+                return
+            job.future.result(timeout=20)
+        else:
+            scheduler._reconcile_wake_queue(now=now)
+            if not vars(scheduler).get("_wake_reconcile_scan"):
+                return
+    pytest.fail("本轮对账未结束")
+
+
+# 函数用途: 模拟另一个进程登记没有字条的主任务，关联未带路径。
+def _other_writer(home, owner):
+    subprocess.run(
+        [sys.executable, "-c",
+         "import sys\n"
+         "from agent_py_agent.agent.runtime_db.repository import RuntimeRepository\n"
+         "RuntimeRepository(sys.argv[1]).record_run_creation(owner_id=sys.argv[2], goal='检查', "
+         "conversation_task_id='fresh', run_id='different', role='main')",
+         str(home / "runtime.db"), owner], check=True, timeout=20,
+    )
+
+
+# 函数用途: 实跑五分钟的两个入口，核对外部新写、终态清理、缺失保护和孤儿补关。
+@pytest.mark.parametrize("owner", _OWNERS)
+@pytest.mark.parametrize("gateway", (False, True), ids=("direct", "gateway"))
+def test_five_minutes_follow_only_open_work(tmp_path, monkeypatch, owner, gateway):
+    costs, plans = [], set()
+    for count in _COUNTS:
+        home = tmp_path / str(count) / "owners" / owner
+        scheduler = _history(home, owner, count)
+        repo = scheduler.runtime.agent.subagents.runtime_db
+        _round(scheduler, 1000, gateway)
+        _files(scheduler, "fresh", "active", address=False)
+        _other_writer(home, owner)
+        _files(scheduler, "sleep", "active")
+        for task_id in ("old-1", "missing", "sleep"):
+            repo.upsert_wake(root_task_id=task_id, root_thread_id="thread", next_due_at=5000)
+        run = repo.record_run_creation(owner_id=owner, goal="检查", conversation_task_id="closed",
+                                       run_id="closed", role="main")
+        repo.settle_agent_run(agent_run_id=run["agent_run_id"], status="done", attempt_id=run["attempt_id"])
+        with _measure(monkeypatch, home) as (calls, explained):
+            _round(scheduler, 1300, gateway)
+        plans.update(explained)
+        costs.append(calls)
+        notes = {row["root_task_id"]: row for row in repo.list_pending_wakes()}
+        assert notes.keys() == {"missing", "fresh", "sleep"}
+        assert notes["fresh"]["kind"] == "goal_tick" and notes["sleep"]["next_due_at"] == 5000
+        assert repo.get_task_run(run["task_run_id"])["closed_at"] > 0
+    print("五分钟", owner, gateway, costs, sorted(plans))
+    assert costs[1]["total"] <= costs[0]["total"] + 12
+    assert max(cost["total"] for cost in costs) < 800
+    assert all(not cost["task_pages"] and not cost["run_pages"] for cost in costs)
+    assert all(cost["ledger"] == 2 for cost in costs)
+    assert any("idx_agent_runs_current_run" in row for row in plans)
+    assert any("idx_task_runs_open_page" in row for row in plans)
+    assert any("idx_wake_queue_" in row for row in plans)
+    assert not any(row.startswith(("SCAN agent_runs", "SCAN task_runs", "SCAN wake_queue"))
+                   and "INDEX" not in row for row in plans)
+
+
+# 函数用途: 重启和次日均能自愈无库旧任务，坏记录和并发写入不反复触发历史扫描。
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_daily_repair_finishes_on_busy_home(tmp_path, monkeypatch, owner):
+    costs = []
+    for count in _COUNTS:
+        home = tmp_path / str(count) / "owners" / owner
+        old = _history(home, owner, count)
+        _files(old, "legacy", "active")
+        links = old.store.storage.tasks_dir
+        (links / "broken.json").write_text("{", encoding="utf-8")
+        scheduler = _scheduler(home, owner)
+        repo = scheduler.runtime.agent.subagents.runtime_db
+        with _measure(monkeypatch, home) as (start, _):
+            scheduler._advance_wake_reconcile(now=1000, deadline=float("inf"))
+            (links / "changed.json").write_text('{"task_id":"changed","status":"completed"}', encoding="utf-8")
+            _round(scheduler, 1000, True)
+        assert {row["root_task_id"] for row in repo.list_pending_wakes()} == {"legacy"}
+        _files(scheduler, "tomorrow", "active")
+        with _measure(monkeypatch, home) as (normal, _):
+            _round(scheduler, 1001, True)
+            _round(scheduler, 1301, True)
+        assert {row["root_task_id"] for row in repo.list_pending_wakes()} == {"legacy"}
+        with _measure(monkeypatch, home) as (daily, _):
+            _round(scheduler, 88000, True)
+        assert {row["root_task_id"] for row in repo.list_pending_wakes()} == {"legacy", "tomorrow"}
+        costs.append((start, normal, daily))
+    print("自愈", owner, costs)
+    for start, normal, daily in costs:
+        assert start["ledger"] == 1 and daily["ledger"] == 2
+        assert not start["run_pages"] and not normal["task_pages"] and not daily["run_pages"]
+    assert costs[1][1]["total"] <= costs[0][1]["total"] + 12
+
+
+# 函数用途: 在相同的模拟时钟上比较真实规划器看望空闲户和后台读盘户的次数。
+def _visits(scheduler, clock, *, discovery_running):
+    supervisor = object.__new__(loops._BackgroundMainSupervisor)
+    supervisor._base_agent = scheduler.runtime.agent
+    supervisor._lane_retry = BackgroundLaneRetry()
+    supervisor._owner_planner_signature = lambda target: loops._PlannerSignature((), 0.0)
+    key = scheduler.runtime.agent.home_paths.owner_id
+    supervisor._leftovers_checked = {key: scheduler}
+    visits = []
+
+    # 函数用途: 只保留本次验证的规划步骤，排除其它维护任务的到期时刻。
+    def prepare(*, now, include_orphan_supervision, deadline):
+        visits.append(now)
+        if discovery_running:
+            scheduler._advance_wake_reconcile(now=now, deadline=deadline)
+
+    # 函数用途: 让规划器面对相同的空车道。
+    def ready(*, now, limit, deadline):
+        return ()
+
+    scheduler.prepare_tick = prepare
+    scheduler.ready_thread_ids = ready
+    try:
+        for tick in range(400):
+            clock[0] = 1000 + tick / 20
+            supervisor._plan_owner_threads(
+                key, scheduler, 1, active_threads=set(), active_agents=set(), planned_at=clock[0],
+                planned_mono=clock[0], deadline=clock[0] + 1,
+            )
+        return visits
+    finally:
+        supervisor._retain_owner_planner_scopes(set())
+
+
+# 函数用途: 阻塞首片后核对空闲退避、片间让行、无人规划时走到末页及下一拍落字条。
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_reading_does_not_keep_planner_awake(tmp_path, monkeypatch, owner):
+    costs = []
+    clock = [1000.0]
+    monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]))
+    monkeypatch.setattr(loops, "owner_wake_schedule", lambda home, owner_id, root, planner_deadline: (True, False, None))
+    for count in _COUNTS:
+        home = tmp_path / str(count) / "owners" / owner
+        scheduler = _history(home, owner, count)
+        _files(scheduler, "legacy", "active")
+        repo = scheduler.runtime.agent.subagents.runtime_db
+        idle = _visits(scheduler, clock, discovery_running=False)
+        assert idle == [1000, 1001, 1005, 1015]
+        entered, release = Event(), Event()
+        steps = []
+        scan = runtime._scan_wake_reconcile
+
+        # 函数用途: 在维护线程内暂停首片，记录各片与队列中另一件工作的顺序。
+        def blocked(context, cursor):
+            steps.append("scan")
+            if cursor is None:
+                entered.set()
+                assert release.wait(20)
+            return scan(context, cursor)
+
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+            patch.setattr(runtime, "_wake_reconcile_discovery_executor", lambda: pool)
+            patch.setattr(runtime, "_scan_wake_reconcile", blocked)
+            scheduler._advance_wake_reconcile(now=1000, deadline=float("inf"))
+            future = scheduler._wake_reconcile_job.future
+            try:
+                assert entered.wait(10)
+                other = pool.submit(steps.append, "other")
+                with _measure(monkeypatch, home) as (calls, _):
+                    reading = _visits(scheduler, clock, discovery_running=True)
+                costs.append((len(reading), calls["total"]))
+            finally:
+                release.set()
+            receipt = future.result(timeout=20)
+            other.result(timeout=5)
+            if receipt.cursor is None:
+                assert steps[:3] == ["scan", "other", "scan"]
+                assert scheduler.gateway_ready_planning_incomplete()
+                assert not repo.list_pending_wakes()
+                scheduler._advance_wake_reconcile(now=1020, deadline=float("inf"))
+                assert {row["root_task_id"] for row in repo.list_pending_wakes()} == {"legacy"}
+                assert not scheduler.gateway_ready_planning_incomplete()
+        assert not scheduler.__dict__.get("_wake_reconcile_retry")
+    print("规划", owner, costs)
+    assert [visits for visits, _ in costs] == [len(idle), len(idle)]
+    assert costs[1][1] <= costs[0][1] + 4
+    assert receipt.cursor is None
