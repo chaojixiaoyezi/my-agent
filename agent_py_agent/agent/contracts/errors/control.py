@@ -11,6 +11,46 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "原入口已移除，不要重发旧命令。请在普通会话中说明当前任务；旧审批与订阅不自动转移。",
     ),
     error_entry(
+        "RECEIPT_INDEX_CAPACITY", "storage",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "控制回执的到期索引已到上限，本轮改为直接核对原回执。原回执不受影响，等待网关下一轮清理，无须重发。",
+    ),
+    error_entry(
+        "RECEIPT_INDEX_GENERATION_CHANGED", "storage",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "控制回执的到期索引属于另一代目录，已忽略并重建。原回执不受影响，无须处理。",
+    ),
+    error_entry(
+        "RECEIPT_INDEX_INCOMPLETE_BLOCK", "storage",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "控制回执的到期索引末尾有一段没写完整，已丢弃这一段并按原回执重建。原回执不受影响，无须处理。",
+    ),
+    error_entry(
+        "STOP_OBLIGATION_SCHEMA_INVALID", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "一条停止登记的内容读不懂，已原样保留并跳过，其它停止照常收尾。按日志里的文件名核对这一条。",
+    ),
+    error_entry(
+        "STOP_QUIET_CALENDAR_CAPACITY", "storage",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "停止登记的复查日程已到上限，超出的部分照旧每轮核对，不会漏停。",
+    ),
+    error_entry(
+        "STOP_QUIET_CHECKSUM_MISMATCH", "storage",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "停止登记的复查日程校验不符，已丢弃这一片并按原登记重建。停止本身不受影响。",
+    ),
+    error_entry(
+        "STOP_QUIET_RECORD_INVALID", "storage",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "停止登记的复查日程有一条不合法，已丢弃并按原登记重建。停止本身不受影响。",
+    ),
+    error_entry(
+        "STOP_QUIET_SCHEMA_MISMATCH", "storage",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "停止登记的复查日程来自另一个版本，已丢弃并按原登记重建。停止本身不受影响。",
+    ),
+    error_entry(
         "TOOL_RETIRED", "state", RecoveryAction.CHOOSE_REGISTERED_TOOL,
         "原工具或宿主动作已移除，未执行。请在普通会话查询当前授权的工具，不要尝试旧别名。",
     ),
