@@ -1,0 +1,9 @@
+{
+  "conversations": 2250,
+  "counts": {
+    "idle": [["thread_a", "place_a", 4]],
+    "plain": [["thread_a", "place_b", 3]],
+    "tool": [["thread_b", "place_c", 2]],
+    "terminal": [["thread_b", "place_d", 0]]
+  }
+}
