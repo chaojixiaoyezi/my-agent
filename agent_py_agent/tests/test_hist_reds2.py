@@ -71,3 +71,61 @@ with closing(sqlite3.connect(sys.argv[1])) as db, db:
     assert costs[1] <= costs[0]
     assert registered == [True, True]
     assert leftovers == [[], []]
+
+
+# 函数用途: 旧页只剩八户时目录刚过可信窗口。新一轮枚举必须分片走完，不能提前签收或误报读错。
+def test_refresh_at_last_owner_page(tmp_path, monkeypatch):
+    import time
+
+    from agent_py_agent.agent import owner_wake_discovery as discovery
+    from agent_py_agent.agent.common import cache_freshness
+    from agent_py_agent.agent.user_space import owner_directory_index
+    from agent_py_agent.tests.support.slice_clock import module_clock
+    from agent_py_agent.tests.test_idle_discovery_revisions import _fixture
+    from agent_py_agent.tests.test_quiet_owner_probe import _file_operations
+
+    costs, coverage, published = [], [], []
+    for count in (200, 2_000):
+        with _fixture(tmp_path / str(count), count) as (homes, hints, _), monkeypatch.context() as patch:
+            owners = hints.home.owners_dir
+            history = "".join('{"run_id":"past-%d","job_id":"closed","status":"succeeded","finished_at":2}\n'
+                              % i for i in range(count))
+            for home in (homes[0], homes[-1]):
+                (home / "data/scheduler/history.jsonl").write_text(history)
+            now = homes[-1].parent.stat().st_mtime
+            module_clock(patch, cache_freshness, owner_directory_index, time=lambda: now, monotonic=lambda: now)
+
+            # 函数用途: 沿用调用者持有的身份游标，计入旧排序页耗尽后的空续页。
+            def page():
+                return discovery.discover_owner_home_page(owners, limit=8, after_cursor=cursor)
+
+            cursor, seen = None, []
+            for _ in range(count):
+                if len(seen) == count - 8:
+                    now = time.time() + 2 * cache_freshness.CACHE_TRUST_AGE_SECONDS
+                    result, calls = _file_operations(patch, page)
+                    costs.append(sum(calls.values()))
+                    coverage.append((result.next_cursor is not None, result.incomplete))
+                else:
+                    result = page()
+                seen.extend(row.home_dir for row in result.targets)
+                cursor = result.next_cursor
+                if cursor is None:
+                    break
+            assert cursor is None and seen == homes[1:]
+            # 新进程加在末尾的身份即便没入旧排序页，也必须在此次换代中找到。
+            added = homes[-1].parent / "z-new"
+            subprocess.run([sys.executable, "-I", "-c", "import os,sys; os.mkdir(sys.argv[1])", str(added)], check=True)
+            cursor = ("feishu", "user", homes[-1].name)
+            changed = []
+            for _ in range(count):
+                result = page()
+                changed.extend(row.home_dir for row in result.targets)
+                cursor = result.next_cursor
+                if cursor is None:
+                    break
+            published.append((cursor is None, changed == [added]))
+    print("owner refresh", costs, coverage, published)
+    assert costs[1] <= costs[0] + 4
+    assert coverage == [(True, False), (True, False)]
+    assert published == [(True, True), (True, True)]
