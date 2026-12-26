@@ -341,12 +341,21 @@ def _advance_local_fts_projection(home, previous, current):
     return advance_upgrade(home.owner_home_dir, previous, current, directory_page=directory_page)
 
 
+def _event_idle_check():
+    from .storage_migration import idle_foreground_window
+
+    # 同一页的所有库和每个短事务都使用入场时的窗口，短请求结束后也不重开窗口。
+    window = idle_foreground_window()
+    return lambda: window is not None and window()
+
+
 def maintain_owner_local_events_lane(request: StorageLaneRequest) -> dict:
     """将 owner 目录勘查能力接入原 LocalStore 事件维护入口。"""
     from ..local_storage.maintenance import maintain_local_events_lane
     from .storage_lanes import _real_directory, lane_directory_entry
 
-    return maintain_local_events_lane(request, workspace_exists=_real_directory, directory_entry=lane_directory_entry)
+    return maintain_local_events_lane(request, idle=_event_idle_check(), workspace_exists=_real_directory,
+                                      directory_entry=lane_directory_entry)
 
 
 def _maintenance_marker(path, *, context):
@@ -2684,13 +2693,14 @@ def _run_owner_event_slice(home, *, now, config, cursor):
 
 def _maintain_local_store_event_page(home, *, now, cursor, config):
     with _drop_interrupted_store_round(home.owner_home_dir):
-        from ..local_storage.events import event_maintenance_expired
+        from ..local_storage.events import event_maintenance_deadline, event_maintenance_expired
         from ..local_storage.maintenance import (
             build_local_events_policy_gate,
             local_events_deletion_veto,
         )
         from ..memory_store.retention_scan import _load_policy
 
+        idle = _event_idle_check() if event_maintenance_deadline() is not None else None
         # 双轨审查 D-P1-1：日维护、transition 与配额续作都走这里；按执行时现读的策略否决（含按任务 hold）。
         policy_path = Path(home.owner_retention_json)
         policy, policy_error = _load_policy(policy_path)
@@ -2733,7 +2743,7 @@ def _maintain_local_store_event_page(home, *, now, cursor, config):
                         "segment_cursor": segment_cursors.get(ref)}
             else:
                 item = _maintain_event_store(
-                    path.parent, now=now, db_path=path,
+                    path.parent, now=now, db_path=path, idle=idle,
                     age_before=age_before, policy_gate=policy_gate, segment_cursor=segment_cursors.get(ref), config=config,
                 )
             if item.get("vetoed") is True:
@@ -2820,7 +2830,7 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=N
 #   普通异常可能发生在SQL提交后，不能将未完成冒充零副作用，也不根据缺失阶段结果推算删除数。
 # 函数用途: 对原库精确文件名推进一批维护，兼容目录旧调用，不误建legacy库的local.db。
 def _maintain_event_store(
-    directory: Path, *, now: float, db_path: Path | None = None,
+    directory: Path, *, now: float, db_path: Path | None = None, idle=None,
     age_before: float | None = None, policy_gate=None, segment_cursor: dict | None = None, config=None,
 ) -> dict[str, Any]:
     from ..local_storage.event_segment_proofs import (
@@ -2870,7 +2880,7 @@ def _maintain_event_store(
             report = store.prune_events_step(
                 before=before, keep_last=keep_last, max_delete=max_delete,
                 max_bytes=STORAGE_LANE_SLICE_BYTES, age_before=age_before,
-                commit_gate=commit_gate,
+                commit_gate=commit_gate, idle=idle,
             )
             steps.append(report)
             return report

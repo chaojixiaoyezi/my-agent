@@ -264,18 +264,13 @@ class LocalStoreMaintenanceMixin:
     # 函数用途: 后台推进一拍事件及段级维护，消化旧游标，不执行VACUUM。
     def prune_events_step(self, *, before: float, keep_last: int = 1000, max_delete: int = 256,
                           max_bytes: int = 256 * 1024, age_before: float | None = None,
-                          commit_gate=None):
+                          commit_gate=None, idle: Callable[[], bool] | None = None):
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("event scan byte budget must be positive")
         # S2-1：age_before 是按龄上限（now − 保留天数）；None 时只按条数保留，与原行为一致。
         options = (float(before), max(0, int(keep_last)), min(STEADY_STATE_EVENTS_MAX_DELETE, max(1, int(max_delete))),
                    None if age_before is None else float(age_before))
         deadline = event_maintenance_deadline()
-        idle = None
-        if deadline is not None:
-            from ..user_space.storage_migration import idle_foreground_window
-
-            idle = idle_foreground_window()
         selected = deleted = 0
         progress = dict.fromkeys((
             "removed_segments", "removed_bytes", "scanned_bytes",
@@ -294,7 +289,7 @@ class LocalStoreMaintenanceMixin:
                 limit = options[2] if deadline is None else min(options[2] - selected, _EVENT_PRUNE_SQL_ROWS_PER_SLICE)
                 batch = (*options[:2], limit, options[3])
                 with locked_json_path(lock_path, blocking=deadline is None):
-                    if deadline is not None and (idle is None or not idle()):
+                    if idle is not None and not idle():
                         reason = "foreground"
                         break
                     chosen, removed, targets = _event_step_transaction(
@@ -831,7 +826,7 @@ def _local_events_extra_work(db_path, age_before=None):
 # LLM: 只驱动原冻结裁剪step；最多16拍，每拍共用累计JSONL字节和协作时间限制。
 # 函数用途: 追赶一个Store并在事件阶段后执行一次独立页回收。
 def _local_events_advance(
-    store, request, snapshot, budget, receipt, *, segments_due=False, age_before=None, commit_gate=None,
+    store, request, snapshot, budget, receipt, *, idle, segments_due=False, age_before=None, commit_gate=None,
 ):
     if snapshot is None:
         with store._connection() as conn:
@@ -850,6 +845,7 @@ def _local_events_advance(
                 break
             options = {
                 "before": request.now,
+                "idle": idle,
                 "keep_last": STEADY_STATE_EVENTS_KEEP_LAST,
                 "max_delete": STEADY_STATE_EVENTS_MAX_DELETE,
                 "max_bytes": remaining,
@@ -1023,7 +1019,7 @@ def _local_events_write_gate(request, policy_gate):
 #   游标额外保存一个布尔cycle_pending，跨DB证明本轮全部空闲；不另建维护状态或配额账。
 # 函数用途: 在同一预算内越过空闲库；遇到维护工作时先交付当前库的回执。
 def maintain_local_events_lane(
-    request: StorageLaneRequest, *,
+    request: StorageLaneRequest, *, idle: Callable[[], bool],
     workspace_exists: Callable[[Path, tuple[str, ...]], bool], directory_entry: DirectoryEntry,
 ) -> dict:
     from ..contracts.storage_lane_budget import (
@@ -1070,7 +1066,7 @@ def maintain_local_events_lane(
                     "complete": not cursor.get("cycle_pending") and not receipt["errors"]}
         if db_path is None:
             break
-        result = _maintain_local_events_database(request, db_path, prior, budget, receipt, age_before)
+        result = _maintain_local_events_database(request, db_path, prior, budget, receipt, age_before, idle)
         if result is not None:
             # 空闲库耗去本拍部分时间时，给后续库一拍完整预算。首库到期仍轮转，避免独占通道。
             if checked_idle and result.get("deferred_reason") == "budget_exhausted":
@@ -1082,7 +1078,7 @@ def maintain_local_events_lane(
     return receipt
 
 
-def _maintain_local_events_database(request, db_path, prior, budget, receipt, age_before):
+def _maintain_local_events_database(request, db_path, prior, budget, receipt, age_before, idle):
     """处理一个已发现的库，确认空闲后允许继续枚举。"""
     from ..contracts.storage_lane_budget import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
     from ..io.sqlite_scope import sqlite_connection_scope
@@ -1140,7 +1136,7 @@ def _maintain_local_events_database(request, db_path, prior, budget, receipt, ag
                     _FTS_BATCH_LIMITS.reset(token)
                 deleted, mirrored, scanned, vacuum, after, segments_pending = _local_events_advance(
                     store, request, snapshot, budget, receipt,
-                    segments_due=segment_work, age_before=age_before, commit_gate=write,
+                    idle=idle, segments_due=segment_work, age_before=age_before, commit_gate=write,
                 )
                 receipt.update(deleted_items=deleted, bytes=scanned,
                                freed_bytes=vacuum.get("released_pages", 0) * after[2][3])
