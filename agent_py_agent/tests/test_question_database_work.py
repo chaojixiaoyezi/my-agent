@@ -1,6 +1,7 @@
 """在两档历史上按真实读写入口数调用，下一步重新判断库和观测。"""
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -83,3 +84,56 @@ def test_small_full_commits_leave_wal_probing_to_the_boundary(tmp_path, history,
             assert probes == [32 + 1000 * (other.execute("PRAGMA page_size").fetchone()[0] + 24)]
     finally:
         kept_files.close_connections(tmp_path)
+
+
+def test_node_read_looks_once_then_reopens(owner, history, monkeypatch):
+    from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
+    from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
+    from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
+
+    store = ImmutableNodeStore(owner, ("tree",))
+    with store.connection(write=True) as db:
+        history(db, "INSERT INTO nodes(name,raw,touched) SELECT i,x'41',i")
+    checks = []
+    original = Path.lstat
+
+    def stat(path):
+        if path == store.path:
+            checks.append(path)
+        return original(path)
+
+    queries = []
+    execute = TrackedSQLiteConnection.execute
+
+    def observe(db, sql, *args):
+        if "FROM nodes WHERE name" in sql:
+            queries.append(sql)
+        return execute(db, sql, *args)
+
+    monkeypatch.setattr(TrackedSQLiteConnection, "execute", observe)
+    monkeypatch.setattr(Path, "lstat", stat)
+    with sqlite_connection_scope(True):
+        for i in range(1, 7):
+            assert ImmutableNodeStore(owner, ("tree",)).read(str(i), max_bytes=1) == b"A"
+    assert len(checks) <= 2
+    assert len(queries) == 6
+    with sqlite_connection_scope(True), pytest.raises(ValueError, match="exceeds read budget"):
+        store.read("1", max_bytes=0)
+    old = store.path.with_suffix(".old")
+    store.path.rename(old)
+    with sqlite_connection_scope(True):
+        assert store.read("1") is None
+        store.save("1", b"B", ())
+        assert store.read("1") == b"B"
+    # 先收净这一代的日志，否则 SQLite 能用日志里的第一页恢复损坏的库头。
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+    store.path.unlink()
+    store.path.symlink_to(old)
+    with sqlite_connection_scope(True), pytest.raises(NoFollowPathError):
+        store.read("1")
+    store.path.unlink()
+    store.path.write_bytes(b"damaged" * 256)
+    with sqlite_connection_scope(True), pytest.raises(sqlite3.DatabaseError):
+        store.read("1")

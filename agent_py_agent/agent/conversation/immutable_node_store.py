@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..common import nofollow_fs as fs
+from ..common import nofollow_fs as fs, step_looks
 from ..io.sqlite_scope import (
     ensure_private_sqlite_birth,
     scoped_connection,
@@ -84,6 +84,14 @@ class ImmutableNodeStore:
             raise fs.NoFollowPathError('immutable node database must be regular single-link')
         return True
 
+    def _readable(self):
+        # 同一棵树每层都可能换一个读者。只记存在，新建后立即可见；物理开库仍在代次门内现查。
+        key = ImmutableNodeStore, self.path.absolute()
+        if step_looks.once(key, self.exists):
+            return True
+        step_looks.forget(key)
+        return False
+
     @contextmanager
     def batch(self):
         key = str(self.path.absolute())
@@ -115,9 +123,10 @@ class ImmutableNodeStore:
         else:
             descriptor = fs.open_directory_beneath(self.root, self.parts)
             os.close(descriptor)
-        present = self.exists()
+        present = self.exists() if write else self._readable()
         if not present and not write:
             raise FileNotFoundError(self.path)
+
         def connect():
             # 物理库出生在 generation SH 租约之内，不能与 EX 删除/恢复交错空建。
             if not self.exists():
@@ -152,14 +161,17 @@ class ImmutableNodeStore:
                 raise
 
     def read(self, name, *, max_bytes=None):
-        if not self.exists():
+        if not self._readable():
             return None
         with self.connection() as conn:
-            if max_bytes is not None:
-                size = conn.execute('SELECT length(raw) FROM nodes WHERE name=?', (name,)).fetchone()
-                if size is not None and size[0] is not None and size[0] > max_bytes:
+            if max_bytes is None:
+                row = conn.execute('SELECT raw FROM nodes WHERE name=?', (name,)).fetchone()
+            else:
+                # 同一次定位内先判长度，超额的内容不送入 Python。
+                row = conn.execute('SELECT CASE WHEN length(raw)>? THEN NULL ELSE raw END, length(raw) '
+                                   'FROM nodes WHERE name=?', (max_bytes, name)).fetchone()
+                if row is not None and row[1] is not None and row[1] > max_bytes:
                     raise ValueError('immutable index node exceeds read budget')
-            row = conn.execute('SELECT raw FROM nodes WHERE name=?', (name,)).fetchone()
         return None if row is None or row[0] is None else bytes(row[0])
 
     @staticmethod
@@ -218,7 +230,7 @@ class ImmutableNodeStore:
                 conn.execute('UPDATE pins SET committed=1 WHERE checkpoint=?', (checkpoint,))
 
     def state(self, key):
-        if not self.exists():
+        if not self._readable():
             return ''
         with self.connection() as conn:
             row = conn.execute('SELECT value FROM state WHERE key=?', (key,)).fetchone()
