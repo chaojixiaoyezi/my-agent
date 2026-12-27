@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import sqlite3
+import sys
 import threading
 import time
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import date, datetime, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -55,6 +57,35 @@ def _track_writer(ledger, live: bool) -> None:
             _LIVE_LEDGERS.discard(ledger)
 
 
+class _CostWriter(threading.Thread):
+    """连接和父目录描述符归写者所有。等下一批时既不占写权，也不留读快照。"""
+
+    def __init__(self, ledger: CostLedger) -> None:
+        super().__init__(name="local-cost-ledger", daemon=False)
+        self.ledger = ledger
+        self.opened = None
+        self.resources = ExitStack()
+
+    def run(self) -> None:
+        try:
+            with self.resources:
+                self.ledger._write_pending()
+                if self.opened is not None:
+                    connection, verify = self.opened
+                    try:
+                        # 空闲退出时若是最后一个连接，让 SQLite 自己收掉日志。
+                        if verify():
+                            connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+                    except (OSError, ValueError, sqlite3.Error) as error:  # keep: 不再动身份不明的日志，已交批次仍在。
+                        logging.getLogger(__name__).warning("COST_WAL_RETAINED 批次已提交，请核对费用库及其目录：%s", error)
+        finally:
+            self.ledger._retire_writer(self)
+
+    def close_database(self) -> None:
+        self.opened = None
+        self.resources.close()
+
+
 class CostLedger:
     def __init__(self, *, max_runs: int = _MAX_RUN_COUNT, max_tenants: int = _MAX_TENANT_COUNT,
                  database: Path | None = None) -> None:
@@ -79,6 +110,20 @@ class CostLedger:
 
     @contextmanager
     def _connect(self):
+        writer = self._writer
+        if writer is not threading.current_thread():
+            with self._open() as (connection, _):
+                yield connection
+            return
+        # 此时尚未写本批。换代后按原入口重新核验目录、旁件及库版本，再交给写入方。
+        if writer.opened is not None and not writer.opened[1]():
+            writer.close_database()
+        if writer.opened is None:
+            writer.opened = writer.resources.enter_context(self._open())
+        yield writer.opened[0]
+
+    @contextmanager
+    def _open(self):
         from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
         from ..io.sqlite_pool import open_budgeted_sqlite
 
@@ -89,7 +134,8 @@ class CostLedger:
             connection = open_budgeted_sqlite(path, timeout=0.025)
             try:
                 verify()
-                if identity is not None and _regular_identity(path, require_owner=True) != identity:
+                opened = _regular_identity(path, require_owner=True)
+                if opened is None or identity is not None and opened != identity:
                     raise ValueError("cost ledger database changed before write")
                 _verify_sidefiles(path)
                 connection.execute("PRAGMA journal_size_limit=4194304")
@@ -105,12 +151,30 @@ class CostLedger:
                         connection.execute("PRAGMA user_version=1")
                 elif version != 1:
                     raise ValueError("unsupported local cost ledger schema version")
-                # 库的首版仍同步提交。日账只需成批原子追加，短连接关闭时保留 WAL，
-                # 到 SQLite 原有的自动检查点再写回主库，不让每次模型调用都单独做检查点。
-                if connection.execute("PRAGMA journal_mode").fetchone() == ("wal",):
+                # 初建同步提交。批次沿用 NORMAL 和 SQLite 原来的自动检查点。
+                wal = connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+                if wal:
                     connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
                     connection.execute("PRAGMA synchronous=NORMAL")
-                yield connection
+
+                def files():
+                    return tuple(_regular_identity(Path(f"{path}{suffix}"), require_owner=True)
+                                 for suffix in ("", "-journal", "-wal", "-shm"))
+
+                # 持有 WAL 连接时 SQLite 不会回收这两个旁件。换掉其中任何一个都不能往旧描述符记账。
+                pinned = files()[2:] if wal else ()
+
+                def verify_batch() -> bool:
+                    verify()
+                    main, _, log, shm = files()
+                    if main != opened or wal and (log, shm) != pinned:
+                        logging.getLogger(__name__).warning("COST_DATABASE_REPLACED 费用库文件已换代，释放旧连接：%s", path)
+                        return False
+                    if connection.execute("PRAGMA user_version").fetchone()[0] != 1:
+                        raise ValueError(f"费用库版本已改变：{path}")
+                    return True
+
+                yield connection, verify_batch
             finally:
                 connection.close()
 
@@ -128,6 +192,16 @@ class CostLedger:
                 "ON CONFLICT (tenant, day) DO UPDATE SET usd=usd+excluded.usd", rows,
             )
 
+    def _write_batch(self, batch: dict[tuple[str, str], float]) -> str:
+        try:
+            self._persist(batch)
+        except (OSError, sqlite3.Error, ValueError, RuntimeError, OverflowError) as error:
+            # 失败的批次只记一次缺口。下批按原入口重新打开，绝不重放上一批。
+            self._writer.close_database()
+            # absent: 只有 SQLite 原生错误有此字段，其余按原异常类型登记批次缺口。
+            return getattr(error, "sqlite_errorname", None) or type(error).__name__
+        return ""
+
     def _write_pending(self) -> None:
         stop = _WRITERS_STOP
         while True:
@@ -137,9 +211,6 @@ class CostLedger:
                     self._condition.notify_all()
                     if stop.is_set() or not self._condition.wait_for(
                             lambda: self._pending or stop.is_set(), timeout=_WRITER_IDLE_SECONDS) or not self._pending:
-                        self._writer = None
-                        _track_writer(self, False)
-                        self._condition.notify_all()
                         return
                 self._condition.wait_for(
                     lambda: self._flush_requested or stop.is_set() or len(self._pending) >= _BATCH_READY_DAYS,
@@ -148,21 +219,33 @@ class CostLedger:
                 batch, self._pending = self._pending, {}
                 self._inflight_records, self._pending_records = self._pending_records, 0
                 self._flush_requested = False
-            error_code = ""
-            try:
-                self._persist(batch)
-            except Exception as error:  # noqa: BLE001 - 后台观测写失败按批次留结构化覆盖
-                error_code = getattr(error, "sqlite_errorname", None) or type(error).__name__
-            finally:
-                with self._condition:
-                    affected = self._inflight_records
-                    if error_code:
-                        self._persistence_errors += affected
-                        self._persistence_error = error_code
-                    self._inflight_records = 0
-                    self._condition.notify_all()
-                if error_code:
-                    record_cost_accounting_issue("write_error", affected)
+            error_code = self._write_batch(batch)
+            with self._condition:
+                affected = self._finish_batch_locked(error_code)
+            if error_code:
+                record_cost_accounting_issue("write_error", affected)
+
+    def _finish_batch_locked(self, error_code: str) -> int:
+        affected = self._inflight_records
+        if error_code:
+            self._persistence_errors += affected
+            self._persistence_error = error_code
+        self._inflight_records = 0
+        self._condition.notify_all()
+        return affected
+
+    def _retire_writer(self, writer: _CostWriter) -> None:
+        with self._condition:
+            if self._writer is not writer:
+                return
+            self._writer = None
+            _track_writer(self, False)
+            # 意外退出时在手批次结果未明，只记缺口。关库期间新排入的记录交给下一位写者。
+            affected = self._finish_batch_locked(type(sys.exception()).__name__) if self._inflight_records else 0
+            if self._pending:
+                self._start_writer_locked()
+        if affected:
+            record_cost_accounting_issue("write_error", affected)
 
     def _enqueue_cost_locked(self, key: tuple[str, str], cost_usd: float) -> None:
         if key not in self._pending and len(self._pending) >= _MAX_PENDING_DAYS:
@@ -174,24 +257,28 @@ class CostLedger:
         self._pending[key] = self._pending.get(key, 0.0) + cost_usd
         self._pending_records += 1
         if self._writer is None:
-            self._writer = threading.Thread(target=self._write_pending, name="local-cost-ledger", daemon=False)
-            try:
-                # SQLite 准入依赖间接导入线程池模块。它首次导入要注册退出回调，等关停唤醒写者时已太迟。
-                # 只提前完成注册，不建线程池；末批仍由原写者按正常准入和路径校验同步写入。
-                from concurrent.futures import ThreadPoolExecutor  # noqa: F401
-
-                _track_writer(self, True)
-                self._writer.start()
-            except RuntimeError:
-                _track_writer(self, False)
-                self._writer = None
-                self._persistence_errors += self._pending_records
-                self._persistence_error = "COST_WRITER_START_FAILED"
-                record_cost_accounting_issue("writer_start_failed", self._pending_records)
-                self._pending.clear()
-                self._pending_records = 0
+            self._start_writer_locked()
         if first or len(self._pending) >= _BATCH_READY_DAYS:
             # 常驻写者在空闲等待里：队列由空变非空时唤醒它（批内续到的记录仍按批延迟合并）。
+            self._condition.notify_all()
+
+    def _start_writer_locked(self) -> None:
+        self._writer = _CostWriter(self)
+        try:
+            # SQLite 准入依赖间接导入线程池模块。它首次导入要注册退出回调，等关停唤醒写者时已太迟。
+            # 只提前完成注册，不建线程池；末批仍由原写者按正常准入和路径校验同步写入。
+            from concurrent.futures import ThreadPoolExecutor  # noqa: F401
+
+            _track_writer(self, True)
+            self._writer.start()
+        except RuntimeError:
+            _track_writer(self, False)
+            self._writer = None
+            self._persistence_errors += self._pending_records
+            self._persistence_error = "COST_WRITER_START_FAILED"
+            record_cost_accounting_issue("writer_start_failed", self._pending_records)
+            self._pending.clear()
+            self._pending_records = 0
             self._condition.notify_all()
 
     def record(self, cost_usd: float, *, tenant: str = "", run_id: str = "") -> None:

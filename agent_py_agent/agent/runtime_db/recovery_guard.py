@@ -48,7 +48,7 @@ _HELD_LOCK = threading.Lock()
 #   打开前查这张表；下一张是它们正在打开、还没进描述符表的条数。两张表都在 _HELD_LOCK 下改，两边至少一方看得见对方。
 _EXCLUSIVE_PATHS: dict[Path, tuple[int, threading.Thread]] = {}
 _UNGATED_OPENINGS: Counter[Path] = Counter()
-# S3-11a：跨线程停放的受守护连接，键为 (库绝对路径, 是否只读, 开启方标签)，值为后进先出的登记记录列表。
+# S3-11a：跨线程停放的受守护连接，键为 (库绝对路径, 是否只读, 开启方标签)，登记记录按归还顺序排列。
 #   停放中的记录不属于任何线程（不在任何线程的 _CONNECTIONS 里），仍留在 _HELD_CONNECTIONS 里按闲置计入 /status。
 _PARKED = OrderedDict()
 # 库路径 → 最近一次因为答这个人而用到它的时刻；后台车道来看一眼不算。这个库的连接全关掉时一起删。
@@ -1285,7 +1285,25 @@ def parked_process_capacity() -> int:
     return int(sqlite_capacity_limits()["cache_per_process"])
 
 
-# LLM: S3-11a：后进先出取一条停放记录，在停放锁外核对：同进程、停放代次未变、未超空闲期限、无恢复意图、库与代次锁身份
+def _borrow_index_locked(key: tuple) -> int:
+    # 短读比写者晚归还时，直接取栈顶会重新读一遍写者已有的页。同库同类至多三条，
+    # 只比较 SQLite 自带的内存计数，不发 SQL、不调换清退顺序。相同时仍取最后归还的。
+    stack = _PARKED.get(key)
+    if not stack or len(stack) == 1 or stack[-1]["readonly"]:
+        return -1
+    pid = os.getpid()
+    selected, most = -1, -1
+    for index in reversed(range(len(stack))):
+        record = stack[index]
+        if record["pid"] != pid:
+            return -1
+        changed = record["conn"].total_changes
+        if changed > most:
+            selected, most = index, changed
+    return selected
+
+
+# LLM: S3-11a：取一条停放记录，在停放锁外核对：同进程、停放代次未变、未超空闲期限、无恢复意图、库与代次锁身份
 #   未变。身份不符即视为换库：关闭它并退役该库全部停放连接（I6），返回 None 让调用方走原新开路径（重新探库头）。
 #   成功后记录转入本线程登记，之后由本线程照常归还、停放或关闭；"事务内不等待"与损坏登记都看本线程登记，不受影响。
 # 函数用途: 从跨线程停放栈借出一条可用的受守护连接；没有可用的返回 None。
@@ -1295,7 +1313,7 @@ def checkout_parked_runtime_connection(key, *, renew=True):
 
     while True:
         with _PARKED_LOCK:
-            record = _parked_pop_locked(key, -1)
+            record = _parked_pop_locked(key, _borrow_index_locked(key))
             if record is None:
                 return None
             epoch = _PARKED_EPOCHS.get(record["path"])

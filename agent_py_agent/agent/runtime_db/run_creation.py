@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 import uuid
 from dataclasses import dataclass, field
 
@@ -56,13 +57,22 @@ class RunCreation:
     parent_run_id: str = ""
     task_run_metadata: dict = field(default_factory=dict)
     identity: RunCreationIdentity | None = None
+    granted_scope_json: str = "{}"
+    request_stages: dict | None = None
+
+
+def attempt_stage_metadata(attempt_id: str, stages: dict | None) -> dict:
+    if not stages:
+        return {}
+    return {"request_stage_timing": {**stages, "attempt_id": attempt_id, "attempt_started_at": time.time()}}
 
 
 # LLM: 保留父树复用、首次 generation、委托及事件顺序；调用方须在同一事务提交全部返回身份。
 # 函数用途: 创建完整运行链；任何写入失败均交由外层事务整体回滚。
 def create_run_chain(conn: sqlite3.Connection, request: RunCreation, *, now: float) -> dict[str, str]:
     task_id, task_run_id, parent_id = _task_tree(conn, request, now)
-    agent_id, attempt_id = _first_attempt(conn, request, task_run_id, parent_id, now)
+    delegation_id = new_id("delegation_id") if parent_id else ""
+    agent_id, attempt_id = _first_attempt(conn, request, task_run_id, parent_id, delegation_id, now)
     if parent_id:
         previous = conn.execute(
             "SELECT status, closed_at FROM task_runs WHERE task_run_id = ?",
@@ -91,7 +101,11 @@ def create_run_chain(conn: sqlite3.Connection, request: RunCreation, *, now: flo
                     now,
                 ),
             )
-    delegation_id = _delegate(conn, parent_id, agent_id, attempt_id, now) if parent_id else ""
+        conn.execute(
+            "INSERT INTO delegations(delegation_id, parent_agent_run_id, child_agent_run_id, "
+            "child_attempt_id, granted_scope_json, created_at) VALUES(?, ?, ?, ?, ?, ?)",
+            (delegation_id, parent_id, agent_id, attempt_id, request.granted_scope_json, now),
+        )
     for event_type in ("task.created", "agent_run.created"):
         conn.execute(
             "INSERT INTO runtime_events(event_id, event_type, attempt_id, agent_run_id, "
@@ -144,41 +158,20 @@ def _task_tree(conn: sqlite3.Connection, request: RunCreation, now: float) -> tu
 # LLM: 首次 attempt 与 current 指针同次写入；pending 不伪造 runner 身份，执行权仍由 create_attempt 取得。
 # 函数用途: 登记代理执行和第一代尝试，并绑定原 current 指针。
 def _first_attempt(
-    conn: sqlite3.Connection, request: RunCreation, task_run_id: str, parent_id: str, now: float,
+    conn: sqlite3.Connection, request: RunCreation, task_run_id: str, parent_id: str, delegation_id: str, now: float,
 ) -> tuple[str, str]:
     agent_id = request.identity.agent_run_id if request.identity else new_id("agent_run_id")
     attempt_id = request.identity.attempt_id if request.identity else new_id("attempt_id")
     conn.execute(
         "INSERT INTO agent_runs(agent_run_id, task_run_id, parent_agent_run_id, delegation_id, "
         "run_id, role, status, current_attempt_id, current_attempt_generation, workspace_epoch, "
-        "created_at, updated_at) VALUES(?, ?, ?, '', ?, ?, 'created', '', 0, 1, ?, ?)",
-        (agent_id, task_run_id, parent_id, request.run_id, request.role, now, now),
+        "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, 'created', ?, 1, 1, ?, ?)",
+        (agent_id, task_run_id, parent_id, delegation_id, request.run_id, request.role, attempt_id, now, now),
     )
+    metadata = {**request.attempt_metadata, **attempt_stage_metadata(attempt_id, request.request_stages)}
     conn.execute(
         "INSERT INTO agent_attempts(attempt_id, agent_run_id, attempt_generation, status, "
         "started_at, metadata_json) VALUES(?, ?, 1, ?, ?, ?)",
-        (attempt_id, agent_id, request.attempt_status, now,
-         json.dumps(request.attempt_metadata, ensure_ascii=False)),
-    )
-    conn.execute(
-        "UPDATE agent_runs SET current_attempt_id = ?, current_attempt_generation = 1, updated_at = ? "
-        "WHERE agent_run_id = ? AND current_attempt_generation = 0",
-        (attempt_id, now, agent_id),
+        (attempt_id, agent_id, request.attempt_status, now, json.dumps(metadata, ensure_ascii=False)),
     )
     return agent_id, attempt_id
-
-
-# LLM: 委托沿同一父子树且冻结孩子首次 attempt；不建立第二份子代理身份或调度记录。
-# 函数用途: 将已登记的孩子连接到父代理，并回写唯一委托 ID。
-def _delegate(
-    conn: sqlite3.Connection, parent_id: str, agent_id: str, attempt_id: str, now: float,
-) -> str:
-    delegation_id = new_id("delegation_id")
-    conn.execute(
-        "INSERT INTO delegations(delegation_id, parent_agent_run_id, child_agent_run_id, "
-        "child_attempt_id, granted_scope_json, created_at) VALUES(?, ?, ?, ?, '{}', ?)",
-        (delegation_id, parent_id, agent_id, attempt_id, now),
-    )
-    conn.execute("UPDATE agent_runs SET delegation_id = ? WHERE agent_run_id = ?",
-                 (delegation_id, agent_id))
-    return delegation_id

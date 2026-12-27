@@ -79,13 +79,16 @@ def test_runtime_db_ddl_idempotent(tmp_path, existing):
                 "SELECT name,rootpage,sql FROM sqlite_master WHERE type='table'")}
     RuntimeRepository(path)
     with sqlite3.connect(path) as conn:
-        expected_names = {"llm_call_records", "idx_llm_records_owner_created", "idx_llm_records_owner_task",
-                          "idx_llm_records_owner_model", "idx_outbox_scope_owner"}
+        expected_names = {"llm_call_records", "idx_llm_records_owner_created", "idx_outbox_scope_owner"}
+        retired = {"idx_llm_records_owner_task", "idx_llm_records_owner_model"}
         objects = {row[0]: row[1] for row in conn.execute("SELECT name,sql FROM sqlite_master")}
         assert expected_names <= objects.keys()
         for statement in _EXPECTED["ddl"]:
             name = statement.split(" IF NOT EXISTS ", 1)[1].split(" ", 1)[0]
-            assert objects[name] == statement.replace(" IF NOT EXISTS", "")
+            if name in retired:
+                assert name not in objects
+            else:
+                assert objects[name] == statement.replace(" IF NOT EXISTS", "")
         if existing:
             tables = {row[0]: row[1:] for row in conn.execute(
                 "SELECT name,rootpage,sql FROM sqlite_master WHERE type='table'")}

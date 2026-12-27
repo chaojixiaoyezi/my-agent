@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import sqlite3
 import threading
@@ -207,7 +208,7 @@ LLM_RECORDS_PRUNE_BATCH_ROWS = 500
 
 @contextmanager
 def _record_database(owner_home):
-    """活跃用户沿运行库事务记账。独立调用仍只补记账表及运行库的三个索引。"""
+    """活跃用户沿运行库事务记账。独立调用只补记账表和按户查询的时间索引。"""
     from ...io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
     from ...io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
     from ...runtime_db.recovery_guard import sqlite_attempt_busy_timeout
@@ -327,18 +328,56 @@ def make_record_sink(agent):
             'started_at': max(0, clock_offset + record.started_at),
             'finished_at': max(0, clock_offset + terminal_at), 'created_at': time.time(),
         }
-        with _record_database(paths.owner_home_dir) as conn:
-            columns = ','.join(payload)
-            inserted = conn.execute(f'INSERT OR IGNORE INTO llm_call_records ({columns}) VALUES '
-                                    f'({",".join("?" for _ in payload)})', tuple(payload.values()))
+        # absent: 沿用未声明保留行数的宿主配置默认值。
+        max_rows = max(0, int(getattr(config, 'llm_call_records_max_rows', 50000)))
+        columns = ','.join(payload)
+        statement = f'INSERT OR IGNORE INTO llm_call_records ({columns}) VALUES ({",".join("?" for _ in payload)})'
+        values = tuple(payload.values())
+
+        def insert_call(db) -> bool:
+            inserted = db.execute(statement, values)
             # 忽略重复回执时 lastrowid 仍可能指向上次写入。
-            if inserted.rowcount:
-                # absent: 沿用未声明保留行数的宿主配置默认值。
-                max_rows = max(0, int(getattr(config, 'llm_call_records_max_rows', 50000)))
-                if inserted.lastrowid % (max_rows // 100 + 1) == 0:
-                    _prune(conn, owner_id, max_rows)
+            if not inserted.rowcount:
+                return False
+            if inserted.lastrowid % (max_rows // 100 + 1) == 0:
+                _prune(db, owner_id, max_rows)
+            return True
+
+        with _record_database(paths.owner_home_dir) as conn:
+            from ...contracts.model_call_ledger import ModelCallLedger
+            from ...runtime_db.schema import RuntimeWriteFence
+
+            # 运行库的写锁从第一条 INSERT 才开始。同一首终态的明细先在锁外校验、脱敏、压缩。
+            append_round = None
+            if isinstance(conn, RuntimeWriteFence) and not conn.in_transaction:
+                # absent: 独立记账的宿主没有绑定模型账本。
+                ledger = getattr(agent, "_model_call_ledger", None)
+                if isinstance(ledger, ModelCallLedger) and ledger.record(record.call_id) is record:
+                    from ...observability.task_call_inspector import record_model_call_telemetry
+
+                    append_round = record_model_call_telemetry(
+                        ledger, record, join_owner=(Path(paths.owner_home_dir).absolute(), owner_id),
+                        insert_call=insert_call)
+            insert_call(conn)
+            if append_round is not None:
+                _queue_round(conn, paths.owner_home_dir, record.call_id, append_round)
 
     return record_sink
+
+
+def _queue_round(conn, owner_home, call_id, append):
+    from ...runtime_db.schema import joined_runtime_transaction
+
+    path = runtime_db_path(Path(owner_home)).absolute()
+    try:
+        with joined_runtime_transaction(conn, path) as part:
+            append(part)
+            part.commit()
+    except sqlite3.Error as exc:  # keep: 整笔还在时只撤可选明细，保留原调用记录。
+        if not conn.in_transaction:
+            raise
+        logging.getLogger(__name__).warning(
+            "TASK_ROUND_NOT_QUEUED call=%s 已撤回明细，请检查运行库 %s：%s", call_id, path, exc)
 
 
 def _prune(conn, owner_id, max_rows):

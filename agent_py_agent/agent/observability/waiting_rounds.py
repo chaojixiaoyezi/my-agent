@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from functools import partial
 from pathlib import Path
 
 from ..common.packed_body import pack, unpack
@@ -31,13 +32,33 @@ def hold(home: Path, task_id: str, round_data: dict, options: dict) -> bool:
     owner_root = _place(home)
     if owner_root is None:
         return False
-    body = pack(json.dumps({"options": options, "round": round_data}, ensure_ascii=False).encode("utf-8"))
+    body = round_body(round_data, options)
     with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
-        held = conn.execute("INSERT INTO telemetry_rounds_waiting(task_id, body) VALUES (?, ?)",
-                            (task_id, body)).lastrowid
-    if held % _GROUP_ROUNDS_COUNT == 0:
-        take(home)
+        hold_in_tx(conn, owner_root, task_id, body)
     return True
+
+
+def round_body(round_data: dict, options: dict) -> bytes:
+    return pack(json.dumps({"options": options, "round": round_data}, ensure_ascii=False).encode("utf-8"))
+
+
+def hold_with_call(owner_root: Path, task_id: str, body: bytes, insert_call, committed) -> None:
+    if _place(owner_root) != owner_root:
+        return
+    with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
+        # 并发或迟到的通知只在本笔确实补进调用时排队。调用号在个人库内唯一。
+        if insert_call(conn):
+            hold_in_tx(conn, owner_root, task_id, body, committed=committed)
+
+
+def hold_in_tx(conn, owner_root: Path, task_id: str, body: bytes, *, committed=None) -> None:
+    if committed is not None:
+        kept_files.after_commit(owner_root, committed, scope="user")
+    held = conn.execute("INSERT INTO telemetry_rounds_waiting(task_id, body) VALUES (?, ?)",
+                        (task_id, body)).lastrowid
+    if held % _GROUP_ROUNDS_COUNT == 0:
+        # 收整组要等段文件锁，只能在归还本人的写连接以后做。
+        kept_files.after_commit(owner_root, partial(take, owner_root), scope="user")
 
 
 # 函数用途: 读出排着的明细，按任务和写法归拢，先后顺序不变；读不懂的一条丢掉并留日志。

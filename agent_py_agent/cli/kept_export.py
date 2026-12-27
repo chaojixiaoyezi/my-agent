@@ -16,7 +16,7 @@ _Export = TypeVar("_Export", bound=tuple[tuple[str, ...], Callable[[Path], objec
 # 能从原文件或事件重建的表，退回前清掉，以免再次升级时沿用旧结论。
 PERSON_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "message_dedupe", "message_dedupe_state", "message_dedupe_rotations",
-    "kept_legacy_empty", "pending_foreground_recoveries",
+    "kept_legacy_empty", "pending_foreground_recoveries", "pending_foreground_targets",
 )
 GATEWAY_PROJECTIONS = (
     "ch_delivery_pending", "ch_delivery_meta", "gw_ingress_entries", "gw_ingress_lanes", "gw_ingress_lane_heads",
@@ -150,6 +150,8 @@ def _forget_projections(root: Path, scope: str, tables: Iterable[str]) -> None:
                 conn.execute("DROP TRIGGER IF EXISTS sync_foreground_recovery_delete")
                 conn.execute("DROP TRIGGER IF EXISTS sync_foreground_recovery_update")
                 conn.execute("DROP TABLE IF EXISTS pending_foreground_recoveries")
+            elif table == "pending_foreground_targets":
+                conn.execute("DROP TABLE IF EXISTS pending_foreground_targets")
             elif table in present:
                 conn.execute(f"DELETE FROM {table}")
     kept_files.close_connections(root, scope=scope)

@@ -2,9 +2,11 @@
 # 模块用途: 保存任务运行节点、模型轮次、Token 总量与工具时间线。
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -37,6 +39,7 @@ from agent_py_agent.agent.observability.telemetry_ledger import (
 
 from ..local_storage.owner_read_index import OwnerReadUnavailable
 from ..workflows.models import redact_bearer_values as redact_sensitive_value
+from . import waiting_rounds
 from .task_call_retention import (
     SEGMENT_BYTES,
     TaskMetadataWaiting,
@@ -64,6 +67,7 @@ from .task_rounds import (
 from .waiting_rounds import hold, take_before_reading
 
 _MODEL_SCOPE_LOCK = threading.Lock()
+_LOG = logging.getLogger(__name__)
 
 
 # LLM: schema 固定；任务运行节点和轮次保持调用者结构，列表默认值实例隔离。
@@ -336,13 +340,17 @@ class TaskCallInspector:
 
     # 函数用途: 记一轮模型调用；本人有运行库时先排队，攒够一组再写进冷段，否则照旧直接写。
     def note_round(self, task_id, round_data) -> None:
+        data, options = self._checked_round(task_id, round_data)
+        if not hold(self._home, task_id, redact_sensitive_value(data), options):
+            self.append_round(task_id, data, create_if_missing=True, include_rounds=False)
+
+    def _checked_round(self, task_id, round_data):
         _path(task_id)
         data = dict(round_data)
         _validate_round(data)
         options = {"owner_id": self._owner_id, "cold_segment_period": self._period,
                    "cold_segment_max_bytes": self._max_bytes}
-        if not hold(self._home, task_id, redact_sensitive_value(data), options):
-            self.append_round(task_id, data, create_if_missing=True, include_rounds=False)
+        return data, options
 
     # LLM: completed 状态不含 running；结束时间未指定时取当前时间，负耗时由保存校验拒绝。
     # 函数用途: 更新任务终态及总耗时。
@@ -492,14 +500,27 @@ def bind_model_call_telemetry(ledger: object, call_id: str, agent: object, param
 
 # LLM: 首终态消费绑定且只投影数值/身份；估算与供应商用量分开，首轮间隔保持None，不存正文或改变原终态。
 # 函数用途: 将完成、失败或超时的调用及组装/轮间耗时写入任务详情，IO失败只丢可选遥测。
-def record_model_call_telemetry(ledger: object, record: object) -> None:
+def record_model_call_telemetry(
+    ledger: object, record: object, *, join_owner: tuple[Path, str] | None = None,
+    insert_call: Callable[[sqlite3.Connection], bool] | None = None,
+) -> Callable[[sqlite3.Connection], None] | None:
+    """独立入口直接记轮次。同户调用记录要合并提交时，只准备好排队动作，暂不消费绑定。"""
     try:
         if getattr(record, "status", "") not in {"finished", "failed", "timed_out"}:
             return
         with _MODEL_SCOPE_LOCK:
-            scope = getattr(ledger, "_telemetry_call_scopes", {}).pop(record.call_id, None)
+            # absent: 未绑定任务的探测调用没有轮次。
+            scopes = getattr(ledger, "_telemetry_call_scopes", {})
+            scope = scopes.get(record.call_id)
+            pending_call = scope.get("pending_call") if scope is not None else None
+            if scope is not None and join_owner is None and pending_call is None:
+                del scopes[record.call_id]
         if scope is None or record.run_id != scope["run_id"]:
             return
+        root = Path(scope["home_dir"])
+        if join_owner is not None:
+            if (root, scope["owner_id"]) != join_owner or waiting_rounds._place(root) != root:
+                return
         prompt_tokens = max(0, int(record.accounted_input_tokens if record.status == "finished" else record.input_tokens))
         cached_tokens = max(0, int(record.cached_input_tokens))
         data = dict(round_id=record.call_id, request_id=str(getattr(record, "request_id", "") or ""), run_id=record.run_id, parent_run_id=scope["parent_run_id"],
@@ -530,7 +551,35 @@ def record_model_call_telemetry(ledger: object, record: object) -> None:
         dispatch_wait = getattr(record, "backend_dispatch_wait_seconds", None)
         if dispatch_wait is not None:
             data.setdefault("stages_ms", {})["backend_dispatch_wait_ms"] = round(dispatch_wait * 1000, 3)
-        TaskCallInspector(scope["home_dir"], owner_id=scope["owner_id"], cold_segment_period=scope["cold_period"],
-                          cold_segment_max_bytes=scope["cold_bytes"]).note_round(scope["task_id"], data)
-    except Exception:
+        inspector = TaskCallInspector(scope["home_dir"], owner_id=scope["owner_id"], cold_segment_period=scope["cold_period"],
+                                      cold_segment_max_bytes=scope["cold_bytes"])
+        task_id = scope["task_id"]
+        if join_owner is None and pending_call is None:
+            inspector.note_round(task_id, data)
+            return
+        row, options = inspector._checked_round(task_id, data)
+        body = waiting_rounds.round_body(redact_sensitive_value(row), options)
+
+        def committed():
+            with _MODEL_SCOPE_LOCK:
+                if scopes.get(record.call_id) is scope:
+                    del scopes[record.call_id]
+
+        if join_owner is None:
+            # 首终态和明细曾经一起入库。整笔撤回后，照常到来的遥测通知负责同时落下这两份。
+            waiting_rounds.hold_with_call(root, task_id, body, pending_call, committed)
+            return
+    # keep: TASK_ROUND_NOT_RECORDED 只跳过这一轮可选明细，保留原调用记录及用量。
+    except (AttributeError, KeyError, ValueError, TypeError, RecursionError, OverflowError, OSError, sqlite3.Error) as exc:
+        _LOG.warning("TASK_ROUND_NOT_RECORDED 请核对任务绑定和明细格式：%s", type(exc).__name__)
         return
+
+    # 释放保存点还不算提交。先保留同户的写入动作，外层确认后才取走这一次绑定。
+    def append(conn):
+        with _MODEL_SCOPE_LOCK:
+            if scopes.get(record.call_id) is not scope:
+                return
+            scope["pending_call"] = insert_call
+        waiting_rounds.hold_in_tx(conn, root, task_id, body, committed=committed)
+
+    return append

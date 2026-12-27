@@ -18,6 +18,8 @@ from agent_py_agent.agent.runtime_db.schema import _RETIRED_INDEX_NAMES, runtime
 from agent_py_agent.agent.user_space import kept_files
 
 OLD = {
+    "idx_llm_records_owner_task": "llm_call_records(owner_id, task_id, created_at DESC)",
+    "idx_llm_records_owner_model": "llm_call_records(owner_id, model, created_at DESC)",
     "idx_agent_attempts_run": "agent_attempts(agent_run_id)",
     "idx_agent_attempts_stale_time": "agent_attempts(started_at, agent_run_id, attempt_id) "
                                      "WHERE status IN ('running','created','unknown')",

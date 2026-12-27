@@ -60,14 +60,6 @@ def current_request_stage_timing() -> dict | None:
     return _REQUEST_STAGE_TIMING.get()
 
 
-# LLM: attempt_id 由仓储铸造后绑定，阶段副本只进 metadata_json。
-# 函数用途: 生成绑定真实 attempt 的开工时刻及前序阶段账。
-def _attempt_stage_metadata(attempt_id: str) -> dict:
-    stages = _REQUEST_STAGE_TIMING.get()
-    if not stages:
-        return {}
-    return {"request_stage_timing": {**stages, "attempt_id": attempt_id, "attempt_started_at": time.time()}}
-
 # LLM: 与 scheduler P0-4 共用同一套进程死亡证明判定（RUN-01），禁止另写第二份判死实现；
 #   启动指纹统一取自 common.heartbeat（跨平台字符串），比较走 start_time_matches 双口径
 #   （旧数字记录与字符串指纹都能核验，核验不了不判死）。
@@ -154,7 +146,13 @@ from .recovery_guard import (
     retry_transient_sqlite_busy,
     sqlite_attempt_busy_timeout,
 )
-from .run_creation import RunCreation, RunCreationIdentity, create_run_chain, prepare_run_identity
+from .run_creation import (
+    RunCreation,
+    RunCreationIdentity,
+    attempt_stage_metadata,
+    create_run_chain,
+    prepare_run_identity,
+)
 from .schema import (
     RECORDS_LOST_KEY,
     RECORDS_SINCE_KEY,
@@ -414,7 +412,7 @@ def _runner_identity_metadata(*, attempt_id: str = "") -> dict[str, object]:
     return {
         "runner_pid": os.getpid(),
         "runner_start_time": _proc_start_time(os.getpid()),
-        **(_attempt_stage_metadata(attempt_id) if attempt_id else {}),
+        **(attempt_stage_metadata(attempt_id, current_request_stage_timing()) if attempt_id else {}),
     }
 
 
@@ -1271,6 +1269,8 @@ class RuntimeRepository(
                             thread_id=thread_id, run_id=run_id, role=role, parent_run_id=effective_parent_run_id,
                             attempt_status=normalized_attempt_status, identity=identity,
                             task_run_metadata=metadata,
+                            granted_scope_json=scope_json if scope_json is not None else "{}",
+                            request_stages=current_request_stage_timing() if normalized_attempt_status == "running" else None,
                             attempt_metadata={
                                 **(_runner_identity_metadata() if normalized_attempt_status == "running"
                                    else {"lifecycle": ATTEMPT_STATUS_PENDING}),
@@ -1281,18 +1281,6 @@ class RuntimeRepository(
                         ),
                         now=time.time(),
                     )
-                    timing = _attempt_stage_metadata(result["attempt_id"])
-                    if timing and normalized_attempt_status == "running":
-                        row = conn.execute("SELECT metadata_json FROM agent_attempts WHERE attempt_id=?", (result["attempt_id"],)).fetchone()
-                        meta = _json_object(row["metadata_json"])
-                        meta.update(timing)
-                        conn.execute("UPDATE agent_attempts SET metadata_json=? WHERE attempt_id=?",
-                                     (json.dumps(meta, ensure_ascii=False), result["attempt_id"]))
-                    if scope_json is not None and result.get("delegation_id"):
-                        conn.execute(
-                            "UPDATE delegations SET granted_scope_json = ? WHERE delegation_id = ?",
-                            (scope_json, result["delegation_id"]),
-                        )
                     if identity is not None:
                         directory_id = directory_id_for_opaque(run_id, kind="run_id")
                         self._register_id_path(conn, run_id, "run_id", directory_id)

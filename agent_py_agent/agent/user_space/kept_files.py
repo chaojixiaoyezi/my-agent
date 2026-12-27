@@ -34,7 +34,7 @@ from functools import partial
 from itertools import batched, chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
-from weakref import WeakValueDictionary
+from weakref import WeakValueDictionary, ref
 
 from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
@@ -51,6 +51,7 @@ from ..io import sqlite_pool
 from ..io.history_maintenance import HISTORY_REPAIR_LOCK
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
+from ..io.sqlite_lease import SQLiteConnectionLease
 from ..io.sqlite_pool import open_budgeted_sqlite, sqlite_writer_turn
 from ..io.sqlite_scope import (
     SQLiteCommitDurability,
@@ -251,7 +252,7 @@ class _ReadonlyProbeState:
     attempted: bool = False
     conn: sqlite3.Connection | None = None
     error: BaseException | None = None
-    family_changes: dict[str, int] | None = None
+    family_changes: dict[str, int | None] | None = None
     db_identity: tuple[int, int] = (0, 0)
 
 
@@ -393,10 +394,9 @@ def _gateway_log_end(conn, fd: int, size: int) -> tuple[bytes, int, bool]:
     if len(header) < 32:
         return b"", 0, False
     salt = header[16:24]
-    if sqlite3.sqlite_version_info >= (3, 51, 0):
-        busy, frames, _ = conn.execute("PRAGMA main.wal_checkpoint(NOOP)").fetchone()
-        if not busy and frames >= 0:
-            return salt, frames, True
+    frames = sqlite_pool.committed_wal_frames(conn)
+    if frames is not None:
+        return salt, frames, True
     # 检查点正忙或旧版没有 NOOP 时，按盐值二分隔开上代尾巴。帧号是 32 位，至多 32 次定位。
     # 大事务撤销后可能留有溢写帧。末帧没有提交标记时仍等磁盘，但不认领这段尾巴。
     stride = _gateway_page_size(conn) + 24
@@ -420,6 +420,11 @@ def _sync_gateway_wal(
     """已交还写权，仍独占本连接。返回是否要在归还连接后交后台回填。"""
     wal = Path(f"{path}-wal")
     try:
+        if full is None:
+            frames = sqlite_pool.committed_wal_frames(conn)
+            if (frames is not None and frames < 1000
+                    and 32 + frames * (_gateway_page_size(conn) + 24) < SQLITE_JOURNAL_SIZE_LIMIT_BYTES):
+                return False
         try:
             info = os.stat(wal, follow_symlinks=False)
         except FileNotFoundError:  # absent: 关库时 SQLite 已收完并移除日志。
@@ -748,21 +753,46 @@ def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection 
     return probe.conn
 
 
-def _probe_family_changes_map(probe: _ReadonlyProbeState) -> dict[str, int]:
-    if probe.family_changes is not None:
+def probe_read_version(root: Path, scope: KeptScope, conn: sqlite3.Connection) -> tuple | None:
+    """只读探针跨借用只认本步、同库同连接上的同一版本，不保存连接或未提交的结果。"""
+    if not step_looks.in_step() or conn.in_transaction:
+        return None
+    probe = _in_readonly_probe(root, scope)
+    if probe is None or probe.conn is not conn:
+        return None
+    physical = conn._target if isinstance(conn, SQLiteConnectionLease) else conn
+    if not isinstance(physical, sqlite3.Connection) or not type(physical).__weakrefoffset__:
+        return None
+    # 先取版本再读行。别的连接提交看 data_version，本连接的行和 DDL 分别看改动数和表结构版本。
+    versions = conn.execute("SELECT data_version,schema_version FROM pragma_data_version,pragma_schema_version").fetchone()
+    return probe.db_identity, ref(physical), conn.total_changes, *versions
+
+
+def _probe_family_changes_map(probe: _ReadonlyProbeState, name: str) -> dict[str, int | None]:
+    if probe.family_changes is None:
+        probe.family_changes = {}
+    if name in probe.family_changes:
         return probe.family_changes
     conn = _open_readonly_probe_conn(probe)
     if conn is None:
-        probe.family_changes = {}
         return probe.family_changes
-    # 直接问这张表：先查“有没有这张表”，要把库的整份表单从头读一遍。
+    version = probe_read_version(probe.root, probe.scope, conn)
+    if version is not None:
+        previous = step_looks.known_record(_probe_family_changes_map, (version, name))
+        if previous is not None:
+            probe.family_changes[name] = previous[0]
+            return probe.family_changes
+    # 工作区各有标记，只查本次要看的一个。零是有效的变更号，缺席另记。
     try:
-        rows = conn.execute("SELECT family, changes FROM kept_families WHERE enabled=1").fetchall()
-    except sqlite3.OperationalError as exc:
+        row = conn.execute("SELECT changes FROM kept_families WHERE family=? AND enabled=1", (name,)).fetchone()
+    except sqlite3.OperationalError as exc:  # absent: 旧库尚未安装标记表。
         if "no such table" not in str(exc):
             raise
-        rows = []  # 旧版建的库还没有这张表，等于哪一类都没搬进来
-    probe.family_changes = {str(name): int(cnt) for name, cnt in rows}
+        row = None
+    change = int(row[0]) if row is not None else None
+    probe.family_changes[name] = change
+    if version is not None:
+        step_looks.remember_record(_probe_family_changes_map, (version, name), (change,))
     return probe.family_changes
 
 
@@ -1058,7 +1088,7 @@ def is_family_marked(root: Path, family: KeptFileFamily) -> bool:
     """只读判断某类是否已在数据库打标启用，绝不触发切换；同唤醒内命中缓存时 0 次系统调用。"""
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
-        return family.name in _probe_family_changes_map(probe)
+        return _probe_family_changes_map(probe, family.name).get(family.name) is not None
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES:
         return True
@@ -1191,7 +1221,7 @@ def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
     """确保指定类可用：已打标则每进程至多巡检一次回退遗留旧文件；未打标仅在会写的进程中当场切换。"""
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
-        return family.name in _probe_family_changes_map(probe)
+        return _probe_family_changes_map(probe, family.name).get(family.name) is not None
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES or is_family_marked(root, family):
         if (_WRITABLE_PROCESS and fam_key not in _CHECKED_LEGACY_FAMILIES
@@ -1328,10 +1358,12 @@ def transaction(
     scope: KeptScope = "gateway",
     durable: bool = True,
     wait_ms: int | None = None,
+    single_record: bool = False,
 ) -> Iterator[sqlite3.Connection]:
     """合并同一线程内的多次读写为一个事务，嵌套时并入外层；每次写使用 BEGIN IMMEDIATE。
 
     不能等的调用方传 wait_ms（0 为不等）：别人正在写时报 BlockingIOError；不传就按库的统一设置等。
+    single_record 仅用于网关一条记录及其派生行的原子变更，不用于批处理、建表或导入。
     """
     db_path = db_path_for_root(root, scope)
     db_key = str(db_path)
@@ -1353,7 +1385,7 @@ def transaction(
 
     durability = SQLiteCommitDurability.PRE_EFFECT if durable else SQLiteCommitDurability.POST_EFFECT
     if scope == "gateway":
-        with _gateway_transaction(db_path, durability, wait_ms) as conn:
+        with _gateway_transaction(db_path, durability, wait_ms, single_record) as conn:
             yield conn
         return
 
@@ -1368,7 +1400,7 @@ def transaction(
 # 函数用途: SQLite 提交后先交还写权，再等本次需要的日志同步，最后才执行提交后回调。
 @contextmanager
 def _gateway_transaction(
-    db_path: Path, durability: SQLiteCommitDurability, wait_ms: int | None,
+    db_path: Path, durability: SQLiteCommitDurability, wait_ms: int | None, single_record: bool,
 ) -> Iterator[sqlite3.Connection]:
     db_key = str(db_path)
     patience = _GATEWAY_SQLITE_TIMEOUT_SECONDS if wait_ms is None else max(0, wait_ms) / 1000
@@ -1376,7 +1408,23 @@ def _gateway_transaction(
     with ExitStack() as lease:
         with sqlite_writer_turn(db_path, patience):
             conn, _ = _checkout_gateway_connection(db_path, initialize=True)
-            lease.callback(_release_gateway_connection, db_key, conn)
+            original = None
+
+            def release() -> None:
+                if original is not None and not conn.in_transaction:
+                    try:
+                        conn.execute(f"PRAGMA temp_store={original}")
+                    except sqlite3.Error as exc:  # keep: 本笔已结束，无法还原的连接直接关掉，不影响提交后通知。
+                        _LOGGER.warning("GATEWAY_TEMP_RESTORE_FAILED path=%s 已弃用连接，请核对临时库：%s", db_path, exc)
+                        conn.close()
+                        return
+                _release_gateway_connection(db_key, conn)
+
+            lease.callback(release)
+            if single_record:
+                # 同一页本笔改两次时 SQLite 要为语句回滚留副本。只让这一条的临时副本留在内存，主库 WAL 照常同步。
+                original = conn.execute("PRAGMA temp_store").fetchone()[0]
+                conn.execute("PRAGMA temp_store=MEMORY")
             pool = _pool_for(db_key)
             conn.execute(f"PRAGMA synchronous={durability.value}")
             _begin_write(conn, db_path, wait_ms, observe_wait=True, deadline=deadline)
@@ -2111,10 +2159,10 @@ def change_token(
         return None
     probe = _in_readonly_probe(resolved.root, resolved.family.scope)
     if probe is not None:
-        changes_map = _probe_family_changes_map(probe)
-        if resolved.family.name not in changes_map:
+        changes = _probe_family_changes_map(probe, resolved.family.name).get(resolved.family.name)
+        if changes is None:
             return None
-        return _family_token(probe.conn, resolved.family, changes_map[resolved.family.name])
+        return _family_token(probe.conn, resolved.family, changes)
     if not _ensure_family_active(resolved.root, resolved.family):
         return None
     with read_leaf(resolved.root, resolved.family.scope) as conn:
@@ -3633,7 +3681,7 @@ def adopt_tables(
     key = f"{scope}:{root}:{name}"
     probe = _in_readonly_probe(root, scope)
     if probe is not None:
-        return name in _probe_family_changes_map(probe)
+        return _probe_family_changes_map(probe, name).get(name) is not None
     if scope == "gateway":
         _verify_gateway_db_identity(root)
     if key in _CHECKED_LEGACY_FAMILIES:

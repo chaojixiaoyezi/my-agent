@@ -58,6 +58,7 @@ from .current_obligations import (
     RARE_EVENT_INDEX_SQL,
     foreground_obligation_schema,
     pending_foreground_event,
+    project_foreground_targets,
     rare_event,
 )
 from .identity import runtime_db_identity
@@ -268,8 +269,6 @@ _MODEL_RECORD_SCHEMA_SQL = (
     "error_code TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}', "
     "started_at REAL NOT NULL, finished_at REAL, created_at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_created ON llm_call_records(owner_id, created_at DESC, record_id DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_task ON llm_call_records(owner_id, task_id, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_model ON llm_call_records(owner_id, model, created_at DESC)",
 )
 
 _BASE_RUNTIME_SQL = (
@@ -1214,6 +1213,8 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 #   （用量表那些只服务后台列表的筛选，沿时间索引过滤就够），查得到同样的行。1208 打开时会照自己的定义补建。
 #   删一条要把它占的页全走一遍，三 GB 的库二十几条连提交要二十多秒，所以打开时不删，由空闲车道一条一条删。
 _RETIRED_INDEX_NAMES = (
+    # 任务和模型筛选已随业务空间退役。当前保留、清理及水位只查户和时间。
+    "idx_llm_records_owner_task", "idx_llm_records_owner_model",
     "idx_llm_records_task_keyset", "idx_llm_records_model_keyset",
     "idx_llm_records_filter_role", "idx_llm_records_filter_status",
     "idx_llm_records_filter_task_id_role", "idx_llm_records_filter_task_id_model",
@@ -1234,7 +1235,7 @@ _RARE_EVENT_OLD_INDEX = "idx_runtime_events_type_identity"
 # 函数用途: 独立记账没有运行库宿主，首次创建或旧版回写时才在本事务里改变账本结构。
 def ensure_model_record_schema(conn):
     names = {row[1] for row in conn.execute("PRAGMA index_list(llm_call_records)")}
-    if not {"idx_llm_records_owner_created", "idx_llm_records_owner_task", "idx_llm_records_owner_model"} <= names:
+    if "idx_llm_records_owner_created" not in names:
         for statement in _MODEL_RECORD_SCHEMA_SQL:
             conn.execute(statement)
 
@@ -1261,11 +1262,19 @@ _RUNTIME_MIGRATION_SQL = (
 )
 
 
-# 函数用途: 旧库结构摘要可能随备份恢复，额外确认可重建的前台待办表仍在。
+def _foreground_schema_state(conn) -> tuple[bool, bool]:
+    # 旧版导出会连同待办表卸下两个定位触发器，重新接管时只会重建待办表。必须在补建前核对。
+    pending, targets, triggers = conn.execute(
+        "SELECT count(*) FILTER (WHERE type='table' AND name='pending_foreground_recoveries'), "
+        "count(*) FILTER (WHERE type='table' AND name='pending_foreground_targets'), "
+        "count(*) FILTER (WHERE type='trigger' AND tbl_name='pending_foreground_recoveries' "
+        "AND name IN ('sync_foreground_target_insert','sync_foreground_target_delete')) FROM sqlite_schema"
+    ).fetchone()
+    return bool(pending), bool(pending and targets and triggers == 2)
+
+
 def _runtime_schema_current(conn, fingerprint):
-    if not schema_is_current(conn, fingerprint):
-        return False
-    return conn.execute("PRAGMA table_info(pending_foreground_recoveries)").fetchone() is not None
+    return schema_is_current(conn, fingerprint) and _foreground_schema_state(conn)[1]
 
 
 # LLM: RuntimeDB 迁移仅对内部固定表名查询 PRAGMA 元数据，操作失败返回 False；不接受外部表名，不在此执行 DDL 或提交。
@@ -1540,7 +1549,7 @@ class RuntimeWriteFence:
         active = self._connection.in_transaction
         self._connection.commit()
         if active:
-            sqlite_pool.request_wal_checkpoint(self._db_path, self._checkpoint)
+            sqlite_pool.request_wal_checkpoint(self._db_path, self._checkpoint, conn=self._connection)
 
     # 函数用途: 还没有写事务时先拿写锁并在锁内重核代际；语句本身就是 BEGIN 时返回它的游标。
     def _begin_write(self, command):
@@ -1972,18 +1981,22 @@ class RuntimeSchemaMixin:
         # WK-INT: 状态机索引在迁移后统一确保（列可能由 ALTER 补上，基础
         # schema 阶段建索引会因列缺失失败；CREATE IF NOT EXISTS 幂等）。
         # 首次接管只沿按事件类型排的索引找恢复记录。建表、安装触发器、补齐旧待办与结构盖章同事务。
-        installed = conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_foreground_recoveries'"
-        ).fetchone()
+        installed, targets_current = _foreground_schema_state(conn)
         RuntimeSchemaMixin._execute_runtime_schema(conn, _RUNTIME_MIGRATION_SQL)
         if _RARE_EVENT_OLD_INDEX not in {row[1] for row in conn.execute("PRAGMA index_list(runtime_events)")}:
             conn.execute(RARE_EVENT_INDEX_SQL)
+        if targets_current:
+            return
+        conn.execute("DELETE FROM pending_foreground_targets")
         if not installed:
             conn.execute(
                 "INSERT OR IGNORE INTO pending_foreground_recoveries(attempt_id) "
                 "SELECT e.attempt_id FROM runtime_events e "
                 f"WHERE {rare_event('e.')} AND {pending_foreground_event()}"
             )
+        else:
+            # 前一版已有待办时只按尝试号逐个补定位，不遍历已结的事件和会话。
+            conn.execute(project_foreground_targets(inserted=False))
 
     # LLM: RuntimeDB 在调用方同一 schema 事务逐条执行固定 SQL，不使用会隐式提交的 executescript；失败必须由原事务回滚。
     # 函数用途: 执行建表及迁移语句，保持 schema 初始化的原子提交边界。
