@@ -83,6 +83,7 @@ from .capability.task_references import (
 )
 from .collaboration import CollaborationStore
 from .common.step_looks import step_real_path
+from .common.step_looks import workspace_roots as _normalized_workspace_roots
 from .contracts.model_call_ledger import ModelCallLedger
 from .conversation import ConversationStore
 from .conversation.authority import CONVERSATION_REQUEST_ID_ATTR
@@ -170,17 +171,6 @@ from .user_space.runtime_paths import (
     apply_runtime_paths_to_config,
     resolve_runtime_paths_for_agent,
 )
-
-
-# LLM: 将主工作区与附加工作区根统一resolve去重，保证主工作区位于首位。
-# 函数用途: 规范化并去重当前Agent的工作区根路径列表。
-def _normalized_workspace_roots(primary: Path, roots: list[str | Path] | None) -> list[Path]:
-    resolved: list[Path] = []
-    for raw in [primary, *(roots or [])]:
-        path = step_real_path(raw)
-        if path not in resolved:
-            resolved.append(path)
-    return resolved
 
 
 # LLM: 模型端点环境事实(R13c 实锤:任务里需要 LLM 子调用〔翻译/摘要〕时,

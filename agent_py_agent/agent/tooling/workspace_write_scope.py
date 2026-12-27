@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..path_access_policy import PathAccessPolicy
+from ..path_access_policy import PathAccessPolicy, real_path
 from ..workspace_write_context import WorkspaceWriteContext
 from .write_boundary import _boundary_enforces_write_scope, _boundary_paths
 
@@ -16,7 +16,7 @@ from .write_boundary import _boundary_enforces_write_scope, _boundary_paths
 def build_workspace_write_context(
     *, cwd: Path, write_boundary: dict[str, object] | None, path_policy: PathAccessPolicy,
 ) -> WorkspaceWriteContext:
-    cwd = cwd.resolve(strict=False)
+    cwd = real_path(cwd)
     boundary = write_boundary or {}
     if _boundary_enforces_write_scope(boundary):
         roots = tuple(dict.fromkeys(_boundary_paths(boundary.get("allowed_write_roots"), cwd)))

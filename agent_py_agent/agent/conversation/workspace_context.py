@@ -14,20 +14,23 @@ class WorkspaceDirectoryError(ValueError):
 # LLM: 纯路径归一化不创建目录；只有原CLI初始化链可要求must_exist=False，运行时入口仍须现存目录，根级目录和文件始终拒绝。
 # 函数用途: 区分构造前的待创建目录与运行时的现存目录，保留两者共同的路径安全检查。
 def normalize_workspace_directory(value: str | Path, *, must_exist: bool = True) -> Path:
+    from ..common.step_looks import directory_without_links
     from ..path_access_policy import inheritable_resolved_work_root, real_path
 
     if not isinstance(value, (str, Path)) or not str(value).strip():
         raise WorkspaceDirectoryError("工作目录必须是非空路径")
     try:
         candidate = Path(value).expanduser()
-        path = real_path(candidate, strict=must_exist)
+        # 只接受本次内核已核实存在、全程无链接的目录；其余交给完整解析和类型检查。
+        checked = must_exist and directory_without_links(candidate)
+        path = candidate if checked else real_path(candidate, strict=must_exist)
         if not must_exist:
             # 即使叶尚不存在，已有祖先也必须真是目录；不能把文件子路径或悬空链接当待创建目录。
             ancestor = next((item for item in (candidate, *candidate.parents)
                 if item.exists() or item.is_symlink()), None)
             if ancestor is None or not ancestor.resolve(strict=True).is_dir():
                 raise WorkspaceDirectoryError("工作目录的现存祖先必须是目录")
-        if ((must_exist or path.exists()) and not path.is_dir()) or not inheritable_resolved_work_root(path):
+        if (not checked and (must_exist or path.exists()) and not path.is_dir()) or not inheritable_resolved_work_root(path):
             raise WorkspaceDirectoryError("工作目录必须是现存且可继承的具体目录")
         return path
     except (OSError, RuntimeError) as error:

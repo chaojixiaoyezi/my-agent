@@ -8,7 +8,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from .step_looks import step_real_path
+from ..path_access_policy import TASK_ROOT_LAYOUT, is_real_path, real_path
+from .step_looks import step_real_directory
 
 
 # LLM: 每项 owner 持久权威有明确路径字段；插件与自学习 Skill 提案位于原受保护 data 内，调用方不能从包或用户正文重建地址。
@@ -127,7 +128,7 @@ def resolve_my_agent_home(value: str | Path | None = None, env: Mapping[str, str
     source = env if env is not None else os.environ
     env_value = source.get("MY_AGENT_HOME")
     raw = value if value is not None else env_value if env_value else "~/.my-agent"
-    return step_real_path(Path(raw).expanduser())
+    return step_real_directory(Path(raw).expanduser())
 
 
 def home_paths(root: str | Path | None = None) -> MyAgentHomePaths:
@@ -319,25 +320,18 @@ def owner_run_storage_key(identity: str) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
 
 
-# LLM: 恢复材料只认这三类规范任务根（新版 runs 第二层、旧版 tasks 第二层、audits 第一层）；深度差异在这里
-#   一次说清，调用方不得自己数层数或从目录名推断。返回 None 表示"不是规范任务根"。
-# 函数用途: 给定路径，判断它是不是某个规范任务根，并返回该根与任务目录。
+def resolved_work_paths(owner_home: str | Path, task_path: str | Path) -> tuple[Path, Path]:
+    """发布和回收也用这里，须现查。完整目录已证实无链接时，其祖先无需另查。"""
+    owner, path = Path(owner_home).expanduser(), Path(task_path).expanduser()
+    if path.is_relative_to(owner) and is_real_path(path, strict=True):
+        return owner, path
+    return real_path(owner), real_path(path)
+
+
 def canonical_task_root(owner_home: str | Path, task_path: str | Path) -> tuple[Path, Path] | None:
-    owner = Path(owner_home).expanduser().resolve(strict=False)
-    path = Path(task_path).expanduser().resolve(strict=False)
-    candidates = (
-        # 新版运行工作区：runs/<date>/<key>
-        (owner / "runs", 2),
-        # 旧版任务工作区：tasks/<date>/<slug>
-        (owner / "tasks", 2),
-        # Audit 工作区：audits/<audit_id>
-        (owner / "audits", 1),
-    )
-    for root, depth in candidates:
-        if not path.is_relative_to(root) or path == root:
-            continue
-        parts = path.relative_to(root).parts
-        if len(parts) != depth:
-            continue
-        return root, path
+    owner, path = resolved_work_paths(owner_home, task_path)
+    for name, depth in TASK_ROOT_LAYOUT:
+        root = owner / name
+        if path.is_relative_to(root) and len(path.parts) == len(root.parts) + depth:
+            return root, path
     return None

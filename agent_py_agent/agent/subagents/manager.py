@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..common.step_looks import step_real_path
+from ..common.step_looks import workspace_roots as _normalized_workspace_roots
 from .coordination import (
     active_creation_root,
     empty_closeout_barrier,
@@ -794,15 +795,6 @@ def _attach_runtime_db(manager: SubAgentManager) -> None:
         )
     # MANAGED（显式或按 home 推断）：挂载失败即抛，绝不静默降级。
     manager.runtime_db = RuntimeRepository(runtime_db_path(home))
-
-
-def _normalized_workspace_roots(primary: Path, roots: list[str | Path] | None) -> list[Path]:
-    resolved: list[Path] = []
-    for raw in [primary, *(roots or [])]:
-        path = step_real_path(raw)
-        if path not in resolved:
-            resolved.append(path)
-    return resolved
 
 
 def _normalized_template_dirs(primary: Path, dirs: list[str | Path] | None) -> list[Path]:

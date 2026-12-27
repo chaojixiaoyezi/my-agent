@@ -18,7 +18,7 @@ from functools import partial
 from operator import attrgetter
 from typing import ClassVar, Literal
 
-from ...common import cancellation
+from ...common import cancellation, step_looks
 from ...common.mapping_types import is_mapping
 from ...contracts import model_call_ledger
 from ...conversation import agent_tool_approval
@@ -1162,7 +1162,7 @@ def _execute_parallel_segment_steps(request, calls, *, start_idx, bulkhead, park
             with ThreadPoolExecutor(max_workers=len(items), thread_name_prefix="my-agent-tool") as pool:
                 futures = [pool.submit(item.captured_context.run, item.run) for item in items]
                 release_idle_scope_connections()  # S3-3：等待工具线程期间不占本线程的空闲缓存连接。
-                return [future.result() for future in futures]
+                return [step_looks.external_result(future) for future in futures]
         return (yield from await_tool_futures_steps(
             request, futures, before_input_error=partial(_record_completed_before_input_error, request),
             park=park,
@@ -1316,7 +1316,7 @@ def _execute_owned_serial_steps(request, work, *, emit_started=False, park, hand
             )
             execution = executions[0]
         else:
-            execution = future.result()
+            execution = step_looks.external_result(future)
     if promoted and promoted[-1] is not None:
         request.agent._current_run_task_workspace = promoted[-1]
     if isinstance(execution, ToolExecution):

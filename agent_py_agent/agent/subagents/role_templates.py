@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import threading
 from collections import OrderedDict
@@ -20,6 +19,7 @@ from typing import Any
 
 from ..common.nofollow_fs import read_bytes_beneath
 from ..common.owner_memory import MEMORY_WRITE_TOOLS
+from ..common.step_looks import require_owner_directory
 from ..common.value_parsing import StringListOptions, string_list
 from ..tooling.write_boundary import WRITE_TOOL_ORDER
 
@@ -215,7 +215,7 @@ def load_role_template_store(
     exclude_paths: Iterable[Path] = (),
 ) -> RoleTemplateStore:
     directories = _iter_user_template_dirs(user_template_dir)
-    excluded = set(exclude_paths)
+    excluded = set(exclude_paths) if directories else set()
     key = (tuple(str(directory) for directory in directories), tuple(sorted(str(item) for item in excluded)))
     fingerprint = _template_sources_fingerprint(directories, excluded)
     with _ROLE_TEMPLATE_STORE_CACHE_LOCK:
@@ -223,14 +223,16 @@ def load_role_template_store(
         if cached is not None and cached[0] == fingerprint:
             _ROLE_TEMPLATE_STORE_CACHE.move_to_end(key)
             return _role_template_store_copy(cached[1])
-    templates: dict[str, RoleTemplate] = {}
-    issues: list[RoleTemplateIssue] = []
-    source_hashes: dict[str, str] = {}
-    for path in _builtin_template_paths():
-        _load_template_file(path, templates, issues, source="builtin")
-    for directory in directories:
-        _load_user_templates(directory, templates, issues, exclude_paths=excluded, source_hashes=source_hashes)
-    store = RoleTemplateStore(templates=templates, issues=issues, source_hashes=source_hashes)
+    # 内置目录随程序发布。各户从同一份内置库的容器副本开始，只重读自己变过的文件。
+    if directories:
+        store = load_role_template_store()
+        store.issues.extend(fingerprint[1])
+        for path, _ in fingerprint[0]:
+            _load_template_file(path, store.templates, store.issues, source="user", source_hashes=store.source_hashes)
+    else:
+        store = RoleTemplateStore({})
+        for path in _builtin_template_paths():
+            _load_template_file(path, store.templates, store.issues, source="builtin")
     with _ROLE_TEMPLATE_STORE_CACHE_LOCK:
         _ROLE_TEMPLATE_STORE_CACHE[key] = (fingerprint, store)
         _ROLE_TEMPLATE_STORE_CACHE.move_to_end(key)
@@ -246,27 +248,25 @@ def _role_template_store_copy(store: RoleTemplateStore) -> RoleTemplateStore:
                              source_hashes=dict(store.source_hashes))
 
 
-# LLM: 与加载同一枚举规则（内置目录与各用户目录的 *.json，跳过隐藏名与排除路径）；只 lstat 不读内容、不跟随链接，
-#   目录缺失与文件不可 stat 也记入指纹，状态一变即重读。
-# 函数用途: 计算一组角色模板来源文件的身份指纹。
 def _template_sources_fingerprint(directories: list[Path], excluded: set[Path]) -> tuple:
-    entries = [_template_file_identity(path) for path in _builtin_template_paths()]
+    """枚举一次用户文件，解析与核对使用同一批名字，排除路径和隐藏文件不参与。"""
+    entries, issues = [], []
     for directory in directories:
-        if not directory.exists():
-            entries.append((str(directory), None))
+        try:
+            require_owner_directory(directory)
+        except OSError as exc:
+            issues.append(RoleTemplateIssue("", str(directory), str(exc)))
             continue
-        entries.extend(_template_file_identity(path) for path in sorted(directory.glob("*.json"))
-                       if not path.name.startswith(".") and path not in excluded)
-    return tuple(entries)
-
-
-# 函数用途: 取单个模板文件的 (路径, ino, 大小, mtime, ctime) 身份；不可 stat 记 None。
-def _template_file_identity(path: Path) -> tuple:
-    try:
-        info = os.stat(path, follow_symlinks=False)
-    except OSError:
-        return (str(path), None)
-    return (str(path), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        for path in sorted(directory.glob("*.json")):
+            if path.name.startswith(".") or path in excluded:
+                continue
+            try:
+                info = path.lstat()
+                identity = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+            except OSError:  # absent: 名字存在但无法核实名字对应的文件，加载时仍会给出原诊断。
+                identity = None
+            entries.append((path, identity))
+    return tuple(entries), tuple(issues)
 
 
 def template_for_role(
@@ -453,22 +453,6 @@ def _iter_user_template_dirs(value: str | Path | Iterable[str | Path] | None) ->
     if isinstance(value, (str, Path)):
         return [Path(value)]
     return [Path(item) for item in value if str(item).strip()]
-
-
-def _load_user_templates(
-    directory: Path,
-    templates: dict[str, RoleTemplate],
-    issues: list[RoleTemplateIssue],
-    *,
-    exclude_paths: set[Path] | None = None,
-    source_hashes: dict[str, str] | None = None,
-) -> None:
-    if not directory.exists():
-        return
-    for path in sorted(directory.glob("*.json")):
-        if path.name.startswith(".") or path in (exclude_paths or set()):
-            continue  # 跳过隐藏文件(如 macOS 打包产生的 ._ AppleDouble 元数据,二进制非 JSON)
-        _load_template_file(path, templates, issues, source="user", source_hashes=source_hashes)
 
 
 def _builtin_template_paths() -> list[Path]:

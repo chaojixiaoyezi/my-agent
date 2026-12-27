@@ -30,6 +30,7 @@ from ..backends.errors import (
 from ..capability import method_carry, package_selection_runtime, subagent_package_entries
 from ..common.cancellation import ToolCancelled
 from ..common.continuation import finish_immediate_steps
+from ..common.step_looks import step_real_path
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.gates.tool_guardrail import (
     consecutive_same_failure_count,
@@ -656,13 +657,13 @@ def _conversation_visible_write_roots(
     task_root: str,
 ) -> list[str]:
     try:
-        internal = Path(task_root).expanduser().resolve(strict=False)
+        internal = step_real_path(Path(task_root).expanduser())
     except (OSError, RuntimeError, ValueError):
         return []
     visible: list[str] = []
     for raw in _string_sequence(boundary.get("allowed_write_roots")):
         try:
-            candidate = Path(raw).expanduser().resolve(strict=False)
+            candidate = step_real_path(Path(raw).expanduser())
         except (OSError, RuntimeError, ValueError):
             continue
         if candidate == internal or candidate.is_relative_to(internal):

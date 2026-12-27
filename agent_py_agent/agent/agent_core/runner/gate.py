@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from ...common.step_looks import external_result
 from ...concurrency import DurableDaemonThreadPoolExecutor
 from ...runtime_errors import runtime_error_report
 from ...subagents.manager_runner_result_payload import RecordRunnerResultParams
@@ -218,7 +219,7 @@ def _collect_runner_future_result(
     from .session_pool import _raise_unsettled_worker_error
 
     try:
-        return future.result()
+        return external_result(future)
     except Exception as exc:
         try:
             _raise_unsettled_worker_error(exc)

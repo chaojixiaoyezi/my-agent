@@ -10,6 +10,7 @@ ActionPolicy（审计记录）与 concurrency（当前轮调度投影）共用�
 
 from pathlib import Path
 
+from ..common.step_looks import step_real_path
 from .models import resource_scopes_for_runtime_policy
 from .registry_workspace import effective_registry_cwd
 
@@ -53,7 +54,7 @@ def authoritative_workspace_scopes(
         )
     scopes: list[str] = []
     root = Path(workspace_root)
-    cwd = effective_registry_cwd(root, write_boundary or {}).resolve()
+    cwd = None
     kinds = getattr(policy.resource_scopes, "parameter_kinds", None) or {}
     domains = getattr(policy.resource_scopes, "resource_domains", None) or {}
     for name in names:
@@ -81,16 +82,15 @@ def authoritative_workspace_scopes(
                 scopes.append(f"logical:{domain}:{text}")
             continue
         if value is None:
+            if cwd is None:
+                cwd = step_real_path(effective_registry_cwd(root, write_boundary or {}))
             scopes.append(f"workspace:{cwd}")
             continue
         items = value if isinstance(value, list) else [value]
         for item in items:
             if not isinstance(item, str) or not str(item).strip():
                 continue
-            if Path(item).is_absolute():
-                path = Path(item).resolve()
-            else:
-                path = (root / item).resolve(strict=False)
+            path = step_real_path(root / item)
             scopes.append(f"workspace:{path}")
     scopes.extend(
         str(scope) for scope in additional_scopes if str(scope or "").strip()

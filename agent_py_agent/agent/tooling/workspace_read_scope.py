@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..path_access_policy import PathAccessPolicy
+from ..path_access_policy import PathAccessPolicy, real_path
 from ..workspace_read_context import WorkspaceReadContext
 from .runtime_boundary import exact_read_roots
 
@@ -16,7 +16,7 @@ def build_workspace_read_context(
     *, cwd: Path, write_boundary: dict[str, object] | None,
     path_policy: PathAccessPolicy, granted_external_roots: tuple[Path, ...],
 ) -> WorkspaceReadContext:
-    cwd = cwd.resolve(strict=False)
+    cwd = real_path(cwd)
     exact = exact_read_roots(write_boundary, cwd)
     roots = (cwd,) if exact is None else _intersect_roots((cwd,), exact)
     return WorkspaceReadContext(

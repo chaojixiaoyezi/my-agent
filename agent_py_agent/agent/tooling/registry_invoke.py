@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
+from ..common import step_looks
 from ..common.cancellation import ToolCancelled, bind_cancellation_token
 from ..common.log_redaction import redact_sensitive_text
 from ..common.owner_write_errors import ToolWriteContextUnavailable
@@ -1121,6 +1122,8 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
             effect_outcome="not_started" if not handler_started or _host_error_not_started(exc) else "",
         )
     finally:
+        if handler_started:
+            step_looks.after_external_change()
         if armed_cred_use is not None:
             disarm_fn = getattr(armed_cred_use, "disarm", None)
             if callable(disarm_fn):

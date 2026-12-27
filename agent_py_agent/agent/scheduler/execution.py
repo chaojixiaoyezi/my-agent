@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING
 
+from ..common.step_looks import external_result
 from . import watchdog
 from .delivery_policy import TARGET_DELIVERY_MODES
 from .effect_scope import _canonical_scheduled_root
@@ -645,7 +646,7 @@ def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
                         partial(_execute_pre_script_tool, agent, params, arguments,
                                 partial(_pre_script_authority, agent, service, replace(claim, run=dict(run))))),
                 run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt))
-            result = future.result()
+            result = external_result(future)
         if isinstance(result, dict) and result.get("status") == "skipped":
             return {**result, "status": "skipped"}
         ok, output = result
@@ -834,7 +835,7 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
                     partial(_execute_target_tool, agent, params, claim.run['execution_target'], on_target_start=record_start)),
                 run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt,
                                                           conversation=False))
-            result = future.result()
+            result = external_result(future)
         if is_interrupted():
             raise InterruptedError('定时资产执行已中断')
         if isinstance(result, dict) and result.get('status') == 'skipped':

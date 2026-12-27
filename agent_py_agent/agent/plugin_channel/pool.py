@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextvars import Context
 from dataclasses import dataclass, field
 
+from ..common.step_looks import after_external_change
 from ..concurrency import daemon_executor
 
 logger = logging.getLogger(__name__)
@@ -255,7 +256,9 @@ class PluginChannelPool:
             if not connection.starting:
                 self._launch_start(connection, call.owner)
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or not connection.start_event.wait(remaining):
+        ready = remaining > 0 and connection.start_event.wait(remaining)
+        after_external_change()
+        if not ready:
             raise PluginChannelTimeout("插件连接启动超时")
         error = connection.start_error
         if error is not None:

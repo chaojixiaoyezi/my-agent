@@ -320,26 +320,18 @@ class PathAccessPolicy:
     ) -> PathAccessPolicy:
         memo: dict[str, Path] = {}
         normalized_mode = normalize_path_access_mode(mode)
-        if _current_user_home is _default_current_user_home:
-            try:
-                home = _resolve_root_path(Path.home(), memo)
-            except (OSError, RuntimeError, ValueError):
-                home = None
-        else:
-            home = _current_user_home()
-        roots = _resolve_dangerous_roots(dangerous_roots or DEFAULT_DANGEROUS_PATH_ROOTS, memo)
         scope = _resolve_normalized_root(owner_scope_root, memo) if owner_scope_root else None
+        home = _current_user_home() if scope is None else None
+        if home is not None:
+            memo[str(home)] = home
+        roots = _resolve_dangerous_roots(dangerous_roots or DEFAULT_DANGEROUS_PATH_ROOTS, memo)
         # 当前用户 home 的整根放行只属于无 owner scope 的本地管理员：root 部署时否则会误伤
         # /root/my-agent-src。远程 owner 必须保留 /root 等宿主 home 危险根；它自己的数据目录会先经
         # MY_AGENT_HOME + owner_scope_root 窄白名单放行，不能借宿主进程身份读取 /root/secret。
-        if scope is None:
-            roots = tuple(root for root in roots if root is not None and root != home)
-        else:
-            roots = tuple(root for root in roots if root is not None)
-        roots = _share_resolved_roots(tuple(dict.fromkeys(roots)))
+        roots = _share_resolved_roots(tuple(dict.fromkeys(root for root in roots if root != home)))
         data_root = _resolve_normalized_root(agent_home_root, memo) if agent_home_root else None
         if data_root is None:
-            data_root = _home_root_from_owner_scope(scope) if scope else _my_agent_home_root()
+            data_root = (_data_root_above(scope) if scope else None) or _my_agent_home_root()
         exclusive = tuple(dict.fromkeys(path for value in host_exclusive_roots if (path := _resolve_normalized_root(value, memo)) is not None))
         workspaces = tuple(dict.fromkeys(path for value in workspace_roots if (path := _resolve_normalized_root(value, memo)) is not None))
         return cls(mode=normalized_mode, dangerous_roots=roots, owner_scope_root=scope, agent_home_root=data_root,
@@ -355,14 +347,14 @@ class PathAccessPolicy:
     def check(self, path: str | Path) -> PathAccessDecision:
         return self._check_target(path)[1]
 
-    def _resolve_target(self, path: str | Path) -> Path:
+    def _resolve_target(self, path: str | Path) -> tuple[Path, Path]:
         resolved, verified_parent = _resolve_access_leaf(Path(path).expanduser(), self.agent_home_root)
-        return resolved if verified_parent else _canonical_host_path(resolved, self.agent_home_root)
+        return resolved, resolved if verified_parent else _canonical_host_path(resolved, self.agent_home_root)
 
     def _check_target(self, path: str | Path) -> tuple[Path | None, PathAccessDecision]:
         """保留读门核验的同一目标，写门和墙外授权不再用原拼写重新解析。"""
         try:
-            resolved = self._resolve_target(path)
+            _, resolved = self._resolve_target(path)
         except (OSError, RuntimeError, ValueError):
             return None, PathAccessDecision(False, "PATH_RESOLUTION_FAILED", "路径解析失败，请检查路径是否有效。")
         return resolved, self._read_decision(resolved)
@@ -402,7 +394,7 @@ class PathAccessPolicy:
     # 函数用途: 目标是宿主配置时返回 PATH_HOST_CONFIG_WRITE_BLOCKED，是宿主运行状态时返回 PATH_HOST_STATE_WRITE_BLOCKED。
     def host_write_decision(self, path: str | Path) -> PathAccessDecision:
         try:
-            resolved = self._resolve_target(path)
+            _, resolved = self._resolve_target(path)
         except (OSError, RuntimeError, ValueError):
             return PathAccessDecision(False, "PATH_RESOLUTION_FAILED", "路径解析失败，请检查路径是否有效。")
         return self._host_write_decision(resolved)
@@ -502,7 +494,7 @@ class PathAccessPolicy:
     # 函数用途: 返回路径所在的宿主托管存储根；不在其中返回 None。
     def host_managed_store(self, path: str | Path) -> Path | None:
         try:
-            resolved = self._resolve_target(path)
+            _, resolved = self._resolve_target(path)
         except (OSError, RuntimeError, ValueError):
             return None
         return self._business_aggregate_store_of(resolved) or self._host_managed_store_of(resolved)
@@ -559,17 +551,26 @@ class PathAccessPolicy:
         self, resolved: Path, granted_external_roots: tuple[Path, ...],
         *, external_policy: PathAccessPolicy | None = None,
     ) -> PathAccessDecision:
-        target, decision = self._check_target(resolved)
-        if target is None or decision.code != "PATH_OWNER_SCOPE_BLOCKED":
-            return decision
-        if not any(_is_relative_to(target, root) for root in granted_external_roots):
-            return decision
+        try:
+            return self.resolve_for_read(resolved, granted_external_roots, external_policy=external_policy)[1]
+        except (OSError, RuntimeError, ValueError):
+            return PathAccessDecision(False, "PATH_RESOLUTION_FAILED", "路径解析失败，请检查路径是否有效。")
+
+    def resolve_for_read(self, path: Path, granted_external_roots: tuple[Path, ...] = (),
+                         *, external_policy: PathAccessPolicy | None = None) -> tuple[Path, PathAccessDecision]:
+        """同一次现场解析交出实际访问位置与裁决。宿主别名仅用于裁决，保留调用方的路径拼写。"""
+        resolved, target = self._resolve_target(path)
+        decision = self._read_decision(target)
+        if decision.code != "PATH_OWNER_SCOPE_BLOCKED" or not any(
+                target.is_relative_to(root) for root in granted_external_roots):
+            return resolved, decision
         policy = external_policy or PathAccessPolicy.from_values(
             mode=self.mode, dangerous_roots=self.dangerous_roots, agent_home_root=self.agent_home_root,
             host_exclusive_roots=self.host_exclusive_roots, workspace_roots=self.workspace_roots,
             business_aggregate_roots=self.business_aggregate_roots,
         )
-        return policy._read_decision(target) if policy.agent_home_root == self.agent_home_root else policy.check(target)
+        decision = policy._read_decision(target) if policy.agent_home_root == self.agent_home_root else policy.check(target)
+        return resolved, decision
 
     # LLM: 在my-agent数据根内执行多租户owner级隔离裁决，仅放行当前owner私有子树与只读共享资源目录。
     # 函数用途: 判断目标路径在多用户owner隔离围栏内是否允许访问。
@@ -700,11 +701,23 @@ def _kernel_path(text: str) -> str:
 
 
 # LLM: 一句话里要问六七十次规范位置，逐级查看每次十来眼，所以先直接问内核：它报出的真实路径与要的路径一字不差，路上就
-#   没有链接。末尾几级还不存在时往上找到存在的那一级，并确认紧接着的那一级不是断掉的链接。不是 Linux、带 .. 或答不上来都算 False。
+#   没有链接。末尾几级还不存在时往上找到存在的那一级，并确认紧接着的那一级不是断掉的链接。macOS 由内核拒绝任一级链接，带 .. 或答不上来都算 False。
 # 函数用途: 问一个路径是不是已经是规范位置，通常只要一次打开；strict 时最后一级也必须存在。
 def is_real_path(target: Path, *, strict: bool = False) -> bool:
-    if not NAME_ONLY or not target.is_absolute() or ".." in target.parts:
+    if target.anchor != "/" or ".." in target.parts:
         return False
+    if not NAME_ONLY:
+        # absent: 无整条路径拒绝链接的内核标志时，由完整解析逐级判断。
+        if not hasattr(os, "O_NOFOLLOW_ANY"):
+            return False
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW_ANY)
+        except FileNotFoundError:  # absent: 内核在无链接前缀下确认缺失，严格解析仍须报告具体位置。
+            return not strict
+        except OSError:  # absent: 非目录、链接或权限不足时不能据此判断原路径。
+            return False
+        os.close(fd)
+        return True
     try:
         return _kernel_path(str(target)) == str(target)
     except FileNotFoundError:  # absent: the name itself is not there yet; its folder decides
@@ -790,7 +803,7 @@ def resolve_access_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(resolved.values()))
 
 
-def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
+def _verified_dir_location(path: Path, read_name: Callable[[int], bytes | None] = _directory_real_path) -> tuple[tuple[int, int], bytes] | None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         descriptor = os.open(path, flags)
@@ -798,7 +811,7 @@ def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
         return None
     try:
         info = os.fstat(descriptor)
-        real = _directory_real_path(descriptor)
+        real = read_name(descriptor)
     except OSError:
         return None
     finally:
@@ -857,45 +870,20 @@ def _resolve_root_path(raw: Path, _memo: dict[str, Path] | None = None) -> Path:
     key = str(raw)
     if _memo is not None and key in _memo:
         return _memo[key]
-    if _memo is not None and raw.is_absolute() and raw.name not in ("", ".") and ".." not in raw.parts:
-        parent_resolved = _memo.get(str(raw.parent))
-        if parent_resolved is not None:
-            candidate = parent_resolved / raw.name
-            try:
-                leaf = os.lstat(candidate)
-            except FileNotFoundError:
-                _memo[key] = candidate
-                return candidate
-            except OSError:
-                leaf = None
-            if leaf is not None and not stat.S_ISLNK(leaf.st_mode):
-                _memo[key] = candidate
-                return candidate
+    deep = os.name != "nt" and raw.is_absolute() and len(raw.parts) >= 8 and ".." not in raw.parts
     if is_real_path(raw):
-        if _memo is not None:
-            _memo[key] = raw
-        return raw
-    deep_posix = os.name != "nt" and raw.is_absolute() and len(raw.parts) >= 8 and ".." not in raw.parts
-    if deep_posix:
-        cache = _RESOLVED_ROOT_DIRS
-        entry = cache.get(key)
-        if entry is not None:
-            resolved, identity, real = entry
-            if resolved == raw and _verified_dir_location(raw) == (identity, real):
-                if _memo is not None:
-                    _memo[key] = resolved
-                return resolved
-    resolved = resolve_access_path(raw) if deep_posix and _F_GETPATH is not None else raw.resolve(strict=False)
-    if deep_posix and resolved == raw:
-        raw_bytes = os.fsencode(key)
-        location = _verified_dir_location(raw)
-        if location is not None and location[1] == raw_bytes:
-            new_entry = (resolved, location[0], raw_bytes)
-            cache = _RESOLVED_ROOT_DIRS
-            if len(cache) >= 256:
-                _RESOLVED_ROOT_DIRS = {key: new_entry}
-            else:
-                cache[key] = new_entry
+        resolved = raw
+    elif (deep and (held := _RESOLVED_ROOT_DIRS.get(key)) and held[0] == raw
+          and _verified_dir_location(raw) == held[1:]):
+        resolved = held[0]
+    else:
+        resolved = resolve_access_path(raw) if deep and _F_GETPATH is not None else raw.resolve(strict=False)
+        if deep and resolved == raw:
+            location = _verified_dir_location(raw)
+            if location is not None and location[1] == os.fsencode(key):
+                if len(_RESOLVED_ROOT_DIRS) >= 256:
+                    _RESOLVED_ROOT_DIRS = {}
+                _RESOLVED_ROOT_DIRS[key] = (resolved, *location)
     if _memo is not None:
         _memo[key] = resolved
     return resolved
@@ -914,38 +902,34 @@ def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) ->
                 continue
             paths[str(raw)] = raw
 
-    # 独立插件 SDK 只携带本文件；宿主已加载目录核验模块时才可借用它的可信目录戳。
-    links: set[str] = set()
+    # 固定的系统根与禁止继承的根共用本步结论。可编辑的配置、家目录及其下的链接每次现查。
     settled = sys.modules.get(f"{__package__}.common.settled_files")
     if settled is not None and "kinds_now" in vars(settled) and os.name == "posix":
-        if NAME_ONLY:
-            memo.setdefault("/", Path("/"))
         groups: dict[Path, list[Path]] = {}
-        for raw in paths.values():
+        for key, raw in paths.items():
+            if key in memo or key in UNINHERITABLE_ROOT_DIRS or key in DEFAULT_DANGEROUS_PATH_ROOTS:
+                continue
             if raw.anchor == "/" and raw.name and ".." not in raw.parts:
                 groups.setdefault(raw.parent, []).append(raw)
         for parent, members in groups.items():
             try:
-                folder = _resolve_root_path(parent, memo) if parent.name else parent
-                kind, modes = settled.kinds_now(str(folder), tuple(p.name for p in members))
-            # keep: 整组无法核对时保留每个声明，下面逐个解析。
-            except (OSError, RuntimeError, ValueError):
+                folder = (_system_root_path(str(parent)) if str(parent) in UNINHERITABLE_ROOT_DIRS
+                          else _resolve_root_path(parent, memo))
+                kind, modes = settled.kinds_now(folder, tuple(p.name for p in members))
+            except (OSError, RuntimeError, ValueError):  # keep: 整组无法核对时保留每个声明，下面逐个解析。
                 continue
             if kind == stat.S_IFDIR:
                 for raw, mode in zip(members, modes, strict=True):
                     if mode != stat.S_IFLNK:
                         memo[str(raw)] = folder / raw.name
-                    else:
-                        # 已经确认是链接，直接逐级解析；不再先打开一次来判断是否没有链接。
-                        links.add(str(raw))
     result = []
     for key, raw in paths.items():
         try:
-            if key in links and key not in memo:
-                memo[key] = _system_root_path(key) if key in UNINHERITABLE_ROOT_DIRS else raw.resolve(strict=False)
-            result.append(memo[key] if key in memo else _resolve_root_path(raw, memo))
-        # absent: 当前声明没有可解析的位置，其他声明继续有效。
-        except (OSError, RuntimeError, ValueError):
+            if key not in memo:
+                system = key in UNINHERITABLE_ROOT_DIRS or key in DEFAULT_DANGEROUS_PATH_ROOTS
+                memo[key] = _system_root_path(key) if system else _resolve_root_path(raw)
+            result.append(memo[key])
+        except (OSError, RuntimeError, ValueError):  # absent: 当前声明没有可解析的位置，其他声明继续有效。
             continue
     return tuple(result)
 
@@ -978,9 +962,6 @@ def _current_user_home() -> Path | None:
         return None
 
 
-_default_current_user_home = _current_user_home
-
-
 # LLM: 解析MY_AGENT_HOME环境变量或默认~/.my-agent根目录，用于豁免危险根下的自身数据目录。
 # 函数用途: 返回当前生效的my-agent宿主数据根目录路径。
 def _my_agent_home_root() -> Path | None:
@@ -991,20 +972,6 @@ def _my_agent_home_root() -> Path | None:
         return _resolve_root_path(Path(os.path.expandvars(raw)).expanduser())
     except (OSError, RuntimeError, ValueError):
         return None
-
-
-# LLM: 从已可信的owner_scope_root向上反推规范my-agent数据根目录，兼容未导出MY_AGENT_HOME的自定义宿主根。
-# 函数用途: 根据owner专属目录路径推导所属的my-agent宿主根目录。
-def _home_root_from_owner_scope(owner_scope_root: Path) -> Path | None:
-    """Derive the canonical my-agent home from an already trusted owner path.
-
-    Runtime configs may point at a non-default home without exporting
-    ``MY_AGENT_HOME``.  The owner scope itself is the structured authority, so
-    shared/cross-owner decisions must not fall back to a process-global env
-    guess.
-    """
-
-    return agent_home_root_for_owner(owner_scope_root) or _my_agent_home_root()
 
 
 # LLM: 任何需要区分"用户工作目录"与"my-agent 运行记录区"的模块都必须用这一个推导，
@@ -1689,13 +1656,24 @@ def granted_external_work_roots(write_boundary: object, owner_scope: object) -> 
     return tuple(granted)
 
 
-# 函数用途: 不可继承的系统目录同时出现在危险根时，同一步共用它的真实位置。独立 SDK 仍直接解析。
+# 固定系统目录按步共用位置。相邻目录共用真实父目录，不能把同样的结论用于用户目录。
 def _system_root_path(item: str) -> Path:
     step = sys.modules.get(f"{__package__}.common.step_looks")
-    resolve = Path(item).resolve
-    if step is not None and "once" in vars(step) and os.name == "posix":
-        return step.once(("system work root", item), resolve)
-    return resolve()
+    if step is None or "in_step" not in vars(step) or os.name != "posix" or not step.in_step():
+        return real_path(item)
+
+    def resolve():
+        parent, name = os.path.split(item)
+        if parent not in ("", "/") and item not in UNINHERITABLE_ROOT_DIRS:
+            try:
+                candidate = _system_root_path(parent) / name
+                if step.kind(candidate) != stat.S_IFLNK:
+                    return candidate
+            except OSError:  # keep: 父目录不可查时仍按原来的非严格解析保留这条系统边界。
+                return real_path(item)
+        return real_path(item)
+
+    return step.once(("system work root", item), resolve)
 
 
 # LLM: 唯一权威常量仍是 UNINHERITABLE_ROOT_DIRS；这里只补每个常量当前宿主上的解析形态，供归一化后的路径比对。

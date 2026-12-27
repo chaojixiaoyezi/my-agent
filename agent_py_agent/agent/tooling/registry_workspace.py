@@ -19,6 +19,7 @@ from ..common.nofollow_fs import (
     open_readonly_file_beneath,
 )
 from ..common.step_looks import step_real_path
+from ..path_access_policy import real_path
 
 _JUNCTION_REPARSE_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", -1)
 
@@ -257,12 +258,12 @@ def effective_registry_cwd(
     frozen = workspace_ref_from_boundary(write_boundary)
     if frozen is not None:
         return frozen.root
-    root = Path(workspace_root).expanduser().resolve(strict=False)
+    root = real_path(Path(workspace_root).expanduser())
     boundary = write_boundary if isinstance(write_boundary, dict) else {}
     raw_execution_cwd = str(boundary.get("execution_cwd") or "").strip()
     if not raw_execution_cwd:
         return root
     try:
-        return Path(raw_execution_cwd).expanduser().resolve(strict=False)
+        return real_path(Path(raw_execution_cwd).expanduser())
     except (OSError, RuntimeError, ValueError):
         return root

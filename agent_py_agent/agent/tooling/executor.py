@@ -30,6 +30,7 @@ from ..contracts.idempotency import BusinessEffectIdentity
 from ..contracts.tool_operation_reference import ToolOperationReference
 from ..io.sqlite_connection import sqlite_error_details
 from ..local_storage import ToolOperationRecord
+from ..path_access_policy import real_path
 from ..plugin_events.decision_ledger import PLUGIN_GATE_DECISION_EVIDENCE_KEY
 from ..plugin_events.points import EventPointContext
 from ..runtime_db.managed_operation_store import (
@@ -661,7 +662,7 @@ def _normalized_call(
 
 
 def _trusted_context(request: ToolExecutorRequest) -> dict[str, Any]:
-    root = request.workspace_root.resolve(strict=False)
+    root = real_path(request.workspace_root)
     effective_cwd = effective_registry_cwd(root, request.write_boundary)
     run_scope: dict[str, Any] = {
         "run_id": request.call.run_id,

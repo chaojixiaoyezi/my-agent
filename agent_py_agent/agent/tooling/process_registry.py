@@ -27,6 +27,7 @@ from weakref import WeakSet, WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
 from ..common.process_spawn import spawn_run
+from ..common.step_looks import after_external_change
 from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from ..common.subprocess_supervision import pidfd_signal_verified, pidfd_supported
 from .process_scope import ProcessAccessScope
@@ -1783,6 +1784,13 @@ def capture_process_birth_token(pid: int) -> str:
 
 def observe_owned_posix_root(process: subprocess.Popen) -> bool | None:
     """直接子进程仍钉住时返回是否退出；无法核验时返回 None。"""
+    exited = _observe_unreaped_root(process)
+    if exited or process.returncode is not None:
+        after_external_change()
+    return exited
+
+
+def _observe_unreaped_root(process: subprocess.Popen) -> bool | None:
     if process.returncode is not None or signal.getsignal(signal.SIGCHLD) is signal.SIG_IGN:
         return None
     try:

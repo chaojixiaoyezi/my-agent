@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TypeVar
 
+from ..common.step_looks import after_external_change
 from ..concurrency.interrupt import (
     InterruptHandle,
     _ThreadExitObservation,
@@ -178,6 +179,7 @@ def call_with_deadline(
             if wait_for_exit:
                 _wait_original_call_exit(call, deadline)
         finally:
+            after_external_change()
             with _CALL_LOCK:
                 _reap_calls_locked()
 

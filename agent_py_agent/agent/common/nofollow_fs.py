@@ -813,13 +813,12 @@ def resolve_existing_symlink_anchor(anchor: str | Path) -> Path:
 # LLM: 私有写/私有锁共用的“最近已存在祖先”拆分（pbfix 2026-10-04：原来 6 处各抄一遍同样的循环）：
 #   从路径向上找到第一个存在（或为符号链接）的段，返回它和其余缺失段；调用方决定新建还是拒绝。
 # 函数用途: 把路径拆成“已存在的最近祖先 + 其余缺失段（相对该祖先，按路径顺序）”。
-def split_existing_anchor(path: str | Path) -> tuple[Path, tuple[str, ...]]:
+def split_existing_anchor(path: str | Path, *, resolve_parent: bool = False) -> tuple[Path, tuple[str, ...]]:
     anchor = Path(path)
     parts: tuple[str, ...] = ()
     while True:
         try:
-            os.lstat(anchor)
-            break
+            info = os.lstat(anchor)
         except OSError as exc:
             if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
                 raise
@@ -828,6 +827,10 @@ def split_existing_anchor(path: str | Path) -> tuple[Path, tuple[str, ...]]:
                 break
             parts = (anchor.name, *parts)
             anchor = parent
+        else:
+            if resolve_parent and parts and stat.S_ISLNK(info.st_mode):
+                anchor = resolve_existing_symlink_anchor(anchor)
+            break
     return anchor, parts
 
 
@@ -847,10 +850,9 @@ def ensure_private_dir(directory: str | Path, *, canonical_root: str | Path | No
         else:
             os.close(open_directory_beneath(root, parts, create=True))
         return
-    anchor, parts = split_existing_anchor(Path(os.path.abspath(directory)))
+    root, parts = split_existing_anchor(Path(os.path.abspath(directory)), resolve_parent=True)
     if not parts:
         return
-    root = resolve_existing_symlink_anchor(anchor)
     if not _supports_dir_fd():
         _portable_directory(root, parts, create=True)
         return

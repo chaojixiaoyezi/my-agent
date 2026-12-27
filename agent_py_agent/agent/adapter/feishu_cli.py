@@ -12,8 +12,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..common.config_paths import PACKAGE_ROOT
 from ..common.process_spawn import spawn_popen
-from ..path_access_policy import real_path
 
 PROTOCOL = "my-agent.feishu-cli.v1"
 # 飞书CLI标准输出最多接收的字节数，超过预算不解析为成功结果。
@@ -40,7 +40,7 @@ class UserCloudIdentity:
 def cli_binary() -> Path:
     machine = {"amd64": "x86_64", "aarch64": "arm64"}.get(platform.machine().lower(), platform.machine().lower())
     name = f"feishu-cli-host.{platform.system().lower()}-{machine}"
-    path = real_path(__file__).parents[2] / "vendor" / "bin" / name
+    path = PACKAGE_ROOT / "vendor" / "bin" / name
     if not path.is_file() or path.is_symlink() or not os.access(path, os.X_OK):
         raise FileNotFoundError("随包飞书 CLI 后端未安装。")
     return path

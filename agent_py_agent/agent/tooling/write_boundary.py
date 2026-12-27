@@ -29,6 +29,9 @@ from ..path_access_policy import (
     PathAccessPolicy,
     data_root_from_boundary,
     frozen_tool_external_roots,
+    real_path,
+    resolve_access_path,
+    resolve_access_paths,
 )
 
 # 原导入入口复用同一份内置文件写声明。
@@ -266,7 +269,7 @@ def validate_write_boundary(
 
     write_boundary = write_boundary or {}
     enforces_scope = _boundary_enforces_write_scope(write_boundary)
-    roots = _normalized_workspace_roots(workspace_root, workspace_roots)
+    roots = list(resolve_access_paths(Path(raw) for raw in (workspace_root, *(workspace_roots or ()))))
     # 数据根取写边界里宿主解析出的 owner home（H3 二审：与文件工具同一来源，不能只看环境变量）。
     path_policy = PathAccessPolicy.from_values(mode=path_access_mode, dangerous_roots=path_dangerous_roots,
                                                owner_scope_root=owner_scope_root,
@@ -457,8 +460,8 @@ def _forbidden_root_blocks_target(target: Path, root: Path, allowed_roots: list[
 def ordered_write_scope_roots(
     allowed_roots: tuple[Path, ...], forbidden_roots: tuple[Path, ...],
 ) -> tuple[tuple[Path, bool], ...]:
-    rules = {(Path(root).resolve(strict=False), True) for root in allowed_roots}
-    rules.update((Path(root).resolve(strict=False), False) for root in forbidden_roots)
+    rules = {(resolve_access_path(Path(root)), True) for root in allowed_roots}
+    rules.update((resolve_access_path(Path(root)), False) for root in forbidden_roots)
     return tuple(sorted(rules, key=lambda item: (len(item[0].parts), str(item[0]), not item[1])))
 
 
@@ -547,23 +550,14 @@ def _resolve_boundary_path(
     workspace_roots: list[Path] | None = None,
 ) -> Path:
     text = _path_text(raw_path)
-    root = workspace_root.resolve(strict=False)
     candidate = Path(text)
     if not candidate.is_absolute():
+        root = workspace_roots[0] if workspace_roots else real_path(workspace_root)
         candidate = root / candidate
     try:
-        resolved = candidate.resolve(strict=False)
+        resolved = resolve_access_path(candidate)
     except (OSError, RuntimeError) as exc:
         raise ValueError("路径解析失败，请检查路径是否有效。") from exc
-    return resolved
-
-
-def _normalized_workspace_roots(primary: Path, roots: list[Path] | None) -> list[Path]:
-    resolved: list[Path] = []
-    for raw in [primary, *(roots or [])]:
-        path = Path(raw).resolve(strict=False)
-        if path not in resolved:
-            resolved.append(path)
     return resolved
 
 

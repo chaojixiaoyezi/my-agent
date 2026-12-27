@@ -8,13 +8,16 @@ from __future__ import annotations
 它刻意和 `agent_config.yaml` 分开，避免主配置文件越来越像一个杂物间。
 """
 
+import stat
 import threading
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.cache_freshness import cache_entry_trustworthy
+from ..common.config_paths import PACKAGE_ROOT
 from .config_diagnostics import ConfigParseDiagnostic
 from .config_io import load_simple_yaml
 
@@ -25,7 +28,7 @@ _CAPABILITY_CONFIG_CACHE: OrderedDict[
 # 能力路由配置进程内缓存的最大条目数。
 _CAPABILITY_CONFIG_CACHE_MAX_SIZE = 64
 
-_BUNDLED_CAPABILITY_CONFIG_PATH = (Path(__file__).resolve().parents[2] / 'config' / 'capability_config.yaml').resolve()
+_BUNDLED_CAPABILITY_CONFIG_PATH = (PACKAGE_ROOT / 'config' / 'capability_config.yaml').resolve()
 
 # 本人身份（user_access_token）各能力需要的飞书用户 scope，唯一来源：默认申请清单、授权指引、消息/云文档读取的
 #   权限事实与报错都从这张表取，不在别处另写。新增本人能力只改这里，再同步模板 YAML 与部署说明。
@@ -612,16 +615,24 @@ def load_capability_config_report(
     config_path: str | Path | None = None,
 ) -> tuple[CapabilityConfig, tuple[ConfigParseDiagnostic, ...]]:
     path = Path(config_path) if config_path is not None else resolve_capability_config_path()
+    config, diagnostics = step_looks.file_look(path, _config_report, lambda: _config_report(path))
+    return _copy_capability_config(config), diagnostics
+
+
+def _config_report(path: Path):
+    if step_looks.require_owner_directory(path.parent) is not None:
+        entry = step_looks.entry(path)
+        if entry is not None and stat.S_ISLNK(entry.st_mode):
+            raise ValueError(f"个人能力配置为符号链接，未加载。请恢复普通文件 {path}")
     stat_key = _config_stat_key(path)
-    cacheable = stat_key[1] != -1 and cache_entry_trustworthy(max(stat_key[-2:]))
+    cacheable = stat_key[1] != -1 and cache_entry_trustworthy(max(stat_key[-2:]) + step_looks.looked_ago_ns())
     with _CAPABILITY_CONFIG_CACHE_LOCK:
         if cacheable and stat_key in _CAPABILITY_CONFIG_CACHE:
             _CAPABILITY_CONFIG_CACHE.move_to_end(stat_key)
-            cached, diagnostics = _CAPABILITY_CONFIG_CACHE[stat_key]
-            return _copy_capability_config(cached), diagnostics
+            return _CAPABILITY_CONFIG_CACHE[stat_key]
         result, diagnostics = _load_capability_config(path)
         if cacheable:
-            _CAPABILITY_CONFIG_CACHE[stat_key] = (_copy_capability_config(result), diagnostics)
+            _CAPABILITY_CONFIG_CACHE[stat_key] = (result, diagnostics)
             if len(_CAPABILITY_CONFIG_CACHE) > _CAPABILITY_CONFIG_CACHE_MAX_SIZE:
                 _CAPABILITY_CONFIG_CACHE.popitem(last=False)
         return result, diagnostics
@@ -629,15 +640,17 @@ def load_capability_config_report(
 
 # LLM: 签名含dev/inode/size/mtime/ctime；缺失或失败返回哨兵且不复用旧成功配置，供缓存与旧位置诊断共用。
 # 函数用途: 只读文件版本，识别原子替换、同大小修改和权限变化，不读取正文。
-def _config_stat_key(resolved_path: Path) -> tuple[str, int, int, int, int, int]:
+def _config_stat_key(resolved_path: Path, *, fresh: bool = False) -> tuple[str, int, int, int, int, int]:
+    missing = (str(resolved_path), -1, -1, -1, -1, -1)
     try:
-        if resolved_path.exists():
-            st = resolved_path.stat()
-            return (str(resolved_path), int(st.st_dev), int(st.st_ino), int(st.st_size),
-                    int(st.st_mtime_ns), int(st.st_ctime_ns))
-    except OSError:
-        pass
-    return (str(resolved_path), -1, -1, -1, -1, -1)
+        info = resolved_path.stat() if fresh else step_looks.entry(resolved_path)
+        if info is None:
+            return missing
+        if stat.S_ISLNK(info.st_mode):
+            info = step_looks.file_look(resolved_path, _config_stat_key, resolved_path.stat)
+    except OSError:  # absent: 文件代次无法核实，不能沿用旧的成功结果。
+        return missing
+    return str(resolved_path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 # LLM: 告警和其它可变配置字段不能与LRU共享；保留原dataclass类型，不改变归一或授权。
