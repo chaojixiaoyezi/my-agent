@@ -414,6 +414,9 @@ def _no_task_link(answer: tuple[ThreadTaskLink | None, dict[str, Any] | None]) -
     return answer[1] is not None and answer[1].get("error_type") == "FileNotFoundError"
 
 
+_PROJECTION_ERRORS = (DataCorruptionError, OSError, TypeError, ValueError, sqlite3.Error, OverflowError, RecursionError)
+
+
 # 同状态重放仍补摘要和索引。只在原状态锁内读一次原件，状态已同步时不重写也不更新时间。
 # 函数用途: 幂等同步当前任务的工作区状态和摘要，既修复部分提交，也避免覆盖复用目录中的另一任务。
 def sync_task_workspace_status(
@@ -523,10 +526,15 @@ def sync_task_workspace_status(
                     write_private_json_file_atomic_no_newline_unlocked(
                         state_path, updated, sort_keys=True, durable=False,
                     )
-            _publish_task_workspace_index(task_root, owner, updated, link, retire)
+            try:
+                _publish_task_workspace_index(task_root, owner, updated, link, retire)
+            # keep: 状态已提交。先记下首个失败，摘要仍须更新，下次同状态同步可补索引。
+            except _PROJECTION_ERRORS as exc:
+                _STORE_LOGGER.warning("任务索引发布失败 task=%s root=%s status=%s: %s",
+                                      link.task_id, task_root, updated.get("status"), exc)
         _sync_task_workspace_summary_status(task_root, state_path.parent / "summaries" / "current_summary.md", updated)
     # keep: 运行证明不可读时保留原目录，链接本身已写入。
-    except (DataCorruptionError, OSError, TypeError, ValueError, sqlite3.Error, OverflowError, RecursionError) as exc:
+    except _PROJECTION_ERRORS as exc:
         _STORE_LOGGER.warning(
             "task workspace state sync failed(task=%s,status=%s): %s",
             link.task_id,
