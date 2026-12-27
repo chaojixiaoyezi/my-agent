@@ -2053,6 +2053,19 @@ class _RetirementRead:
                     raise BlockingIOError("owner retirement witness generation changed")
         return stamp
 
+    @contextmanager
+    def locator_probe(self, home):
+        from .user_space.home_indexes import task_ref_lookup_scope
+
+        if self.stamp(home / "cache" / "task_locator.sqlite3") is None:
+            yield None, None
+            return
+        scope = task_ref_lookup_scope(home)
+        with _quiescent_probe_connection(home, deadline=self.deadline, database=scope.projection) as conn:
+            if conn is not None:
+                conn.execute("BEGIN")
+            yield conn, scope.owner_id
+
     def verify(self):
         for path, directory in tuple(self.stamps):
             self.stamp(path, directory=directory)
@@ -4507,6 +4520,29 @@ def unfinished_task_ids(
 
 
 @dataclass
+class _WakeSlice:
+    deadline: float
+    resources: ExitStack = field(default_factory=ExitStack)
+    locator: tuple | None = None
+    unavailable: OSError | ValueError | sqlite3.Error | None = None
+
+    @contextmanager
+    def locator_probe(self, home):
+        check_io_deadline(self.deadline)
+        if self.unavailable is not None:
+            raise self.unavailable.with_traceback(None)
+        try:
+            if self.locator is None:
+                self.locator = self.resources.enter_context(_RetirementRead(self.deadline).locator_probe(home))
+            yield self.locator
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            # 打不开或读锁忙只等一次；单行错误仍由当前任务处理。
+            if self.locator is None or classify_sqlite_operational_error(exc) == "bounded_backoff":
+                self.unavailable = exc
+            raise
+
+
+@dataclass
 class UnfinishedTaskCursor:
     owner_home: Path
     conversation_tasks_dir: Path | None
@@ -4516,6 +4552,7 @@ class UnfinishedTaskCursor:
     remaining: int = 0
     deadline: float = 0.0
     pending_read: Callable | None = field(default=None, repr=False)
+    current: _WakeSlice | None = field(default=None, repr=False)
 
     def advance(self):
         if self.pending_read is None:
@@ -4617,6 +4654,7 @@ def unfinished_task_ids_slice(
     cursor.deadline = deadline
     cursor.remaining = max(1, entry_limit)
     remaining_bytes = STORAGE_LANE_SLICE_BYTES
+    current = cursor.current = _WakeSlice(deadline)
     try:
         while cursor.remaining > 0 and remaining_bytes > 0:
             if time.monotonic() >= deadline:
@@ -4634,6 +4672,13 @@ def unfinished_task_ids_slice(
     except (OSError, ValueError, sqlite3.Error):
         cursor.steps = None
         return UnfinishedTaskScan(stop_reason="source_unreadable")
+    finally:
+        cursor.current = None
+        try:
+            current.resources.close()
+        except sqlite3.DatabaseError as exc:
+            # keep: 片末探针发现换库，路径只提供提示，已核实的原件仍有效，下一片重开。
+            _LOGGER.warning("WAKE_LOCATOR_CHANGED path=%s error=%s，下一片重新定位", owner_home, exc)
     return UnfinishedTaskScan(cursor=cursor)
 
 
@@ -5105,7 +5150,7 @@ def _unfinished_task_states(cursor, task_id, link, stamps):
                 yield path
     # 旧版具名目录只读已有定位投影，不触发目录回填。
     def indexed():
-        parts = _discovery_indexed_state_path(home, task_id, _RetirementRead(cursor.deadline))
+        parts = _discovery_indexed_state_path(home, task_id, cursor.current)
         if parts is not None and len(parts) == 5 and parts[0] in ("runs", "tasks"):
             path = home.joinpath(*parts)
             if path not in checked:
@@ -6211,19 +6256,13 @@ def _discovery_state_path(home, raw):
 
 def _discovery_indexed_state_path(home, task_id, read):
     """定位投影只有正提示权；没有记录时保留旧目录续作。"""
-    from .user_space.home_indexes import task_ref_lookup_scope
-
-    if read.stamp(home / "cache" / "task_locator.sqlite3") is None:
-        return None
-    scope = task_ref_lookup_scope(home)
-    with _quiescent_probe_connection(home, deadline=read.deadline, database=scope.projection) as conn:
+    with read.locator_probe(home) as (conn, owner_id):
         if conn is None:
             return None
-        conn.execute("BEGIN")
         for origin in ("publisher", "legacy"):
             rows = conn.execute(
                 "SELECT path FROM task_refs WHERE owner_id=? AND task_id=? AND origin=? LIMIT 2",
-                (scope.owner_id, task_id, origin),
+                (owner_id, task_id, origin),
             ).fetchall()
             if rows:
                 return _discovery_state_path(home, rows[0][0]) if len(rows) == 1 else None
