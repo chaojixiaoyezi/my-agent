@@ -88,6 +88,7 @@ from ..contracts.effect_settlement import (
     classify_effect_settlement,
 )
 from ..conversation.business_contracts import BusinessExecutionContext, HostParentExecutionRef
+from ..io.sqlite_error_codes import sqlite_error_codes
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..owner_activity_index import note_orphan_change
 from ..scheduler.repository import (
@@ -984,7 +985,7 @@ class RuntimeRepository(
 
     def _observe_runtime_db_error(self, error: BaseException, identity) -> None:
         # CPython sqlite3 默认解码失败没有结果码或 cause。只认驱动这一种诊断，先去掉其附带的原文。
-        if (type(error) is sqlite3.OperationalError and not hasattr(error, "sqlite_errorcode")
+        if (type(error) is sqlite3.OperationalError and sqlite_error_codes(error)[0] is None
                 and len(error.args) == 1 and isinstance(error.args[0], str)
                 and error.args[0].startswith("Could not decode to UTF-8 column '")):
             error.args = ("运行库文本无法按 UTF-8 解码，需复核原库",)
