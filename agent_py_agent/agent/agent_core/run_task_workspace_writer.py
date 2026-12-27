@@ -876,7 +876,8 @@ def plan_new_workspace(agent, params, goal: str, task_id: str) -> _NewWorkspace 
     """只计算本次首绑的存放位置。旧链接、预选目录和缺少精确身份的运行按原入口激活。"""
     # absent: 独立运行可以没有宿主目录，未绑定运行也没有可确认的请求编号。
     if (getattr(agent, "home_paths", None) is None or getattr(params, "source", "") != "gateway"
-            or not getattr(params, "request_id", "") or not getattr(params, "run_id", "")
+            # absent: 首绑只能认本轮的请求身份；恢复、代跑和未指定请求号都不能证明新建。
+            or getattr(params, "request_id", "") != task_id or getattr(params, "run_id", "") != task_id
             or durable_task_id(params) != task_id or _existing_workspace_paths(params.task_attributes) is not None):
         return None
     request = _run_workspace_location(agent, params, goal)
