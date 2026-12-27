@@ -648,19 +648,26 @@ def test_a_note_about_a_ledger_that_went_away_does_not_stay(homes, monkeypatch, 
 def test_who_speaks_first_takes_only_the_index_of_his_own_chat(homes, monkeypatch):
     _gateway, _owners, main, _others = homes
     folder = _old_dedupes(main, 7)
-    monkeypatch.setattr(message_scan, "_DEDUPE_BATCH_COUNT", 2)
     own, writes, begin = folder / "thread-4.jsonl", [], kept_files.transaction
+    listed, list_all = [], message_scan._iter_owner_legacy_dedupe_dbs
 
     def counted(*args, **kwargs):
         writes.append(args)
         return begin(*args, **kwargs)
 
+    def listing(root):
+        listed.append(root)
+        return list_all(root)
+
     monkeypatch.setattr(kept_files, "transaction", counted)
+    monkeypatch.setattr(message_scan, "_iter_owner_legacy_dedupe_dbs", listing)
     kept_heads = "SELECT source_json FROM message_dedupe_state WHERE kind='head' ORDER BY 1"
     assert message_scan.ensure_owner_message_dedupe(main, own) and len(writes) == 1
     assert _rows(main, kept_heads) == [("source 4",)] and len(list(folder.iterdir())) == 6
     assert message_scan.ensure_owner_message_dedupe(main, own) and len(writes) == 1  # 他那份已经在库里，不再写
     assert message_scan.ensure_owner_message_dedupe(main, folder / "thread-0.jsonl")
+    assert listed == []  # 问答从头到尾没有翻过聊天文件夹
+    monkeypatch.setattr(message_scan, "_DEDUPE_BATCH_COUNT", 2)
     assert len(list(message_scan.take_over_older_dedupes(main))) == 3
     assert _rows(main, kept_heads) == [(f"source {n}",) for n in range(7)] and not any(folder.iterdir())
 

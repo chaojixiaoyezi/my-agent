@@ -285,6 +285,8 @@ _ENABLED_ROOTS: dict[str, str] = {}
 _ENABLED_FAMILIES: set[str] = set()
 _GATEWAY_SCHEMA_READY: set[str] = set()  # 本进程已经建好表的网关库；关掉或换了库时去掉
 _CHECKED_LEGACY_FAMILIES: set[str] = set()
+# 库文件 -> {类名: (摘要, 指纹)}：只是来读的那一次看过没有旧件，读的时候不占写权，等这个库下一笔写顺带存下。
+_PROOFS_WAITING: dict[str, dict[str, tuple[bytes, bytes]]] = {}
 _CLOSE_HOOKS: list[Callable[[Path | None], None]] = []
 _WRITABLE_PROCESS = False
 _WRITABLE_SCOPE_OVERRIDE: bool | None = None
@@ -970,6 +972,7 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         _ENABLED_FAMILIES.clear()
         _GATEWAY_SCHEMA_READY.clear()
         _CHECKED_LEGACY_FAMILIES.clear()
+        _PROOFS_WAITING.clear()
         _ARCHIVED_ROOTS.clear()
         for hook in tuple(_CLOSE_HOOKS):
             hook(None)
@@ -986,6 +989,7 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
             _drain_pool(pool)
         _GATEWAY_DB_IDENTITIES.pop(db_key, None)
         _USER_REPOS.pop(db_key, None)
+        _PROOFS_WAITING.pop(db_key, None)
         cache_key = _root_cache_key(root, item_scope)
         _ENABLED_ROOTS.pop(cache_key, None)
         prefix = f"{item_scope}:{root}:"
@@ -1355,6 +1359,7 @@ def transaction(
 
     with sqlite_commit_durability(durability), _user_repo(root, writable=True).transaction() as conn:
         _begin_write(conn, db_path, wait_ms)
+        _save_waiting_proofs(conn, db_path)
         yield conn
 
 
@@ -3026,22 +3031,36 @@ def _legacy_empty_proof(root, family, digest_now):
         return None, set()
 
 
-# 函数用途: 只在已经拿到写权的事务中顺带留证。普通读取沿用进程内已检查标记。
+# LLM: 收走原件的那一笔提交以后文件夹才变样，切换当时存的证明马上就对不上；以后每次重启第一个来的都只是读，
+#   证明一直没处存，几万个文件的文件夹就次次重列（12-26 真实主账号：重启后第一句话多看 3.9 万个名字）。
+# 函数用途: 正好在写就当场留证；只是来读的不去抢写权，先记着，等这个库下一笔写顺带存下。
 def _save_legacy_empty_proof(root, family, digest, entries):
-    conn = open_transaction(db_path_for_root(root, family.scope))
-    if conn is None or not conn.in_transaction:
-        return
+    db_path = db_path_for_root(root, family.scope)
+    conn = open_transaction(db_path)
+    if conn is not None and conn.in_transaction:
+        _write_legacy_empty_proof(conn, db_path, family.name, digest, bytes(entries))
+    elif family.scope == "user":
+        _PROOFS_WAITING.setdefault(str(db_path), {})[family.name] = (digest, bytes(entries))
+
+
+# 函数用途: 这一笔反正要写，把之前只读时记下的证明一起存了；这一笔要是没提交成，下次重启再列一遍就是。
+def _save_waiting_proofs(conn: sqlite3.Connection, db_path: Path) -> None:
+    for name, (digest, entries) in _PROOFS_WAITING.pop(str(db_path), {}).copy().items():
+        _write_legacy_empty_proof(conn, db_path, name, digest, entries)
+
+
+def _write_legacy_empty_proof(conn: sqlite3.Connection, db_path: Path, name: str, digest: bytes, entries: bytes) -> None:
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS kept_legacy_empty("
                      "family TEXT PRIMARY KEY,digest BLOB NOT NULL,entries BLOB NOT NULL)")
         conn.execute("INSERT INTO kept_legacy_empty(family,digest,entries) VALUES(?,?,?) "
                      "ON CONFLICT(family) DO UPDATE SET digest=excluded.digest,entries=excluded.entries",
-                     (family.name, digest, entries))
+                     (name, digest, entries))
     # keep: 仅省下次逐层枚举用的证明没有写成，下一次仍会核对旧目录。
     except (OSError, sqlite3.Error) as exc:
         if isinstance(exc, sqlite3.Error):
-            note_if_undone(db_path_for_root(root, family.scope), conn, exc)
-        _LOGGER.warning("旧目录证明未保存 root=%s family=%s error=%s", root, family.name, exc)
+            note_if_undone(db_path, conn, exc)
+        _LOGGER.warning("旧目录证明未保存 path=%s family=%s error=%s", db_path, name, exc)
 
 
 # 函数用途: 切换后的通配目录只复用确实没找到匹配文件的代次。残件能原地修复，永远重新检查。

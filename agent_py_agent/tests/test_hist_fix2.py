@@ -139,6 +139,45 @@ def test_legacy_read_without_write(tmp_path, monkeypatch, capsys, owner):
     assert costs == [(0, 1, 0, 0)] * 2
 
 
+# LLM: 切换那一笔提交以后才收走原件，文件夹随之变样，当时存的证明马上过期；重启后第一个来的通常只是读，
+#   以前证明就一直没处存，几万个别的文件留在旁边的文件夹每次重启都重列一遍（12-26 真实主账号每次 3.9 万项）。
+# 函数用途: 重启后先只读、再由别的写入碰到同一个库：那一笔把证明带上，再重启就不用列了；没提交成的那一笔不算数。
+def test_a_plain_look_leaves_its_proof_with_the_next_write(tmp_path, monkeypatch):
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.user_space import kept_files
+
+    module_clock(monkeypatch, cache_freshness, time=lambda: time.time() + 10)
+    home = tmp_path / "owners" / sweep._OWNERS[1]
+    path = home / "memory_archive/runtime_facts/active/task.json"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b'{"source": 1}')
+    for index in range(50):
+        (path.parent / f"{index}.md").touch()
+
+    # 函数用途: 换一个新进程来读：读到什么、列了几次那个文件夹、有没有为它抢写权。
+    def read_after_a_restart():
+        kept_files.close_connections(home)
+        with (patch.object(kept_files, "_begin_write", wraps=kept_files._begin_write) as begin,
+              patch.object(kept_files, "_legacy_names", wraps=kept_files._legacy_names) as listed):
+            body = kept_files.read(path)
+        return body, begin.call_count, sum(call.args[0] == path.parent for call in listed.call_args_list)
+
+    with kept_files.writable_process_scope():
+        try:
+            assert kept_files.read(path) == b'{"source": 1}' and not path.exists()
+            assert read_after_a_restart() == (b'{"source": 1}', 0, 1)
+            with pytest.raises(RuntimeError, match="撤回"), kept_files.transaction(home, scope="user"):
+                raise RuntimeError("撤回")
+            assert read_after_a_restart() == (b'{"source": 1}', 0, 1)
+            with kept_files.transaction(home, scope="user"):
+                pass
+            assert read_after_a_restart() == (b'{"source": 1}', 0, 0)
+        finally:
+            kept_files.close_connections(home)
+    assert not kept_files._PROOFS_WAITING
+
+
 # 函数用途: 同一冻结身份留在当前、移入历史或遇到损坏的无关历史时，退出类别和占用条件不变。
 @pytest.mark.parametrize("owner", sweep._OWNERS)
 def test_frozen_evidence(tmp_path, monkeypatch, capsys, owner):

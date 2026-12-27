@@ -483,7 +483,7 @@ def test_gateway_turn_uses_runtime_db_same_tx_zero_new_sidecars_and_bounded_call
     assert not kept_paths(path.parent, "*.lock")
     assert not kept_paths(path.parent, ".*.dedupe.sqlite3*")
     assert not any(".gateway-history" in name for _, name in msg_calls)
-    assert len(msg_calls) <= 28, msg_calls
+    assert len(msg_calls) <= 32, msg_calls  # 含四次“这份聊天有没有旧小库”；真实问答在一步之内只问一次
     assert request_context.history_repair_status(store, thread.thread_id)["status"] == "ready"
 
     with closing(sqlite3.connect(owner_root / "runtime.db")) as conn:

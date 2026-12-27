@@ -16,7 +16,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
-from itertools import batched, chain, islice
+from itertools import batched, chain
 from json import dumps
 from pathlib import Path
 from types import TracebackType
@@ -699,27 +699,25 @@ def _adopt_older_dedupe(databases: list[tuple[str, Path]], conn: sqlite3.Connect
 
 
 # LLM: 聊得多的人有一万多个旧小库，他开口这一句只用得到眼前这份聊天的那一个；别的由后台一批一批接。没轮到就用到了也不会错：
-#   轮到谁用先接谁的。份数不多的，还是一次接完。
+#   轮到谁用先接谁的。问答只看自己那一个在不在，绝不去翻聊天文件夹：真实账号里翻一遍是八万多项，每次重启后的第一句都要等它。
 # 函数用途: 确认去重索引在这个人的库里。path 是眼前这份聊天的正文；为空的是全部要接完。
 def ensure_owner_message_dedupe(owner_root: Path, path: Path | None, *, for_write: bool = True) -> bool:
     from ..user_space import kept_files
 
     databases: list[tuple[str, Path]] = []
-    complete = True
 
     def found() -> bool | None:
-        nonlocal complete
-        listed = _iter_owner_legacy_dedupe_dbs(owner_root)
-        databases.extend(listed if path is None else islice(listed, _DEDUPE_BATCH_COUNT + 1))
-        if path is None or len(databases) <= _DEDUPE_BATCH_COUNT:
+        if path is None:
+            databases.extend(_iter_owner_legacy_dedupe_dbs(owner_root))
             return bool(databases)
-        complete = False
         own = legacy_dedupe_sqlite_paths(path)[0]
-        databases[:] = [(resolve_transcript_owner_dedupe(path)[1], own)] if os.path.lexists(own) else []
-        return True if databases else None
+        if step_looks.entry(own) is not None:
+            step_looks.forget_file(own)  # 接完就收走，同一步里再问要重新看
+            databases.append((resolve_transcript_owner_dedupe(path)[1], own))
+        return True if databases else None  # 只看了自己的，不能说他的都看过了
 
     def install(conn: sqlite3.Connection, first: bool, older: OlderFiles) -> None:
-        older.all_seen = complete
+        older.all_seen = path is None
         _adopt_older_dedupe(databases, conn, first, older)
 
     return kept_files.adopt_tables(owner_root, _DEDUPE_TABLES, for_write=for_write, found=found, install=install)
