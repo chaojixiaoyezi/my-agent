@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.common.home_paths import owner_run_storage_key
 from agent_py_agent.agent.conversation.store_tasks import TaskStore
+from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.gateway_parts import queue_service, read_json_file, recovery, request_worker
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
@@ -52,26 +54,48 @@ def _interrupt(root, owner, cut):
         publish = json_io._replace_with_retry
         bind = GatewayTaskBindingWriter.__call__
         index = TaskStore.update_thread_index
+        open_task_lock = gateway_io._open_lock_handle
+        open_lock = json_io._open_private_lock_descriptor
         mkdir = os.mkdir
         append = home_indexes.append_private_jsonl_records_unlocked
         marks = []
+        day = None
 
         def after(label):
             marks.append(label)
             if label == cut:
                 os.kill(os.getpid(), signal.SIGKILL)
 
+        def task_locked(path):
+            handle = open_task_lock(path)
+            if path == task:
+                after("task-lock")
+            return handle
+
+        def locked(path):
+            fd = open_lock(path)
+            if path.is_relative_to(runs) and path.name in ("run_workspace.json.lock", "state.json.lock"):
+                after(path.name)
+            return fd
+
         def replace(tmp, path, **options):
+            nonlocal day
             publish(tmp, path, **options)
             if path == task:
-                after("link" if json.loads(path.read_text())["task_path"] else "reservation")
+                record = json.loads(path.read_text())
+                day = datetime.fromtimestamp(record["created_at"]).date().isoformat()
+                after("link" if record["task_path"] else "reservation")
+            elif path.name == "retention_workspace_pin_revision" and "run_workspace.json" in marks:
+                after("pin")
             elif path.name in ("run_workspace.json", "state.json") and path.is_relative_to(runs):
                 after(path.name)
 
         def made(path, *args, **options):
             mkdir(path, *args, **options)
             path = Path(path)
-            if path.name == owner_run_storage_key(rid) and "reservation" in marks:
+            if path.name == day and "reservation" in marks and "mkdir" not in marks:
+                after("day")
+            elif path.name == owner_run_storage_key(rid) and "reservation" in marks:
                 after("mkdir")
             elif "mkdir" in marks and path.name == "work":
                 after("work")
@@ -93,6 +117,8 @@ def _interrupt(root, owner, cut):
             after("gateway")
             return True
 
+        patch.setattr(gateway_io, "_open_lock_handle", task_locked)
+        patch.setattr(json_io, "_open_private_lock_descriptor", locked)
         patch.setattr(os, "mkdir", made)
         patch.setattr(home_indexes, "append_private_jsonl_records_unlocked", appended)
         patch.setattr(TaskStore, "update_thread_index", indexed)
@@ -104,7 +130,8 @@ def _interrupt(root, owner, cut):
 
 @pytest.mark.parametrize("owner", ["tui", "feishu"])
 @pytest.mark.parametrize("cut", [
-    "reservation", "mkdir", "work", "link", "thread", "run_workspace.json", "state.json",
+    "task-lock", "reservation", "day", "mkdir", "work", "link", "thread", "run_workspace.json.lock",
+    "run_workspace.json", "state.json.lock", "pin", "state.json",
     "active_tasks.jsonl", "active_runs.jsonl", "gateway",
 ])
 def test_restart_registration(tmp_path, monkeypatch, owner, cut):
@@ -138,10 +165,12 @@ def test_restart_registration(tmp_path, monkeypatch, owner, cut):
         terminal = read_json_file(paths.terminal / pending.name)
         assert terminal["terminal_response"]["ok"], terminal["terminal_response"]
         monkeypatch.setattr(http, "post_json", _Model("tool"))
-        assert len(list(Path(runs).glob("*/*"))) == len(list(Path(task).parent.glob("*.json"))) == 1
-        first = json.loads(Path(task).read_bytes())
-        # 网关最后一次提交完成后，原消息已持有任务，正常终答会把它结清。新消息不得复活终态。
-        assert first["status"] == ("completed" if cut == "gateway" else "active")
+        registered = int(cut != "task-lock")
+        assert len(list(Path(runs).glob("*/*"))) == len(list(Path(task).parent.glob("*.json"))) == registered
+        if registered:
+            first = json.loads(Path(task).read_bytes())
+            # 网关最后一次提交完成后，原消息已持有任务，正常终答会把它结清。新消息不得复活终态。
+            assert first["status"] == ("completed" if cut == "gateway" else "active")
         second, next_pending, _ = _submit(paths, owner, "再列一次文件")
         _drive(agent, paths, claim_request(paths, next_pending), GatewayRequestContinuations(pool))
         answer = read_json_file(paths.terminal / f"{second}.json")["terminal_response"]
