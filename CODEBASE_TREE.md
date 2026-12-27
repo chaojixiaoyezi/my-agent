@@ -19,9 +19,9 @@
 - `agent_py_agent/agent/io/sqlite_pool.py` 处理运行库、网关库和托管检索库写前日志到限后的后台回填。`io/history_maintenance.py` 提供原有的会话历史修复线程池，同一时间最多回填一库。`common/step_looks.py` 与 `io/sqlite_scope.py` 管理一步内只读连接的借用和释放。
 - `agent_py_agent/tests/test_question_wal_duty.py`、`test_question_wal_receipt.py`、`test_question_wal_retirement.py`、`test_question_wal_sync.py` 覆盖读者退出、末次写入、回填回执、跨库清退和网关千帧同步。
 - `agent_py_agent/tests/test_question_wal.py`、`test_question_queries.py`、`test_question_task_reads.py`、`test_question_usage.py`、`test_question_blob_checks.py` 验证提交、恢复、任务登记、遥测及用量读取的工作量与新写入可见性。
-- `agent_py_agent/tests/test_question_cost_writer.py`、`test_question_log_probe.py` 和 `test_question_gateway_journal.py` 验证费用连接寿命、提交帧数查询、网关临时写入和中断回滚。
-- `agent_py_agent/tests/test_question_recovery_keys.py`、`test_question_creation_sql.py`、`test_question_record_pages.py` 和 `test_question_round_commit.py` 核对恢复归属、首轮登记、调用索引写页和同户明细合并提交。
-- `agent_py_agent/tests/test_question_usage_append.py` 和 `test_question_probe_reads.py` 核对用量增量、游标边界、只读探针点查和跨连接提交后的可见性。
+- `agent_py_agent/tests/test_question_cost_writer.py`、`test_question_log_probe.py` 和 `test_question_gateway_journal.py` 验证费用库换代、写者交接、提交帧数查询、网关临时写入和中断回滚。
+- `agent_py_agent/tests/test_question_recovery_keys.py`、`test_question_creation_sql.py`、`test_question_record_pages.py` 和 `test_question_round_commit.py` 核对恢复归属与触发器缺失后的重建、首轮登记、调用索引写页和同户明细合并提交与回滚。
+- `agent_py_agent/tests/test_question_usage_append.py` 和 `test_question_probe_reads.py` 核对用量增量、并发追加时的末尾游标、只读探针点查和跨连接提交后的可见性。
 - `agent_py_agent/tests/test_question_parked_reads.py` 统计两条连接交错归还后重读的页，检查租期失效、外部改写和连接清退。
 - `agent_py_agent/tests/test_question_memory.py`、`test_question_routes.py`、`test_question_process.py`、`test_question_workspace.py`、`test_question_path_lookups.py` 覆盖删除屏障、规则、进程与目录身份变更。
 
