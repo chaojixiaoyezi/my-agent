@@ -989,10 +989,9 @@ def close_connections(root: Path | None = None, *, scope: KeptScope | None = Non
         cache_key = _root_cache_key(root, item_scope)
         _ENABLED_ROOTS.pop(cache_key, None)
         prefix = f"{item_scope}:{root}:"
-        for fkey in [k for k in _ENABLED_FAMILIES if k.startswith(prefix)]:
-            _ENABLED_FAMILIES.discard(fkey)
-        for fkey in [k for k in _CHECKED_LEGACY_FAMILIES if k.startswith(prefix)]:
-            _CHECKED_LEGACY_FAMILIES.discard(fkey)
+        # 别的线程随时在登记新的类：先整份抄下来再挑。直接边看边挑，正好有人登记就报“集合大小变了”，停机后面的几步都不做了。
+        for known in (_ENABLED_FAMILIES, _CHECKED_LEGACY_FAMILIES):
+            known.difference_update([key for key in known.copy() if key.startswith(prefix)])
         if item_scope == "gateway":
             _ARCHIVED_ROOTS.discard(os.fspath(root))
             for hook in tuple(_CLOSE_HOOKS):
