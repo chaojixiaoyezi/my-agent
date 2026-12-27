@@ -1033,10 +1033,18 @@ class _LegacyLook:
 
     def __call__(self) -> None:
         self.finish()
+        _over_and_done(self)
 
 
-# 本进程头一次接完、提交以后的收尾还没走完的那些类。收尾走完、或者那笔事务撤销了，对象一没，这里也就没有了。
+# 本进程头一次接完、提交以后的收尾还没走完的那些类。收尾走完就划掉；那笔事务撤销了，对象一没，这里也就没有了。
 _JUST_TAKEN_OVER: WeakValueDictionary[str, _LegacyLook | _Adoption] = WeakValueDictionary()
+
+
+# LLM: 收尾走完不能等对象自己消失：出错的现场（日志、异常）可能还拿着它，那样这一类就一直算“别人刚接完”，再也不看剩下的旧文件。
+# 函数用途: 收尾走完，把自己从“刚接完”里划掉；同一类后来又接了一次的，不动人家的。
+def _over_and_done(finished: _LegacyLook | _Adoption) -> None:
+    if _JUST_TAKEN_OVER.get(finished.key) is finished:
+        _JUST_TAKEN_OVER.pop(finished.key, None)
 
 
 # LLM: 两条线程同时要同一类：前一条提交完，等写权的后一条马上就进来了，这时前一条还没来得及记下“都看过了”，旧文件也还在后台慢慢删。
@@ -3404,6 +3412,7 @@ class _Adoption:
     def __call__(self) -> None:
         _ENABLED_FAMILIES.add(self.key)
         self.older.go_away(*self.place, self.landed, self.key)
+        _over_and_done(self)
 
 
 # LLM: 不是“一个文件一行”、而是自己建表的存储，接手旧小库和旧文件都走这里；标记和小文件的类同在 kept_families，缓存也是同一份。

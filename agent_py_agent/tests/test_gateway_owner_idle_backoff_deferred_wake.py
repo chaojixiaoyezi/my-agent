@@ -144,8 +144,12 @@ def _raise_wake(
 #   几拍才完成，预热拍数随之漂移。每拍前排一个空作业并等它跑完（单线程先进先出），先前投递的作业即已结束，不靠 sleep。
 # 函数用途: 等发现执行器上已投递的后台作业全部结束后再跑一拍规划。
 def _tick(case) -> None:
-    conversation_runtime._wake_reconcile_discovery_executor().submit(lambda: None).result(timeout=30)
+    _finish_discovery()
     case.supervisor._submit_ready_thread_ticks()
+
+
+def _finish_discovery() -> None:
+    conversation_runtime._wake_reconcile_discovery_executor().submit(lambda: None).result(timeout=30)
 
 
 # LLM: 首拍会建立或同步签名（首次打开规划 WAL 连接可能触发一次稳态刷新），随后连续空规划按 1/4/10 秒退避并在 cap 内重新检查。
@@ -156,12 +160,20 @@ def _assert_exponential_backoff_ticks(case) -> None:
 
     # 首次规划打开 WAL 或同步初始签名后进入稳态退避。RF-W3 起唤醒对账的发现跑在执行器上、下一拍才应用（等输入场景
     # 在第二拍补排一次输入期限，写库后再同步一次签名），所以最多 3 次预热拍后即应开始 1.0s 退避。
-    for _ in range(4):
+    #   第三拍自己投出去的发现作业会给每个来源目录记一次账（只记一次，写在运行库里），写完签名又变一次，退避从头再来：
+    #   等作业跑完再比签名，变了就走到下一次该看的时刻，再给两拍。
+    for _ in range(6):
         _tick(case)
         assert case.submitted == []
+        _finish_discovery()
         next_at = getattr(supervisor, "_owner_next_check_at", {}).get(base_key, 0.0)
-        if next_at > case.mono[0] and supervisor._owner_planner_signature(case.scheduler) == supervisor._owner_plan_signatures.get(base_key):
-            break
+        if next_at > case.mono[0]:
+            now, planned = supervisor._owner_planner_signature(case.scheduler), supervisor._owner_plan_signatures[base_key]
+            # 签名相等只比事实；有唤醒在等时，库动过也会重新规划。
+            if now == planned and (now.database == planned.database or supervisor._plans_by_facts(base_key)):
+                break
+            case.wall[0] += next_at - case.mono[0]
+            case.mono[0] = next_at
     else:
         pytest.fail("未能在初始签名稳定后进入空闲退避")
 

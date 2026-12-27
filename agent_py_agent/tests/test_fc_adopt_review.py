@@ -41,7 +41,6 @@ def _old_file(person: Path, name: str, body: bytes = b"{}") -> Path:
 
 def _next_process(root: Path, scope: str = "user") -> None:
     kept_files.close_connections(root, scope=scope)
-    kept_files._JUST_TAKEN_OVER.clear()  # caplog 留着出错的现场，刚才那次接的收尾对象也就一直在；换了进程就没有了
 
 
 def test_a_file_that_could_not_be_read_at_the_switch_is_never_thrown_away(person, monkeypatch, caplog):

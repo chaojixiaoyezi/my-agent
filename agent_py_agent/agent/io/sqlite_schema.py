@@ -65,15 +65,16 @@ def schema_fingerprint(declarations: object) -> str:
 
 
 # LLM: 只查现有 metadata；新库无表视为未初始化，其它查询错误不能伪装为命中。
+#   按字节比：存着的摘要坏了一个字节就是对不上，重新核一遍结构再盖章；按文字读会报错，这个库就再也打不开。
 # 函数用途: 用一次只读查询判断是否可以跳过完整建表迁移。
 def schema_is_current(conn: sqlite3.Connection, fingerprint: str) -> bool:
     try:
-        row = conn.execute("SELECT value FROM metadata WHERE key=?", (_SQLITE_SCHEMA_FINGERPRINT_KEY,)).fetchone()
+        row = conn.execute("SELECT CAST(value AS BLOB) FROM metadata WHERE key=?", (_SQLITE_SCHEMA_FINGERPRINT_KEY,)).fetchone()
     except sqlite3.OperationalError as exc:
         if "no such table: metadata" not in str(exc):
             raise
         return False
-    return row is not None and row[0] == fingerprint
+    return row is not None and row[0] == fingerprint.encode()
 
 
 # LLM: 有写库副作用，必须与完整迁移在同一事务；调用方提交失败时不得留下已完成标记。
