@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -166,14 +167,55 @@ def test_workspace_state_replaced_during_read(tmp_path, monkeypatch, kind):
     env = _question(tmp_path, kind)
     path = Path(_promote(env).task_path) / "work/state.json"
     original = json.loads(path.read_bytes())
-    open_file = run_workspace.open_readonly_file_beneath
+    lstat = Path.lstat
+    swapped = []
 
-    def swapped(owner, parts):
-        descriptor = open_file(owner, parts)
-        _replace_state(path, original, 200)
-        return descriptor
+    def change_name(target):
+        if target == path and not swapped:
+            swapped.append(target)
+            _replace_state(path, original, 200)
+        return lstat(target)
 
-    monkeypatch.setattr(run_workspace, "open_readonly_file_beneath", swapped)
+    monkeypatch.setattr(Path, "lstat", change_name)
     with pytest.raises(ValueError, match="任务状态在读取时变化"):
         run_workspace.read_workspace_state_bytes(env.owner, path)
     assert json.loads(path.read_bytes()) == original
+
+
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_state_open_checks_all_components(tmp_path, monkeypatch, kind):
+    env = _question(tmp_path, kind)
+    root = Path(_promote(env).task_path)
+    state = root / "work/state.json"
+    original = json.loads(state.read_bytes())
+    read = run_workspace.read_workspace_state_bytes
+    opening = os.open
+
+    def observed(path, flags, *args, **kwargs):
+        calls.append(Path(path).name)
+        return opening(path, flags, *args, **kwargs)
+
+    for n in (200, 2000):
+        _replace_state(state, original, n)
+        with monkeypatch.context() as patch:
+            calls = []
+            patch.setattr(os, "open", observed)
+            assert json.loads(read(env.owner, state)) == original
+            if os.__dict__.get("O_NOFOLLOW_ANY"):
+                assert calls == ["state.json"]
+                patch.delattr(os, "O_NOFOLLOW_ANY")
+                calls.clear()
+                assert json.loads(read(env.owner, state)) == original
+                assert calls == ["work", "state.json"]
+    hard = state.with_suffix(".copy")
+    os.link(state, hard)
+    with pytest.raises((OSError, ValueError)):
+        read(env.owner, state)
+    hard.unlink()
+    retained = root / "retained"
+    state.parent.rename(retained)
+    state.parent.symlink_to(retained, target_is_directory=True)
+    with pytest.raises((OSError, ValueError)):
+        read(env.owner, state)
+    with pytest.raises(ValueError):
+        read(env.owner, root / ".." / root.name / "retained/state.json")

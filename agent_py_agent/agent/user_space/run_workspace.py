@@ -556,13 +556,22 @@ def _initial_state(identity: dict) -> dict[str, object]:
 def read_workspace_state_bytes(owner: Path, path: Path) -> bytes:
     """在原户根下读取完整状态。代次核对覆盖替换和原位写入，不把清理器的字节预算带进执行。"""
     parts = path.relative_to(owner).parts
+    if not parts or ".." in path.parts:
+        raise ValueError(f"任务状态路径未限定在原所有者目录内 {path}")
     if os.name == "nt":
         before = path.lstat()
         raw = read_bytes_beneath(owner, parts)
     else:
-        descriptor = open_readonly_file_beneath(owner, parts)
+        # 内核能在打开时拒绝整条路径上的链接时，直接查验返回的普通文件。其它平台按原目录句柄逐层打开。
+        no_links = os.__dict__.get("O_NOFOLLOW_ANY", 0)
+        if no_links and path.is_absolute():
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | no_links)
+        else:
+            descriptor = open_readonly_file_beneath(owner, parts)
         try:
             before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                raise ValueError(f"任务状态必须是单链接普通文件 {path}")
             with open(descriptor, "rb", closefd=False) as source:
                 raw = source.read(before.st_size)
         finally:
