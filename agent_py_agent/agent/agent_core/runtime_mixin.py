@@ -1078,7 +1078,10 @@ def _bind_main_agent_turn_params(
         loader = getattr(getattr(store, "tasks", None), "load", None)
         link = loader(task_id) if task_id and callable(loader) else None
         if link is not None and getattr(link, "status", "") in {"interrupted", "cancelled"}:
-            raise InterruptedError("当前任务已停止，未创建新执行轮")
+            from ..conversation.goal_runtime import new_request_for_interrupted_goal
+
+            if not callable(guard) or not new_request_for_interrupted_goal(agent, store, params, link):
+                raise InterruptedError("当前任务已停止，未创建新执行轮")
         # 新开的运行要留下的未结标记，由写执行绑定的那一笔一起带走。
         with orphan_changes.in_hand():
             bound = (_bind_main_agent_authority(agent, params, _task_guard_held=True)

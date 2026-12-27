@@ -635,7 +635,8 @@ def _activate_reusable_workspace_link(agent: object, store: object, link: object
     if not goal_resume:
         return _continue_terminal_link_as_new_execution(agent, store, link, preferred_id=preferred_id)
     try:
-        reopened = store.tasks.update_status({"task_id": link.task_id, "status": "active"})
+        reopened = store.tasks.update_status({"task_id": link.task_id, "status": "active",
+                                              "expected_status": prior_status})
     except Exception:
         return None
     if reopened is None:
