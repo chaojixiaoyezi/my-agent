@@ -840,10 +840,12 @@ def _append_private_unlocked(path: Path, content: str, *, deadline: float | None
 
 
 # LLM: 仅将原JSONL编码交给已有锁内append叶，调用方已准备父目录/原锁；不改sort_keys、尾换行或原异常。
-# 函数用途: 为SQL事务中原事件流提供无重复取锁的固定追加入口。
-def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, object]], *, sort_keys: bool = True, deadline: float | None = None) -> None:
+# 直接追加时顺带返回尾部检查用过的写前文件信息。新建、封尾和通用写口没有这份证明。
+def append_private_jsonl_records_unlocked(
+    path: Path, records: list[dict[str, object]], *, sort_keys: bool = True, deadline: float | None = None,
+) -> os.stat_result | None:
     if not records:
-        return
+        return None
     check_io_deadline(deadline)
     blob = "".join(json.dumps(record, ensure_ascii=False, sort_keys=sort_keys) + "\n" for record in records)
     check_io_deadline(deadline)
@@ -868,12 +870,13 @@ def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, ob
                     data = _encode_text(blob, newline="")
                     check_io_deadline(deadline)
                     _write_all_bytes(descriptor, data)
-                    return
+                    return info
             finally:
                 os.close(descriptor)
     seal_private_jsonl_tail_unlocked(path)
     # 按大小/长度记行定位的调用方（如调度历史索引）要求物理字节与 UTF-8 长度一致；Windows 文本模式会把 LF 写成 CRLF。
     _append_private_unlocked(path, blob, deadline=deadline, newline="")
+    return None
 
 
 # LLM: 调用方持原锁；缺失/链接不动，其余打开错误原样上抛；完整对象补LF，半行先0600留档再截回末个LF刷盘。

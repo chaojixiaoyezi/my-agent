@@ -20,6 +20,7 @@ from typing import Any
 
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
 from ..common.bounded_read import read_at_most
+from ..common.cache_freshness import cache_stat_signature
 from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
@@ -678,13 +679,23 @@ def _append_changed_index_record(
     cached = _INDEX_WRITE_CACHE.get(cache_key)
     if cached is not None and cached[1] == fingerprint and cached[0] == _index_file_generation(file_key):
         return False
-    # 原锁入口按需建立父目录。锁内一眼取得代次，同时用于比较与登记，缩短跨进程替换的窗口。
+    # 内容不同必然要写。直接追加已核过文件身份，只在可能去重或通用写口时提前查一次。
     with locked_json_path(path):
-        generation = _index_file_generation(file_key)
-        if _INDEX_WRITE_CACHE.get(cache_key) == (generation, fingerprint):
+        cached = _INDEX_WRITE_CACHE.get(cache_key)
+        same = cached is not None and cached[1] == fingerprint
+        generation = _index_file_generation(file_key) if same or os.name == "nt" else None
+        if same and cached[0] == generation:
             return False
-        append_private_jsonl_records_unlocked(path, [payload], sort_keys=True)
+        before = append_private_jsonl_records_unlocked(path, [payload], sort_keys=True)
         stamp = _index_file_stamp(file_key)
+        if before is not None:
+            prior = cache_stat_signature(before)
+            if not stamp or stamp[:2] != prior[:2]:
+                raise OSError(f"INDEX_REPLACED_DURING_APPEND 已追加的索引文件被更换，请重新核对投影 {path}")
+            generation = _index_generation_for_stamp(file_key, prior)
+        elif generation is None:
+            # 新建或补过半行的文件不能沿用旧代次。
+            generation = object()
         _remember_index_fingerprint(cache_key, fingerprint, generation)
         _remember_index_generation(file_key, stamp, generation)
     return True
@@ -807,12 +818,15 @@ def _index_file_stamp(path: str) -> tuple[int, ...] | None:
         identity = Path(path).stat(follow_symlinks=False)
     except FileNotFoundError:
         return None
-    return (identity.st_dev, identity.st_ino, identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns)
+    return cache_stat_signature(identity)
 
 
 def _index_file_generation(path: str) -> object:
     """外部替换/改写使整份投影换代；旧实体通过代次比较失效，不扫描全局缓存。"""
-    stamp = _index_file_stamp(path)
+    return _index_generation_for_stamp(path, _index_file_stamp(path))
+
+
+def _index_generation_for_stamp(path: str, stamp: tuple[int, ...] | None) -> object:
     cached = _INDEX_WRITE_FILES.get(path)
     return cached[1] if cached is not None and cached[0] == stamp else object()
 

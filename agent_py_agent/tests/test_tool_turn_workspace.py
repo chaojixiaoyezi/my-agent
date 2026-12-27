@@ -484,3 +484,58 @@ def test_thread_rechecks_pagination_and_terminal_guard_files(tmp_path, monkeypat
     stamp.touch()
     agent_activity.close_task_creation_root(workspace, store.tasks, link)
     assert waits == [task]
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/ou_pagination"])
+def test_append_reuses_checked_index_and_rejects_replacement(tmp_path, monkeypatch, owner):
+    import os
+
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+
+    for size in (1024, 10240):
+        home = home_paths(tmp_path / str(size))
+        path = home.global_index_active_tasks_jsonl
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        def ref(key):
+            root = home.root / "owners" / owner / "runs" / "2026-01-01" / key
+            return home_indexes.TaskIndexRef(owner, key, root, "done")
+
+        with path.open("w") as rows:
+            for n in range(size):
+                print(json.dumps(home_indexes._task_payload(ref(str(n)))), file=rows)
+        task = ref("current")
+        before = path.stat().st_size
+        stamps = []
+        stamp = home_indexes._index_file_stamp
+
+        def checked(filename):
+            stamps.append(filename)
+            return stamp(filename)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(home_indexes, "_index_file_stamp", checked)
+            home_indexes.register_task_ref(home, replace(task, status="active"))
+            home_indexes.register_task_ref(home, task)
+            assert len(stamps) == (4 if os.name == "nt" else 2)
+            home_indexes.register_task_ref(home, task)
+
+        with path.open("rb") as rows:
+            rows.seek(before)
+            assert [json.loads(line)["status"] for line in rows] == ["active", "done"]
+        if os.name != "posix":
+            continue
+        append = home_indexes.append_private_jsonl_records_unlocked
+
+        def swapped(target, records, *, sort_keys):
+            observed = append(target, records, sort_keys=sort_keys)
+            target.rename(target.with_name("retired"))
+            target.touch()
+            return observed
+
+        with monkeypatch.context() as patch:
+            patch.setattr(home_indexes, "append_private_jsonl_records_unlocked", swapped)
+            with pytest.raises(OSError, match="INDEX_REPLACED_DURING_APPEND"):
+                home_indexes.register_task_ref(home, replace(task, status="active"))
+        home_indexes.register_task_ref(home, task)
+        assert json.loads(path.read_bytes())["status"] == "done"
