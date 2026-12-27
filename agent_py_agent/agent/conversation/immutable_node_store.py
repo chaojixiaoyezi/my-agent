@@ -13,7 +13,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..common import nofollow_fs as fs, step_looks
+from ..common import nofollow_fs as fs
+from ..common import step_looks
 from ..io.sqlite_scope import (
     ensure_private_sqlite_birth,
     scoped_connection,
