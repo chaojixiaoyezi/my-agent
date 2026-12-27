@@ -1,9 +1,12 @@
 ## 会话任务按需建立运行目录
 
-- `agent_py_agent/agent/conversation/task_promotion.py` 和 `conversation/store_tasks.py` 负责首绑位置、同一执行的晋升回执、活动成员与终态核对。
-- `agent_py_agent/agent/agent_core/run_task_workspace_writer.py` 和 `user_space/run_workspace.py` 负责冻结交付位置、写入身份、激活既有运行及清理被替代的空目录。
+- `agent_py_agent/agent/conversation/task_promotion.py` 和 `conversation/store_tasks.py` 负责首绑预留、活动回合核对、同次执行的晋升回执和终态投影。`gateway_parts/request_context.py` 在重启接管原请求时核对并补回未完成的登记。
+- `agent_py_agent/agent/agent_core/run_task_workspace_writer.py` 和 `user_space/run_workspace.py` 负责冻结交付位置、激活工作区、记录首次事件及撤销尚未交出的空目录。子代理经 `memory_archive/task_workspace/` 写入同一时间线。
+- `agent_py_agent/agent/agent_core/tool_call_runtime.py` 按 `tooling/models.py` 的进程声明，在实际执行前准备交付目录。资源不足时返回 `contracts/errors/storage.py` 中的工作区错误。
 - `agent_py_agent/agent/common/json_io.py` 提供同一步内按写入描述符核对的提交回执，`conversation/task_history.py` 负责核对完整列表和分页清单。
-- `agent_py_agent/tests/test_tool_turn_workspace.py` 覆盖普通 TUI 和飞书的分页历史计数、停止与换代、跨日中断、整目录打包、1208 接续和重新升级。
+- `agent_py_agent/tests/test_tool_turn_workspace.py` 覆盖普通 TUI 和飞书的分页历史计数、停止与换代、跨日中断和整目录打包。`test_workspace_first_registration.py` 与 `test_workspace_bound_restart.py` 覆盖逐次写入中断和恢复期间的追问。
+- `agent_py_agent/tests/test_process_delivery.py`、`test_workspace_preparation_errors.py`、`test_workspace_legacy_links.py` 和 `test_workspace_release_return.py` 核对首个进程交付、错误回执、旧目录及 1208 续作和到期回收。
+- `agent_py_agent/tests/test_workspace_status_updates.py`、`test_workspace_timeline.py` 和 `test_workspace_cleanup_proof.py` 验证大状态换件、摘要与索引独立更新、时间线首行和清理凭据。
 
 ## SQLite 局部损坏抢救
 
