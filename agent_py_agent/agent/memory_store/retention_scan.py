@@ -3100,7 +3100,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 raise _CandidatePinSourceUnreadable(22, "candidate record is invalid", str(candidate_path)) from exc
             if candidate.candidate_id in seen:
                 raise ValueError("duplicate candidate pin source")
-            seen.add(candidate.candidate_id)
+            if self.candidate_index is None:  # 定位表已逐项验证同一 ID 只能绑定一个位置。
+                seen.add(candidate.candidate_id)
             indexed = self.candidate_index
             if indexed is not None:
                 actions, errors = [], []
@@ -3134,6 +3135,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         if (indexed := self.candidate_index) is not None:
             if indexed.pending or len(indexed.facts) != indexed.count:
                 raise ValueError("candidate projection incomplete")
+            indexed.pending.clear()
             pins.ids.update(indexed.ids)
             pins.paths.update(indexed.paths)
             actions = list(chain.from_iterable(indexed.actions.values()))

@@ -1253,3 +1253,53 @@ def test_unexpected_error_retires_the_planning_projection(tmp_path, monkeypatch,
             _tick(service)
     assert Path(home.owner_home_dir) not in scan._PIN_BUILDS
     _ticks_to_settle(service)
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_candidate_pin_index_reads_each_branch_once_and_reopens_only_changes(tmp_path, count):
+    from agent_py_agent.agent.memory_store.candidate_ledger import PlannedIndex
+    from agent_py_agent.agent.memory_store.candidate_pin_index import CandidatePinIndex
+
+    source = PlannedIndex(tmp_path / "candidates.jsonl")
+    entries = {f"pos/{i}": f"id{i}" for i in range(count)}
+    entries.update({f"row/id{i}": {"position": i, "record": {"byte_length": 10}} for i in range(count)})
+    root = source.put_absent(None, entries.items())
+    reads = Counter()
+
+    def read(directory, seal, extension):
+        reads[seal["ref"]] += 1
+        yield seal["ref"]
+        return source.staged[seal["ref"]]
+
+    def refresh(index, root, size):
+        reads.clear()
+        return list(index.refresh(read, tmp_path, {"root": root, "count": size}))
+
+    index = CandidatePinIndex()
+    steps = refresh(index, root, count)
+    assert len(steps) == len(reads) == len(source.staged)  # 去掉原来额外的 2N 次逐键回填
+    assert max(reads.values()) == 1
+    assert index.pending == set(range(count))
+    for i in range(count):
+        assert index.lookup(i) == (f"id{i}", {"byte_length": 10})
+    index.pending.clear()
+    assert not refresh(index, root, count) and not reads
+    other = index.fork()
+    changed = source.put(root, "row/id5", {"position": 5, "record": {"byte_length": 20}})
+    refresh(other, changed, count)
+    assert other.pending == {5} and len(reads) <= 65 and max(reads.values()) == 1
+    assert other.lookup(5)[1]["byte_length"] == 20 and index.lookup(5)[1]["byte_length"] == 10
+    other.pending.clear()
+    shorter = source.remove(source.remove(changed, f"pos/{count - 1}"), f"row/id{count - 1}")
+    refresh(other, shorter, count - 1)
+    assert other.pending == {count - 1}
+    other.pending.clear()
+    refresh(other, changed, count)
+    assert other.pending == {count - 1}
+    with pytest.raises(ValueError):
+        refresh(index.fork(), root, count - 1)
+    wrong = source.put(root, "row/id5", {"position": True, "record": {"byte_length": 10}})
+    broken = CandidatePinIndex()
+    with pytest.raises(ValueError):
+        refresh(broken, wrong, count)
+        broken.lookup(5)

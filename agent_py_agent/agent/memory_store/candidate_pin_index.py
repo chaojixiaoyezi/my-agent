@@ -7,17 +7,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import marshal
+import zlib
 from collections import Counter
 from copy import copy
 from dataclasses import dataclass, field
 from itertools import chain
 
 
-@dataclass(frozen=True, slots=True)
-class _Branch:
-    seal: dict
-    children: dict
-    entries: dict
+# 只展开本进程刚从已验 JSON 生成的叶组。按原树路由查询，不另存全量键值表。
+def _unpack(branch):
+    return marshal.loads(zlib.decompress(branch), allow_code=False) if isinstance(branch, bytes) else branch
 
 
 def _changed_tree(read, directory, reference, previous, prefix, removed, added):
@@ -25,6 +25,7 @@ def _changed_tree(read, directory, reference, previous, prefix, removed, added):
     if reference is None and previous is None:
         return None
     children, entries = {}, {}
+    prior, old, leaves = _unpack(previous) if previous else (None, {}, {})
     if reference is not None:
         if type(reference) is not dict or set(reference) != {"ref", "maximum"}:
             raise ValueError("invalid candidate root")
@@ -32,7 +33,7 @@ def _changed_tree(read, directory, reference, previous, prefix, removed, added):
         if (type(seal) is not dict or type(seal.get("byte_length")) is not int
                 or type(seal.get("sha256")) is not str or type(seal.get("ref")) is not str):
             raise ValueError("invalid candidate root seal")
-        if previous is not None and seal == previous.seal:
+        if seal == prior:
             return previous
         raw = yield from read(directory, seal, ".json")
         node = json.loads(raw)
@@ -52,25 +53,31 @@ def _changed_tree(read, directory, reference, previous, prefix, removed, added):
             if (len(prefix) >= 64 or len(children) > 16
                     or any(len(key) != 1 or key not in "0123456789abcdef" for key in children)):
                 raise ValueError("invalid candidate branch")
-    old = previous.children if previous else {}
-    if previous:
-        removed.update(previous.entries)
-    added.update(entries)
+    if removed is None:
+        added[0] += len(entries)
+    else:
+        removed.update(leaves)
+        added.update(entries)
     branches = {}
     for digit in old.keys() | children.keys():
         branch = yield from _changed_tree(read, directory, children.get(digit), old.get(digit),
                                           prefix + digit, removed, added)
         if branch is not None:
             branches[digit] = branch
-    return None if reference is None else _Branch(reference["ref"], branches, entries)
+    if reference is None:
+        return None
+    branch = reference["ref"], branches, entries
+    # 只合并直接挂叶的分支，单次解包最多 16 × 8 项，分裂和合并仍按原封印求差。
+    if branches and all(isinstance(child, tuple) and not child[1] for child in branches.values()):
+        return zlib.compress(marshal.dumps(branch, 2), 1)
+    return branch
 
 
 @dataclass(slots=True)
 class CandidatePinIndex:
     """Private mutable frontier. Only retain the result of fully consumed rows."""
-    tree: _Branch | None = None
+    tree: tuple | bytes | None = None
     count: int = 0
-    entries: dict = field(default_factory=dict)
     pending: set = field(default_factory=set)
     cold: set = field(default_factory=set)
     facts: dict = field(default_factory=dict)
@@ -83,18 +90,20 @@ class CandidatePinIndex:
     def fork(self):
         # Detached ledgers can settle in parallel. Published branches and facts are immutable.
         other = copy(self)
-        for name in ("entries", "pending", "cold", "facts", "ids", "paths", "actions", "errors"):
+        for name in ("pending", "cold", "facts", "ids", "paths", "actions", "errors"):
             setattr(other, name, getattr(self, name).copy())
         return other
 
     def refresh(self, read, directory, header):
         """Only the new generation's changed identities can add/remove a position."""
-        removed, added = {}, {}
+        # 首次遍历只数项。按位置逐一查回唯一的 pos、row 正反关系，2N 项恰好用尽。
+        removed, added = (None, [0]) if self.tree is None else ({}, {})
         tree = yield from _changed_tree(read, directory, header["root"], self.tree, "", removed, added)
         count = header["count"]
-        if len(self.entries) + len(added) - len(removed) != count * 2:
+        size = added[0] if removed is None else self.count * 2 + len(added) - len(removed)
+        if size != count * 2:
             raise ValueError("incomplete candidate identity/position index")
-        for key in chain(removed, (key for key in added if key not in removed)):
+        for key in chain(removed, (key for key in added if key not in removed)) if removed is not None else ():
             # Do not hide a full cold-index fold in the last read of a slice.
             yield None
             before = removed.get(key)
@@ -118,19 +127,22 @@ class CandidatePinIndex:
                             or not 0 <= value["position"] < bound):
                         raise ValueError("invalid candidate row position")
                     self.pending.add(value["position"])
-            if key in added:
-                self.entries[key] = after
-            else:
-                del self.entries[key]
         self.pending.update(range(min(self.count, count), max(self.count, count)))
         # Cold archive files are mutable and separately bound. Always recheck them.
         self.pending.update(self.cold)
         self.tree, self.count = tree, count
 
     def lookup(self, position):
-        identifier = self.entries["pos/" + str(position)]
-        row = self.entries["row/" + identifier]
-        if not identifier or row["position"] != position:
+        def entry(key):
+            route = iter(hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest())
+            _, children, entries = _unpack(self.tree)
+            while children:
+                _, children, entries = _unpack(children[next(route)])
+            return entries[key]
+
+        identifier = entry("pos/" + str(position))
+        row = entry("row/" + identifier)
+        if not identifier or type(row["position"]) is not int or row["position"] != position:
             raise ValueError("candidate position index mismatch")
         return identifier, row["record"]
 
@@ -148,7 +160,9 @@ class CandidatePinIndex:
 
     def record(self, pins, actions, errors, cold):
         self.discard(self.position)
-        self.facts[self.position] = tuple(pins.ids), tuple(pins.paths)
+        facts = tuple(pins.ids), tuple(pins.paths)
+        previous = self.facts.get(self.position - 1)
+        self.facts[self.position] = previous if previous == facts else facts
         self.ids.update(pins.ids)
         self.paths.update(pins.paths)
         if actions:
