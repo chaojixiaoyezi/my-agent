@@ -2,9 +2,30 @@
 from __future__ import annotations
 
 import re
+import time
 from contextlib import closing
 
 from ..io.sqlite_scope import _cleanup_preserving_error
+
+
+def runtime_settlement_due(repo):
+    """进程死亡核验之后，只有资源锁、满龄的未决执行或孤儿需要再开清理事务。"""
+    from ..common.cleanup_calendar import DAY_SECONDS
+    from .current_obligations import open_attempt
+    from .repository import RuntimeRepository, _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS
+
+    if type(repo) is not RuntimeRepository:
+        return True
+    now = time.time()
+    with repo._kept_read_connection() as conn:
+        return conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM resource_locks) OR EXISTS("
+            "SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_open_time "
+            f"WHERE {open_attempt()} AND started_at<=?) OR EXISTS("
+            "SELECT 1 FROM agent_runs INDEXED BY idx_agent_runs_created_time "
+            "WHERE status='created' AND created_at<=?)",
+            (now - DAY_SECONDS, now - _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS),
+        ).fetchone()[0]
 
 
 def _free_pages(connection, prefix):
