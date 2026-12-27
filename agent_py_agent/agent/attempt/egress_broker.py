@@ -23,10 +23,12 @@ import json
 import logging
 import os
 import platform
+import re
 import secrets
 import selectors
 import shutil
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -49,6 +51,8 @@ from ..common.cancellation import (
     raise_if_cancelled,
     register_cancellation_callback,
 )
+from ..common.cleanup_calendar import DAY_SECONDS
+from ..common.heartbeat import process_start_time
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.network_safety import (
     EgressDecision,
@@ -56,6 +60,7 @@ from ..contracts.gates.network_safety import (
     cap_network_egress,
     egress_decision,
 )
+from ..runtime_db.operations import holder_is_alive
 
 _LOGGER = logging.getLogger("agent_py_agent.egress")
 
@@ -381,6 +386,84 @@ def _default_local_address_probe(value: str) -> bool | None:
     return _probe_local_address(value)
 
 
+_SOCKET_ROOT_PREFIX = "my-agent-egress-"
+
+
+def _abandoned_socket_tree(fd: int, path: Path, uid: int, cutoff: float | None, *, route: bool = False) -> bool:
+    """只认代理的两层目录。旧版没有持主，须核对每个子项的时间和监听。"""
+    before = os.fstat(fd)
+    if before.st_uid != uid:
+        return False
+    children = []
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if info.st_uid != uid or stat.S_ISLNK(info.st_mode):
+                return False
+            if not route and entry.name.startswith(".holder-"):
+                owner = re.fullmatch(r"\.holder-([1-9][0-9]{0,9})-([0-9]+(?:\.[0-9]+)?)?", entry.name)
+                if (not owner or not stat.S_ISREG(info.st_mode) or int(owner[1]) > 0x7fffffff
+                        or holder_is_alive(int(owner[1]), owner[2] or "")):
+                    return False
+                cutoff = None
+            else:
+                children.append((entry.name, info))
+                if len(children) > _EGRESS_BROKER_MAX_ROUTES_COUNT:
+                    return False
+    if cutoff is not None and before.st_mtime > cutoff:
+        return False
+    for name, info in children:
+        if cutoff is not None and info.st_mtime > cutoff:
+            return False
+        if not route and stat.S_ISDIR(info.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                if not _abandoned_socket_tree(child, path / name, uid, cutoff, route=True):
+                    return False
+            finally:
+                os.close(child)
+        elif stat.S_ISSOCK(info.st_mode):
+            # 共享目录的另一个容器可能看不到监听者的进程号。
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.setblocking(False)
+                if probe.connect_ex(str(path / name)) != errno.ECONNREFUSED:
+                    return False
+        else:
+            return False
+    return before.st_ctime_ns == os.fstat(fd).st_ctime_ns
+
+
+def _reap_socket_roots(base: Path, new: Path) -> None:
+    uid, cutoff = os.geteuid(), time.time() - DAY_SECONDS
+    # 系统给的上级目录本身可以是链接（旧系统的 /dev/shm 指向 /run/shm）。往下每一项都不跟随链接。
+    parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with os.scandir(parent) as siblings:
+            for entry in siblings:
+                if not entry.name.startswith(_SOCKET_ROOT_PREFIX) or entry.name == new.name:
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_uid != uid or not stat.S_ISDIR(info.st_mode):
+                        continue
+                    fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                    try:
+                        if not _abandoned_socket_tree(fd, base / entry.name, uid, cutoff):
+                            continue
+                        current = os.stat(entry.name, dir_fd=parent, follow_symlinks=False)
+                        if os.path.samestat(os.fstat(fd), current) and info.st_ctime_ns == current.st_ctime_ns:
+                            shutil.rmtree(entry.name, dir_fd=parent)
+                            _LOGGER.info("EGRESS_SOCKET_ROOT_RECLAIMED root=%s", entry.name)
+                    finally:
+                        os.close(fd)
+                except FileNotFoundError:  # absent: 另一个代理已收走目录或刚关闭这条路由
+                    continue
+                except OSError as exc:  # keep: EGRESS_SOCKET_ROOT_KEPT 无法核实的目录留给下一次启动
+                    _LOGGER.warning("EGRESS_SOCKET_ROOT_KEPT root=%s error=%s", entry.name, exc)
+    finally:
+        os.close(parent)
+
+
 # LLM: 只选 Linux 上普通进程可写、且 bwrap 新 /dev 或空根上可重建的位置；/tmp 会被沙箱换成任务临时区，不能用。
 # 函数用途: 为 Unix socket 路由创建 0700 私有目录，找不到合适位置时抛 EgressUnavailable。
 def _default_socket_root() -> Path:
@@ -391,11 +474,22 @@ def _default_socket_root() -> Path:
     for base in candidates:
         if base.is_dir() and os.access(base, os.W_OK | os.X_OK):
             try:
-                root = Path(tempfile.mkdtemp(prefix="my-agent-egress-", dir=base))
+                root = Path(tempfile.mkdtemp(prefix=_SOCKET_ROOT_PREFIX, dir=base))
                 root.chmod(0o700)
-                return root
-            except OSError:
+                # 文件名一次发表，既不延长 socket 地址，也不把持主文件挂进沙箱。
+                pid = os.getpid()
+                birth = process_start_time(pid)
+                if birth is None:
+                    _LOGGER.warning("EGRESS_SOCKET_START_UNAVAILABLE pid=%d 仅在进程退出后回收", pid)
+                (root / f".holder-{pid}-{birth or ''}").touch(mode=0o600, exist_ok=False)
+            except OSError as exc:  # keep: EGRESS_SOCKET_DIR_UNAVAILABLE 继续检查既有候选位置
+                _LOGGER.warning("EGRESS_SOCKET_DIR_UNAVAILABLE base=%s error=%s", base, exc)
                 continue
+            try:
+                _reap_socket_roots(base, root)
+            except OSError as exc:  # keep: EGRESS_SOCKET_ROOT_KEPT 扫描不可用不影响新监听
+                _LOGGER.warning("EGRESS_SOCKET_ROOT_KEPT base=%s error=%s", base, exc)
+            return root
     raise EgressUnavailable("EGRESS_SOCKET_DIR_UNAVAILABLE")
 
 

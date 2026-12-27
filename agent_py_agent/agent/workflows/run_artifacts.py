@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
+import re
 import shutil
 import stat
+import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..common.cleanup_calendar import DAY_SECONDS
+from ..common.heartbeat import process_start_time
 from ..common.nofollow_fs import (
     NoFollowPathError,
     open_directory_beneath,
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
+from ..runtime_db.operations import holder_is_alive
 from ..user_space.owner_quota import OwnerQuotaChange, OwnerQuotaExceeded, OwnerQuotaUnavailable
 from .models import safe_path
 
@@ -161,6 +167,63 @@ def read_run_out_manifest(scratch, *, max_files, max_bytes):
         raise failure from error
 
 
+def _staging_files(parent, path, cutoff, changes):
+    fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if cutoff is not None and info.st_mtime >= cutoff:
+                    return False
+                if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    changes.append(OwnerQuotaChange(path / entry.name, None))
+                elif not stat.S_ISDIR(info.st_mode) or not _staging_files(fd, path / entry.name, cutoff, changes):
+                    return False
+        return True
+    finally:
+        os.close(fd)
+
+
+def create_staging(parent, directory, admission, *, legacy):
+    """只在创建时看一次同级暂存。与 discard 一样，先申报文件删除，再从原父目录操作。"""
+    log = logging.getLogger(__name__)
+    try:
+        with os.scandir(parent) as entries:
+            names = [entry.name for entry in entries if entry.name.startswith('.staging-')]
+    except OSError as exc:  # keep: STAGING_LIST_FAILED 父目录不可枚举时仍尝试创建本次暂存
+        log.warning('STAGING_LIST_FAILED directory=%s error=%s', directory, exc)
+        names = []
+    for name in names:
+        try:
+            suffix = name.removeprefix('.staging-')
+            owner = re.fullmatch(r'[0-9a-f]{32}([0-7][0-9a-f]{7})((?:[0-9a-f]{2})*)', suffix)
+            if owner:
+                birth = bytes.fromhex(owner[2]).decode('ascii')
+                if (birth and not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', birth)) or holder_is_alive(int(owner[1], 16), birth):
+                    continue
+            elif not re.fullmatch(legacy, suffix):
+                continue
+            cutoff = None if owner else time.time() - DAY_SECONDS
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISDIR(info.st_mode) or (cutoff is not None and info.st_mtime >= cutoff):
+                continue
+            changes = []
+            if _staging_files(parent, directory / name, cutoff, changes):
+                admission.check(changes)
+                if os.path.samestat(info, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                    shutil.rmtree(name, dir_fd=parent)
+        # keep: STAGING_REMOVE_FAILED 旧暂存清理失败不阻碍本次发布
+        except (OSError, ValueError, RecursionError, OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
+            log.warning('STAGING_REMOVE_FAILED path=%r error=%r', name, exc)
+    pid = os.getpid()
+    birth = process_start_time(pid)
+    if birth is None:
+        log.warning('STAGING_START_UNAVAILABLE pid=%d 仅在进程退出后清理', pid)
+    name = '.staging-' + uuid.uuid4().hex + f'{pid:08x}' + (birth or '').encode('ascii').hex()
+    os.mkdir(name, mode=0o700, dir_fd=parent)
+    return name
+
+
 # LLM: 暂存身份和最终集合属于一次attempt；只有整个发表及配额结算成功后才返回引用。
 # 类用途: 持有一次暂存归档，支持清理失败与发布异常时的无部分集合回滚。
 class RunArtifactBatch:
@@ -169,7 +232,7 @@ class RunArtifactBatch:
     def __init__(self, target, quota):
         self.target, self.quota = target, quota
         self.parent_parts = ('data', 'workflow_runs', target.workflow_run_id, 'artifacts', target.step_id)
-        self.staging_name = '.staging-' + uuid.uuid4().hex
+        self.staging_name = None
         self.identity, self.artifacts, self.published = None, (), False
 
     # LLM: 所有目录打开都锚定Owner并strict nofollow；调用方负责关闭返回FD。
@@ -230,7 +293,8 @@ class RunArtifactBatch:
                 try:
                     parent = self._parent(create=True)
                     try:
-                        os.mkdir(self.staging_name, mode=0o700, dir_fd=parent)
+                        self.staging_name = create_staging(parent, self.target.owner_home.joinpath(*self.parent_parts),
+                                                           admission, legacy=r'[0-9a-f]{32}')
                         info = os.stat(self.staging_name, dir_fd=parent, follow_symlinks=False)
                         self.identity = (info.st_dev, info.st_ino)
                     finally:

@@ -63,7 +63,7 @@ from .common.capacity_profile import derived_cache_budget_bytes
 from .common.cleanup_calendar import DAY_SECONDS
 from .common.directory_lock import locked_private_directory
 from .common.home_paths import owner_run_storage_key
-from .common.json_io import check_io_deadline
+from .common.json_io import LocalIOBudgetExpired, check_io_deadline
 from .common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
@@ -4512,9 +4512,24 @@ class UnfinishedTaskCursor:
     conversation_tasks_dir: Path | None
     # 他正在被答时，读他的执行账就用这个已经开着的仓库；没有就自己只读打开。
     reader: RuntimeRepository | None = field(default=None, repr=False)
-    steps: Generator[int | None, None, UnfinishedTaskScan] | None = field(default=None, repr=False)
+    steps: Generator[int | None | Callable, object, UnfinishedTaskScan] | None = field(default=None, repr=False)
     remaining: int = 0
     deadline: float = 0.0
+    pending_read: Callable | None = field(default=None, repr=False)
+
+    def advance(self):
+        if self.pending_read is None:
+            return next(self.steps)
+        # 原生成器停在本次读取，关联页和旧账本页都尚未签收。下一片用新截止时间读同一位置。
+        try:
+            result = self.pending_read()
+        except LocalIOBudgetExpired:
+            return self.pending_read
+        except (OSError, ValueError, OverflowError, RecursionError, sqlite3.Error) as exc:
+            self.pending_read = None
+            return self.steps.throw(exc)
+        self.pending_read = None
+        return self.steps.send(result)
 
 
 @dataclass(frozen=True)
@@ -4607,7 +4622,10 @@ def unfinished_task_ids_slice(
             if time.monotonic() >= deadline:
                 break
             cursor.remaining -= 1
-            size = next(cursor.steps)
+            size = cursor.advance()
+            if callable(size):
+                cursor.pending_read = size
+                break
             if size is not None:
                 remaining_bytes -= size
     except StopIteration as done:
@@ -4773,6 +4791,10 @@ def _unfinished_task_scan_steps(cursor, queue):
                 pending = True
                 stamps = _unfinished_task_dates(cursor, task_id, link, link_generation, candidates.get(task_id))
                 for state in _unfinished_task_states(cursor, task_id, link, stamps):
+                    if callable(state):
+                        state = yield from _read_in_wake_slice(state)
+                        if state is None:
+                            continue
                     generation, ledger = yield from _unfinished_task_read(home, state, "ledger", task_id)
                     if ledger is None:
                         continue
@@ -4881,10 +4903,17 @@ def _unfinished_task_scan_steps(cursor, queue):
     )
 
 
+def _read_in_wake_slice(read):
+    try:
+        return read()
+    except LocalIOBudgetExpired:
+        return (yield read)
+
+
 # 函数用途: 读完一个完整的 JSON 再按实耗让出本片，单个大账本也能前进。
 def _unfinished_task_read(home, path, mode, task_id):
     try:
-        generation, record = _unfinished_task_record(home, path, mode, task_id)
+        generation, record = yield from _read_in_wake_slice(partial(_unfinished_task_record, home, path, mode, task_id))
     except _UnfinishedTaskSourceChanged as exc:
         yield exc.bytes_read
         raise
@@ -5075,11 +5104,15 @@ def _unfinished_task_states(cursor, task_id, link, stamps):
                 checked.add(path)
                 yield path
     # 旧版具名目录只读已有定位投影，不触发目录回填。
-    parts = _discovery_indexed_state_path(home, task_id, _RetirementRead(cursor.deadline))
-    if parts is not None and len(parts) == 5 and parts[0] in ("runs", "tasks"):
-        path = home.joinpath(*parts)
-        if path not in checked:
-            yield path
+    def indexed():
+        parts = _discovery_indexed_state_path(home, task_id, _RetirementRead(cursor.deadline))
+        if parts is not None and len(parts) == 5 and parts[0] in ("runs", "tasks"):
+            path = home.joinpath(*parts)
+            if path not in checked:
+                return path
+        return None
+
+    yield indexed
 
 
 def _unfinished_task_verify_namespace(namespace, coverage):
