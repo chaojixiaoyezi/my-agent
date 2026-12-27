@@ -103,8 +103,7 @@ def _script_delivery_handler(agent, params):
 #   有效owner墙取自同一快照，无RunParams或快照缺墙时由唯一权威按宿主agent状态补齐，不读HOME、业务输入或模型参数。
 # 函数用途: 冻结本次脚本的正负路径、owner墙、来源擦洗、投递端口及Owner归档配额。
 def _script_runtime_options(agent, *, boundary=None):
-    from pathlib import Path
-
+    from ..common.step_looks import one_step, step_real_directory, step_real_path
     from ..path_access_policy import (
         effective_owner_scope_root,
         host_exclusive_paths,
@@ -129,16 +128,19 @@ def _script_runtime_options(agent, *, boundary=None):
     context = None
     read_roots, write_roots, absolute_paths, denied_roots = (), (), (), ()
     if workspace is not None:
-        workspace = Path(workspace).resolve(strict=False)
-        read_roots = tuple(dict.fromkeys(_boundary_paths(boundary.get('allowed_read_roots', []), workspace)))
-        write_roots = tuple(dict.fromkeys(_boundary_paths(boundary.get('allowed_write_roots', []), workspace)))
-        task_roots = _boundary_paths([boundary.get('task_root')], workspace)
-        absolute_paths = tuple(dict.fromkeys([
-            *_boundary_paths(boundary.get('locked_files'), workspace),
-            *_boundary_paths(boundary.get('runtime_install_roots'), workspace),
-            *(path for task in task_roots for path in task_host_state_paths(task)),
-        ]))
-        denied_roots = tuple(dict.fromkeys(_boundary_paths(boundary.get('forbidden_write_roots'), workspace)))
+        # 仅本次启动声明共用目录。下一次授权即使在同一轮也重新看。
+        with one_step():
+            workspace = step_real_directory(workspace)
+            paths = functools.partial(_boundary_paths, workspace_root=workspace,
+                                      workspace_roots=[workspace], resolve=step_real_path)
+            read_roots = tuple(dict.fromkeys(paths(boundary.get('allowed_read_roots'))))
+            write_roots = tuple(dict.fromkeys(paths(boundary.get('allowed_write_roots'))))
+            task_roots = paths([boundary.get('task_root')])
+            absolute_paths = tuple(dict.fromkeys([
+                *paths(boundary.get('locked_files')), *paths(boundary.get('runtime_install_roots')),
+                *(path for task in task_roots for path in task_host_state_paths(task)),
+            ]))
+            denied_roots = tuple(dict.fromkeys(paths(boundary.get('forbidden_write_roots'))))
         context = {'workspace_root': str(workspace), 'run_id': str(getattr(params, 'run_id', '') or ''),
             'task_id': str(getattr(params, 'task_id', '') or ''), 'effective_path_scope': {
                 'read_roots': [str(path) for path in read_roots],

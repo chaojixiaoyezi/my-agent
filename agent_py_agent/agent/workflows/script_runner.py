@@ -20,6 +20,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import lru_cache
 from hashlib import sha256
+from itertools import islice
 from pathlib import Path
 
 from ..assets.delivery_contracts import AssetDisabledError
@@ -72,6 +73,7 @@ from ..path_access_policy import (
     HostSandboxPaths,
     owner_home_containing,
     persona_process_protected_paths,
+    real_path,
     resolve_protection_paths,
 )
 from ..plugin_sandbox import resolve_python_runtime_prefixes
@@ -1744,8 +1746,15 @@ class ScriptRunner:
         self.owner_scope_root, self.agent_home_root = _owner_read_boundary(owner_scope_root, agent_home_root)
         self.scripts_root = self.owner_home / 'scripts'
         self.use_sandbox, self.strict_sandbox = use_sandbox, strict_sandbox
-        self.extra_write_roots = tuple(Path(p).expanduser().resolve(strict=False) for p in extra_write_roots)
-        self.public_read_roots = tuple(Path(p).expanduser().resolve(strict=False) for p in public_read_roots)
+        protection = write_protection or SandboxWriteProtection()
+        host = host_path_protection or HostSandboxPaths()
+        # 七组声明共用一次父目录核对，仍由原解析器处理别名和中途换代，按原顺序分还各组。
+        groups = tuple(tuple(Path(p).expanduser() for p in group) for group in (
+            extra_write_roots, public_read_roots, host_exclusive_paths, protection.absolute_paths,
+            protection.denied_roots, host.readonly, host.hidden))
+        resolved = iter(resolve_protection_paths(tuple(p for group in groups for p in group)))
+        (self.extra_write_roots, self.public_read_roots, self.host_exclusive_paths,
+         absolute, denied, readonly, hidden) = (tuple(islice(resolved, len(group))) for group in groups)
         self.restrict_to_roots = bool(restrict_to_roots)
         if read_scope_mode not in ('policy', 'exact'):
             raise ValueError('SCRIPT_READ_SCOPE_MODE_INVALID: read_scope_mode 必须为 policy 或 exact')
@@ -1756,17 +1765,11 @@ class ScriptRunner:
         self.workspace_root = Path(workspace_root).absolute() if workspace_root is not None else None
         self.work_context = payload(work_context) if work_context is not None else None
         self.host_credential_env_names = frozenset(host_credential_env_names)
-        self.host_exclusive_paths = resolve_protection_paths(tuple(Path(path).expanduser() for path in host_exclusive_paths))
         self.delivery_handler = delivery_handler
         self.run_out_quota = run_out_quota
-        protection = write_protection or SandboxWriteProtection()
-        self.write_protection = SandboxWriteProtection(
-            absolute_paths=resolve_protection_paths(tuple(Path(p).expanduser() for p in protection.absolute_paths)),
-            denied_roots=resolve_protection_paths(tuple(Path(p).expanduser() for p in protection.denied_roots)))
-        host = host_path_protection or HostSandboxPaths()
+        self.write_protection = SandboxWriteProtection(absolute_paths=absolute, denied_roots=denied)
         self.host_path_protection = HostSandboxPaths(
-            readonly=resolve_protection_paths(tuple(Path(p).expanduser() for p in host.readonly)),
-            hidden=resolve_protection_paths(tuple(Path(p).expanduser() for p in host.hidden)),
+            readonly=readonly, hidden=hidden,
             patterns=tuple(host.patterns), directory_write_patterns=tuple(host.directory_write_patterns),
             directory_unlink_patterns=tuple(host.directory_unlink_patterns))
 
@@ -1777,9 +1780,10 @@ class ScriptRunner:
             if self.work_context is not None:
                 raise ValueError('工作上下文缺少宿主workspace_root')
             return None
-        workspace = self.workspace_root.resolve(strict=False)
+        workspace = real_path(self.workspace_root)
         context = payload(self.work_context or {})
-        if context.get('workspace_root') and Path(context['workspace_root']).resolve(strict=False) != workspace:
+        declared = context.get('workspace_root')
+        if declared and str(declared) != str(self.workspace_root) and real_path(declared) != workspace:
             raise ValueError('工作上下文workspace_root与宿主不一致')
         scope = context.get('effective_path_scope', {
             'read_roots': [str(path) for path in dict.fromkeys((workspace, *self.public_read_roots, *self.extra_write_roots))],
@@ -1790,7 +1794,7 @@ class ScriptRunner:
             if not isinstance(roots, (list, tuple)) or any(not isinstance(path, str) or not Path(path).is_absolute() for path in roots):
                 raise ValueError('工作上下文路径范围必须为绝对路径列表')
         return {'schema_version': 'script-work-context.v1', 'workspace_root': str(workspace),
-            'scratch_dir': str(folder.resolve(strict=False)), 'run_id': context.get('run_id', ''),
+            'scratch_dir': str(real_path(folder)), 'run_id': context.get('run_id', ''),
             'task_id': context.get('task_id', ''), 'effective_path_scope': scope}
 
     # LLM: 仅消费本次IO声明的引用，并从原产物账核对ready/hash/归属；真实受理必须由宿主原投递入口返回operation引用。
@@ -2087,8 +2091,8 @@ class ScriptRunner:
                 guard = safe_path(folder, '_sandbox_guard.py')
                 write_text_atomic_beneath(self.owner_home, (*folder.relative_to(self.owner_home).parts, guard.name),
                                           _PYTHON_GUARD_CODE, file_mode=0o700)
-                resolved_folder = folder.resolve(strict=False)
-                resolved_drawer = drawer_dir.resolve(strict=False)
+                resolved_folder = real_path(folder)
+                resolved_drawer = real_path(drawer_dir)
                 write_roots = (resolved_folder, resolved_drawer, *extra_writes, Path('/dev'))
                 persona_paths = resolve_protection_paths(persona_process_protected_paths(self.owner_home))
                 guard_cfg = {

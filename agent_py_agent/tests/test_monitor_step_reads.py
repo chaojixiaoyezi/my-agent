@@ -91,3 +91,49 @@ def test_script_round_reads_definition_and_records_once(monitor, monkeypatch, n)
         else:
             assert row["pre_script_observation"]["stderr_tail"].strip() == "499500"
     assert counts == [(1, 0, 1)] * 2, counts
+
+
+@BOTH
+@pytest.mark.parametrize("n", (300, 3000))
+def test_one_path_batch_per_launch(tmp_path, kind, monkeypatch, n):
+    from agent_py_agent.agent.agent_core.self_map_bootstrap import _script_runtime_options
+    from agent_py_agent.agent.tooling import registry_workspace, write_boundary
+    from agent_py_agent.agent.workflows import script_runner
+
+    agent, _, _, _ = _history_case(tmp_path, kind, n)
+    home, owner = agent.home_paths.root, agent.home_paths.owner_home_dir
+    work = owner / "reports"
+    work.mkdir()
+    paths = tuple(work / str(i) for i in range(60))
+    calls = []
+    resolve = script_runner.resolve_protection_paths
+
+    def count(group):
+        calls.append(len(group))
+        return resolve(group)
+
+    monkeypatch.setattr(script_runner, "resolve_protection_paths", count)
+    probes = []
+    real = registry_workspace.real_path
+    monkeypatch.setattr(registry_workspace, "real_path", lambda p: probes.append(p) or real(p))
+    access = write_boundary.resolve_access_path
+    monkeypatch.setattr(write_boundary, "resolve_access_path", lambda p: probes.append(p) or access(p))
+    boundary = {"execution_cwd": work, "allowed_read_roots": [str(p) for p in paths]}
+    assert _script_runtime_options(agent, boundary=boundary)["public_read_roots"] == paths
+    options = dict(owner_scope_root=owner, agent_home_root=home, read_scope_mode="exact",
+                   extra_write_roots=paths[:10], public_read_roots=paths[10:20],
+                   host_exclusive_paths=paths[20:30],
+                   write_protection=write_boundary.SandboxWriteProtection(paths[30:40], paths[40:50]),
+                   host_path_protection=script_runner.HostSandboxPaths(readonly=paths[50:]))
+    runner = script_runner.ScriptRunner(owner, **options)
+    assert runner.extra_write_roots == paths[:10] and runner.write_protection.denied_roots == paths[40:50]
+    assert registry_workspace.effective_registry_cwd(owner, {"execution_cwd": work}) == work
+    previous = list(calls)
+    work.rename(owner / "old-reports")
+    work.symlink_to(owner.parent / "other", target_is_directory=True)
+    with pytest.raises(ValueError, match="SCRIPT_EXACT_READ_ROOT_OWNER_DENIED"):
+        script_runner.ScriptRunner(owner, **options)
+    assert registry_workspace.effective_registry_cwd(owner, {"execution_cwd": work}) == owner.parent / "other"
+    assert _script_runtime_options(agent, boundary=boundary)["public_read_roots"][0] == owner.parent / "other" / "0"
+    assert probes == [work, work], len(probes)
+    assert previous == [60] and calls == [60, 60], calls

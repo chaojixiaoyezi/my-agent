@@ -258,12 +258,12 @@ def effective_registry_cwd(
     frozen = workspace_ref_from_boundary(write_boundary)
     if frozen is not None:
         return frozen.root
-    root = real_path(Path(workspace_root).expanduser())
     boundary = write_boundary if isinstance(write_boundary, dict) else {}
     raw_execution_cwd = str(boundary.get("execution_cwd") or "").strip()
-    if not raw_execution_cwd:
-        return root
-    try:
-        return real_path(Path(raw_execution_cwd).expanduser())
-    except (OSError, RuntimeError, ValueError):
-        return root
+    if raw_execution_cwd:
+        try:
+            return real_path(Path(raw_execution_cwd).expanduser())
+        except (OSError, RuntimeError, ValueError):
+            # keep: 显式目录无法解析时仍用宿主工作区。
+            return real_path(Path(workspace_root).expanduser())
+    return real_path(Path(workspace_root).expanduser())
