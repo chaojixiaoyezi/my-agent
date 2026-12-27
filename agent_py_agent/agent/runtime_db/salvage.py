@@ -41,7 +41,7 @@ from .recovery_guard import (
     runtime_db_recovery_error,
     runtime_db_recovery_pending,
 )
-from .repository import RuntimeRepository
+from .repository import TEXT_DECODE_ERROR, RuntimeRepository
 from .schema import (
     RECORDS_LOST_KEY,
     RECORDS_SINCE_KEY,
@@ -474,13 +474,19 @@ def _recovery_connection(db, *, read_only=True):
         close_runtime_connection(conn)
 
 
-def _verify_source(db):
+def _text_report(error):
+    return isinstance(error, dict) and error.get("sqlite_errorname") == TEXT_DECODE_ERROR
+
+
+def _verify_source(db, *, check_text):
     """关闭后重新读取真实 WAL 视图，不复用检测者的快照或英文异常消息。"""
     try:
         with _recovery_connection(db) as conn:
             verdict = _rows(conn, "PRAGMA quick_check(1)")
             if verdict == [("ok",)]:
-                # 已收到损坏报告才到这里。quick_check 不查 UTF-8；不能把同一条坏记录一次次判回健康。
+                if not check_text:
+                    return True
+                # quick_check 不查 UTF-8。只在同代库报告过解码失败时逐行读，遇到首个坏值就退出。
                 with _strict_records(conn):
                     tables = _rows(conn, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
                     for table, in tables:
@@ -791,7 +797,9 @@ def _recover_locked(db, state, expected_identity, batch_rows):
     # 排除非托管 SQLite 执行体；此后校验连接全关，发表时还会重新取此锁。
     with sqlite_probe.sqlite_connections_locked_out(db):
         pass
-    if _verify_source(db):
+    source_error = state.get("error") if tuple(state.get("identity", ())) == current else None
+    check_text = _text_report(source_error)
+    if _verify_source(db, check_text=check_text):
         return _complete_recovery(db, state, "healthy")
     if tuple(state.get("identity", ())) != current:
         state.clear()
@@ -804,6 +812,8 @@ def _recover_locked(db, state, expected_identity, batch_rows):
         _remove_artifacts(db, state, (*_RECOVERY_SUFFIXES, *_CANDIDATE_LOCK_SUFFIXES))
         state.clear()
         state["identity"] = list(current)
+        if check_text:
+            state["error"] = source_error
     if state.get("phase") != "candidate_ready":
         token = uuid.uuid4().hex
         state.update(backup=db.name + ".damaged-" + token,
@@ -837,7 +847,7 @@ def _recover_locked(db, state, expected_identity, batch_rows):
     state.update(candidate_identity=list(runtime_db_identity(candidate)), candidate_digest=_file_digest(candidate))
     _save_state(db, state, "candidate_ready")
     # 最后一个校验连接关闭后再独立复核：瞬态 WAL 不一致清除时不作无谓换库。
-    if _verify_source(db):
+    if _verify_source(db, check_text=check_text):
         return _complete_recovery(db, state, "healthy")
     if _source_content_signature(db) != state["source_signature"]:
         raise RuntimeDatabaseDeferred("source_contents_changed")
@@ -875,7 +885,11 @@ def recover_runtime_database(path: Path, *, expected_identity: tuple[int, int], 
                     report = _recovery_failure(db, state, error)
                     if report["status"] == "requires_recovery":
                         # 持 EX 和 marker 锁记录失败源，不能在解锁后覆写另一恢复者的阶段。
-                        _save_state(db, report, "requires_recovery")
+                        # 故障回执描述本次失败。下次接手仍要知道原库为什么需要复核。
+                        saved = report
+                        if _text_report(state.get("error")) and not isinstance(error, StoreSchemaNewerError):
+                            saved = {**report, "error": state["error"]}
+                        _save_state(db, saved, "requires_recovery")
                     elif state.get("phase") in {"backing_up", "backed_up", "building_candidate"}:
                         # 磁盘满等原因没做成，下次打开从头来。两份副本留着只会把所有人共用的磁盘占满。
                         _remove_artifacts(db, state)
