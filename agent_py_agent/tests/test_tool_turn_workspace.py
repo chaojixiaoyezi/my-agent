@@ -430,3 +430,57 @@ def test_committed_link_rechecked_on_same_step_replacement(tmp_path, monkeypatch
             assert read_link().goal == "换代"
         assert json_io.verified_json_commit(path) is None
         assert _complete(env)
+
+
+@pytest.mark.parametrize("kind", ["main", "user"])
+@pytest.mark.parametrize("size", [1024, 10240])
+def test_thread_rechecks_pagination_and_terminal_guard_files(tmp_path, monkeypatch, kind, size):
+    from agent_py_agent.agent.conversation import ConversationStore, agent_activity
+    from agent_py_agent.agent.conversation.store_threads import _owner_kept_tx
+    from agent_py_agent.agent.gateway_parts.io import locked_file_transition
+    from agent_py_agent.agent.subagents import coordination
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+
+    home = home_paths(tmp_path)
+    owner = "local/main" if kind == "main" else "providers/feishu/users/ou_pagination"
+    folder = home.root / "owners" / owner
+    with kept_files.writable_process_scope(True):
+        kept_files.enable_gateway_on_startup(home.root)
+        store = ConversationStore(folder / "conversations")
+        thread = store.threads.create(owner_id=owner, owner_home=str(folder), title="分页")
+        path = store.storage.thread_path(thread.thread_id)
+        assert kept_files.active_ref(path)
+    task = "task-linked"
+    link = ThreadTaskLink(thread.thread_id, task, "任务", status="completed")
+    history = tuple(f"prior-{n}" for n in range(size))
+    current = replace(thread, task_ids=(task,), task_history_version=0)
+    root = task_history.history_root(path)
+    with kept_files.writable_process_scope(True), locked_file_transition(path):
+        with _owner_kept_tx(path), _count_owner_fs_calls(root) as initial:
+            assert task_history.add_and_recent(path, current, task, link) == ((task,), 0)
+        assert not initial and not root.exists()
+        task_history.initialize(path, replace(current, task_ids=history + (task,)))
+        with _owner_kept_tx(path), _count_owner_fs_calls(root) as paged:
+            recent, version = task_history.add_and_recent(path, current, task, link)
+        assert paged and version == 1 and recent == (*history[-(task_history.PAGE_SIZE - 1):], task)
+
+    workspace = folder / "agents"
+    checked = []
+    check = coordination.creation_root_sidecars_exist
+
+    def observed(folder, key):
+        checked.append(key)
+        return check(folder, key)
+
+    waits = []
+    monkeypatch.setattr(coordination, "creation_root_sidecars_exist", observed)
+    monkeypatch.setattr(agent_activity, "retire_terminal_creation_root",
+                        lambda folder, tasks, selected: waits.append(selected.task_id) or True)
+    agent_activity.close_task_creation_root(workspace, store.tasks, link)
+    assert checked == [task] and not waits
+    stamp = coordination._root_guard_path(workspace, task)
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.touch()
+    agent_activity.close_task_creation_root(workspace, store.tasks, link)
+    assert waits == [task]
