@@ -565,6 +565,6 @@ def record_model_call_telemetry(
             if scopes.get(record.call_id) is not scope:
                 return
             del scopes[record.call_id]
-        waiting_rounds.hold_with_record(conn, root, task_id, body)
+        waiting_rounds.hold_in_tx(conn, root, task_id, body)
 
     return append

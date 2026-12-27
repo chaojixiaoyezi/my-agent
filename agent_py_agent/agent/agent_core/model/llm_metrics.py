@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import sqlite3
 import threading
@@ -351,9 +352,24 @@ def make_record_sink(agent):
                 if inserted.lastrowid % (max_rows // 100 + 1) == 0:
                     _prune(conn, owner_id, max_rows)
             if append_round is not None:
-                append_round(conn)
+                _queue_round(conn, paths.owner_home_dir, record.call_id, append_round)
 
     return record_sink
+
+
+def _queue_round(conn, owner_home, call_id, append):
+    from ...runtime_db.schema import joined_runtime_transaction
+
+    path = runtime_db_path(Path(owner_home)).absolute()
+    try:
+        with joined_runtime_transaction(conn, path) as part:
+            append(part)
+            part.commit()
+    except sqlite3.Error as exc:  # keep: 整笔还在时只撤可选明细，保留原调用记录。
+        if not conn.in_transaction:
+            raise
+        logging.getLogger(__name__).warning(
+            "TASK_ROUND_NOT_QUEUED call=%s 已撤回明细，请检查运行库 %s：%s", call_id, path, exc)
 
 
 def _prune(conn, owner_id, max_rows):

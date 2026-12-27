@@ -50,20 +50,6 @@ def hold_in_tx(conn, owner_root: Path, task_id: str, body: bytes) -> None:
         kept_files.after_commit(owner_root, partial(take, owner_root), scope="user")
 
 
-def hold_with_record(conn, owner_root: Path, task_id: str, body: bytes) -> None:
-    from ..runtime_db.schema import joined_runtime_transaction
-
-    path = kept_files.db_path_for_root(owner_root, "user")
-    try:
-        with joined_runtime_transaction(conn, path) as part:
-            hold_in_tx(part, owner_root, task_id, body)
-            part.commit()
-    except sqlite3.Error as exc:  # keep: 整笔还在时只撤可选明细，保留原调用记录。
-        if not conn.in_transaction:
-            raise
-        _LOG.warning("TASK_ROUND_NOT_QUEUED task=%s 已撤回明细，请检查运行库 %s：%s", task_id, path, exc)
-
-
 # 函数用途: 读出排着的明细，按任务和写法归拢，先后顺序不变；读不懂的一条丢掉并留日志。
 def _by_task(waiting: list[tuple]) -> dict[tuple[str, str], list[dict]]:
     grouped: dict[tuple[str, str], list[dict]] = {}
