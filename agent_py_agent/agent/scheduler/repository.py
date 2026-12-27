@@ -466,6 +466,7 @@ class SchedulerHistoryIndexUnreadable(SchedulerStateError):
 
 _SCHEDULER_TICK_DEADLINE = ContextVar("scheduler_tick_deadline", default=None)
 _CLAIM_HISTORY = ContextVar("scheduler_claim_history", default=None)
+_DUE_CLAIMS = ContextVar("scheduler_due_claims", default=None)
 
 
 @contextmanager
@@ -1722,6 +1723,14 @@ class DueClaimPage:
     candidates: dict[str, tuple[str, str]]
     jitter_seconds: int
     reserved: dict[str, dict] = field(default_factory=dict)
+    history: dict[str, tuple] = field(default_factory=dict)
+
+    def advance_history(self, before, after, records):
+        # 同一消费页刚写完的兄弟轮次，不改变其余领取的终态结论。中间夹过外部写就对不上。
+        closed = {record["run_id"] for record in records}
+        for key in self.reserved:
+            if key not in closed and self.history.get(key) == before:
+                self.history[key] = after
 
 
 def _new_run_claim(run, current, lease_seconds, runner):
@@ -1966,6 +1975,31 @@ class _SchedulerRunOperations:
                 peers[key] = row
         return peers
 
+    def _due_history_stamp(self):
+        info = self._tick_history_info()
+        if info is None:
+            return ()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise SchedulerHistoryIndexPending()
+        return cache_stat_signature(info)
+
+    def confirm_reserved_claim(self, run, page):
+        """上一条执行期间，对端可能只写完终态就中断。原账仍有领取也必须先对账。"""
+        key = run["run_id"]
+        held = page.reserved[key]
+        if any(held.get(k) != run.get(k) for k in ("job_id", "thread_id", "origin_thread_id")):
+            return False
+        if page.history.get(key) == self._due_history_stamp():
+            return True
+        with self._mutation_scope() as (store, admission), _claim_history_scope(self):
+            latest, _error = self._parse_run(store["runs"].get(key))
+            if latest != run:
+                return False
+            if self._reconcile_history_runs_unlocked(store, run_id=key):
+                self._write_store_unlocked(store, admission)
+                return False
+            return True
+
     # LLM: 原owner事务先复核本run已持久终态；未命中仍按原job/claim/PID合同领取，不授第二份执行权。
     # 函数用途: 拒绝历史已完成的旧副本，再原子领取任务唯一执行权。
     def claim_run(
@@ -1991,6 +2025,7 @@ class _SchedulerRunOperations:
             if due_page is not None and wake_signal_id and expected_queued is None:
                 peers = self._due_peers_unlocked(store, run_id, wake_signal_id, due_page, current)
             if peers:
+                history_stamp = self._due_history_stamp()
                 terminals = self._history_terminal_runs(store, run_ids=[run_id, *peers])
                 if run_id in terminals:
                     self._apply_history_terminal_unlocked(store, run_id, terminals[run_id])
@@ -2037,12 +2072,14 @@ class _SchedulerRunOperations:
             store["runs"][run_id] = claimed
             if peers:
                 due_page.reserved[run_id] = claimed
+                due_page.history[run_id] = history_stamp
             for key, row in peers.items():
                 if _job_run_blocker(self, store, row) is None:
                     peer = _new_run_claim(row, current, lease_seconds, runner)
                     store["runs"][key] = peer
                     # 发表后的投影也会失败，写之前登记，退出时只按同一编号交还未开工的领取。
                     due_page.reserved[key] = peer
+                    due_page.history[key] = history_stamp
             if (self.due_index is not None and wake_signal_id and fresh_queued
                     and _SCHEDULER_TICK_DEADLINE.get() is None):
                 later_due = self._write_queued_claim_unlocked(store, admission, run, claimed)
@@ -2609,7 +2646,11 @@ class _SchedulerRunOperations:
                     for run in selected]
         return deepcopy(selected), sorted(set(errors))
 
-    def _advance_indexed_history(self, before, after):
+    def _advance_indexed_history(self, before, after, records):
+        state = _DUE_CLAIMS.get()
+        if (state is not None and state[2] is not None and state[1] is threading.current_thread()
+                and state[0].repository is self):
+            state[2].advance_history(before, after, records)
         prior = self._history_maintenance_complete
         if prior is None or prior[0][0] != before or time.monotonic() >= prior[1]:
             return

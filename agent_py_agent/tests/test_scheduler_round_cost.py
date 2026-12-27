@@ -266,6 +266,55 @@ os._exit(0)
 
 
 @pytest.mark.parametrize("kind", ("main", "user"))
+def test_due_page_accounts_for_own_completions(tmp_path, kind, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.scheduler.service import due_claim_page
+
+    counts = []
+    for n in (300, 3000):
+        repo, service, signals = _due_group(tmp_path / str(n), kind, n)
+        assert repo._advance_history_index_slice(deadline=time.monotonic() + 2)["complete"]
+        history = []
+        lookup = repo._history_terminal_runs
+
+        def locate(store, **options):
+            history.append(1)
+            return lookup(store, **options)
+
+        with monkeypatch.context() as patch, due_claim_page(service, signals, now=1011, ready=lambda s: True):
+            patch.setattr(repo, "_history_terminal_runs", locate)
+            for i, signal in enumerate(signals):
+                at = 1011 + i * 3
+                claim = service.claim_wake(signal, now=at, lease_seconds=60).claim
+                repo.mark_run_running(claim.run_id, claim.claim_id, now=at + 1)
+                assert service.finish(claim, status="done", now=at + 2)["run_id"] == claim.run_id
+            counts.append(len(history))
+        assert all(repo.get_active_run(signal.root_task_id) is None for signal in signals)
+    assert counts == [1, 1], counts
+
+
+@pytest.mark.parametrize("kind", ("main", "user"))
+def test_due_page_foreign_terminal_before_handoff(tmp_path, kind):
+    from agent_py_agent.agent.scheduler import repository
+    from agent_py_agent.agent.scheduler.service import due_claim_page
+
+    repo, service, signals = _due_group(tmp_path, kind, 3000)
+    first, second, third = signals[:3]
+    other = _other_writer(repo)
+    with due_claim_page(service, signals, now=1011, ready=lambda s: True):
+        assert service.claim_wake(first, now=1011, lease_seconds=60).claim is not None
+        old = other.get_active_run(second.root_task_id)
+        assert old["status"] == "claimed"
+        # 对端已经追加终态，在移除原账的活动行之前退出。
+        terminal = repository._terminal_run_payload(old, repository.SchedulerRunFinish(status="done", now=1012), now=1012)
+        other._history_index.append([terminal])
+        assert service.claim_wake(second, now=1013).claim is None
+        assert repo.get_active_run(second.root_task_id) is None
+        assert service.claim_wake(third, now=1014).claim.claim_id == other.get_active_run(third.root_task_id)["claim_id"]
+
+
+@pytest.mark.parametrize("kind", ("main", "user"))
 def test_due_page_renewal_before_handoff(tmp_path, kind):
     from agent_py_agent.agent.scheduler.service import due_claim_page
 

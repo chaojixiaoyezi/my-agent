@@ -14,7 +14,6 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from operator import methodcaller
 from typing import Any
@@ -33,6 +32,7 @@ from .due_index import SchedulerDueIndexError
 from .postcheck import evaluate_postcheck, snapshot_execution_root, verify_execution_root
 from .recovery import fail_unstarted, prepare_repository
 from .repository import (
+    _DUE_CLAIMS,
     DueClaimPage,
     SchedulerClaimProjectionPending,
     SchedulerConflictError,
@@ -110,9 +110,6 @@ def close_owed(run_id: str) -> bool:
     return run_id in _OWED_CLOSES
 
 
-_DUE_CLAIMS = ContextVar("scheduler_due_claims", default=None)
-
-
 def _current_due_page(service):
     state = _DUE_CLAIMS.get()
     if state is not None and state[0] is service and state[1] is threading.current_thread():
@@ -161,6 +158,7 @@ def due_claim_page(service, signals, *, now, ready):
                     releases.callback(service._write_close, claim, release)
                 page.reserved.clear()
                 page.candidates.clear()
+                page.history.clear()
 
 
 class SchedulerRunHeartbeat:
@@ -549,6 +547,8 @@ class SchedulerService:
             if reserved_for_wake(self, run):
                 if run.get("cancel_requested_at") or run.get("dispatch_retired") or not round_not_started(run):
                     return SchedulerWakeClaimResult("busy")
+                if not self.repository.confirm_reserved_claim(run, page):
+                    return SchedulerWakeClaimResult("busy")
                 # 头一条可能跑得很久。过期时必须用同一领取号续租成功才能交接。
                 current = _current_timestamp(now)
                 if run["claim_expires_at"] <= current:
@@ -579,6 +579,7 @@ class SchedulerService:
         if page is not None:
             page.reserved.pop(run_id, None)
             page.candidates.pop(run_id, None)
+            page.history.pop(run_id, None)
         try:
             self._note_claim_latency(claimed, now=now, outcome="lease_acquired")
         except Exception:
