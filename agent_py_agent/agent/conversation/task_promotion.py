@@ -1216,9 +1216,10 @@ def complete_current_conversation_task(
             goal = store.goals.load(thread_id, task_id=task_id)
             if goal is not None and goal.task_id == task_id and goal.status != "complete":
                 return False
-            link = _active_conversation_link(store, thread_id, task_id)
+            # 唯一活动成员的链接在原写锁内同时核对会话和活动状态；多成员仍检查整组归属及读错。
+            members = store.threads.require(thread_id).active_task_ids
             if (
-                link is None
+                (members != (task_id,) and _active_conversation_link(store, thread_id, task_id) is None)
                 or store.guidance.pending("task", task_id, limit=1)
                 or _conversation_task_has_open_subagents(agent, task_id)
                 or conversation_task_has_unseen_lifecycle_wakes(
@@ -1233,6 +1234,7 @@ def complete_current_conversation_task(
                     "task_id": task_id,
                     "status": "completed",
                     "expected_status": "active",
+                    "thread_id": thread_id,
                 }
             )
     except Exception:

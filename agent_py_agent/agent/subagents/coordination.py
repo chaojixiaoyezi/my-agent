@@ -74,7 +74,15 @@ def _look_up_guard_path(raw_key: str) -> Path:
             if cached is not None and cached[0] == tag:
                 _GUARD_PATHS.move_to_end(raw_key)
                 return cached[1]
-    resolved = resolve_access_path(Path(raw_key) / ".create-subagents.guard")
+    workspace = Path(raw_key)
+    # 从没派过子代理时项目目录本身可能还没建。先解析它，缺席时下面的锁也不可能是链接。
+    if tag == "missing":
+        resolved_parent = resolve_access_path(workspace)
+        try:
+            resolved_parent.lstat()
+        except FileNotFoundError:  # absent: 这个工作区还没有目录，随后仍按原协议核对根锁与代次
+            return resolved_parent / ".create-subagents.guard"
+    resolved = resolve_access_path(workspace / ".create-subagents.guard")
     if tag not in ("missing", "non_dir") and _workspace_dir_tag(str(resolved.parent)) == tag:
         with _CREATION_GENERATIONS_LOCK:
             _GUARD_PATHS[raw_key] = (tag, resolved)

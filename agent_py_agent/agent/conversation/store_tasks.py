@@ -60,37 +60,18 @@ def _update_thread_file_atomic(
         ThreadStore,
         _drop_cached_thread,
         _owner_kept_tx,
-        flush_staged_thread_path,
     )
-    from .thread_read_index import publish_thread
 
     if kept_files.active_ref(path) is not None:
-        from .session_list_index import _stamp
+        # 先拿原会话锁再开事务。会话写者按同一基准代次合入尚未落盘的展示字段和本次成员变化，
+        # 只发布一次；代次变了仍丢弃旧投影。事务回滚前不提前清掉待写字段。
+        threads = ThreadStore(ConversationStorage(path.parent.parent, initialize=False))
 
-        # 先拿这条会话的锁再开写事务，和会话自己的写入同一个次序；反过来，两边会各占一样、互相等。
+        def apply(thread: ConversationThread) -> ConversationThread:
+            return ConversationThread.from_dict(updater(thread.to_dict()))
+
         with locked_file_transition(path), _owner_kept_tx(path, durable=durable):
-            flush_staged_thread_path(path, thread_locked=True)
-            dir_before = _stamp(path.parent)
-            changed = False
-
-            def wrapped_updater(data: dict[str, Any]) -> dict[str, Any]:
-                nonlocal changed
-                result = updater(data)
-                if result != data:
-                    changed = True
-                return result
-
-            try:
-                saved = update_json_file_atomic(path, wrapped_updater, require_existing=require_existing)
-            finally:
-                _drop_cached_thread(path)
-            if changed:
-                publish_thread(
-                    ThreadStore(ConversationStorage(path.parent.parent, initialize=False)),
-                    path,
-                    source_before=dir_before,
-                )
-            return saved
+            return threads.update_atomic(path.stem, apply, thread_locked=True).to_dict()
 
     committed = False
 
@@ -1767,10 +1748,13 @@ class _UnconfirmedTaskEnd(Exception):
 def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | None:
     task_id = str(request.get("task_id") or "")
     path = store.storage.task_path(task_id)
-    cached_link = store.load(task_id)
     requested_status = str(request.get("status") or "active")
     expected_status = str(request.get("expected_status") or "").strip().lower()
-    if cached_link is None:
+    # 指定从 active 关闭的 CAS 不会重开或命中同状态；直接用锁内的链接核对，缺件不走无条件补链。
+    closing = bool(request.get("thread_id") and expected_status == "active"
+                   and requested_status in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES)
+    cached_link = None if closing else store.load(task_id)
+    if cached_link is None and not closing:
         if expected_status or (requested_status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
                                and requested_status.lower() != "blocked"):
             return None
@@ -1798,6 +1782,8 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         link_current = ThreadTaskLink.from_dict(data)
         if not link_current.thread_id or link_current.task_id != task_id:
             raise DataCorruptionError(f"conversation task link identity is invalid: {task_id}")
+        if closing and (link_current.thread_id != request["thread_id"] or link_current.superseded_by_task_id):
+            return data
         if (
             expected_status
             and str(link_current.status or "").strip().lower() != expected_status
@@ -1818,7 +1804,7 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
     released = (cached_link is not None and requested_status.strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES
                 and str(cached_link.status or "") == "interrupted"
                 and store.release_interrupted_index(cached_link.thread_id, task_id))
-    if cached_link is None:
+    if cached_link is None and not closing:
         from ..settings.defaults import default_config_int
         from .runtime_reconciliation import link_from_run
 
@@ -1852,7 +1838,13 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
             _STORE_LOGGER.info("TASK_END_UNCONFIRMED task=%s status=%s", task_id, requested_status)
             return None
     else:
-        payload = update_task_link_file(path, updater)
+        try:
+            payload = update_task_link_file(path, updater)
+        except FileNotFoundError as exc:
+            # absent: 精确活动链接已不存在，不能仅凭会话成员新建终态。
+            if closing and (exc.filename == str(path) or exc.args == (path,)) and _task_link_absent(path):
+                return None
+            raise
     if not updated and not already_satisfied:
         if released:
             # CAS 未命中：按链接现状重新推导，补回刚摘掉的标记。
