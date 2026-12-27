@@ -12,11 +12,14 @@ import hashlib
 import re
 import unicodedata
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from fnmatch import fnmatchcase
+from itertools import batched
 from pathlib import Path
 from types import MappingProxyType
 
+from ..common import nofollow_fs, step_looks
 from . import fr_domain_registry as catalog
 from . import fr_export_state as journal
 from . import fr_export_turns as turns
@@ -104,6 +107,7 @@ def grant(mark):
     return mark.ns, mark.domain, mark.token
 
 
+@step_looks.one_step()
 def grants_for(db, owner_key, current_epoch):
     return tuple(grant(mark) for mark, active in collect(db, owner_key, current_epoch) if active)
 
@@ -196,7 +200,6 @@ def _page(source, stage, cursor):
 
 
 def inventory(source, seen, *, disk_for=None):
-    """Keep only one digest/cursor per page, never retain source or output bodies across pages."""
     name = source.watermark.domain
     schedule = []
     for stage in catalog.DOMAINS[name].export_order:
@@ -211,7 +214,7 @@ def inventory(source, seen, *, disk_for=None):
                 need(key not in seen, 'OVERLAP', name)
                 seen.add(key)
                 if disk_for is not None and not already_present:
-                    disk = disk_for(source.root.joinpath(*parts[:len(chain) - 1]))
+                    disk = step_looks.once((disk_for, chain), lambda: disk_for(source.root.joinpath(*parts[:len(chain) - 1])))
                     disk.add_file(item.size)
                     if index == 0 and directories:
                         # 每页是一棵运行目录，跨导出阶段和域也只计一次。
@@ -220,34 +223,38 @@ def inventory(source, seen, *, disk_for=None):
                             if folder not in seen:
                                 seen.add(folder)
                                 disk.add_file(1)
-            pages.append((cursor, following, digest))
+            pages.append((cursor, following, digest, items, directories, already_present))
             cursor = following
         schedule.append((stage, pages))
-    return replace(source, plan=journal.digest(schedule)), schedule
+    plan = journal.digest([(stage, [p[:3] for p in pages]) for stage, pages in schedule])
+    return replace(source, plan=plan, db=None), schedule
 
 
+@step_looks.one_step()
 def count_capacity(db, owner, ticket, plan, *, raised):
     seen = set()
     for mark, active in collect(db, owner.key, ticket.epoch):
         if active:
             need(raised, 'GENERATION', mark.domain)
-            checked, _ = inventory(Source(owner.path.parent, mark), seen, disk_for=plan.disk_for)
+            checked, _ = inventory(Source(owner.path.parent, mark, db=db), seen, disk_for=plan.disk_for)
             plan.fr_plans[checked.root, grant(checked.watermark)] = checked.plan
 
 
-def _context(specs):
+def _context(specs, work=None):
     from . import storage_control as control
     from .storage_export import _header
 
-    contexts = []
+    contexts, seen = [], set()
     for spec in specs:
-        with state._owner(spec.root) as owner:
+        with step_looks.one_step(), state._owner(spec.root) as owner:
             with control.runtime_snapshot(owner.path, readonly_shm=True) as db:
                 scopes = ()
                 if journal.has_rows(db):
                     (epoch,), = db.execute('SELECT epoch FROM owner_header WHERE id=1')
                     owner.state_file(state._Ticket(epoch, True))
                     scopes = collect(db, owner.key, epoch)
+                    if work is not None:
+                        work.extend(inventory(Source(spec.root, mark, db=db), seen) for mark, live in scopes if live)
             requested = spec.file_domains
             current = tuple(grant(mark) for mark, live in scopes if live or grant(mark) in requested)
             need(current == requested, 'WATERMARK_CHANGED',
@@ -269,38 +276,61 @@ def _page_receipt(source, index, cursor, following, page_hash):
     return f'page/{index}/{cursor}', ('done', {'next': following, 'hash': page_hash})
 
 
-def _read_page(source, stage, cursor, following, page_hash, *, publish=False):
-    items, actual, h, directories, already_present = _page(source, stage, cursor)
-    need(actual == following and h == page_hash, 'WATERMARK_CHANGED', source.watermark.domain)
+def _read_page(source, items, directories, already_present, *, publish=False):
     if directories:
         items = run_destinations(source, items, directories, publish=publish)
     body = None if already_present else EXPORTERS[source.watermark.domain].body
     return items, body
 
 
-def _export_stage(source, index, stage, pages, fence):
-    for cursor, following, page_hash in pages:
-        fence.check()
+def _prepare_batch(source, index, pages, fence):
+    receipts = []
+    for cursor, following, page_hash, *plan in pages:
         key, receipt = _page_receipt(source, index, cursor, following, page_hash)
         saved = journal.get_intent(source, key)
         if saved is not None:
             need(saved == receipt, 'WATERMARK_CHANGED', source.watermark.domain)
             continue
-        items, content = _read_page(source, stage, cursor, following, page_hash, publish=True)
+        items, content = _read_page(source, *plan, publish=fence.check)
         for item, identity in items:
             install_output(source, item, identity, content=content, check=fence.check)
-        journal.put_intent(source, key, None, receipt)
+        receipts.append((key, receipt))
+    return receipts
 
 
-def _verify(source, schedule, fence, readers):
+def _export_stage(source, index, stage, pages, fence):
+    db, mark = source.db, source.watermark
+    for group in batched(pages, 16):
+        fence.check()
+        need(journal.read_mark(db, mark) == source.plan, 'WATERMARK_CHANGED', mark.domain)
+        with ExitStack() as folders:
+            try:
+                receipts = _prepare_batch(replace(source, folders=folders), index, group, fence)
+            finally:
+                # 中断也保全已经登记的暂名。只有正常退出才发布，全部落稳才交页面回执。
+                db.commit()
+            db.execute('BEGIN IMMEDIATE')
+            need(journal.read_mark(db, mark) == source.plan, 'WATERMARK_CHANGED', mark.domain)
+        for key, receipt in receipts:
+            journal.put_intent(source, key, None, receipt)
+        db.commit()
+        db.execute('BEGIN IMMEDIATE')
+
+
+def _verify_files(source, schedule, fence):
     name = source.watermark.domain
+    try:
+        for path, stamp in source.parts.items():
+            need(journal.file_stamp(nofollow_fs.stat_regular_file_beneath(*path)) == stamp, 'SOURCE_UNKNOWN', name)
+    except (OSError, ValueError) as exc:
+        raise Refusal('SOURCE_UNKNOWN', name) from exc
     kept = nfiles = 0
     for i, (stage, pages) in enumerate(schedule):
-        for cursor, following, h in pages:
-            fence.check()
+        fence.check()
+        for cursor, following, h, *plan in pages:
             key, receipt = _page_receipt(source, i, cursor, following, h)
             need(journal.get_intent(source, key) == receipt, 'INCOMPLETE', name)
-            items, content = _read_page(source, stage, cursor, following, h)
+            items, content = _read_page(source, *plan)
             for item, chain in items:
                 with directory(source, item.relative, expected=chain) as (fd, _, _check):
                     output_key = 'file/' + journal.digest(item.relative)
@@ -312,26 +342,37 @@ def _verify(source, schedule, fence, readers):
                     need(before[0] == 'done', 'INCOMPLETE', name)
                     kept += before[1]['attempt']
                     nfiles += 1
-                    if not matches(fd, item):
+                    if not (observed := matches(fd, item)):
                         debt = {**before[1], 'conflict': True, 'reconciled': False}
                         journal.put_intent(source, output_key, before, ('prepared', debt))
                         raise Refusal('CONFLICT', name, relative=item.relative)
+                    fence.verified_files[source.watermark.token, item] = observed
+    return kept, nfiles
+
+
+def _verify(source, schedule, fence, readers):
+    name = source.watermark.domain
+    with journal.session(source, write=True) as db:
+        need(journal.read_mark(db, source.watermark) == source.plan, 'WATERMARK_CHANGED', name)
+        kept, nfiles = _verify_files(replace(source, db=db), schedule, fence)
     fence.check()
     readers.check(source, catalog.DOMAINS[name], EXPORTERS[name].old_reader)
     fence.check()
-    with journal.session(source) as db:
+    with journal.session(source, write=True) as db:
+        need(journal.read_mark(db, source.watermark) == source.plan, 'WATERMARK_CHANGED', name)
         leaves = journal.leaf_seal(db, source.watermark, source.plan)
         need(leaves['count'] == nfiles, 'INCOMPLETE', name)
-    saved = journal.get_intent(source, 'verified')
-    if saved is None:
-        journal.put_intent(source, 'verified', None, journal.verification_record(source.plan, leaves))
-    else:
-        need(saved == journal.verification_record(source.plan, leaves), 'WATERMARK_CHANGED', name)
+        saved = journal.read_intent(db, source.watermark, 'verified')
+        proof = journal.verification_record(source.plan, leaves)
+        need(saved is None or saved == proof, 'WATERMARK_CHANGED', name)
+        if saved is None:
+            journal.put_intent(replace(source, db=db), 'verified', None, proof)
     return kept
 
 
 def export_domains(specs, fence, summary=None, *, capacity=None, before_readback):
-    contexts = _context(specs)
+    work = []
+    contexts = _context(specs, work)
     # A previous invocation may have rotated an owner before the whole batch was handed off.
     # Reuse its authenticated readback only if the old reader would still see the same outputs.
     for source, active in contexts:
@@ -341,8 +382,6 @@ def export_domains(specs, fence, summary=None, *, capacity=None, before_readback
     if not sources:
         return
     # Complete global discovery, target collision checks and every independent H before any output.
-    seen = set()
-    work = [inventory(source, seen) for source in sources]
     need(capacity is not None and capacity == {(s.root, grant(s.watermark)): s.plan for s, _ in work},
          'CAPACITY_CHANGED', sources[0].watermark.domain)
     for source, schedule in work:
@@ -352,7 +391,8 @@ def export_domains(specs, fence, summary=None, *, capacity=None, before_readback
         group = [(source, schedule) for source, schedule in work if source.watermark.domain == domain.name]
         for i, stage in enumerate(domain.export_order):
             for source, schedule in group:
-                _export_stage(source, i, stage, schedule[i][1], fence)
+                with journal.session(source, write=True) as db:
+                    _export_stage(replace(source, db=db), i, stage, schedule[i][1], fence)
     before_readback()  # All old K1a/K2a outputs must also exist before any old reader is invoked.
     with FrozenReaders() as readers:
         for source, schedule in work:
@@ -362,13 +402,13 @@ def export_domains(specs, fence, summary=None, *, capacity=None, before_readback
     require_verified(specs, fence)
 
 
+@step_looks.one_step()
 def _witness_on_disk(source, fence):
     from . import storage_control as control
 
     mark = source.watermark
 
     def matches_old(item, chain):
-        fence.check()
         try:
             output = Output(**item)
         except (TypeError, ValueError) as exc:
@@ -376,19 +416,22 @@ def _witness_on_disk(source, fence):
         relative = _checked_relative(output, mark.domain)
         try:
             with directory(source, relative, expected=tuple(map(tuple, chain))) as (fd, _, _):
-                need(matches(fd, output), 'CONFLICT', mark.domain)
+                need(matches(fd, output, fence.verified_files.get((mark.token, output))), 'CONFLICT', mark.domain)
         except Refusal:
             raise
         except (OSError, ValueError, state.OwnerStateError) as exc:
             raise Refusal('CONFLICT', mark.domain) from exc
 
+    fence.check()
     with state._owner(source.root) as owner, control.runtime_snapshot(owner.path, readonly_shm=True) as db:
         need(owner.key == mark.owner, 'WATERMARK_CHANGED', mark.domain)
         (epoch,), = db.execute('SELECT epoch FROM owner_header WHERE id=1')
         owner.state_file(state._Ticket(epoch, True))
-        need(journal.verified(db, mark), 'INCOMPLETE', mark.domain)
-        # Validate the complete seal before using persisted names. Read-only even on a lowered owner.
-        journal.leaf_seal(db, mark, journal.read_mark(db, mark), visit=matches_old)
+        # 全部回执核完才能按持久化的名字读盘。相邻文件共用父目录。
+        files = []
+        need(journal.verified(db, mark, lambda item, chain: files.append((item, chain))), 'INCOMPLETE', mark.domain)
+        for item, chain in sorted(files, key=lambda pair: pair[0]['relative']):
+            matches_old(item, chain)
         owner.check()
     fence.check()
 

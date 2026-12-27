@@ -5,13 +5,13 @@ import hashlib
 import stat
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.nofollow_fs import read_bytes_snapshot_beneath
 from ..common.strict_json import load_strict_json
 from ..contracts.state_machine import REGISTERED_STATES
 from . import fr_export_state as journal
 from . import owner_state as state
 from . import run_dir_pack as runs
-from . import task_record_pack as tasks
 from .fr_domain_registry import DOMAINS
 from .fr_export_files import read_loose_output
 from .fr_export_old import OldReader, Probe
@@ -52,6 +52,8 @@ def _object(source, relative, data):
 def _resumed_outputs(source, unit, store, step):
     name = source.watermark.domain
     run, files = unit['root'], unit['files']
+    if step_looks.entry(source.root / run) is None:
+        return None
     outputs = {}
 
     def path(member):
@@ -163,9 +165,10 @@ def _run_stage(member):
     return 'run_workspace', int(member == 'work/run_workspace.json')
 
 
-def _output(store, key, revision):
-    payload, mtime, digest = journal.read_segment(store, key, revision)
-    return Output(key, len(payload), digest, mtime)
+def _output(source, store, key, revision):
+    size, mtime, digest = journal.read_segment(store, key, revision, plan=source)
+    source.locations[key] = store.stream, revision
+    return Output(key, size, digest, mtime)
 
 
 def page(source, stage, cursor):
@@ -183,22 +186,24 @@ def page(source, stage, cursor):
                     if resumed:
                         return Page(resumed, key, already_present=True)
                     continue
-                outputs = tuple(_output(store, unit['root'] + '/' + member, rev)
+                outputs = tuple(_output(source, store, unit['root'] + '/' + member, rev)
                                 for member, rev in unit['files'].items() if _run_stage(member) == (name, step))
                 if outputs:
                     return Page(outputs, key, tuple(unit['dirs']))
         elif (name, step) in (('run_task', 1), ('run_history', 0)):
             for record, member in journal.task_pairs(db, source.root, mark.owner, after):
                 key, revision, store = record if name == 'run_task' else member
-                return Page((_output(store, key, revision),), record[0])
+                return Page((_output(source, store, key, revision),), record[0])
     return Page((), None)
 
 
 def body(source, output):
-    path = source.root / output.relative
-    if source.watermark.domain in RUN_DOMAINS:
-        return runs.read_packed_run_file(path)
-    return tasks.read_packed_task_files((path,))[path].data
+    stream, revision = source.locations[output.relative]
+    store = journal.SegmentStore(source.root / journal.ARCHIVE, source.db, scope=source.watermark.owner, stream=stream)
+    try:
+        return journal.read_segment(store, output.relative, revision)[0]
+    except (OSError, ValueError, TypeError, KeyError, journal.SegmentError) as exc:
+        raise journal.Refusal('SOURCE_UNKNOWN', source.watermark.domain) from exc
 
 
 def _arguments(source, release):

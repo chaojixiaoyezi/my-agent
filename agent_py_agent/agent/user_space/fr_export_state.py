@@ -9,20 +9,23 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import time
-from contextlib import closing, contextmanager
-from dataclasses import asdict, dataclass
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict, dataclass, field
 from functools import cached_property
 from heapq import merge
 from pathlib import Path
 
-from ..common.nofollow_fs import open_directory_beneath
+from ..common import step_looks
+from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
 from ..common.packed_body import unpack
 from ..common.strict_json import load_strict_json
 from ..contracts.pack_handoff import PENDING_PACK_HANDOFF
 from ..io.sqlite_scope import sqlite_owner_lane
+from ..local_storage.cold_segment_engine import file_stamp
 from ..local_storage.segment_store import SegmentStore
-from ..local_storage.stream_frames import SegmentError
+from ..local_storage.stream_frames import SegmentError, SegmentRecord, decode_frame, part_parts
 from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
 from . import kept_files as kept_store
 from . import owner_state as state
@@ -125,6 +128,10 @@ class Source:
     root: Path
     watermark: Watermark
     plan: str = ''
+    db: sqlite3.Connection | None = None
+    locations: dict = field(default_factory=dict, compare=False, repr=False)
+    folders: ExitStack | None = None
+    parts: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 def require_supported_pack_files(root):
@@ -179,11 +186,38 @@ def _latest(store, key):
     return row[0]
 
 
-def read_segment(store, key, revision):
+def held(stack, slot, key, acquire, pinned=None):
+    """每个流或目录层只留最近的句柄，等批次发布的目录要持有到批末。"""
+    if (opened := step_looks.known_record(slot, key)) is None:
+        holders = pinned or step_looks.once(slot, lambda: stack.enter_context(ExitStack()))
+        if pinned is None:
+            holders.close()
+        fd = acquire()
+        holders.callback(os.close, fd)
+        opened = fd, os.fstat(fd)
+        step_looks.remember_record(slot, key, opened)
+    return opened
+
+
+def read_segment(store, key, revision, *, plan=None):
     meta = parse_revision(revision)
-    payload = store.read(key, revision).payload
+    row = store._lookup(key, revision)
+    need(row, 'SOURCE_UNKNOWN', store.stream)
+    offset, length = store._bounds(row)
+    with step_looks.managed_once(ExitStack) as stack:
+        path = store.root, part_parts(row)
+        fd, info = held(stack, (read_segment, store.stream), path, lambda: open_readonly_file_beneath(*path))
+        if plan and plan.parts.setdefault(path, file_stamp(info)) == tuple(json.loads(row['stamp'])):
+            # 旧修订号只带时间、权限和摘要。按 JSONL 帧头和末尾的 Base64 填充算原始字节数。
+            header = SegmentRecord(key, revision, -sys.float_info.max, b'').encode(store.scope, store.stream)
+            prefix, marker, _ = os.pread(fd, min(length, len(header)), offset).partition(b',"payload":"')
+            tail = os.pread(fd, 5, offset + length - 5)
+            size = length - len(prefix) - len(marker) - 3
+            need(meta and marker and tail.endswith(b'"}\n') and size >= 0 and not size % 4, 'SOURCE_UNKNOWN', store.stream)
+            return size // 4 * 3 - tail[:2].count(b'='), meta[0], meta[2]
+        payload = decode_frame(os.pread(fd, length, offset), row, key, revision).payload
     need(meta and hashlib.sha256(payload).hexdigest() == meta[2], 'SOURCE_UNKNOWN', store.stream)
-    return payload, meta[0], meta[2]
+    return len(payload) if plan else payload, meta[0], meta[2]
 
 
 def _keys(store, after, prefix=''):
@@ -200,8 +234,8 @@ def run_units(db, root, owner, after, *, tools_only=False):
     store = SegmentStore(root / ARCHIVE, db, scope=owner, stream=runs.RUN_DIR_STREAM)
     for key in _keys(store, after, runs._UNIT_PREFIX + 'runs/'):
         relative = key.removeprefix(runs._UNIT_PREFIX)
-        revision = _latest(store, key)
-        unit = runs._manifest(read_segment(store, key, revision)[0], relative)
+        revision = step_looks.once((db, key), lambda: _latest(store, key))
+        unit = step_looks.once((db, key, revision), lambda: runs._manifest(read_segment(store, key, revision)[0], relative))
         files = unit['files']
         has_tools = any(runs._tool_output_leaf(name) == 'file' for name in files)
         if tools_only and not has_tools:
@@ -212,8 +246,8 @@ def run_units(db, root, owner, after, *, tools_only=False):
              and required_dirs <= unit['dirs'].keys() <= runs._DIRS | {''}
              and {'work/run_workspace.json', 'work/state.json'} <= files.keys(),
              'TARGET_UNSUPPORTED', runs.RUN_DIR_STREAM)
-        identity = load_strict_json(read_segment(store, relative + '/work/run_workspace.json',
-                                                 files['work/run_workspace.json'])[0])
+        identity = step_looks.once((db, relative), lambda: load_strict_json(
+            read_segment(store, relative + '/work/run_workspace.json', files['work/run_workspace.json'])[0]))
         need(identity[runs.RUN_PACK_ORIGIN_KEY] == runs.RUN_PACK_ORIGIN
              and identity['task_root'] == str(root / relative) and identity['owner_home'] == str(root),
              'SOURCE_UNKNOWN', runs.RUN_DIR_STREAM)
@@ -432,19 +466,22 @@ def verification_record(plan, leaves):
     return 'done', {'plan': plan, 'releases': list(_RELEASES), 'leaves': leaves}
 
 
-def verified(db, mark):
+def verified(db, mark, visit=None):
     plan = read_mark(db, mark)
     if plan is None:
         return False
     row = read_intent(db, mark, 'verified')
-    return row is not None and row == verification_record(plan, leaf_seal(db, mark, plan))
+    return row is not None and row == verification_record(plan, leaf_seal(db, mark, plan, visit))
 
 
 @contextmanager
 def session(source, *, write=False):
+    if source.db is not None:
+        yield source.db
+        return
     mark = source.watermark
     ticket = state._Ticket(mark.epoch, True)
-    with state._owner(source.root) as owner:
+    with step_looks.one_step(), state._owner(source.root) as owner:
         need(owner.key == mark.owner, 'WATERMARK_CHANGED', mark.domain)
         if write:
             with sqlite_owner_lane(source.root), state._state(owner, ticket, write=True) as (db, _):
@@ -457,8 +494,7 @@ def session(source, *, write=False):
 def put_intent(source, key, before, after):
     mark = source.watermark
     with session(source, write=True) as db:
-        need(read_mark(db, mark) == source.plan and read_intent(db, mark, key) == before,
-             'WATERMARK_CHANGED', mark.domain)
+        need(read_intent(db, mark, key) == before, 'WATERMARK_CHANGED', mark.domain)
         phase, payload = after
         if before is None:
             db.execute("INSERT INTO fr_intent VALUES(?,?,1,'reproject',?,?,?,?)",
@@ -467,12 +503,12 @@ def put_intent(source, key, before, after):
             db.execute("""UPDATE fr_intent SET phase=?,payload=? WHERE ns=? AND canonical_key=?
                        AND revision=1 AND kind='reproject' AND intent_key=?""",
                        (phase, encode(payload), mark.ns, _KEY, key))
+        if phase == 'prepared' and payload.get('conflict'):
+            db.commit()
 
 
 def get_intent(source, key):
-    with session(source) as db:
-        need(read_mark(db, source.watermark) == source.plan, 'WATERMARK_CHANGED', source.watermark.domain)
-        return read_intent(db, source.watermark, key)
+    return read_intent(source.db, source.watermark, key)
 
 
 def freeze(source, check):
@@ -501,7 +537,7 @@ def require_exported(specs, read_header):
 
     for spec in specs:
         witnessed = []
-        with state._owner(spec.root) as owner:
+        with step_looks.one_step(), state._owner(spec.root) as owner:
             if owner.state_file() is None:
                 need(not spec.file_domains, 'INCOMPLETE', 'unknown')
                 continue
