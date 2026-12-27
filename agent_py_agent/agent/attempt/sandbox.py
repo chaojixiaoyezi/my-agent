@@ -331,6 +331,10 @@ class AttemptExecutionSandbox:
         )
 
     def _probe_macos(self, *, binary_only: bool) -> SandboxReadiness:
+        # 这里只回答随系统提供的程序是否可用。实际启动仍由 _macos_argv 重新选路径。
+        binary_key = (self._platform, "binary")
+        if binary_only and not self.spec.macos_sandbox_exec and (ready := self._cached_readiness(binary_key)):
+            return ready
         sandbox_exec = self.spec.macos_sandbox_exec or shutil.which("sandbox-exec")
         if not sandbox_exec:
             return SandboxReadiness(
@@ -339,12 +343,10 @@ class AttemptExecutionSandbox:
                 "macOS 缺少 sandbox-exec（Seatbelt）",
             )
         if binary_only:
-            return SandboxReadiness(
-                True,
-                "SEATBELT_BINARY_READY",
-                "sandbox-exec 存在",
-                checks=("binary",),
-            )
+            ready = SandboxReadiness(True, "SEATBELT_BINARY_READY", "sandbox-exec 存在", checks=("binary",))
+            if not self.spec.macos_sandbox_exec and sandbox_exec == "/usr/bin/sandbox-exec":
+                self._cache_readiness(binary_key, ready)
+            return ready
         # profile 编译试跑：真实沙箱内只读校验（写系统目录必须失败）。
         probe_root = tempfile.mkdtemp(prefix="my-agent-seatbelt-")
         try:

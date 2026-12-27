@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..capability.persona_repository import PersonaRepository, PersonaRepositoryError
 from ..common import agent_time, step_looks
+from ..common.config_paths import PACKAGE_ROOT
 from ..common.step_looks import step_real_path
 from ..common.text_spans import replace_spans
 from ..settings import AgentConfig
@@ -672,7 +673,7 @@ def _safe_builtin_prompt_path(value: str) -> Path:
 # LLM: 按当前模块相对层级定位agent_py_agent包根目录，不依赖进程当前工作目录。
 # 函数用途: 返回内置提示词资源所在的包根目录路径。
 def _builtin_prompt_root() -> Path:
-    return step_real_path(__file__).parents[2]
+    return PACKAGE_ROOT
 
 
 # LLM: 优先返回已构造的PromptBuildRequest，否则将内部字段包转换为标准请求对象。

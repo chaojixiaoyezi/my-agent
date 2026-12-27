@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "agent_config.yaml"
+PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = PACKAGE_ROOT / "config" / "agent_config.yaml"
 
 
 # LLM: MY_AGENT_CONFIG 只提供调用时默认值，显式 --config 仍由原调用方优先；保留 strip/expanduser，不把相对路径提前 resolve。

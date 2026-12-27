@@ -49,9 +49,9 @@ def test_one_look_per_level(owner, monkeypatch, n):
     monkeypatch.setattr(os, "lstat", count)
     with sqlite_wakeup():
         for _ in range(n):
+            assert len(tuple(looks.path_chain(task))) == len(task.parts)
             assert looks.step_real_path(owner, strict=True) == owner
             assert _views(owner, task) == ((f"workspace:{task}",), [str(task)])
-            assert len(tuple(looks.path_chain(task))) == len(task.parts)
     assert calls == Counter(map(str, (*task.parents, task, owner / "tasks")))
 
 
@@ -138,3 +138,37 @@ def test_index_rechecks_generation_after_lock(owner, monkeypatch, n):
     path.unlink()
     path.symlink_to(owner / "old")
     assert index._index_cache_key(path, row, ("id",)) == index._index_cache_key(owner / "old", row, ("id",))
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_builtins_shared_and_user_template_link_rejected(owner, monkeypatch, n):
+    from agent_py_agent.agent.subagents import role_templates as roles
+
+    calls, paths = [], roles._builtin_template_paths
+    monkeypatch.setattr(roles, "_builtin_template_paths", lambda: calls.append(1) or paths())
+    for _ in range(n):
+        assert roles.load_role_template_store().templates
+    assert len(calls) <= 1
+    with sqlite_wakeup():
+        assert not roles.load_role_template_store(owner).issues
+        (owner / "linked.json").symlink_to(paths()[0])
+        release_idle_scope_connections()
+        assert roles.load_role_template_store(owner).issues
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="仅 macOS 配备 Seatbelt")
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_system_binary_probe_and_launch(owner, monkeypatch, n):
+    from agent_py_agent.agent.attempt import sandbox
+
+    calls, which = [], sandbox.shutil.which
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: calls.append(name) or which(name))
+    monkeypatch.setattr(sandbox.AttemptExecutionSandbox, "_READINESS_CACHE", {})
+    spec = sandbox.AttemptSandboxSpec(owner, owner, owner, owner)
+    for _ in range(n):
+        assert sandbox.AttemptExecutionSandbox(spec).probe(binary_only=True).ready
+    assert calls == ["sandbox-exec"]
+    monkeypatch.setenv("PATH", str(owner))
+    with pytest.raises(sandbox.SandboxUnavailableError, match="SEATBELT_NOT_FOUND"):
+        sandbox.AttemptExecutionSandbox(spec)._macos_argv(["true"])
