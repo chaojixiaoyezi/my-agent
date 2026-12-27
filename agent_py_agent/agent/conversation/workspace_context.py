@@ -15,16 +15,16 @@ class WorkspaceDirectoryError(ValueError):
 # 函数用途: 区分构造前的待创建目录与运行时的现存目录，保留两者共同的路径安全检查。
 def normalize_workspace_directory(value: str | Path, *, must_exist: bool = True) -> Path:
     from ..common.step_looks import directory_without_links
-    from ..path_access_policy import inheritable_resolved_work_root
+    from ..path_access_policy import inheritable_resolved_work_root, real_path
 
     if not isinstance(value, (str, Path)) or not str(value).strip():
         raise WorkspaceDirectoryError("工作目录必须是非空路径")
     try:
         candidate = Path(value).expanduser()
         # 只接受本次内核已核实存在、全程无链接的目录；其余交给完整解析和类型检查。
-        checked = directory_without_links(candidate)
-        path = candidate if checked else candidate.resolve(strict=must_exist)
-        if not checked and not must_exist:
+        checked = must_exist and directory_without_links(candidate)
+        path = candidate if checked else real_path(candidate, strict=must_exist)
+        if not must_exist:
             # 即使叶尚不存在，已有祖先也必须真是目录；不能把文件子路径或悬空链接当待创建目录。
             ancestor = next((item for item in (candidate, *candidate.parents)
                 if item.exists() or item.is_symlink()), None)

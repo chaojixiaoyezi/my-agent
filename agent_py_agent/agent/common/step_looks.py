@@ -349,7 +349,7 @@ def require_unlinked_directory(directory: Path) -> None:
         return
 
 
-def step_is_real(target: Path, *, strict: bool = False) -> bool:
+def step_is_real(target: Path, *, strict: bool = False, directory: bool = False) -> bool:
     """只供步内只读定位。链接、非规范拼写或无法核实的路径交回系统解析。"""
     if target.anchor != "/" or ".." in target.parts:
         return False
@@ -357,9 +357,11 @@ def step_is_real(target: Path, *, strict: bool = False) -> bool:
     # 不打开类型未知的末级，避免触及同进程已连的数据库。先证明父目录，再只查末级。
     if not _STEP.looks or ("entry", "/") not in _STEP.looks:
         positions = once(step_is_real, set)
-        parent = target.parent
+        parent = target if directory else target.parent
         if (parent, strict) in positions or (parent, True) in positions or is_real_path(parent, strict=strict):
             positions.add((parent, strict))
+            if directory:
+                return True
             root = target
         elif not in_step():
             return False
@@ -392,4 +394,4 @@ def directory_without_links(target: Path) -> bool:
 
 def step_real_directory(path: str | os.PathLike[str]) -> Path:
     target = Path(path)
-    return target if directory_without_links(target) else step_real_path(target)
+    return target if step_is_real(target, directory=True) else target.resolve(strict=False)

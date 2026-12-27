@@ -872,31 +872,20 @@ def _resolve_root_path(raw: Path, _memo: dict[str, Path] | None = None) -> Path:
     key = str(raw)
     if _memo is not None and key in _memo:
         return _memo[key]
+    deep = os.name != "nt" and raw.is_absolute() and len(raw.parts) >= 8 and ".." not in raw.parts
     if is_real_path(raw):
-        if _memo is not None:
-            _memo[key] = raw
-        return raw
-    deep_posix = os.name != "nt" and raw.is_absolute() and len(raw.parts) >= 8 and ".." not in raw.parts
-    if deep_posix:
-        cache = _RESOLVED_ROOT_DIRS
-        entry = cache.get(key)
-        if entry is not None:
-            resolved, identity, real = entry
-            if resolved == raw and _verified_dir_location(raw) == (identity, real):
-                if _memo is not None:
-                    _memo[key] = resolved
-                return resolved
-    resolved = resolve_access_path(raw) if deep_posix and _F_GETPATH is not None else raw.resolve(strict=False)
-    if deep_posix and resolved == raw:
-        raw_bytes = os.fsencode(key)
-        location = _verified_dir_location(raw)
-        if location is not None and location[1] == raw_bytes:
-            new_entry = (resolved, location[0], raw_bytes)
-            cache = _RESOLVED_ROOT_DIRS
-            if len(cache) >= 256:
-                _RESOLVED_ROOT_DIRS = {key: new_entry}
-            else:
-                cache[key] = new_entry
+        resolved = raw
+    elif (deep and (held := _RESOLVED_ROOT_DIRS.get(key)) and held[0] == raw
+          and _verified_dir_location(raw) == held[1:]):
+        resolved = held[0]
+    else:
+        resolved = resolve_access_path(raw) if deep and _F_GETPATH is not None else raw.resolve(strict=False)
+        if deep and resolved == raw:
+            location = _verified_dir_location(raw)
+            if location is not None and location[1] == os.fsencode(key):
+                if len(_RESOLVED_ROOT_DIRS) >= 256:
+                    _RESOLVED_ROOT_DIRS = {}
+                _RESOLVED_ROOT_DIRS[key] = (resolved, *location)
     if _memo is not None:
         _memo[key] = resolved
     return resolved

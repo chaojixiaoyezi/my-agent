@@ -170,7 +170,7 @@ def _directory_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
 # 步内走共享路径核对；步外只有输入、规范目录和内核路径三者仍吻合，才复用上次结果。
 def resolve_directory_cached(path: Path | str) -> Path:
     raw = Path(path).expanduser()
-    return step_looks.step_real_path(raw) if step_looks.in_step() else _resolve_directory(raw)
+    return step_looks.step_real_directory(raw) if step_looks.in_step() else _resolve_directory(raw)
 
 
 def _resolve_directory(raw: Path) -> Path:

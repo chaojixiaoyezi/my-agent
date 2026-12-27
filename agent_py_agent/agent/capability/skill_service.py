@@ -1282,7 +1282,7 @@ def _dedupe_roots(roots: list[SkillRoot], missing: set[Path] | None = None) -> t
     result: list[SkillRoot] = []
     seen: set[tuple[str, str]] = set()
     for root in roots:
-        resolved = step_real_path(root.path)
+        resolved = step_looks.step_real_directory(root.path)
         key = (root.source, str(resolved))
         if key in seen:
             continue
