@@ -17,12 +17,22 @@ from agent_py_agent.agent.gateway_parts import queue_service, read_json_file, re
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
+from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
 from agent_py_agent.agent.tooling._filesystem_list import ListFilesTool
 from agent_py_agent.agent.user_space import home_indexes, kept_files
-from agent_py_agent.tests.test_ask_flush import _Model, _question
-from agent_py_agent.tests.test_decisive_gateway_stop_restart import _ask, _owner_agent, http
+from agent_py_agent.tests.test_ask_flush import _Model
+from agent_py_agent.tests.test_decisive_gateway_stop_restart import _FEISHU_USER, _owner_agent, http
 from agent_py_agent.tests.test_gateway_restart_resume import _drive
+
+
+def _submit(paths, owner, prompt):
+    # TUI 消息使用客户端的 local-agent，宿主目录身份 local/main 不作消息发送者。
+    params = GatewayAskParams(prompt=prompt, chat_session_id="restart-session", tui_streaming=owner == "tui")
+    if owner == "feishu":
+        params.channel = "feishu"
+        params.canonical_user_id = params.channel_user_id = _FEISHU_USER
+    return submit_gateway_ask(paths, params=params)
 
 
 def _interrupt(root, owner, cut):
@@ -32,7 +42,7 @@ def _interrupt(root, owner, cut):
           pytest.MonkeyPatch.context() as patch):
         kept_files.enable_gateway_on_startup(paths.root)
         ensure_gateway_folders(paths)
-        rid, pending, _ = _ask(paths, agent, owner, "列出文件")
+        rid, pending, _ = _submit(paths, owner, "列出文件")
         person = request_worker._resolve_request_agent(agent, read_json_file(pending))
         task = person.conversation_store.storage.task_path(rid)
         runs = person.home_paths.owner_runs_dir
@@ -131,7 +141,8 @@ def test_restart_registration(tmp_path, monkeypatch, owner, cut):
         first = json.loads(Path(task).read_bytes())
         # 网关最后一次提交完成后，原消息已持有任务，正常终答会把它结清。新消息不得复活终态。
         assert first["status"] == ("completed" if cut == "gateway" else "active")
-        second = _question(agent, paths, owner, pool, "再列一次文件")
+        second, next_pending, _ = _submit(paths, owner, "再列一次文件")
+        _drive(agent, paths, claim_request(paths, next_pending), GatewayRequestContinuations(pool))
         answer = read_json_file(paths.terminal / f"{second}.json")["terminal_response"]
         assert "RESUMED" in answer["response"] and calls == [True]
         folders = list(Path(runs).glob("*/*"))

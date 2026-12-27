@@ -68,11 +68,15 @@ def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
         restores, bindings, transitions, published = [], [], [], []
         task_path = env.store.storage.task_path(env.task)
         writes = Counter()
+        link_revisions = []
         publish = json_io._replace_with_retry
 
         def recorded(tmp, path, **options):
             if path == task_path or path.name in ("run_workspace.json", "state.json"):
                 writes[path.name] += 1
+            if path == task_path:
+                row = json.loads(tmp.read_bytes())
+                link_revisions.append((row["status"], row["task_path"]))
             return publish(tmp, path, **options)
 
         bind = env.store.tasks.bind
@@ -117,6 +121,7 @@ def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
             assert bindings == [env.task] and restores == []
             assert not later
             assert writes == {task_path.name: 2, "run_workspace.json": 1, "state.json": 1}
+            assert link_revisions == [("active", ""), ("active", str(root))]
             assert env.store.tasks.load(env.task).task_path == str(root)
             with _count_owner_fs_calls(env.home.root) as close:
                 assert _complete(env)
@@ -137,7 +142,8 @@ def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
             env.home.global_index_active_runs_jsonl.unlink()
             env.store.tasks.update_status({"task_id": env.task, "status": "completed"})
             assert published[4:] == [("active_runs.jsonl", "done")]
-            assert writes == {task_path.name: 2, "run_workspace.json": 1, "state.json": 2}
+            assert writes == {task_path.name: 3, "run_workspace.json": 1, "state.json": 2}
+            assert link_revisions == [("active", ""), ("active", str(root)), ("completed", str(root))]
             assert _promote(env) is None
             totals.append((len(first), len(later), len(close)))
     print(kind, "首轮、后四次、收尾的打开及目录事件", totals)
