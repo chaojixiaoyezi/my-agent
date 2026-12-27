@@ -547,8 +547,7 @@ def _promote_conversation_task_for_work_tool(
     tool_name = runtime_request.call.tool_name
     snapshot = runtime_request.request.params.tool_runtime_snapshot
     runtime = snapshot.runtime(tool_name) if snapshot is not None else None
-    if runtime is None or not (tool_promotes_task(runtime.runtime_policy, runtime_request.call.arguments)
-                               or runtime.runtime_policy.starts_process(runtime_request.call.arguments)):
+    if runtime is None or not tool_promotes_task(runtime.runtime_policy, runtime_request.call.arguments):
         return None
 
     handler_root = getattr(runtime.handler, "workspace_root", None)

@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ..common.cancellation import ToolCancelled
 from ..path_access_policy import resolve_access_path
 from ..runtime_errors import DataCorruptionError
 from .authority import (
@@ -30,6 +31,7 @@ from .authority import (
 
 _LOGGER = logging.getLogger(__name__)
 _BIND_ERRORS = (ValueError, OSError, sqlite3.Error, DataCorruptionError)
+_RECEIPT_ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, AttributeError, LookupError, RuntimeError, OverflowError)
 
 
 class WorkspacePreparationError(OSError):
@@ -56,36 +58,53 @@ def promote_conversation_task_for_run(agent: object, params: object):
 
 
 def _project_binding(current, params):
-    authoritative = current.task_attributes
-    projection = params.task_attributes
+    # absent: 独立宿主和能力入口可以没有循环投影。
+    authoritative = getattr(current, "task_attributes", None)
+    projection = getattr(params, "task_attributes", None)
     if isinstance(authoritative, dict) and isinstance(projection, dict) and projection is not authoritative:
         projection.clear()
         projection.update(authoritative)
-    if isinstance(current.delivery_contract, dict):
-        object.__setattr__(params, "delivery_contract", current.delivery_contract)
+    # absent: 普通会话第一次晋升之前可以没有交付合同。
+    contract = getattr(current, "delivery_contract", None)
+    if isinstance(contract, dict):
+        object.__setattr__(params, "delivery_contract", contract)
 
 
 def _promote_and_project(agent, params):
-    from ..runtime_context import current_subagent_run_id
-
+    # absent: 只有主运行携带临时回执，旧回执不得跨过一次失败的完整晋升。
+    previous = getattr(agent, "_current_run_params", None)
+    if getattr(previous, "work_tool_binding", None) is not None:
+        previous.work_tool_binding = None
     link = promote_current_conversation_task(agent)
     if link is None:
         return None
     current = agent._current_run_params
     _project_binding(current, params)
-    # absent: 只有声明了宿主回执槽的运行参数才接收回执，独立能力入口只需同步任务投影。
-    if (hasattr(current, "work_tool_binding") and not current_subagent_run_id(agent) and link.task_path
-            and current.task_attributes.get(CONVERSATION_TASK_TURN_ACTIVE_ATTR) is True):
+    # absent: 独立能力宿主无需保存主运行回执。
+    if hasattr(current, "work_tool_binding"):
+        _remember_work_tool_binding(agent, current, link)
+    return link
+
+
+def _remember_work_tool_binding(agent, current, link):
+    from ..runtime_context import current_subagent_run_id
+
+    try:
+        if (current_subagent_run_id(agent) or not link.task_path
+                or current.task_attributes.get(CONVERSATION_TASK_TURN_ACTIVE_ATTR) is not True):
+            return
         store = agent.conversation_store
         versions = _work_versions(store, link.task_id, link.task_path)
-        # 先取代次再核对，不能把并发终止以后的版本记为本次晋升的证明。
-        if (not _active_binding(store, link.task_id, link.thread_id, link.task_path)
-                or not _current_workspace(agent, current, link.task_id, link.task_path)):
-            return None
-        current.work_tool_binding = _WorkToolBinding(
-            _work_execution(agent, current), link.task_path, _work_contract(agent, current), versions,
-        )
-    return link
+        # 先取代次再核原件。并发变化只影响下一工具能否省略重复晋升。
+        if (_active_binding(store, link.task_id, link.thread_id, link.task_path)
+                and _current_workspace(agent, current, link.task_id, link.task_path)):
+            current.work_tool_binding = _WorkToolBinding(
+                _work_execution(agent, current), link.task_path, _work_contract(agent, current), versions,
+            )
+    except (InterruptedError, ToolCancelled):
+        raise
+    except _RECEIPT_ERRORS as exc:  # keep: 晋升已完成，不能因可选回执缺失而拒绝本次工具。
+        _LOGGER.warning("未保存晋升回执，下次重新核对任务 task=%s: %s", link.task_id, exc)
 
 
 @dataclass(frozen=True)
@@ -122,7 +141,7 @@ def _work_versions(store, task_id, task_path):
     for path in (store.storage.task_path(task_id), work / "run_workspace.json", work / "state.json"):
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError(f"任务身份文件类型已变化，工具未启动，请核对原件 {path}")
+            raise ValueError(f"任务身份文件类型已变化，不能复用回执 {path}")
         versions.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
     return tuple(versions)
 
@@ -138,7 +157,7 @@ def _current_workspace(agent, current, task_id, task_path):
     identity = json.loads(raw) if raw else None
     state = json.loads(read_workspace_state_bytes(owner, work / "state.json"))
     if not isinstance(identity, dict) or not isinstance(state, dict):
-        raise ValueError(f"工作区记录缺失或格式不符，工具未启动，请核对原件 {work}")
+        raise ValueError(f"工作区记录缺失或格式不符，不能复用回执 {work}")
     return (identity.get("owner_home") == str(owner) and identity.get("owner_id") == agent.home_paths.owner_id
             and identity.get("task_root") == task_path and identity.get("task_id") == state.get("task_id") == task_id
             and identity.get("request_id") == current.request_id and identity.get("run_id") == current.run_id
@@ -162,30 +181,24 @@ def promote_work_tool(agent, params):
         return promote_conversation_task_for_run(agent, params)
 
     def verify():
-        binding = current.work_tool_binding
-        attrs = current.task_attributes
-        if current is not agent._current_run_params or not isinstance(attrs, dict):
-            return None
-        if _work_execution(agent, current) != binding.execution:
-            return _promote_and_project(agent, params)
-        if attrs.get("conversation_task_completed"):
-            return None
-        task_id = attrs["conversation_task_id"]
-        store = agent.conversation_store
-        versions = _work_versions(store, task_id, binding.task_path)
-        if versions != binding.versions:
-            if (not _active_binding(store, task_id, attrs["conversation_thread_id"], binding.task_path)
-                    or not _current_workspace(agent, current, task_id, binding.task_path)):
-                return None
-            # 子代理只追加进展时，链接和冻结身份没有变化，不再重新激活并抹掉已有进度。
-            if versions[:2] != binding.versions[:2]:
-                return _promote_and_project(agent, params)
-            current.work_tool_binding = replace(binding, versions=versions)
-        if (params.delivery_contract != current.delivery_contract
-                or _work_contract(agent, current) != binding.contract):
-            return _promote_and_project(agent, params)
-        _project_binding(current, params)
-        return True
+        try:
+            binding = current.work_tool_binding
+            if (isinstance(binding, _WorkToolBinding) and current is agent._current_run_params
+                    and isinstance(current.task_attributes, dict)
+                    and not current.task_attributes.get("conversation_task_completed")
+                    and _work_execution(agent, current) == binding.execution
+                    and params.delivery_contract == current.delivery_contract
+                    and _work_contract(agent, current) == binding.contract
+                    and _work_versions(agent.conversation_store, current.task_attributes["conversation_task_id"],
+                                       binding.task_path) == binding.versions):
+                _project_binding(current, params)
+                return True
+        except (InterruptedError, ToolCancelled):
+            raise
+        except _RECEIPT_ERRORS as exc:  # keep: 回执无法核实，回到原晋升入口。停止门仍由外层回合事务持有。
+            _LOGGER.warning("晋升回执不可用，重新核对任务: %s", exc)
+        current.work_tool_binding = None
+        return _promote_and_project(agent, params)
 
     transition = params.active_turn_transition_callback
     return transition("task_promotion", verify) if callable(transition) else verify()
@@ -225,9 +238,7 @@ def promote_current_conversation_task(
         # its own (or an exact locally rebound) workspace with the parent's cwd.
         if child_run_id:
             return existing if _publish_current_request_task_binding(current, existing) else None
-        selected = _materialize_promoted_workspace(agent, current, existing, task_goal=goal)
-        if selected is None:
-            return None
+        selected = _materialize_promoted_workspace(agent, current, existing, task_goal=goal) or existing
         return _activate_current_conversation_task(store, current, attrs, selected)
     if not child_run_id:
         # Gateway 在首个模型采样前只把 exact bound request、Goal 或 active task
@@ -298,11 +309,7 @@ def promote_current_conversation_task(
     # task_attributes 是本轮结构化状态；后续派工、wait、workspace writer 都从这里继承，
     # 不再从用户自然语言猜“是不是任务”。
     attrs["conversation_task_id"] = task_id
-    if link.status != "active" or link.thread_id != thread_id:
-        return None
-    selected = _materialize_promoted_workspace(agent, current, link, task_goal=task_goal, birth=birth)
-    if selected is None:
-        return None
+    selected = _materialize_promoted_workspace(agent, current, link, task_goal=task_goal, birth=birth) or link
     return _activate_current_conversation_task(store, current, attrs, selected)
 
 
@@ -372,8 +379,12 @@ def _materialize_promoted_workspace(
 
         workspace = materialize_promoted_task_workspace(agent, current, task_goal, birth=birth)
     except OSError as exc:  # keep: 保留已写的身份和原链接，下一问在原位置补状态。
-        _preparation_failed(link.task_id, exc)
-        return None
+        if birth is not None or not link.task_path:
+            _preparation_failed(link.task_id, exc)
+            # 首次登记只留下了预留目录，本轮与原来只绑定任务未建立身份的空路径等价。
+            return replace(link, task_path="") if birth is not None else None
+        _LOGGER.warning("保留原会话目录，未刷新工作区 task=%s: %s", link.task_id, exc)
+        return link
     if workspace is None:
         return None
     if isinstance(attrs, dict):
@@ -486,6 +497,7 @@ def bind_current_conversation_workspace(agent: object, task_id: str):
     prior_current_id = _sticky_workspace_task_id(store, thread_id) or str(
         attrs.get("conversation_task_id") or ""
     ).strip()
+    was_terminal = link.status in ("interrupted", "completed")
     link = _activate_reusable_workspace_link(agent, store, link, preferred_id=selected_id)
     if link is None or not _supersede_prior_current(store, thread_id, prior_current_id, link.task_id):
         return None
@@ -495,7 +507,8 @@ def bind_current_conversation_workspace(agent: object, task_id: str):
     # execution generation over the same cwd.  Refresh the canonical workspace
     # identity files even when the directory already exists; otherwise state.json
     # and task.yaml would still name the historical run.
-    if link.task_id != selected_id or workspace is None:
+    # 活动目标原地恢复时任务编号不变，执行编号与请求编号仍须随本轮刷新。
+    if was_terminal or link.task_id != selected_id or workspace is None:
         link = _materialize_promoted_workspace(
             agent,
             current,

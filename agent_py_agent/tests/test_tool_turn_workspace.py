@@ -157,7 +157,9 @@ def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
             assert published[4:] == [("active_runs.jsonl", "done")]
             assert writes == {task_path.name: 3, "run_workspace.json": 1, "state.json": 2}
             assert link_revisions == [("active", ""), ("active", str(root)), ("completed", str(root))]
-            assert _promote(env) is None
+            successor = _promote(env)
+            assert successor.task_id != env.task and successor.task_path == str(root)
+            assert env.store.tasks.load(env.task).status in ("superseded", "completed")
             totals.append((len(first), len(later), len(close)))
     print(kind, "首轮、后四次、收尾的打开及目录事件", totals)
     assert all(b <= a + 2 for a, b in zip(*totals, strict=True))
@@ -284,7 +286,7 @@ def test_crash_after_reserving_link_keeps_original_day(tmp_path, monkeypatch, ki
 
 
 @pytest.mark.parametrize("kind", ["main", "user"])
-def test_other_workspace_never_gets_overwritten_and_published_workspace_stays(tmp_path, kind):
+def test_same_workspace_identity_refreshed_by_full_promotion_and_published_workspace_stays(tmp_path, kind):
     from agent_py_agent.agent.user_space.run_workspace import remove_unmodified_run_workspace
 
     env = _question(tmp_path, kind)
@@ -300,9 +302,8 @@ def test_other_workspace_never_gets_overwritten_and_published_workspace_stays(tm
         before = path.read_bytes()
         changed = json.dumps(dict(json.loads(before), task_id="other")).encode()
         path.write_bytes(changed)
-        assert _promote(env) is None
-        assert path.read_bytes() == changed
-        path.write_bytes(before)
+        assert _promote(env).task_id == env.task
+        assert json.loads(path.read_bytes())["task_id"] == env.task
     env.store.tasks.update_status({"task_id": env.task, "status": "superseded"})
     blackboard = work / "collab" / "blackboard.md"
     blackboard.parent.mkdir()

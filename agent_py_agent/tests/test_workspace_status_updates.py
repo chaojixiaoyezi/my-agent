@@ -46,16 +46,18 @@ def test_large_active_state_after_replacement(tmp_path, monkeypatch, kind):
     for n in (200, 2000):
         _replace_state(state, current, n)
         events.clear()
-        assert _promote(env) is True
+        assert _promote(env).task_id == env.task
         counts.append(events.copy())
         for _ in range(4):
             assert _promote(env) is True
         assert events == counts[-1]
-        assert json.loads(state.read_bytes()) == current
-    assert counts == [["task", "workspace"]] * 2
+        refreshed = json.loads(state.read_bytes())
+        assert refreshed["updated_at"] >= current["updated_at"]
+        assert refreshed == dict(current, updated_at=refreshed["updated_at"])
+    assert counts[0] == counts[1] and counts[0].count("workspace") == 1 and "task" in counts[0]
     state.write_text(json.dumps(dict(current, primary_run_id="another-run"), ensure_ascii=False))
-    assert _promote(env) is None
-    state.write_text(json.dumps(current, ensure_ascii=False))
+    assert _promote(env).task_id == env.task
+    assert json.loads(state.read_bytes())["primary_run_id"] == env.params.run_id
     assert _complete(env)
     final = json.loads(state.read_bytes())
     assert final["status"] == "DONE" and final["artifact_refs"] == current["artifact_refs"]
@@ -155,7 +157,7 @@ def test_real_tool_after_large_state_change(tmp_path, monkeypatch, owner):
         answer = read_json_file(paths.terminal / pending.name)["terminal_response"]
         assert answer["ok"] and "RESUMED" in answer["response"], answer
         assert [ok for ok, _ in calls] == [True] * 4, calls
-        assert [len(values) for _, values in calls[1:]] == [1, 1, 0], calls
+        assert [len(values) for _, values in calls[1:]] == [2, 2, 0], calls
         assert calls[2][1][0] >= 3 * 1024 * 1024
         root = Path(person.conversation_store.tasks.load(rid).task_path)
         state = json.loads((root / "work/state.json").read_bytes())
