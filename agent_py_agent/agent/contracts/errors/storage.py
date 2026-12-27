@@ -136,6 +136,16 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "工作区准备中断，工具没有启动。按回执中的系统错误检查空间、文件句柄或目录权限，恢复后可在原会话重试。",
     ),
     error_entry(
+        "RUN_WORKSPACE_PARTIAL_CLEANUP", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "刚建的运行目录只撤回了一部分，剩下的原样留在日志写的位置；没有删除任何文件，任务可以正常继续，确认无用后可手工清掉。",
+    ),
+    error_entry(
+        "RUN_WORKSPACE_RELOCATED", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "撤回刚建的运行目录时原名已被别的目录占用，整个目录完整保留在日志写的位置；没有删除任何文件，任务可以正常继续。",
+    ),
+    error_entry(
         "WORKSPACE_DIR_INVALID", "contract",
         RecoveryAction.CHANGE_STRATEGY,
         "原工作目录不存在、类型不符或不满足路径要求；核对准确目录及原权限，不自动创建替身目录、换owner或扩大路径范围。",

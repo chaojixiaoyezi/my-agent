@@ -73,6 +73,7 @@ def _die_in_handler(root, owner):
             result = execute(tool, params, context=context)
             assert result.ok and dest.read_text() == "delivered"
             os.kill(os.getpid(), signal.SIGKILL)
+            signal.pause()  # 强杀生效前线程还能再跑一小会儿，不能让结果被记下来。
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(http, "post_json", _Shell(dest))

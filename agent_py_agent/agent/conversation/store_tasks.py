@@ -1394,11 +1394,12 @@ class TaskStore:
                     pack_origin=pack_origin,
                 ), host_channel_actor, thread), host_message_context)
                 if created and new_workspace:
-                    # mkdir 和任务文件不能原子提交。先保全空路径与生日，重启可按同一编号接回空目录。
+                    # mkdir 和任务文件不能原子提交。先占住空路径与生日，进程中途被杀，重启可按同一编号接回空目录。
+                    # 不另等落盘：断电时占位和正式链接多半一起没有，按没登记过重新登记；单独落盘反而留下接不回来的占位。
                     reservation = replace(candidate, task_path="").to_dict()
                     require_schema_generation(reservation)
                     _mark_gateway_request_started()
-                    write_private_json_file_atomic_no_newline_unlocked(path, reservation, sort_keys=True, durable=True)
+                    write_private_json_file_atomic_no_newline_unlocked(path, reservation, sort_keys=True, durable=False)
                     candidate = replace(candidate, task_path=str(new_workspace(current)))
                 return candidate.to_dict()
 

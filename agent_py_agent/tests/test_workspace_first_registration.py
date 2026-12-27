@@ -70,6 +70,7 @@ def _interrupt(root, owner, cut):
             marks.append(label)
             if label == cut:
                 os.kill(os.getpid(), signal.SIGKILL)
+                signal.pause()  # 强杀生效前线程还能再跑一小会儿，停在这里才是断在这一步。
 
         def task_locked(path):
             handle = open_task_lock(path)

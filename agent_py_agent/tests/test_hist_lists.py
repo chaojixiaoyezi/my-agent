@@ -417,6 +417,7 @@ def _interrupt_writer(owner):
     with kept_files.transaction(Path(owner), scope="user"):
         store.threads.write(replace(current, thread_id="uncommitted", updated_at=17000.0))
         os.kill(os.getpid(), signal.SIGKILL)
+        signal.pause()  # 强杀生效前线程还能再跑一小会儿，不能让事务走到提交。
 
 
 # 函数用途: 接管旧名单被打断后从已提交位置继续，目录发生变化仍收敛，下次启动不重扫。

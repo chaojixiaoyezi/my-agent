@@ -17,7 +17,6 @@ from ..common.cache_freshness import cache_stat_signature
 from ..common.json_io import (
     _sync_parent_directory,
     append_private_jsonl_records_unlocked,
-    ensure_durable_private_dir,
     locked_json_path,
     private_text_file_matches,
     read_private_text,
@@ -381,7 +380,7 @@ def pending_run_directory(root: Path, *, owner: Path, task_id: str, run_id: str)
     if not root.is_absolute() or ".." in root.parts or (os.name == "nt" and resolve_access_path(root) != root):
         raise ValueError(f"新运行路径含别名，未创建目录，请核对宿主目录 {root}")
     # 按当前户根逐段创建并拒绝链接，未建日目录时不必先从卷根逐段解析不存在的叶子。
-    ensure_durable_private_dir(root.parent, canonical_root=owner)
+    ensure_private_dir(root.parent, canonical_root=owner)
     birth = None
     try:
         with ExitStack() as stack:
@@ -392,7 +391,7 @@ def pending_run_directory(root: Path, *, owner: Path, task_id: str, run_id: str)
                 work.mkdir(mode=0o700)
                 birth.work = work.lstat()
             else:
-                # 目录创建与落盘使用同一个父句柄，不沿后来换入的链接建立子目录。
+                # 两级目录都从同一个父句柄往下建，不沿后来换入的链接建立子目录。
                 parent = open_directory_beneath(owner, root.parent.relative_to(owner).parts, require_dir_fd=True)
                 stack.callback(os.close, parent)
                 os.mkdir(root.name, mode=0o700, dir_fd=parent)
@@ -401,7 +400,6 @@ def pending_run_directory(root: Path, *, owner: Path, task_id: str, run_id: str)
                 birth = _DirectoryBirth(root, owner, task_id, run_id, os.getpid(), os.fstat(directory))
                 os.mkdir("work", mode=0o700, dir_fd=directory)
                 birth.work = os.stat("work", dir_fd=directory, follow_symlinks=False)
-                os.fsync(parent)
             if not stat.S_ISDIR(birth.work.st_mode):
                 raise ValueError(f"刚建的工作目录已被替换 {work}")
         yield birth

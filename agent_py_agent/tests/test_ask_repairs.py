@@ -182,6 +182,7 @@ def test_empty_artifact_list_is_written_again(tmp_path):
     path.parent.mkdir()
     request = EnsureRunWorkspaceRequest(home=tmp_path, template="", task_name="报告", user_prompt="", owner_home=str(tmp_path),
                                         owner_id="local/main", task_id="task", run_id="run", request_id="request")
+    path.touch()
     _activate_artifact_manifest(path, request)
     first = path.read_bytes()
     os.truncate(path, 0)
