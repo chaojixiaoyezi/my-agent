@@ -11,7 +11,7 @@ OWNERS = ("local/main", "providers/feishu/users/ou_monitor")
 
 
 @pytest.mark.parametrize("owner", OWNERS)
-def test_recent_window_reads_only_changed_member(tmp_path, monkeypatch, owner):
+def test_recent_window_checks_once_per_new_task(tmp_path, monkeypatch, owner):
     reads = []
     original = task_history._read
 
@@ -26,23 +26,80 @@ def test_recent_window_reads_only_changed_member(tmp_path, monkeypatch, owner):
         thread = ConversationThread(path.stem, owner, task_ids=ids)
         task_history.initialize(path, thread)
         current = replace(thread, task_history_version=1, task_ids=ids[-128:])
-        reads.clear()
+        passes = []
         with monkeypatch.context() as patch:
             patch.setattr(task_history, "_read", read)
             for _ in range(2):
+                reads.clear()
                 recent, version = task_history.add_and_recent(path, current, "now", None)
                 assert version == 1 and recent == (*ids[-127:], "now")
                 current = replace(current, task_ids=recent)
-        counts.append((reads.count("members"), len(reads)))
-        # 清理在同一线程锁内摘掉展示编号。另一个写者在索引发表后、窗口更新前中断。
+                passes.append((reads.count("members"), len(reads)))
+        counts.append(passes)
+        # 清理标记已写，线程窗口还没改。另一个写者又在发表新成员后中断。
         task_history.remove(path, current, ids[-2])
-        current = replace(current, task_ids=tuple(key for key in recent if key != ids[-2]))
+        assert ids[-2] in current.task_ids
         task_history.add(path, current, "interrupted")
         recent, _ = task_history.add_and_recent(path, current, "last", None)
         assert recent == task_history.recent(path, current)
         assert ids[-2] not in recent and recent[-3:] == ("now", "interrupted", "last")
         assert task_history.selected_members(path, current, (ids[-2], "last")) == ("last",)
-    assert counts == [(2, 8), (2, 8)]
+    assert counts == [[(128, 131), (1, 4)]] * 2
+
+
+@pytest.mark.parametrize("kind", ("main", "user"))
+def test_retention_interrupted_before_window_write(tmp_path, kind, monkeypatch):
+    from agent_py_agent.agent.common.json_io import write_private_json_file_atomic_unlocked
+    from agent_py_agent.agent.conversation.models import ThreadTaskLink
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.agent.gateway_parts.status_projection import status_display_facts
+    from agent_py_agent.tests.test_m1_post_storm_quiet import _owner
+
+    agent, _, _, tid = _owner(tmp_path, kind)
+    store = agent.conversation_store
+    scope = GatewayControlScope(agent.config.my_agent_owner_id, "tui" if kind == "main" else "feishu", "quiet")
+    path = store.storage.thread_path(tid)
+    keys = tuple(f"old-{i}" for i in range(1000))
+    removed = keys[-2]
+    for task_id in keys:
+        link = ThreadTaskLink(tid, task_id, "定时巡检", status="completed")
+        write_private_json_file_atomic_unlocked(store.storage.task_path(task_id), link.to_dict())
+
+    def seed(thread):
+        task_history.initialize(path, replace(thread, task_ids=keys))
+        return replace(thread, task_history_version=1, task_ids=keys[-128:])
+
+    thread = store.threads.update_atomic(tid, seed)
+    before = status_display_facts(agent, thread, scope=scope)
+    assert store.tasks.contains_task(tid, removed)
+    store.storage.task_path(removed).unlink()
+    remove = task_history.remove
+
+    def interrupted(*args):
+        remove(*args)
+        raise InterruptedError("成员删除已发表")
+
+    with monkeypatch.context() as patch, pytest.raises(InterruptedError, match="成员删除已发表"):
+        patch.setattr(task_history, "remove", interrupted)
+        store.tasks._prune_ghost_task_ids(tid, {removed})
+    stale = store.threads.require(tid)
+    assert removed in stale.task_ids and removed not in stale.active_task_ids
+    assert not store.tasks.contains_task(tid, removed)
+    assert store.tasks.task_ids_page(tid, cursor=872)[0] == (*keys[-128:-2], keys[-1])
+    links, errors = store.tasks.list_report(tid)
+    assert not errors and tuple(link.task_id for link in links) == (*keys[:-2], keys[-1])
+    assert store.tasks.active_report(tid) == ([], [])
+    facts = status_display_facts(agent, stale, scope=scope)
+    assert facts == before
+    if kind == "user":
+        assert all(facts["im_task_status"][key] == 0 for key in ("queued", "running", "waiting_input"))
+    else:
+        assert facts["im_task_status"] == {}
+    store.tasks.bind({"thread_id": tid, "task_id": "next", "goal": "下一轮", "status": "active"})
+    fixed = store.threads.require(tid)
+    assert fixed.task_ids == (*keys[-127:-2], keys[-1], "next")
+    assert fixed.active_task_ids == ("next",)
+    assert not store.tasks.contains_task(tid, removed)
 
 
 def _history_case(root, kind, count):

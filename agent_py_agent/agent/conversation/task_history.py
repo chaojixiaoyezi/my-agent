@@ -186,10 +186,10 @@ def add_and_recent(thread_path, thread, task_id, link):
             return ids, 0
     manifest, member, tail = _ensure_member(thread_path, thread, task_id)
     start = max(0, manifest["count"] - PAGE_SIZE)
-    # 这里只更新展示。清理在同一把线程锁下摘掉旧编号，分页决定窗口边界和顺序。
-    # 若上次只发表了分页就退出，逐项核对窗口里还没见过的编号。查询和执行不借用展示记录。
+    # 清理可能写完删除标记就中断，旧窗口仍记着这个编号。新任务首次入窗必须核对最近一页，
+    # 只有同一任务后续改状态才沿用已展示的成员。查询和执行始终核对原件。
     displayed = frozenset()
-    if thread.task_history_version == 1 and not manifest.get("incomplete"):
+    if tail is None and task_id in thread.task_ids and thread.task_history_version == 1 and not manifest.get("incomplete"):
         displayed = frozenset(thread.task_ids) - {task_id}
     rows, _ = _page_rows(history_root(thread_path), manifest, start, PAGE_SIZE, False, False,
                          {task_id: member}, displayed=displayed, tail=tail)
