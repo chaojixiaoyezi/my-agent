@@ -80,7 +80,15 @@ def _look_up_guard_path(raw_key: str) -> tuple[Path, bool]:
             if cached is not None and cached[0] == tag:
                 _GUARD_PATHS.move_to_end(raw_key)
                 return cached[1], True
-    resolved = resolve_access_path(Path(raw_key) / ".create-subagents.guard")
+    workspace = Path(raw_key)
+    if tag == "missing":
+        # 单独解析项目名，避免缺席的锁连带从卷根重走所有祖先。每一次调用仍现场确认。
+        parent = resolve_access_path(workspace)
+        try:
+            workspace.lstat()
+        except FileNotFoundError:  # absent: 没有目录便没有锁叶子，临时拼写不跨此次查询。
+            return parent / ".create-subagents.guard", False
+    resolved = resolve_access_path(workspace / ".create-subagents.guard")
     confirmed = tag not in ("missing", "non_dir") and _workspace_dir_tag(str(resolved.parent)) == tag
     if confirmed:
         with _CREATION_GENERATIONS_LOCK:
@@ -366,6 +374,10 @@ def empty_closeout_barrier(workspace: str | Path, root_id: str, *, unused: Calla
 
 
 def creation_root_sidecars_exist(workspace: str | Path, root_id: str) -> bool:
+    try:
+        os.lstat(workspace)
+    except FileNotFoundError:  # absent: 仅观察是否有根锁，目录缺席时不解析锁名，也不记住这个答案。
+        return False
     project = _guard_path(workspace)
     path = _root_guard_path_at(project, root_id)
     return _root_sidecars_present(path)
