@@ -302,14 +302,43 @@ def test_a_disk_that_does_not_answer_does_not_keep_the_door_shut(homes, monkeypa
     monkeypatch.setattr(older_data_pass, "_BEFORE_OPENING_SECONDS", 0.2)
     monkeypatch.setattr(older_data_pass, "_LAST_PIECE_SECONDS", 0.2)
     monkeypatch.setattr(older_data_pass, "_LOOK_AGAIN_SECONDS", 0.01)
-    monkeypatch.setattr(older_data_pass, "_needed_to_answer", lambda _home: iter([answers.wait(20)]))
-    began = time.monotonic()
+    made, take, stuck = _old_home(main), older_data_pass._needed_to_answer, []
+
+    def needed(home):
+        if home == main and not stuck:  # 只有头一回不回来
+            stuck.append(home)
+            answers.wait(20)
+        return take(home)
+
+    monkeypatch.setattr(older_data_pass, "_needed_to_answer", needed)
+    said, began = [], time.monotonic()
+    older = OlderDataPass(gateway, owners, main, said.append)
     try:
-        assert _open(gateway, owners, main)[-1].startswith("status=opening")
+        older.before_opening(lambda _progress: None)
+        assert said[-1].startswith("status=opening") and not said[-1].endswith("left_for_later=0")
         assert time.monotonic() - began < 10 and "OLDER_DATA_PASS_STUCK" in caplog.text
-        assert not OlderDataPass(gateway, owners, main, print)._is_done()
+        assert not older._is_done()
+        older.run(threading.Event())  # 它手上的那个人没有漏掉，后台接着转
+        assert said[-1].endswith("left_for_first_use=0") and not any(path.exists() for path in made)
     finally:
         answers.set()
+
+
+def test_a_mark_that_cannot_be_written_does_not_keep_the_door_shut(homes, monkeypatch, caplog):
+    gateway, owners, main, _others = homes
+    made, adopt = _old_home(main), kept_files.adopt_tables
+
+    def no_mark(root, name, **kwargs):
+        if name == older_data_pass._EVERYBODY_DONE:
+            raise sqlite3.OperationalError("disk I/O error")
+        return adopt(root, name, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kept_files, "adopt_tables", no_mark)
+        assert _open(gateway, owners, main)[-1].endswith("left_for_later=0")
+    assert "OLDER_DATA_PASS_NOT_NOTED" in caplog.text and not any(path.exists() for path in made)
+    assert _open(gateway, owners, main)[-1].endswith("left_for_later=0")  # 下次启动再看一遍，这次记上了
+    assert OlderDataPass(gateway, owners, main, print)._is_done()
 
 
 def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_be_written(tmp_path, monkeypatch, capsys):
@@ -524,6 +553,30 @@ def test_two_who_want_the_same_ledger_leave_no_false_note(homes, monkeypatch):
     assert len(list(store.take_over_older())) == 3 and seen
     assert _rows(home, "SELECT * FROM model_usage_source_issues") == []
     assert store.summary("thread-0")["event_count"] == 4
+
+
+def test_the_one_who_read_it_well_keeps_his_ledger_when_the_other_could_not_read_it(homes, monkeypatch):
+    """两个人同时要同一份账，一个没读成、先记下了，另一个读好了：好的那一份照样进库，不能当成别人已经接好。"""
+    _gateway, _owners, main, _others = homes
+    _old_ledgers(main, [f"thread-{n}" for n in range(3)])
+    monkeypatch.setattr(usage_index, "_USAGE_BATCH_LEDGERS_COUNT", 1)
+    talks = ConversationStore(main / _TALKS, initialize=False).model_usage
+    assert talks.summary("thread-0")["event_count"] == 4  # 别的先记成“还没接”
+    read, once = usage_index._read_older_ledger, []
+
+    def read_and_be_overtaken(space, directory, names, stem, **how):
+        ledger = read(space, directory, names, stem, **how)
+        if not once:
+            once.append(stem)
+            with monkeypatch.context() as patch:
+                patch.setattr(usage_index, "_iter_validated_stem_rows", lambda *_a, **_k: (_ for _ in ()).throw(DataCorruptionError("bad read")))
+                with pytest.raises(DataCorruptionError):
+                    ConversationStore(main / _TALKS, initialize=False).model_usage.summary(stem)
+        return ledger
+
+    monkeypatch.setattr(usage_index, "_read_older_ledger", read_and_be_overtaken)
+    assert talks.summary("thread-1")["event_count"] == 4 and once == ["thread-1"]
+    assert _rows(main, "SELECT stem, reason FROM model_usage_source_issues") == [("thread-2", "pending_adoption")]
 
 
 @pytest.mark.parametrize("last", [False, True])

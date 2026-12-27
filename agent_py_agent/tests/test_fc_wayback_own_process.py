@@ -185,6 +185,23 @@ def test_going_back_before_the_originals_are_gone_counts_every_call_once(home, u
     assert usage.summary("t0")["event_count"] == 4, "再升级回来，一条不少、不重"
 
 
+def test_upgrading_again_right_after_the_way_back_finds_the_whole_sealed_ledger(home, usage, monkeypatch):
+    """封存段都收走了、空架子还在时退回，旧版一次都没打开那个会话就再升级：不能当成一份丢了清单的封存账。"""
+    folder, old = home / "conversations" / "model_usage", release_1208()
+    child(old, _OLD_EVENTS, folder, json.dumps([_request("t0", 1)]), json.dumps([_request("t0", 2)]))
+    with monkeypatch.context() as patch:
+        patch.setattr(kept_files.OlderFiles, "retire", lambda _older: True)
+        assert usage.summary("t0")["event_count"] == 2
+    archive = folder / "archive/t0"
+    for path in archive.iterdir():
+        path.unlink()
+    (archive / "manifest.json.lock").touch()
+
+    assert _way_back(home) == {"refused": "", "left": [0, 0]}
+
+    assert not archive.exists() and usage.summary("t0")["event_count"] == 2
+
+
 _OLD_TOKENS = """
 from agent_py_agent.agent.memory_archive import tokens
 home, turns = Path(sys.argv[1]), json.loads(sys.argv[2])
@@ -217,3 +234,22 @@ def test_a_session_ledger_whose_original_is_still_there_does_not_stop_the_way_ba
         assert original.read_bytes() == b"not a database at all"
     else:
         assert child(old, _OLD_TOKENS, home, "[]") == [["r1", "r2", "r3"], 15]
+
+
+def test_a_view_that_cannot_be_read_does_not_stop_the_way_back(home):
+    """会话账旁边那份给人看的 JSON 读不了：改名留在旁边，写上库里这一份，别人照样退得回去。"""
+    from agent_py_agent.agent.memory_archive import tokens
+
+    with kept_files.writable_process_scope(True):
+        tokens.append_session_token_usage(home, usage=tokens.TurnTokenUsage("s1", "r1", 2, 3, 0, "2026-01-02"))
+    view = home / "memory_archive" / "tokens" / "s1.json"
+    view.parent.mkdir(parents=True, exist_ok=True)
+    view.write_text("someone else's")
+    view.chmod(0)
+
+    assert _way_back(home) == {"refused": "", "left": [0, 0]}
+
+    (aside,) = view.parent.glob("s1.json.older-*")
+    aside.chmod(0o600)
+    assert aside.read_text() == "someone else's"
+    assert child(release_1208(), _OLD_TOKENS, home, "[]") == [["r1"], 5]

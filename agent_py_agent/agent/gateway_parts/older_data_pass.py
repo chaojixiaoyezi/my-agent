@@ -137,8 +137,11 @@ class OlderDataPass:
     def _note_done(self) -> None:
         if not self._all_listed:
             return
-        kept_files.adopt_tables(self._gateway_root, _EVERYBODY_DONE, scope="gateway",
-                                found=lambda: False, install=lambda _conn, _first, _older: None)
+        try:
+            kept_files.adopt_tables(self._gateway_root, _EVERYBODY_DONE, scope="gateway",
+                                    found=lambda: False, install=lambda _conn, _first, _older: None)
+        except _ONLY_THIS_ONE as exc:  # keep: 数据都接好了，只是这一笔没记上，不能为它不开门；下次启动会再看一遍
+            _LOGGER.warning("OLDER_DATA_PASS_NOT_NOTED reason=%s: %.300s", type(exc).__name__, exc)
 
     # 函数用途: 替一个人做一样活。做完交回真；要停手就停手交回假，手上没写完的那一类整笔撤掉；没做成的记一笔，交回空。
     def _take_over(self, one: _Work, leaving: Callable[[], bool], rest: Callable[[float], object]) -> bool | None:
@@ -176,7 +179,7 @@ class OlderDataPass:
             return
         parts: tuple[_Part, ...] = (_needed_to_answer, _the_rest)
         waiting = {part: deque(people) for part in parts}  # 每个人开口要等的那一排在前
-        long_ones, left, kinds, ready = set(), [], [], []
+        long_ones, left, kinds, in_hand = set(), [], [], set()
         self._tell(f"status=before_opening people={len(people)} at_most_seconds={_BEFORE_OPENING_SECONDS}")
 
         def leaving() -> bool:
@@ -190,6 +193,7 @@ class OlderDataPass:
 
         def work_off() -> None:
             while not leaving() and (one := next_one()) is not None:
+                in_hand.add(one)
                 until = math.inf if one in long_ones else time.monotonic() + _FIRST_TURN_SECONDS
                 finished = self._take_over(one, lambda until=until: leaving() or time.monotonic() >= until, kinds.append)
                 if finished is False and not leaving():
@@ -197,15 +201,19 @@ class OlderDataPass:
                     waiting[one[1]].append(one[0])
                 elif not finished:
                     left.append(one)
-                elif one[1] is _the_rest:
-                    ready.append(one)
+                in_hand.discard(one)
+
+        # 函数用途: 此刻还没转完的活：排着的、没转成的、正在手上的。
+        def not_finished() -> list[_Work]:
+            return [*((home, part) for part in parts for home in waiting[part].copy()), *left.copy(), *in_hand.copy()]
 
         at_once = min(_PEOPLE_AT_ONCE_COUNT, max(1, (os.process_cpu_count() or 1) // 4))
         hands = DurableDaemonThreadPoolExecutor(at_once, thread_name_prefix="older-data")
         working = [hands.submit(work_off) for _ in range(at_once)]
         try:
             while wait(working, timeout=_LOOK_AGAIN_SECONDS).not_done and not leaving():
-                checkpoint(f"正在把旧版留下的数据接进数据库：{len(people)} 个人里转完了 {len(ready)} 个，一共接好了 {len(kinds)} 类")
+                ready = len(people) - len({home for home, _part in not_finished()})
+                checkpoint(f"正在把旧版留下的数据接进数据库：{len(people)} 个人里转完了 {ready} 个，一共接好了 {len(kinds)} 类")
         finally:
             stop.set()
             finished, stuck = wait(working, timeout=_LAST_PIECE_SECONDS)
@@ -215,12 +223,12 @@ class OlderDataPass:
             _LOGGER.error("OLDER_DATA_PASS_BROKE", exc_info=error)
         if stuck:
             _LOGGER.error("OLDER_DATA_PASS_STUCK threads=%d", len(stuck))
-        left.extend((home, part) for part in parts for home in waiting[part])
-        self._left = deque(sorted(left, key=lambda one: parts.index(one[1])))
-        self._all_listed = self._all_listed and not broken and not stuck  # 有人转到哪里说不清，下次启动再看一遍
-        if not left and not kept_files.originals_waiting():
+        # 没回来的线程手上那一样也算没转完，后台再转一次：它后来真转完了，再转就只是看一眼。
+        self._left = deque(sorted(not_finished(), key=lambda one: parts.index(one[1])))
+        self._all_listed = self._all_listed and not broken  # 有人转到哪里说不清，下次启动再看一遍
+        if not self._left and not kept_files.originals_waiting():
             self._note_done()
-        self._tell(f"status=opening seconds={time.monotonic() - started:.0f} left_for_later={len(left)}")
+        self._tell(f"status=opening seconds={time.monotonic() - started:.0f} left_for_later={len(self._left)}")
 
     # 函数用途: 开门以后把还没转的接着转完，一次一个人；他正在说话就先放下，排到最后。
     def run(self, stop: threading.Event) -> None:

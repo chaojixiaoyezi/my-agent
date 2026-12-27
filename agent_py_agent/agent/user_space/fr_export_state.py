@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import stat
 import time
@@ -669,6 +670,8 @@ def _hot_usage_beside_originals(dest: Path, payload: bytes) -> bytes | None:
         done.append(dest)
     for path in done:
         path.unlink()
+    if not listed and archive.is_dir() and all(path.suffix == '.lock' for path in archive.iterdir()):
+        shutil.rmtree(archive)  # 段都不在了，只剩空架子：留着它，再升级时会被当成一份丢了清单的封存账
     return None if there == hot else hot
 
 

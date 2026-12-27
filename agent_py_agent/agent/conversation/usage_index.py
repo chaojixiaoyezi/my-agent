@@ -48,6 +48,8 @@ _USAGE_IMPORT_BATCH_ROWS = 256
 _USAGE_QUERY_PAGE_ROWS = 128
 # 旧账本不超过这么多份就一次接完；更多的只接眼前这个会话的，其余由后台一批这么多份地接。
 _USAGE_BATCH_LEDGERS_COUNT = 128  # measured: 12-26 真实主账号每份平均二十行，一批占着他的库约 0.2 秒
+# 接旧账本时一叠的份数：一叠交给一个读者去读、核对、算累计。
+_USAGE_PILE_LEDGERS_COUNT = 4  # measured: 12-26 真实主账号每份约 5 毫秒，几乎全是计算；一批 128 份分成 32 叠，八个读者才都有活
 # 算累计时一次加这么多行。
 _USAGE_TOTALS_ROWS_COUNT = 256  # measured: 12-26 一行一加，每次都把整份累计重算一遍，58 万行要 200 多秒 CPU；一次加 256 行只剩零头
 # measured: 2026-12-23 用量 JSONL 单行读取上限（1 MiB + 1 字节），与历史单行规范 JSONL 损坏检测边界对齐
@@ -572,7 +574,9 @@ def switch_usage_space(
         waited.update(_still_waiting_now(owner_root, space, only))
         read = partial(_read_older_ledger, space, directory, {stem: _is_ledger_source(directory, stem) for stem in only},
                        scope_fn=scope_fn, identity_fn=identity_fn)
-        ready.extend(chain.from_iterable(kept_files.older_piles(only, lambda pile: [read(stem) for stem in pile])))
+        ready.extend(chain.from_iterable(kept_files.older_piles(
+            only, lambda pile: [read(stem) for stem in pile], size=_USAGE_PILE_LEDGERS_COUNT,
+        )))
         return True
 
     def install(conn, first, older):
@@ -584,7 +588,11 @@ def switch_usage_space(
                     "INSERT OR IGNORE INTO model_usage_source_issues VALUES(?,?,'pending_adoption',1)",
                     ((space, stem) for stem, _regular in _legacy_source_names(directory)),
                 )
-            taken = waited.difference(_still_waiting(conn, space, only))
+            # 还记着一笔的不算接好：别的线程没读成的那一份，换了一个原因记着，这里读好了的照样接。
+            taken = waited.difference(stem for (stem,) in conn.execute(
+                "SELECT stem FROM model_usage_source_issues WHERE space=? AND stem IN (" + ",".join("?" * len(waited)) + ")",
+                (space, *waited),
+            ))
             for stem, ledger in zip(only, ready, strict=True):
                 if stem not in taken:  # 读完到动手写之间，另一个线程已经接好、把原件收走了的，手上读到的不算数
                     adopt_one(conn, stem, ledger, older)
@@ -607,7 +615,9 @@ def switch_usage_space(
         read = partial(_read_older_ledger, space, directory, names, scope_fn=scope_fn, identity_fn=identity_fn)
         # 要一次接完的才请几个读者同时读；限了份数、限了时间的一份一份读，到点就停。
         at_once = limit is None and deadline is None
-        with closing(kept_files.older_piles(stems if at_once else (), lambda pile: [read(stem) for stem in pile])) as piles:
+        with closing(kept_files.older_piles(
+            stems if at_once else (), lambda pile: [read(stem) for stem in pile], size=_USAGE_PILE_LEDGERS_COUNT,
+        )) as piles:
             ledgers = chain.from_iterable(piles) if at_once else map(read, stems)
             for pos, stem in enumerate(stems):
                 if (limit is not None and pos >= limit) or (deadline is not None and time.monotonic() >= deadline):

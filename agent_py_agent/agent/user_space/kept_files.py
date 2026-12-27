@@ -1724,6 +1724,16 @@ def update(
     return payload
 
 
+# LLM: 大批原件由后台收走的这几十秒里，网关已经在干活：一条记录办完了，库里删掉，它的旧文件却还在原处。这时停机再启动，或者退回旧版，
+#   会把办完的当成还没办的，再办一次。所以库里删掉哪一条，那一笔提交以后马上把它的原件也收走，不等后台轮到它。
+# 函数用途: 在删掉一条记录的写事务里调用：它的原件还排着等收的，提交以后一起收走。
+def _original_goes_too(ref: KeptFileRef) -> None:
+    older = _ORIGINALS_LEAVING.get(_family_cache_key(ref.root, ref.family))
+    if older is not None:
+        original = ref.root.joinpath(*ref.family.materialize_relative_path(ref.key))
+        after_commit(ref.root, partial(older.retire_one, original), scope=ref.family.scope)
+
+
 def remove(
     path: Path,
     *,
@@ -1764,6 +1774,7 @@ def remove(
             if cursor.rowcount == 0:
                 raise BlockingIOError(errno.EAGAIN, "kept_files concurrent revision conflict", str(path))
         _note_row_change_in_tx(conn, ref.family)
+        _original_goes_too(ref)
         after_commit(ref.root, lambda _r=ref.root, _f=ref.family: _mark_family_cached(_r, _f), scope=ref.family.scope)
     _advance_observed_revision(path, 0)
     return True
@@ -2275,8 +2286,10 @@ def probe_dir_page(
                 db_eof = True
 
         if len(names) < limit and not disk_eof:
-            disk_info = (None if step_looks.missing_directory(resolved.root, directory) else
-                         _verified_legacy_directory_stat(resolved.root, directory))
+            # 原件正在后台收走的类，盘上剩下的都是库里已经有的，不看它，也不为它把整个旧文件夹再对一遍。
+            nothing_older = (_family_cache_key(resolved.root, resolved.family) in _ORIGINALS_LEAVING
+                             or step_looks.missing_directory(resolved.root, directory))
+            disk_info = None if nothing_older else _verified_legacy_directory_stat(resolved.root, directory)
             if disk_info is None:
                 disk_eof = True
                 disk_cur = {}
@@ -2642,6 +2655,7 @@ def delete_row_cas(
             )
         if cursor.rowcount > 0:
             _note_row_change_in_tx(conn, ref.family)
+            _original_goes_too(ref)
             return True
         return False
 
@@ -3088,6 +3102,8 @@ class _OlderRemover:
 
 
 _OLDER_REMOVER = _OlderRemover()
+# 原件还在后台一份一份收的那些类，和各自的名单；收完就拿掉。
+_ORIGINALS_LEAVING: dict[str, OlderFiles] = {}
 
 
 def originals_waiting() -> int:
@@ -3317,20 +3333,37 @@ class OlderFiles:
         return (len(self._files) + len(self._databases) + sum(files for _, files in self._afterwards)
                 + sum(source.file_count() for source in self._sources))
 
-    # LLM: 网关的类在开门以前收完，那时还没有人在等，别的收拾散文件的后台也还没开始；个人的类是有人等着用的时候才接手。
-    # 函数用途: 接进来的内容提交以后收走原件，返回当场收走几份。一个人的原件很多时交给后台，这一类当场就算接完；没能全部收走的，下次再看。
+    # 函数用途: 接进来的内容提交以后当场收走原件，返回收走几份；没能全部收走的，下次再看。
     def go_away(self, root: Path, scope: KeptScope, name: str, landed: bool, key: str) -> int:
-        def work() -> None:
-            if not self.retire_from(root, scope, name, landed):
-                _CHECKED_LEGACY_FAMILIES.discard(key)
-
         if self.all_seen:
             _CHECKED_LEGACY_FAMILIES.add(key)
+        if not self.retire_from(root, scope, name, landed):
+            _CHECKED_LEGACY_FAMILIES.discard(key)
+        return self.removed
+
+    # LLM: 只给“一份文件一行”的类用：收着的时候库里删掉哪一行，它的原件跟着走（_original_goes_too）。自己建表的存储分不出哪一行来自
+    #   哪份文件，一律当场收完再让人用。网关的类在开门以前收完，那时还没有人在等，别的收拾散文件的后台也还没开始。
+    # 函数用途: 同上；一个人的原件很多时交给后台慢慢收，这一类当场就算接完，返回零。
+    def go_away_in_time(self, root: Path, scope: KeptScope, name: str, landed: bool, key: str) -> int:
         if scope == "gateway" or self.file_count() <= _OLDER_REMOVED_AT_ONCE_COUNT:
-            work()
-            return self.removed
+            return self.go_away(root, scope, name, landed, key)
+
+        def work() -> None:
+            try:
+                self.go_away(root, scope, name, landed, key)
+            finally:
+                del _ORIGINALS_LEAVING[key]
+
+        _ORIGINALS_LEAVING[key] = self
+        _CHECKED_LEGACY_FAMILIES.add(key)
         _OLDER_REMOVER.later(work)
         return 0
+
+    # 函数用途: 只收走这一份原件；不在名单上的是没接成的，留在原处。
+    def retire_one(self, path: Path) -> None:
+        if path in self._files:
+            with _stays_when_stuck(path):
+                _unlink_legacy_file_and_lock(path, self._files[path])
 
     def retire(self) -> bool:
         settled = True
@@ -3700,7 +3733,7 @@ def switch_family(
                         _crash_hook("after_marker")
                     if _crash_hook is not None:
                         _crash_hook("before_unlink")
-                    removed_box[0] = older.go_away(root, family.scope, family.name, landed, fam_key)
+                    removed_box[0] = older.go_away_in_time(root, family.scope, family.name, landed, fam_key)
                 look = _JUST_TAKEN_OVER[fam_key] = _LegacyLook(fam_key, _finish_switch)
                 after_commit(root, look, scope=family.scope)
     except (sqlite3.OperationalError, OSError) as exc:
@@ -3765,7 +3798,7 @@ def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> in
         updated = _merge_reappeared_rows_in_tx(conn, family, _scan_reappeared_legacy_files(root, family), older)
         landed = _lands_on_disk(conn)
         after_commit(root, _LegacyLook(fam_key, partial(
-            older.go_away, root, family.scope, family.name, landed, fam_key)), scope=family.scope)
+            older.go_away_in_time, root, family.scope, family.name, landed, fam_key)), scope=family.scope)
     return updated
 
 

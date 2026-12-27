@@ -96,6 +96,13 @@ def _database_is_there(path: Path, summary: tuple[int, str, str], turns: list[tu
     return False
 
 
+def _is_there(path: Path, body: bytes) -> bool:
+    try:
+        return path.read_bytes() == body
+    except OSError:  # absent: 没有这一份；或者读不了，写回那一步会先把它改名留在旁边
+        return False
+
+
 def _write_legacy_session_sqlite(
     dest_db: Path,
     summary_row: tuple[int, str, str],
@@ -263,8 +270,7 @@ def export_token_ledgers_to_1208(
             synced_dirs.add(path.parent)
         written.append(path)
     # 读视图跟着库走：一样的不动，不一样的换上库里这一份。
-    same = {path for path, (body, _) in documents.items() if path.is_file() and path.read_bytes() == body}
-    kept_files.write_back((path, body, mtime_ns) for path, (body, mtime_ns) in documents.items() if path not in same)
+    kept_files.write_back((path, body, mtime_ns) for path, (body, mtime_ns) in documents.items() if not _is_there(path, body))
     written.extend(documents)
 
     for directory in synced_dirs:

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2239,
+  "count": 2240,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6842,6 +6842,14 @@
       "unit": "行",
       "category": "其它",
       "description": "measured: 2026-12-23，多段用量账本每批导入 256 行时，Python 进程的常驻内存增量小于 4 MiB。"
+    },
+    {
+      "name": "_USAGE_PILE_LEDGERS_COUNT",
+      "file": "agent_py_agent/agent/conversation/usage_index.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "接旧账本时一叠的份数：一叠交给一个读者去读、核对、算累计。"
     },
     {
       "name": "_USAGE_QUERY_PAGE_ROWS",
