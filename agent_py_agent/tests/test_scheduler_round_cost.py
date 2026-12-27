@@ -456,6 +456,59 @@ def test_recovery_follows_own_claim_and_not_foreign_changes(tmp_path, kind, monk
 
 
 @pytest.mark.parametrize("kind", ("main", "user"))
+def test_one_history_check_per_recovery_page(tmp_path, kind, monkeypatch):
+    import time
+    from pathlib import Path
+
+    from agent_py_agent.agent.common.step_looks import one_step
+    from agent_py_agent.agent.scheduler import repository
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+
+    counts = []
+    for n in (300, 3000):
+        repo, service, signals = _due_group(tmp_path / str(n), kind, n)
+        claims = [service.claim_wake(signal, now=1011, lease_seconds=60).claim for signal in signals]
+        index = repo._history_index
+        deadline = time.monotonic() + 5
+
+        def recover():
+            with repository.scheduler_tick_deadline(deadline):
+                return repo.recover_interrupted_executions(now=1013, page=SchedulerTickPage(deadline, 16))
+
+        assert repo._advance_history_index_slice(deadline=deadline)["complete"]
+        assert not recover()
+        assert repo._recovery_history_absent[1].issuperset(c.run_id for c in claims)
+        stat, lstat, visits = Path.stat, Path.lstat, []
+
+        def observe(path, *, follow_symlinks=True):
+            if follow_symlinks and (path == index.source or path.name.startswith(index.path.name)):
+                visits.append(path.name)
+            return stat(path, follow_symlinks=follow_symlinks)
+
+        def inspect(path):
+            if path == index.source or path.name.startswith(index.path.name):
+                visits.append(path.name)
+            return lstat(path)
+
+        with monkeypatch.context() as patch, one_step():
+            patch.setattr(Path, "stat", observe)
+            patch.setattr(Path, "lstat", inspect)
+            assert not recover()
+            assert repo._advance_history_index_slice(deadline=deadline)["complete"]
+            counts.append((visits.count(index.source.name), len(visits) - visits.count(index.source.name)))
+        other = _other_writer(repo)
+        last = claims[-1]
+        terminal = repository._terminal_run_payload(
+            last.run, repository.SchedulerRunFinish(status="done", now=1012), now=1012,
+        )
+        other._history_index.append([terminal])
+        with one_step():
+            assert recover() == [last.run_id]
+            assert repo.get_active_run(last.run_id) is None
+    assert counts == [(4, 3), (4, 3)], counts
+
+
+@pytest.mark.parametrize("kind", ("main", "user"))
 def test_planner_accepts_fresh_terminal_only_while_unchanged(tmp_path, kind, monkeypatch):
     import time
 

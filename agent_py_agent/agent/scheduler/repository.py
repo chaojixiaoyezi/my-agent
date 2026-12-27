@@ -2631,12 +2631,14 @@ class _SchedulerRunOperations:
     # 函数用途: 在调度后台拍内按片预算推进历史回填，不进入构造与启动恢复。
     def _advance_history_index_slice(self, *, deadline=None):
         try:
+            stamp = None
             if deadline is not None:
                 if time.monotonic() >= deadline:
                     return {"complete": False, "rows": 0, "bytes": 0}
-                if self._tick_history_is_new():
+                info = self._tick_history_info()
+                if info is None:
                     return {"complete": True, "rows": 0, "bytes": 0}
-            stamp = self._history_index.maintenance_stamp() if deadline is not None else None
+                stamp = self._history_index.planning_stamp(info)
             cached = self._history_maintenance_complete
             if stamp is not None and cached is not None and cached[0] == stamp and time.monotonic() < cached[1]:
                 return {"complete": True, "rows": 0, "bytes": 0, "cleanup_pending": False}
@@ -4299,13 +4301,14 @@ class _SchedulerStoreSupport:
 
         if len(runs) > page.limit:
             return False
-        if not self._tick_history_is_new():
+        info = self._tick_history_info()
+        if info is not None:
             proof = self._history_maintenance_complete
             absent = self._recovery_history_absent
             if (not proof or not absent or time.monotonic() >= proof[1]
                     or absent[0] != (generation, _history_file_stamp(self.history_path), proof)
                     or not absent[1].issuperset(runs)
-                    or self._history_index.maintenance_stamp() != proof[0]):
+                    or self._history_index.planning_stamp(info) != proof[0]):
                 return False
         renewed = _read_recovery_claims(
             self, runs, {key: row["claim_id"] for key, row in runs.items()}, deadline=page.deadline,
@@ -4314,16 +4317,19 @@ class _SchedulerStoreSupport:
                    for row in renewed.values())
 
     def _tick_history_is_new(self):
+        return self._tick_history_info() is None
+
+    def _tick_history_info(self):
         try:
-            self.history_path.lstat()
+            info = self.history_path.lstat()
         except FileNotFoundError as exc:
             if self._history_source_seen:
                 raise SchedulerHistoryIndexPending() from exc
-            return True
+            return None
         except OSError as exc:
             raise _history_read_error(exc) from exc
         self._history_source_seen = True
-        return False
+        return info
 
     def _advance_recovery_prefix(self, batch, *, deadline):
         """按现有尾段预算只核对恢复页的旧编号，完整读过且无命中才发表。命中仍由原索引核实终态。"""

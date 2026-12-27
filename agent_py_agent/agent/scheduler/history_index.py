@@ -18,7 +18,7 @@ from functools import partial
 from itertools import islice
 from pathlib import Path
 
-from ..common import nofollow_fs
+from ..common import nofollow_fs, step_looks
 from ..common.cache_freshness import cache_stat_signature, wal_stat_signature
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
@@ -272,13 +272,26 @@ class SchedulerHistoryIndex:
         if not read_only:
             self._install()
 
-    def maintenance_stamp(self):
+    def planning_stamp(self, source_info):
+        """同一步的恢复和维护共享索引代次。历史文件本身每次现看，写入、提交后核对不用这里。"""
+        if source_info is None or not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1:
+            return None
+        family = SchedulerHistoryIndex.planning_stamp, self.path
+        source = cache_stat_signature(source_info)
+        stamp = step_looks.known_record(family, source)
+        if stamp is None:
+            stamp = self.maintenance_stamp(source_info=source_info)
+            if stamp is not None:
+                step_looks.remember_record(family, source, stamp)
+        return stamp
+
+    def maintenance_stamp(self, *, source_info=None):
         """只复用已完成的维护；规范历史、索引或 SQLite 事务文件变更都重新核实。"""
         stamps = []
         for path in (self.source, self.path, self.path.with_name(self.path.name + '-wal'),
                      self.path.with_name(self.path.name + '-journal')):
             try:
-                info = path.lstat()
+                info = source_info if path == self.source and source_info is not None else path.lstat()
             except FileNotFoundError:
                 if path in (self.source, self.path):
                     return None
@@ -361,6 +374,7 @@ class SchedulerHistoryIndex:
         with conn:
             if self._schema_status(conn)[0]:
                 return
+            step_looks.forget_records((SchedulerHistoryIndex.planning_stamp, self.path))
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
             complete, partial = self._schema_status(conn)
@@ -519,6 +533,7 @@ class SchedulerHistoryIndex:
     # LLM: 进度与本批行在同一个SQLite事务提交；失败不能提前消费旧游标。
     # 函数用途: 发布新的已回放位置及来源指纹。
     def _save(self, conn, state):
+        step_looks.forget_records((SchedulerHistoryIndex.planning_stamp, self.path))
         conn.execute("INSERT INTO history_state(key,payload) VALUES('progress',?) "
                      "ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (json.dumps(state, ensure_ascii=False),))
 
@@ -558,6 +573,7 @@ class SchedulerHistoryIndex:
     def append(self, records, *, deadline=None, source_proof=None):
         if not records:
             return
+        step_looks.forget_records((SchedulerHistoryIndex.planning_stamp, self.path))
         if source_proof is not None:
             self._append_bounded(records, deadline, source_proof[0])
             return
