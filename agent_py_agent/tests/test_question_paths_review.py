@@ -1,6 +1,7 @@
 """部署时的链接可用，个人目录内后换的链接不能沿用旧结论。"""
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +12,7 @@ from agent_py_agent.agent.common.home_paths import home_paths
 from agent_py_agent.agent.settings import capability_config as config
 from agent_py_agent.agent.settings.capability_config_reload import capability_config_for_agent
 from agent_py_agent.agent.subagents import role_templates as roles
+from agent_py_agent.agent.tooling import registry_invoke as registry
 from agent_py_agent.agent.user_space import owner_policy, owner_resolver
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="需要符号链接")
@@ -97,3 +99,33 @@ def test_linked_home_question(linked):
     finally:
         agent.scheduler_service.monitor_pool.shutdown()
         agent.tools.close_mcp_clients()
+
+
+def test_revoke_in_running_tool(linked):
+    home, _ = linked
+    agent = SimpleNamespace(home_paths=home, owner_policy=owner_policy.resolve_effective_owner_policy(home))
+    audit, observations = [], []
+
+    def inspect(params, context):
+        report = owner_policy.read_owner_policy_bundle_report(home)
+        observations.append(report.bundle.permissions["network"]["enabled"])
+        if len(observations) == 1:
+            assert owner_policy.owner_network_scope(agent)[0]
+            assert owner_policy.resolve_effective_owner_policy(home).network_enabled
+            digest = owner_policy.owner_policy_document_sha256(home.owner_permissions_json)
+            with ThreadPoolExecutor(1) as gateway:
+                gateway.submit(owner_policy.cas_update_owner_network_permissions, home.root, home.owner_id,
+                    expected_sha256=digest, enabled=False, egress=None, actor_owner_id="local/main",
+                    append_audit=lambda intent: audit.append(intent) is None, verify_owner=lambda: None).result()
+        observations.append(owner_policy.owner_network_scope(agent)[0])
+        observations.append(owner_policy.resolve_effective_owner_policy(home).network_enabled)
+        return registry.ToolHandlerOutcome("inspect", True, "ok")
+
+    request = registry.AuthorizedToolDispatchRequest("inspect", SimpleNamespace(execute_scoped=inspect), {}, home.root, None,
+        invocation_context=registry.ToolInvocationContext(runtime_snapshot=None))
+    with step_looks.one_step():
+        for _ in range(2):
+            result = registry.execute_authorized_tool(request)
+            assert result.ok, result.output
+    assert len(audit) == 1 and not audit[0]["network_enabled"]
+    assert observations == [True, False, False, False, False, False]

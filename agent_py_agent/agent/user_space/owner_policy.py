@@ -149,8 +149,8 @@ def read_owner_policy_bundle(home: MyAgentHomePaths) -> OwnerPolicyBundle:
 
 # LLM: 各原文件仍只有一份读取报告；权限文件额外验证存在性及网络 schema，坏原件保留、不写回默认值。
 # 函数用途: 读取 owner 的原策略与错误，让调用方明确区分初次缺失和已存授权损坏。
-def read_owner_policy_bundle_report(home: MyAgentHomePaths) -> OwnerPolicyBundleReport:
-    permissions = _read_permissions_snapshot_at(home.owner_permissions_json, once_per_step=True).report
+def read_owner_policy_bundle_report(home: MyAgentHomePaths, *, live_permissions: bool = False) -> OwnerPolicyBundleReport:
+    permissions = _read_permissions_snapshot_at(home.owner_permissions_json, once_per_step=not live_permissions).report
     quota = read_owner_quota_policy_report(home.owner_quota_json, once_per_step=True)
     retention = read_json_object_once_per_step(home.owner_retention_json, context="owner_policy.retention")
     memory_policy = read_json_object_once_per_step(home.owner_memory_policy_json, context="owner_policy.memory_policy")
@@ -187,7 +187,8 @@ def resolve_effective_owner_policy(
     *,
     parent_policy: EffectiveOwnerPolicy | None = None,
 ) -> EffectiveOwnerPolicy:
-    report = read_owner_policy_bundle_report(home)
+    # 正在执行的工具也会经此入口核对权限，管理员可能在另一个线程刚刚撤权。
+    report = read_owner_policy_bundle_report(home, live_permissions=True)
     bundle = report.bundle
     permissions = bundle.permissions
     quota = bundle.quota
