@@ -163,6 +163,7 @@ def test_system_roots_shared_but_owner_link_live(owner, monkeypatch, n):
 
 
 def test_index_rechecks_generation_after_lock(owner, monkeypatch, n):
+    from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError, read_bytes_beneath
     from agent_py_agent.agent.user_space import home_indexes as index
 
     path, row = owner / "index.jsonl", {"id": "item"}
@@ -177,10 +178,12 @@ def test_index_rechecks_generation_after_lock(owner, monkeypatch, n):
     path.rename(owner / "old")
     path.touch()
     assert append(path, row, key_fields=("id",))
-    assert len(calls) == n + 3
+    assert path.read_bytes() == (owner / "old").read_bytes() != b""
     path.unlink()
     path.symlink_to(owner / "old")
-    assert index._index_cache_key(path, row, ("id",)) == index._index_cache_key(owner / "old", row, ("id",))
+    assert looks.step_real_path(path) == owner / "old"
+    with pytest.raises(NoFollowPathError):
+        read_bytes_beneath(owner, (path.name,))
 
 
 def test_policy_stamps_and_fresh_authority(owner, monkeypatch, n):

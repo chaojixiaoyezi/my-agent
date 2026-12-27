@@ -31,7 +31,6 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
 )
-from ..path_access_policy import resolve_access_path
 from .home_layout import MyAgentHomePaths, home_paths
 from .owner_resolver import OwnerHomeResult
 
@@ -675,14 +674,14 @@ def _append_changed_index_record(
     cache_key = _index_cache_key(path, payload, key_fields)
     file_key = cache_key.partition(_INDEX_CACHE_KEY_SEP)[0]
     fingerprint = _index_fingerprint(payload)
-    if _index_record_cached(cache_key, fingerprint)[0]:
+    if _index_record_cached(cache_key, fingerprint):
         return False
     ensure_private_dir(path.parent)
     with locked_json_path(path):
         # 等待期间同路径可能已追加相同记录，或被其它进程替换。
-        cached, generation = _index_record_cached(cache_key, fingerprint)
-        if cached:
+        if _index_record_cached(cache_key, fingerprint):
             return False
+        generation = _index_file_generation(file_key)
         append_private_jsonl_records_unlocked(path, [payload], sort_keys=True)
         stamp = _index_file_stamp(file_key)
         _remember_index_fingerprint(cache_key, fingerprint, generation)
@@ -690,14 +689,14 @@ def _append_changed_index_record(
     return True
 
 
-def _index_record_cached(cache_key: str, fingerprint: str) -> tuple[bool, object]:
-    """同一次采样交出是否命中和本份文件的代次。加锁后必须重新采样。"""
+def _index_record_cached(cache_key: str, fingerprint: str) -> bool:
     file_key = cache_key.partition(_INDEX_CACHE_KEY_SEP)[0]
+    stamp = _index_file_stamp(file_key)
     generation = _INDEX_WRITE_FILES.get(file_key)
-    if generation is None or generation[0] != _index_file_stamp(file_key):
-        return False, object()
-    return _INDEX_WRITE_CACHE.get(cache_key) == (generation[1], fingerprint), generation[1]
-
+    if generation is None or generation[0] != stamp:
+        return False
+    cached = _INDEX_WRITE_CACHE.get(cache_key)
+    return cached == (generation[1], fingerprint)
 
 # LLM: A rebuild is a projection compaction, not an event append. Each file is
 # replaced atomically under the same sidecar lock used by appenders, then the
@@ -785,7 +784,7 @@ def _index_cache_key(
     payload: dict[str, Any],
     key_fields: tuple[str, ...],
 ) -> str:
-    return _format_index_cache_key(str(resolve_access_path(path)), payload, key_fields)
+    return _format_index_cache_key(str(path.resolve()), payload, key_fields)
 
 
 # LLM: The semantic fingerprint intentionally ignores updated_at; otherwise an
@@ -816,6 +815,13 @@ def _index_file_stamp(path: str) -> tuple[int, ...] | None:
     except FileNotFoundError:
         return None
     return (identity.st_dev, identity.st_ino, identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns)
+
+
+def _index_file_generation(path: str) -> object:
+    """外部替换/改写使整份投影换代；旧实体通过代次比较失效，不扫描全局缓存。"""
+    stamp = _index_file_stamp(path)
+    cached = _INDEX_WRITE_FILES.get(path)
+    return cached[1] if cached is not None and cached[0] == stamp else object()
 
 
 def dangling_index_refs(home: MyAgentHomePaths, *, limit: int = 100) -> list[dict[str, Any]]:
