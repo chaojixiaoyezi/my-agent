@@ -11,6 +11,7 @@ import threading
 import time
 from functools import lru_cache
 
+from ..common.step_looks import observed_exit
 from .process_registry import (
     ProcessTerminationReceipt,
     _verify_birth_token_for_signal,
@@ -36,6 +37,9 @@ class PtyOwnedProcess:
         self._exit_observation_unavailable = False
 
     def poll(self):
+        return observed_exit(self._poll())
+
+    def _poll(self):
         if not self._lock.acquire(blocking=False):
             # 清退正在占锁时只读既有状态，不让输入的期限被后台清理延长。
             return self.raw.returncode if self.raw.returncode is not None else self._observed_code

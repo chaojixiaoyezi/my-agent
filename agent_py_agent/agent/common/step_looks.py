@@ -154,6 +154,21 @@ def after_external_change() -> None:
                 looks[managed_once] = stack
 
 
+def external_result(future):
+    """回调在完成线程执行，只有取回结果的线程能清掉自己和暂停中的外层观察。"""
+    try:
+        return future.result()
+    finally:
+        after_external_change()
+
+
+def observed_exit(code: int | None) -> int | None:
+    """其他线程可能已经观察过退出，本线程仍须重看。"""
+    if code is not None:
+        after_external_change()
+    return code
+
+
 def _clear_looks() -> None:
     if _STEP.looks:
         stack = _STEP.looks.pop(managed_once, None)

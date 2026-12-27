@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..common.cancellation import ToolCancelled
+from ..common.step_looks import external_result
 from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
 
 _SCHEDULERS = weakref.WeakValueDictionary()
@@ -474,7 +475,7 @@ def _settle_futures(futures, *, ignore_errors=False):
     results, first_error = [], None
     for future in futures:
         try:
-            results.append(future.result())
+            results.append(external_result(future))
         except BaseException as error:
             if first_error is None:
                 first_error = error, error.__traceback__

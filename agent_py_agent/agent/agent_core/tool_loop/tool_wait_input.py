@@ -16,6 +16,7 @@ from stat import S_IFMT
 from threading import Event, Lock
 
 from ...common.fast_dataclass import fast_replace
+from ...common.step_looks import after_external_change, external_result
 from ...concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall, SharedDeferredCalls
 from ...concurrency.interrupt import is_interrupted, register_interrupt_wakeup
 from ...concurrency.work_item_pool import TOOL_WAIT_POOL, ParkedFutureGroup
@@ -336,7 +337,7 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
         if not park and not input_enabled:
             # 同步关闭输入答复时，原 finally 直接 join 每项物理句柄。
             release_idle_scope_connections()  # S3-3：阻塞等待工具期间不占本线程的空闲缓存连接。
-            return [future.result() for future in futures]
+            return [external_result(future) for future in futures]
         physical = ParkedFutureGroup(futures, worker_for=_wait_item_worker)
         physical.notify_when_ready(signals.set)
         token = getattr(request.params, "cancellation_token", None)
@@ -359,6 +360,7 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
                     wake = Event()
                     wait.notify_when_ready(wake.set)
                     wake.wait()
+                after_external_change()
                 if initial_recheck is not None:
                     initial_recheck.cancel()
                     initial_recheck = None
@@ -377,7 +379,7 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
                     failed = True
                     signals.stop_input()
                     inputs.close()
-        results = [future.result() for future in futures]
+        results = [external_result(future) for future in futures]
         if input_error is not None:
             # 已启动工具的真实结果先交原轮次按序记账。
             if before_input_error is not None:
@@ -403,6 +405,7 @@ def await_tool_futures_steps(request, futures, *, input_reply=None, before_input
             worker = _wait_item_worker(future)
             if worker is not None:
                 worker.join()
+        after_external_change()
 
 
 # LLM: RF-W7（R29）：失败记录带上 request/run/thread 与本轮工具调用 ID，便于和 Gateway 请求日志对账；ID 只保留安全字符并截断，

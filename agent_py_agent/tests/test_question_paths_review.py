@@ -1,6 +1,10 @@
 """部署时的链接可用，个人目录内后换的链接不能沿用旧结论。"""
 import json
 import os
+import stat
+import subprocess
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -9,6 +13,7 @@ import pytest
 from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
 from agent_py_agent.agent.common import step_looks
 from agent_py_agent.agent.common.home_paths import home_paths
+from agent_py_agent.agent.common.process_spawn import spawn_popen, spawn_run
 from agent_py_agent.agent.settings import capability_config as config
 from agent_py_agent.agent.settings.capability_config_reload import capability_config_for_agent
 from agent_py_agent.agent.subagents import role_templates as roles
@@ -129,3 +134,78 @@ def test_revoke_in_running_tool(linked):
             assert result.ok, result.output
     assert len(audit) == 1 and not audit[0]["network_enabled"]
     assert observations == [True, False, False, False, False, False]
+
+
+_SWAP = "import sys,os; p=sys.argv[1]; os.rename(p,p+'.saved'); os.symlink(p+'.saved',p)"
+
+
+@pytest.mark.parametrize("lane", ["wait", "owner", "bounded", "poll", "pty", "plugin", "monitor", "nested"])
+def test_consumer_rechecks_after_worker(linked, lane):
+    from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input as wait
+    from agent_py_agent.agent.backends.bounded_call import call_with_deadline
+    from agent_py_agent.agent.common.continuation import finish_immediate_steps
+    from agent_py_agent.agent.scheduler.monitor_pool import MonitorPool
+    from agent_py_agent.agent.tooling.mcp_transport import MCPTransport
+    from agent_py_agent.agent.tooling.nested_dispatch import (
+        _nested_dispatch_results,
+        submit_shared_dispatch,
+    )
+    from agent_py_agent.agent.tooling.owner_tool_scheduler import (
+        OwnerToolScheduler,
+        ToolWorkItem,
+        execute_work_items,
+    )
+    from agent_py_agent.agent.tooling.pty_process_lifecycle import PtyOwnedProcess
+
+    folder = linked[0].owner_home_dir / "roles"
+    folder.mkdir()
+    command = [sys.executable, "-I", "-c", _SWAP, folder]
+
+    def invoke():
+        return spawn_run(command, check=True).returncode
+
+    with step_looks.one_step():
+        assert stat.S_ISDIR(step_looks.entry(folder).st_mode)
+        with step_looks.one_step():
+            assert stat.S_ISDIR(step_looks.entry(folder).st_mode)
+            item = ToolWorkItem("worker", invoke)
+            if lane == "owner":
+                assert execute_work_items([item], OwnerToolScheduler(folder, 1).submit) == [0]
+            elif lane == "wait":
+                request = SimpleNamespace(agent=None, params=SimpleNamespace(consume_pending_turn_input=False))
+                steps = wait.await_tool_futures_steps(request, [wait.submit_wait_item(item)], park=False)
+                assert finish_immediate_steps(steps) == [0]
+            elif lane == "bounded":
+                assert call_with_deadline(invoke, deadline=time.monotonic() + 10, resource_key=folder) == 0
+            elif lane == "monitor":
+                pool = MonitorPool(max_workers=1)
+                try:
+                    assert step_looks.external_result(pool.submit(folder, "script", "run", invoke)) == 0
+                finally:
+                    pool.shutdown()
+            elif lane == "nested":
+                future = submit_shared_dispatch(invoke, owner_key=folder)
+                assert _nested_dispatch_results([item], [future]) == [0]
+            elif lane == "plugin":
+                command[3] = ("import json; request=json.loads(input()); " + _SWAP +
+                    "; print(json.dumps(dict(jsonrpc='2.0',id=request['id'],result=True)),flush=True); sys.stdin.read()")
+                with spawn_popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, start_new_session=True) as process:
+                    channel = MCPTransport(process, "local", max_line_chars=4096, connect_timeout=10)
+                    channel.start_readers()
+                    try:
+                        assert channel.request("tools/call", {}, timeout=10)
+                        assert stat.S_ISLNK(step_looks.entry(folder).st_mode)
+                    finally:
+                        channel.revoke()
+                        process.stdin.close()
+                        for thread in (channel.reader, channel.stderr_reader, channel.control_sender):
+                            thread.join(10)
+                            assert not thread.is_alive()
+            else:
+                with spawn_popen(command) as raw, ThreadPoolExecutor(1) as reader:
+                    process = PtyOwnedProcess(raw) if lane == "pty" else raw
+                    assert reader.submit(process.wait, timeout=10).result() == process.poll() == 0
+                    assert stat.S_ISLNK(step_looks.entry(folder).st_mode)
+            assert stat.S_ISLNK(step_looks.entry(folder).st_mode)
+        assert stat.S_ISLNK(step_looks.entry(folder).st_mode)

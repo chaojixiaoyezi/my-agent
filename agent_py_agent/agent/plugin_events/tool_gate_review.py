@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 
 from ..common.cancellation import ToolCancelled, current_cancellation_token, raise_if_cancelled
+from ..common.step_looks import after_external_change
 from ..plugin_channel import ChannelCall, PluginChannelRevoked, PluginChannelTimeout
 from ..tooling.nested_dispatch import DispatchCapacityExceeded, submit_shared_dispatch
 from .tool_gate import GateCall, GateReply, GateReview, GateTarget, PluginToolGate, failure_review
@@ -99,6 +100,7 @@ class PluginGateReviewer:
                             for future, job in futures.items())
             return (*approved, *results)
         finally:
+            after_external_change()
             for future in pending:
                 future.cancel()
 

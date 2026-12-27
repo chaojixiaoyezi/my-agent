@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
+from ..common.step_looks import external_result
 from .concurrency import describe_tool_concurrency
 from .input_schema import normalize_tool_input
 from .models import tool_effect_for_runtime_policy
@@ -370,7 +371,7 @@ def _nested_dispatch_results(segment, futures):
 
 def _future_result_or_rejection(call, future):
     try:
-        return future.result()
+        return external_result(future)
     except CancelledError:
         status, code = "cancelled", "CANCELLED"
         action = "只读查询在共享调度队列中已取消，未执行。如需继续，请重新发起查询。"

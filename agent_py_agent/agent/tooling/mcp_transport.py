@@ -16,6 +16,7 @@ from contextvars import Context
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from ..common.step_looks import after_external_change
 from ..plugin_installation import PluginInstallationError
 from .mcp_protocol import (
     MCPError,
@@ -342,6 +343,7 @@ class MCPTransport:
                         self.cancel_request(req_id, exc.code)
                     raise
                 finally:
+                    after_external_change()
                     self.inbox.discard(req_id)
         except MCPError as exc:
             if not exc.effect_outcome:

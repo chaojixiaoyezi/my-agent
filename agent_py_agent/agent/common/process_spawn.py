@@ -242,11 +242,7 @@ class SpawnPopen(subprocess.Popen):
             step_looks.after_external_change()
 
     def poll(self):
-        running = self.returncode is None
-        status = super().poll()
-        if running and status is not None:
-            step_looks.after_external_change()
-        return status
+        return step_looks.observed_exit(super().poll())
 
     # LLM: 参数名与顺序钉住 3.14 POSIX Popen._execute_child（3.11–3.14 同形，测试断言）。契约内的调用在 Darwin 上
     #   直接 posix_spawn；其余（Linux、契约外选项、_spawn_natively 判定不适用）以原参数调用

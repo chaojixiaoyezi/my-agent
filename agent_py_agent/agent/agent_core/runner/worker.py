@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from ...backends.provider_headers import provider_agent_owner_scope
+from ...common.step_looks import after_external_change
 from ...concurrency.exceptions import ConcurrencyConflictError
 from ...runtime_db.operations import RuntimeConflictError
 from ...settings import AgentConfig
@@ -877,7 +878,9 @@ def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *
     if params.admission is not None:
         params.admission.unexited_thread = thread
     # 业务结果独立于 MCP 退场发布。同一个完成等待判定到期，退场观察仍跟随原线程。
-    if not business_finished.wait(params.timeout_seconds):
+    finished = business_finished.wait(params.timeout_seconds)
+    after_external_change()
+    if not finished:
         return _close_timed_out_worker(worker, params, attempt_id, thread, timeout_requested, interrupt_name)
     if "error" in payload:
         raise payload["error"]  # type: ignore[misc]

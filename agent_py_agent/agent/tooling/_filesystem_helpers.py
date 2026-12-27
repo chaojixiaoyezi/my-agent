@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.cancellation import raise_if_cancelled
+from ..common.step_looks import external_result
 from ..common.text_file_window import artifact_stats as _artifact_stats
 from ..concurrency.daemon_executor import (
     DeferredCall,
@@ -311,7 +312,7 @@ def _discovery_process_budget(process, state, stop, *, on_timeout=None, from_now
                 closed = True
             handle.cancel()
             if assigned is not None:
-                assigned.result()
+                external_result(assigned)
         finally:
             _DISCOVERY_DEADLINE_SLOTS.release()
 
