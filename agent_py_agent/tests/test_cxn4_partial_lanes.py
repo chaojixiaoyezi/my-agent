@@ -22,16 +22,17 @@ from agent_py_agent.agent.gateway_parts import gateway_history_index as history
 from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.memory_store import retention_scan as scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
-from agent_py_agent.agent.memory_store.retention_scan import file_fingerprint
 from agent_py_agent.agent.observability.task_call_retention import PARTS
-from agent_py_agent.agent.user_space import kept_files, owner_maintenance as maintenance, storage_lanes as lanes
+from agent_py_agent.agent.user_space import kept_files, owner_maintenance, storage_lanes
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+from agent_py_agent.tests import test_issues_w14_lane_wiring_e2e as wiring
 from agent_py_agent.tests.kept_helpers import kept_exists, put_kept
 from agent_py_agent.tests.test_fc_fix_usage import request
 from agent_py_agent.tests.test_fr_compact_legacy_pointers import _owner, _row
 from agent_py_agent.tests.test_hist_index import _seed, _state, _status
-from agent_py_agent.tests.test_issues_w14_lane_wiring_e2e import _age, _assert_live, _live_owner, _process_log
+from agent_py_agent.tests.test_uwave_w18_retention_pins import converge, runtime
 
 _DAY = 86400
 
@@ -40,8 +41,8 @@ def _tick(home, now, state, partial=True):
     retention = SimpleNamespace(applied=True, scan_partial=partial, load_errors=[], legal_hold=False)
     marker = dict(storage_maintenance=json.loads(json.dumps(state)), maintenance_partial=True, legal_hold=False,
                   last_attempt_at=now, last_daily_cleanup_at=now,
-                  retention_policy_fingerprint=file_fingerprint(home.owner_retention_json))
-    result = maintenance.run_owner_storage_maintenance_slice(home, marker if state else {}, retention, now=now,
+                  retention_policy_fingerprint=scan.file_fingerprint(home.owner_retention_json))
+    result = owner_maintenance.run_owner_storage_maintenance_slice(home, marker if state else {}, retention, now=now,
         state_locked=True, include_global_indexes=True, quota_max_entries=4096, quota_max_ms=5000)
     assert not result["errors"], result["errors"]
     return result
@@ -67,9 +68,9 @@ def _turn(paths, key, stamp):
 def test_real_lanes_under_partial_scan(tmp_path, channel, monkeypatch):
     home = _owner(tmp_path / "home", channel, new=True)
     now = time.time()
-    live = _live_owner(home, now)
+    live = wiring._live_owner(home, now)
     store, tid = live.store, live.thread.thread_id
-    due = [_process_log(home, now, session_id="bg-due", terminal=True)]
+    due = [wiring._process_log(home, now, session_id="bg-due", terminal=True)]
     wake = store.wakes.raise_signal(dict(thread_id=tid, reason="agent_event", dedupe_key="old",
                                          summary="已处理", now=now - 15 * _DAY))
     store.wakes.mark_handled(wake.wake_signal_id)
@@ -85,7 +86,7 @@ def test_real_lanes_under_partial_scan(tmp_path, channel, monkeypatch):
         hot.parent.mkdir(parents=True, exist_ok=True)
         pos = hot.with_name(positions_name(hot))
         pos.write_bytes(b"old")
-        target.append(_age(pos, now, 3))
+        target.append(wiring._age(pos, now, 3))
         pointer = home.owner_compact_dir / "by_task" / f"task-{i}.json"
         put_kept(pointer, _row("by_task", i) | ({} if i == 1 else {"extra": "keep"}))
         target.append(pointer)
@@ -121,7 +122,7 @@ def test_real_lanes_under_partial_scan(tmp_path, channel, monkeypatch):
         for _ in range(96):
             state = _tick(home, now, state)
             ran = set(state["preservation_lanes"]["ran"])
-            assert ran.isdisjoint(maintenance._PIN_READING_LANES)
+            assert ran.isdisjoint(owner_maintenance._PIN_READING_LANES)
             if policy == MemoryRetentionPolicy():
                 assert ran.isdisjoint(finished)
                 finished.update(state["completed"])
@@ -134,8 +135,8 @@ def test_real_lanes_under_partial_scan(tmp_path, channel, monkeypatch):
             assert not [p for p in due if kept_exists(p)] and not index.get("history-1")
             assert usage.summary(tid)["event_count"] == 2
         assert all(map(kept_exists, keep)) and index.get("history-2")
-        _assert_live(live)
-    assert finished == lanes.LANE_BINDINGS.keys() - maintenance._PIN_READING_LANES
+        wiring._assert_live(live)
+    assert finished == storage_lanes.LANE_BINDINGS.keys() - owner_maintenance._PIN_READING_LANES
     assert [_status(home, key, 0) for key in ("t0", "t1")] == ["done", "done"]
     target = ThreadReadIndex(store.threads)._rt_info
     with kept_files._borrow_read_connection(target.owner_root, "user") as db:
@@ -156,7 +157,7 @@ def test_no_second_visit_and_policy_change_between_lanes(tmp_path, monkeypatch):
             return dict(cursor={}, complete=True, items=0, bytes=0)
         return run
 
-    monkeypatch.setattr(lanes, "resolve_storage_lane", resolve)
+    monkeypatch.setattr(storage_lanes, "resolve_storage_lane", resolve)
     state = _tick(home, now, {})
     done = set(calls)
     calls.clear()
@@ -164,7 +165,7 @@ def test_no_second_visit_and_policy_change_between_lanes(tmp_path, monkeypatch):
         _tick(home, now + n, state, partial=False)
         if n in {10, 100}:
             print(n, "重复入口", sum(k in done for k in calls))
-    assert set(calls) == maintenance._PIN_READING_LANES
+    assert set(calls) == owner_maintenance._PIN_READING_LANES
     calls.clear()
     hold = True
     assert _tick(home, now, {})["pending_kinds"] and not calls
@@ -198,7 +199,7 @@ def test_backlog(tmp_path, kind, channel, n):
             keep.write_text(json.dumps(record))
         os.utime(keep, (now, now))
 
-    lane = lanes.resolve_storage_lane(kind)
+    lane = storage_lanes.resolve_storage_lane(kind)
     calls, cursor = Counter(), {}
     ignored = {"fspath", "_path_splitroot_ex", "_path_normpath", "getpid", "geteuid", "__enter__", "fileno"}
 
@@ -213,9 +214,9 @@ def test_backlog(tmp_path, kind, channel, n):
         for moment in ([now, now + 7 * _DAY] if kind == "conversation_messages" else [now]):
             for _ in range(n):
                 pages += 1
-                budget = lanes.StorageLaneBudget(lanes.STORAGE_LANE_SLICE_ENTRIES, lanes.STORAGE_LANE_SLICE_BYTES,
-                                                 time.monotonic() + lanes.STORAGE_LANE_SLICE_MS / 1000)
-                result = lane(lanes.StorageLaneRequest(kind, home, moment, cursor, budget, False, False, None, None))
+                budget = storage_lanes.StorageLaneBudget(storage_lanes.STORAGE_LANE_SLICE_ENTRIES, storage_lanes.STORAGE_LANE_SLICE_BYTES,
+                                                 time.monotonic() + storage_lanes.STORAGE_LANE_SLICE_MS / 1000)
+                result = lane(storage_lanes.StorageLaneRequest(kind, home, moment, cursor, budget, False, False, None, None))
                 assert result["items"] <= budget.max_items and not result.get("errors"), str(result)[:500]
                 cursor = json.loads(json.dumps(result["cursor"]))
                 if result["complete"]:
@@ -230,3 +231,21 @@ def test_backlog(tmp_path, kind, channel, n):
     else:
         assert list(folder.iterdir()) == [keep]
     assert calls.total() <= 40 * n
+
+
+@pytest.mark.parametrize("n", [128, 1280])
+def test_candidate_directory_checks(tmp_path, monkeypatch, n):
+    home, service = runtime(tmp_path, n)
+    parent = scan.candidate_records_directory(service.path)
+    original, checks = os.stat, 0
+
+    def observe(path, **options):
+        nonlocal checks
+        checks += path == parent
+        return original(path, **options)
+
+    monkeypatch.setattr(os, "stat", observe)
+    pins, ticks = converge(home, entries=128, size=8 << 20)
+    print(n, "父目录核对", checks, "切片", ticks + 1)
+    assert home.owner_home_dir / f"assets/pin-{n - 1}.bin" in pins.paths
+    assert checks <= 7 * n

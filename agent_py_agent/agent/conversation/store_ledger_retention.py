@@ -15,7 +15,11 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..common.json_io import read_json_object_report
-from ..common.nofollow_fs import _supports_dir_fd, open_directory_beneath, open_readonly_file_beneath
+from ..common.nofollow_fs import (
+    _supports_dir_fd,
+    open_directory_beneath,
+    open_readonly_file_beneath,
+)
 from ..gateway_parts.io import (
     _ORPHAN_LOCK_MIN_AGE_SECONDS,
     _cleanup_orphan_lock_at,
