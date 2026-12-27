@@ -753,7 +753,8 @@ def test_post_precheck_capacity_race_requeues_and_retries(tmp_path, monkeypatch)
     pool._builder = lambda _c, _r, owner, _w: SimpleNamespace(
         config=replace(config, my_agent_owner_provider=owner.provider,
                        my_agent_owner_kind=owner.owner_kind, my_agent_owner_id=owner.owner_id),
-        conversation_store=None, owner_id=owner.owner_id)
+        conversation_store=None, owner_id=owner.owner_id,
+        home_paths=SimpleNamespace(owner_home_dir=tmp_path / 'home' / owner.owner_id))
     base = SimpleNamespace(config=config, _owner_pool=pool)
     paths = gateway_paths_from_root(tmp_path / 'gateway')
     requests.ensure_gateway_folders(paths)
@@ -844,7 +845,7 @@ def _capacity_canary_claim(tmp_path):
     pool._builder = lambda _c, _r, owner, _w: SimpleNamespace(
         config=replace(config, my_agent_owner_provider=owner.provider,
                        my_agent_owner_kind=owner.owner_kind, my_agent_owner_id=owner.owner_id),
-        conversation_store=None)
+        conversation_store=None, home_paths=SimpleNamespace(owner_home_dir=tmp_path / 'home' / owner.owner_id))
     base = SimpleNamespace(config=config, _owner_pool=pool)
     paths = gateway_paths_from_root(tmp_path / 'gateway')
     requests.ensure_gateway_folders(paths)

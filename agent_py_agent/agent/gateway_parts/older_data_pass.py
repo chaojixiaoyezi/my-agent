@@ -220,7 +220,7 @@ class OlderDataPass:
             hands.shutdown(wait=not stuck)
         broken = [error for error in (one.exception() for one in finished) if error is not None]
         for error in broken:
-            _LOGGER.error("OLDER_DATA_PASS_BROKE", exc_info=error)
+            _LOGGER.error("OLDER_DATA_PASS_BROKE reason=%s", type(error).__name__, exc_info=error)
         if stuck:
             _LOGGER.error("OLDER_DATA_PASS_STUCK threads=%d", len(stuck))
         # 没回来的线程手上那一样也算没转完，后台再转一次：它后来真转完了，再转就只是看一眼。
