@@ -21,6 +21,7 @@ from typing import Any
 
 from ..common import step_looks
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
+from ..common.cache_freshness import cache_stat_signature
 from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
     jsonl_lines,
@@ -436,6 +437,7 @@ def sync_task_workspace_status(
     *,
     owner_home: str,
     waiting_for_children: bool = False,
+    locked_state: tuple[Path, Callable] | None = None,
 ) -> None:
     task_path = str(link.task_path or "").strip()
     owner_path = str(owner_home or "").strip()
@@ -448,20 +450,19 @@ def sync_task_workspace_status(
         # 只缩短规范 runs 目录的解析。内核逐段拒绝链接，旧目录、别名和不支持的平台照常完整校验。
         direct = (task_root.parent.parent == owner / "runs" and str(link.work_kind).strip().lower() != "audit"
                   and step_looks.directory_without_links(state_path.parent))
-        if direct:
-            try:
-                state_mode = state_path.lstat().st_mode
-            except FileNotFoundError:  # absent: 缺失状态只允许按冻结身份修复
-                state_mode = 0
-            if stat.S_ISLNK(state_mode):
-                raise ValueError("task workspace state path cannot use symbolic links")
-        else:
+        if not direct:
             task_root = validated_durable_work_path(owner_path, task_path, str(link.work_kind or ""))
             unresolved = task_root / "work" / "state.json"
             if unresolved.is_symlink() or unresolved.parent.is_symlink():
                 raise ValueError("task workspace state path cannot use symbolic links")
             state_path = resolve_access_path(unresolved)
             state_path.relative_to(task_root)
+        try:
+            state_info = state_path.lstat()
+        except FileNotFoundError:  # absent: 缺失状态只允许按冻结身份修复
+            state_info = None
+        if state_info and stat.S_ISLNK(state_info.st_mode):
+            raise ValueError("task workspace state path cannot use symbolic links")
     except ValueError as exc:
         _STORE_LOGGER.warning(
             "task workspace state path rejected(task=%s): %s",
@@ -509,14 +510,17 @@ def sync_task_workspace_status(
         return updated
 
     try:
-        if not (stat.S_ISREG(state_mode) if direct else state_path.is_file()):
+        if state_info is None or not stat.S_ISREG(state_info.st_mode):
             from ..user_space.run_workspace import repair_empty_workspace_state
 
             if (link.status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
                     or not repair_empty_workspace_state(state_path, Path(owner_path),
                                                         task_id=link.task_id, status=projected_status)):
                 return
-        with terminal_json_path(state_path, retire_empty_lock=True) as retire:
+        if locked_state and locked_state[0] != state_path:
+            raise ValueError(f"初态锁路径与任务目录不符 {locked_state[0]} / {state_path}")
+        with (nullcontext(locked_state[1]) if locked_state else terminal_json_path(
+                state_path, retire_empty_lock=True)) as retire:
             from ..user_space.run_workspace import read_workspace_state_bytes
 
             raw = read_workspace_state_bytes(owner, state_path)
@@ -528,6 +532,10 @@ def sync_task_workspace_status(
                 return
             updated = updater(existing)
             require_schema_generation(updated)
+            if locked_state and state_info and updated is existing:
+                # 首绑回执还会重取代次。只交接刚在原锁下核对过的初态。
+                step_looks.remember_record(read_workspace_state_bytes,
+                                           (owner, state_path, cache_stat_signature(state_info)), raw)
             if updated is not existing:
                 _mark_gateway_request_started()
                 managed = direct or workspace_pin_owner(state_path) == resolve_access_path(owner)
