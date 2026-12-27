@@ -15,3 +15,4 @@ class AgentsSourceOptions:
     url_validator: Callable | None = None
     path_policy_provider: Callable | None = None
     file_commit: Callable | None = None
+    check_owner_permissions: Callable | None = None

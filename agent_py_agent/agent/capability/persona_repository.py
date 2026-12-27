@@ -35,6 +35,7 @@ from ..user_space.persona_templates import (
     factory_agents_seed_for_sha256,
 )
 from .agents_source_contract import AgentsContractError, AgentsSourceSnapshot
+from .agents_source_files import loaded_default_identity
 from .agents_source_limits import enforce_agents_write_limit
 from .agents_source_read_lock import source_read_boundary
 from .persona_snapshot_transaction import (
@@ -249,7 +250,9 @@ def _load_agents_source_document(repository):
         if result.content is None:
             return PersonaDocumentSnapshot("agents", "", PersonaLoadDiagnostic("agents", "security", detail=snapshot.failure_code),
                                            agents_source=snapshot)
-        metadata = repository.agents_source.activation_metadata(snapshot)
+        identity = loaded_default_identity(repository.owner_home / "AGENTS.md", snapshot)
+        metadata = ({"snapshot": snapshot.to_dict(), "identity": identity, "checked_urls": []}
+                    if identity else repository.agents_source.activation_metadata(snapshot))
     except AgentsContractError as error:
         return PersonaDocumentSnapshot("agents", "", PersonaLoadDiagnostic("agents", "security", detail=error.code))
     raw = result.content
