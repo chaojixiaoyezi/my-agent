@@ -5,6 +5,7 @@ import pytest
 
 from agent_py_agent.agent.conversation import task_history
 from agent_py_agent.agent.conversation.models import ConversationThread
+from agent_py_agent.tests.test_scheduler_pre_script_lane import monitor as monitor
 
 OWNERS = ("local/main", "providers/feishu/users/ou_monitor")
 
@@ -496,3 +497,63 @@ def test_planner_accepts_fresh_terminal_only_while_unchanged(tmp_path, kind, mon
         _create(other, job["thread_id"], name="并发新计划")
         assert not service.tick_slice_idle(now=955)
     assert counts == [0, 0], counts
+
+
+@pytest.mark.parametrize("n", (300, 3000))
+def test_monitor_rechecks_after_tool(monitor, n, monkeypatch, tmp_path):
+    import threading
+
+    from agent_py_agent.agent.agent_core import _tool_loop_service, tool_call_runtime
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.runtime_db import recovery_guard
+    from agent_py_agent.agent.scheduler import execution
+    from agent_py_agent.agent.workflows import ScriptRunner
+    from agent_py_agent.tests.test_hist_index import _append_history
+    from agent_py_agent.tests.test_scheduler_pre_script_lane import _consume, _create
+
+    case = monitor
+    job = _create(case, output=False)
+    _append_history(case.repo, job, n)
+    for _ in range(64):
+        if case.repo.maintain_history_index()["complete"]:
+            break
+    else:
+        pytest.fail("未完成脚本运行前的索引回填")
+    seen, checks = [], []
+    original = recovery_guard._look_at_database
+    tool, verify = tool_call_runtime.execute_traced_tool_call, ScriptRunner.run_script
+    prepare, record = execution._pre_script_host_call, _tool_loop_service._record_tool_call
+    change = tmp_path / "changed"
+
+    def glance(path):
+        if threading.current_thread().name.startswith("monitor") and not checks:
+            seen.append(path.name)
+        return original(path)
+
+    def before(*args, **kwargs):
+        assert step_looks.entry(change) is None
+        return prepare(*args, **kwargs)
+
+    def invoke(request):
+        checks.append(("tool", step_looks.in_step()))
+        change.write_text("updated")
+        return tool(request)
+
+    def launch(*args, **kwargs):
+        checks.append(("launch", step_looks.entry(change) is not None))
+        return verify(*args, **kwargs)
+
+    def after(*args, **kwargs):
+        checks.append(("return", step_looks.entry(change) is not None))
+        return record(*args, **kwargs)
+
+    monkeypatch.setattr(recovery_guard, "_look_at_database", glance)
+    monkeypatch.setattr(execution, "_pre_script_host_call", before)
+    monkeypatch.setattr(tool_call_runtime, "execute_traced_tool_call", invoke)
+    monkeypatch.setattr(ScriptRunner, "run_script", launch)
+    monkeypatch.setattr(_tool_loop_service, "_record_tool_call", after)
+    key = _consume(case, job, job["next_run_at"])
+    assert checks == [("tool", False), ("launch", True), ("return", True)], checks
+    assert case.repo.history(job_id=job["job_id"], limit=1)[0][0]["run_id"] == key
+    # 物理开库前必须重新核验，不得为了计数沿用过期的文件身份。
+    assert 0 < seen.count("runtime.db") <= 8, seen

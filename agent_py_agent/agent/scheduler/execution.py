@@ -444,10 +444,12 @@ def _execute_pre_script_tool(agent, params, arguments, authority):
     from ..agent_core.host_turn_scope import UNSETTLED_HOST_ERRORS, host_turn_scope
     from ..common.cancellation import CancellationToken
     from ..concurrency.interrupt import is_interrupted
+    from ..io.sqlite_scope import sqlite_connection_scope
 
     name = "scripts"
     cancellation = CancellationToken(_external_check=is_interrupted)
-    with host_turn_scope(agent, params.root_user_prompt, params, reason="host_tool_work", tool_rounds=1) as turn:
+    with (sqlite_connection_scope(True),
+          host_turn_scope(agent, params.root_user_prompt, params, reason="host_tool_work", tool_rounds=1) as turn):
         try:
             return _pre_script_host_call(agent, params, arguments, turn, name, cancellation, authority)
         except (InterruptedError, *UNSETTLED_HOST_ERRORS):
@@ -468,6 +470,7 @@ def _pre_script_host_call(agent, params, arguments, turn, name, cancellation, au
     from ..agent_core.tool_loop.round_execution import ToolCallExecuteParams, ToolCallRecordParams
     from ..agent_core.tool_only_execution import _tool_only_params
     from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
+    from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_scope
     from ..tooling.runtime_contracts import ToolCall
     from ..workflows.datasource_runtime import bind_asset_im_notifier
 
@@ -494,8 +497,11 @@ def _pre_script_host_call(agent, params, arguments, turn, name, cancellation, au
                         run_id=bound.run_id, turn_id=bound.request_id, attempt_id=bound.attempt_id)
         loop = _tool_only_params(bound, snapshot, cancellation, name)
         outputs: list = []
-        execution = execute_traced_tool_call(ToolCallRuntimeRequest(
-            agent, ToolCallExecuteParams(loop, 1, 1, call, actor="host"), call, outputs.append))
+        # 监控线程独立于规划线程。宿主准备、工具复核并执行、返回后记账各看自己的文件。
+        release_idle_scope_connections()
+        with sqlite_connection_scope(False):
+            execution = execute_traced_tool_call(ToolCallRuntimeRequest(
+                agent, ToolCallExecuteParams(loop, 1, 1, call, actor="host"), call, outputs.append))
         _record_tool_call(agent, ToolCallRecordParams(loop, 1, 1, execution.call, execution.result,
                                                       execution_states=execution.states, actor="host"))
         if is_interrupted():
