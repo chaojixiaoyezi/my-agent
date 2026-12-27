@@ -5,7 +5,7 @@ import os
 import re
 import stat
 from contextlib import contextmanager, nullcontext
-from datetime import date, datetime, timezone
+from datetime import date
 from heapq import nsmallest
 from pathlib import Path
 
@@ -34,8 +34,8 @@ def _check_leaf(parent, name):
 
 def _remove_old(parent, name, cutoff):
     info = os.lstat(name, dir_fd=parent)
-    # 没到期的只看这一眼。旧版最后一次改动（合页或只留说明）那天起满 14 天，整档一起走。
-    if info.st_mtime > cutoff:
+    # 没到期的只看这一眼。旧版最后一次改动（合页或只留说明）超过 14 天，整档一起走。
+    if info.st_mtime >= cutoff:
         return 0
     with _directory(parent, name) as folder, os.scandir(folder) as entries:
         leaves = [entry.name for entry in entries]
@@ -50,8 +50,7 @@ def _remove_old(parent, name, cutoff):
         return 1
 
 
-def _expire_days(root, today, pins, result):
-    protected = {int(key[:4], 16) for key in pins if _ARCHIVE_ID.fullmatch(key) and key[12] == "0"}
+def _expire_days(root, today, result):
     with _directory(root, "display_days") as days:
         for name in os.listdir(days):
             if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.pages", name):
@@ -60,7 +59,7 @@ def _expire_days(root, today, pins, result):
                 day = (date.fromisoformat(name[:10]) - _EPOCH).days
             except ValueError:  # keep: 日历中不存在的日期不属于归档，保留原文件。
                 continue
-            if day + 15 <= today and day not in protected:
+            if day + 15 <= today:
                 try:
                     _check_leaf(days, name)
                     os.unlink(name, dir_fd=days)
@@ -80,7 +79,7 @@ def _names(parent, prefix, after, buckets):
                 yield name
 
 
-def _sweep(root, cursor, now, pins, maximum, result):
+def _sweep(root, cursor, now, maximum, result):
     bucket, after = cursor.get("bucket", ""), cursor.get("after", "")
     if not isinstance(bucket, str) or not isinstance(after, str):
         raise OSError("展示归档维护游标的桶和目录名必须为字符串")
@@ -93,7 +92,7 @@ def _sweep(root, cursor, now, pins, maximum, result):
         except OSError:  # keep: 不安全的旧游标留下，计入 display_archive_errors。
             result["errors"] += 1
         try:
-            _expire_days(root, int(now // 86400), pins, result)
+            _expire_days(root, int(now // 86400), result)
         except FileNotFoundError:  # absent: 从未写过按日归档的会话根只有旧目录。
             pass
         except OSError:  # keep: 日目录不能安全打开，记错后继续旧目录。
@@ -110,11 +109,10 @@ def _sweep(root, cursor, now, pins, maximum, result):
                     window = nsmallest(maximum - result["scanned"], _names(parent, shard, start, buckets)) if shard else flat
                     for name in window:
                         result["scanned"] += 1
-                        if name not in pins:
-                            try:
-                                result["removed"] += _remove_old(parent, name, now - 14 * 86400)
-                            except OSError:  # keep: 单档损坏只记本档错误，游标照常推进。
-                                result["errors"] += 1
+                        try:
+                            result["removed"] += _remove_old(parent, name, now - 14 * 86400)
+                        except OSError:  # keep: 单档损坏只记本档错误，游标照常推进。
+                            result["errors"] += 1
                         if result["scanned"] >= maximum:
                             return {"bucket": shard, "after": name}
             except OSError:  # keep: 不能安全进入的桶记错，继续其它桶。
@@ -123,19 +121,14 @@ def _sweep(root, cursor, now, pins, maximum, result):
 
 
 def maintain_display_archives_lane(request) -> dict:
-    from ..memory_store.retention_scan import current_retention_pins
+    from ..memory_store.retention_scan import _load_policy
     from ..user_space.storage_lanes import owner_conversation_roots, validate_lane_receipt
 
+    empty = {"cursor": request.cursor, "complete": True, "items": 0, "bytes": 0}
     if request.legal_hold:
-        return validate_lane_receipt({
-            "cursor": request.cursor, "complete": True, "items": 0, "bytes": 0,
-            "deferred_reason": "legal_hold",
-        })
+        return validate_lane_receipt({**empty, "deferred_reason": "legal_hold"})
     if os.name == "nt":
-        return validate_lane_receipt({
-            "cursor": {}, "complete": True, "items": 0, "bytes": 0,
-            "deferred_reason": "posix_only",
-        })
+        return validate_lane_receipt({**empty, "cursor": {}, "deferred_reason": "posix_only"})
 
     roots = sorted(str(root) for root in owner_conversation_roots(request.home))
     after = request.cursor.get("root", "")
@@ -143,44 +136,46 @@ def maintain_display_archives_lane(request) -> dict:
         after = ""
     index = next((index for index, root in enumerate(roots) if root >= after), len(roots))
     if index == len(roots):
-        return validate_lane_receipt({"cursor": {}, "complete": True, "items": 0, "bytes": 0})
+        return validate_lane_receipt({**empty, "cursor": {}})
     root = roots[index]
     cursor = request.cursor if root == after else {}
     following = {"root": roots[index + 1], "bucket": "", "after": ""} if index + 1 < len(roots) else {}
     result = dict(scanned=0, removed=0, errors=0)
-    skipped, pin_errors = {}, []
     maximum = max(1, min(128, request.budget.max_items or 128))
     if any(os.path.lexists(Path(root) / name) for name in ("display_days", "display_archives", _CURSOR_FILE)):
-        pins, _ = current_retention_pins(
-            request.home, tuple(map(Path, roots)), pin_errors, now=datetime.fromtimestamp(request.now, timezone.utc),
-        )
-        if not pins.complete:
-            skipped["pins_incomplete"] = 1
-        else:
-            def sweep():
-                owner = request.home.owner_home_dir
-                try:
-                    fd = open_directory_beneath(owner, Path(root).relative_to(owner).parts, require_dir_fd=True)
-                    try:
-                        return _sweep(fd, cursor, request.now, pins.ids, maximum, result)
-                    finally:
-                        os.close(fd)
-                except FileNotFoundError:  # absent: 新会话不再创建旧归档根。
-                    return {}
-                except OSError:  # keep: 无法安全访问的旧根留待下轮，记录通道错误。
-                    result["errors"] += 1
-                    return {}
+        policy, error = _load_policy(request.home.owner_retention_json)
+        if error is not None:
+            return validate_lane_receipt({
+                **empty, "complete": False, "deferred_reason": "retention_not_safe",
+                "errors": [{"code": error.error_code, "path": request.home.owner_retention_json.name}],
+            })
+        if policy.legal_hold or policy.legal_hold_task_ids:
+            return validate_lane_receipt({**empty, "deferred_reason": "legal_hold"})
+        if not policy.maintenance_enabled:
+            return validate_lane_receipt({**empty, "deferred_reason": "maintenance_disabled"})
 
-            if progress := request.run_write(sweep):
-                following = {"root": root, **progress}
+        def sweep():
+            owner = request.home.owner_home_dir
+            try:
+                fd = open_directory_beneath(owner, Path(root).relative_to(owner).parts, require_dir_fd=True)
+                try:
+                    return _sweep(fd, cursor, request.now, maximum, result)
+                finally:
+                    os.close(fd)
+            except FileNotFoundError:  # absent: 新会话不再创建旧归档根。
+                return {}
+            except OSError:  # keep: 无法安全访问的旧根留待下轮，记录通道错误。
+                result["errors"] += 1
+                return {}
+
+        if progress := request.run_write(sweep):
+            following = {"root": root, **progress}
     errors = []
-    if result["errors"] or pin_errors:
-        errors.append({
-            "code": "display_archive_errors",
-            "path": str(Path(root).relative_to(request.home.owner_home_dir)),
-        })
+    if result["errors"]:
+        relative = Path(root).relative_to(request.home.owner_home_dir)
+        errors.append({"code": "display_archive_errors", "path": str(relative)})
     return validate_lane_receipt({
         "cursor": following, "complete": not following,
         "items": result["scanned"], "bytes": 0, "deleted_items": result["removed"],
-        "skipped": skipped, "errors": errors, "backlog": int(bool(following)),
+        "errors": errors, "backlog": int(bool(following)),
     })

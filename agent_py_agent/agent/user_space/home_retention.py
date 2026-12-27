@@ -104,7 +104,7 @@ _STORAGE_LIFECYCLES = (
     ('session_pair_rate', 'owner', 'conversation.session_pair_rate', 'fixed hourly window plus one-window grace',
      'active window/current file identity/original sidecar lock', ('preserve', 'policy-delete')),
     ('display_archives', 'workspace', 'conversations/display_days 与旧 display_archives', '按天一个文件，14 天后整天删除',
-     '法律保留、引用不完整、在用引用所在的整日或旧目录', ('preserve', 'policy-delete')),
+     '法律保留或留存策略不可读时不删', ('preserve', 'policy-delete')),
     ('conversation_ledgers', 'workspace', 'conversation side ledgers', 'handled/archive/lock retention',
      'dedupe/retain_handled/live locks', ('preserve', 'policy-delete')),
     ('asset_auxiliary', 'owner', 'asset evolution auxiliary state', 'draft/request 14d, candidate 30d',

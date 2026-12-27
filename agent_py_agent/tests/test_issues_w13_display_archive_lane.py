@@ -10,12 +10,14 @@ import pytest
 from agent_py_agent.agent.conversation import display_archive as archive
 from agent_py_agent.agent.conversation import display_archive_maintenance as maintenance
 from agent_py_agent.agent.conversation.models import ConversationThread
-from agent_py_agent.agent.memory_store import retention_scan, retention_scan_budget
+from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
-from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space import owner_maintenance
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home, home_paths
 from agent_py_agent.agent.user_space.owner_quota import owner_logical_usage_bytes
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
+    ensure_owner_home,
     home_paths_with_owner,
     resolve_owner_home,
 )
@@ -35,8 +37,6 @@ DAY = 86400
 
 @pytest.fixture
 def owners(tmp_path, monkeypatch):
-    """每个 owner 有两处会话根；固定引用扫描的单调时钟，使单轮生命周期断言可重复。"""
-    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: 0.0))
     monkeypatch.setattr(archive, "time", lambda: NOW)
     result = []
     for name in ("owner-a", "owner-b"):
@@ -133,54 +133,72 @@ def test_lane_roundtrip_lifecycle_in_two_owner_writer_roots(owners):
                    for root, _, _, fresh, *_ in rows)
 
 
-def test_conversation_message_reference_projection_pins_archive(owners, monkeypatch):
-    home, roots = owners[0]
-    pinned = write_archive(roots[0], age=15)
-    sibling = write_archive(roots[0], age=15)
-    unpinned = write_archive(roots[0], age=16)
-    legacy, folder = legacy_archive(roots[0] / "display_archives", form="stub")
-    # 引用来源是规范线程中保留的消息投影；正文中仅提及 ID 不产生 pin。
-    thread = ConversationThread(
-        thread_id="thread-w13", canonical_user_id="owner-a",
-        metadata={"message": {"role": "assistant", "display_archive_ref": [pinned, legacy],
-                              "content": unpinned["archive_id"]}},
-    )
-    (roots[0] / "threads" / "thread-w13.json").write_text(json.dumps(thread.to_dict()))
-    # 首片真实耗尽时，两档均应保留；下一轮按完整引用投影仅清无引用档。
-    ticks = iter((0.0,))
-    deadline = retention_scan_budget.RETENTION_SCAN_SLICE_MS / 1000
-    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: next(ticks, deadline)))
-    deferred = drain(home)
-    assert sum(row.get("skipped", {}).get("pins_incomplete", 0) for row in deferred) == 1
-    assert all(not row["deleted_items"] and not row.get("errors") for row in deferred)
-    for reference in (pinned, unpinned):
-        assert archive.read_display_archive_page(store(roots[0]), reference, 0)["rows"]
-    drain(home)
-    assert folder.exists() and archive.read_display_archive_page(store(roots[0]), sibling, 0)["rows"]
-    assert archive.read_display_archive_page(store(roots[0]), pinned, 0)["rows"]
-    assert not day_path(roots[0], unpinned["archive_id"]).exists()
+@pytest.fixture(params=["tui", "feishu"])
+def busy_owner(tmp_path, request):
+    home = ensure_my_agent_home(tmp_path / "home")
+    root = home.owner_home_dir / "conversations"
+    if request.param == "feishu":
+        home = home_paths_with_owner(home, ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "synthetic")))
+        root = home.owner_workspace_dir / "runtime/workspaces/scope-test/conversations"
+    (root / "threads").mkdir(parents=True)
+    # 让真实引用扫描跨过多拍，不改通道预算，也不往线程写展示引用。
+    for index in range(1280):
+        thread = ConversationThread(thread_id=f"thread-{index}", canonical_user_id=request.param)
+        (root / "threads" / f"{thread.thread_id}.json").write_text(json.dumps(thread.to_dict()))
+    return home, root
 
 
-def test_incomplete_pins_prevent_writes_and_are_fetched_once(owners, monkeypatch):
-    home, roots = owners[0]
-    reference = write_archive(roots[0], age=15)
-    calls, commits = [], []
+def _beat(home, now):
+    result = owner_maintenance.run_owner_retention_if_due(home, now=now)
+    assert result.ran
+    marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
+    state = marker["storage_maintenance"]
+    assert state["deferred_reason"] == "retention_not_safe" and not state["errors"]
+    if result.status == "success":
+        assert marker["retention_scan_partial"] and retention_scan._PIN_CURSOR_KEY in result.retention.scan_cursor
+    return result.status, state["preservation_lanes"]["ran"]
 
-    def incomplete(*args, **kwargs):
-        calls.append((args, kwargs))
-        return SimpleNamespace(ids=set(), complete=False), False
 
-    def commit(operation):
-        commits.append(1)
-        return operation()
+@pytest.mark.parametrize("status", ["success", "legal_hold", "policy_unavailable"])
+def test_display_age_with_unfinished_reference_scan(busy_owner, status):
+    home, root = busy_owner
+    if status == "legal_hold":
+        home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(legal_hold=True).to_dict()))
+    elif status == "policy_unavailable":
+        home.owner_retention_json.write_text("{")
+    days, folders = [], []
+    for age in (14, 15):
+        days.append(day_path(root, write_archive(root, age=age)["archive_id"]))
+        folder = legacy_archive(root / "display_archives")[1]
+        os.utime(folder, (NOW - age * DAY,) * 2)
+        folders.append(folder)
+    actual, ran = _beat(home, NOW)
+    assert actual == status
+    assert ("display_archives" in ran) == (status == "success")
+    for pair in (days, folders):
+        assert pair[0].exists() and pair[1].exists() == (status != "success")
 
-    monkeypatch.setattr(retention_scan, "current_retention_pins", incomplete)
-    expired = maintenance.maintain_display_archives_lane(request(home, commit=commit))
-    assert expired["deleted_items"] == 0 and expired["skipped"]["pins_incomplete"] == 1
-    assert len(calls) == 1 and not commits
-    assert calls[0][0][1] == roots
-    assert calls[0][1]["now"].timestamp() == NOW
-    assert archive.read_display_archive_page(store(roots[0]), reference, 0)["rows"]
+
+@pytest.mark.parametrize("size", [128, 1280])
+def test_display_slice_each_maintenance_beat(busy_owner, size):
+    home, root = busy_owner
+    folders = [legacy_archive(root / "display_archives")[1] for _ in range(size)]
+    for folder in folders:
+        os.utime(folder, (NOW - 15 * DAY,) * 2)
+    for beat in range(1, size // 128 + 1):
+        status, ran = _beat(home, NOW + beat)
+        left = sum(folder.exists() for folder in folders)
+        print(home.owner_id or "local/main", size, "beat", beat, "remaining", left)
+        assert status == "success" and "display_archives" in ran
+        assert left == size - beat * 128
+
+
+def test_only_display_pending_releases_reference_projection(owners):
+    home, _ = owners[0]
+    marker = {"maintenance_partial": True, "storage_maintenance": {"pending_kinds": ["display_archives"]}}
+    with patch.object(retention_scan, "release_owner_pin_builds", wraps=retention_scan.release_owner_pin_builds) as release:
+        owner_maintenance._maybe_release_owner_pins(home.owner_home_dir, marker)
+        release.assert_called_once_with(home.owner_home_dir)
 
 
 def test_legal_hold_keeps_cursor_and_every_byte_without_discovery_or_commit(owners, monkeypatch):
@@ -248,15 +266,24 @@ def test_missing_roots_and_stale_cursors_complete_without_writes(owners):
     assert not any((root / "display_archives").exists() for root in roots)
 
 
-def test_missing_retention_policy_cannot_authorize_expiry(owners):
+@pytest.mark.parametrize("settings, reason", [
+    (None, "retention_not_safe"), ({"legal_hold": True}, "legal_hold"),
+    ({"legal_hold_task_ids": ("held",)}, "legal_hold"), ({"maintenance_enabled": False}, "maintenance_disabled"),
+])
+def test_lane_rechecks_policy_before_expiry(owners, settings, reason):
     home, roots = owners[0]
     reference = write_archive(roots[0], age=60)
-    home.owner_retention_json.unlink()
+    if settings is None:
+        home.owner_retention_json.unlink()
+    else:
+        home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(**settings).to_dict()))
     row = maintenance.maintain_display_archives_lane(
         request(home, {"root": str(roots[0]), "phase": "expire"}),
     )
-    assert row["deleted_items"] == 0 and row["skipped"]["pins_incomplete"] == 1
-    assert row["errors"] == [{"code": "display_archive_errors", "path": "conversations"}]
+    assert row["deferred_reason"] == reason
+    if settings is None:
+        assert not row["complete"]
+        assert row["errors"] == [{"code": "MEMORY_RETENTION_POLICY_MISSING", "path": "retention.json"}]
     assert archive.read_display_archive_page(store(roots[0]), reference, 0)["rows"]
 
 
@@ -319,7 +346,10 @@ def test_old_folder_cost_and_cursor_after_interruption(owners):
             counts.append(len(calls))
             return value
 
-        first = maintenance.maintain_display_archives_lane(request(home, commit=measured))
+        with patch.object(retention_scan, "current_retention_pins", wraps=retention_scan.current_retention_pins) as lookup:
+            first = maintenance.maintain_display_archives_lane(request(home, commit=measured))
+            print(size, "reference lookups", lookup.call_count)
+            lookup.assert_not_called()
         cursor = json.loads(json.dumps(first["cursor"]))
         assert cursor == {"root": str(root), "bucket": "aa", "after": f"aa00000000004{127:019x}"}
         assert first["items"] == 128 and not obsolete.exists()

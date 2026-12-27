@@ -198,7 +198,7 @@ THREAD = _readers(
     """,
 )
 
-# 展开原文的引用随消息保存。conversations/display_days 按天一个文件，14 天后整天删除。
+# 引用只用来定位展示原文。conversations/display_days 按天一个文件，14 天后整天删除。
 # 下列旧版只找 display_archives，遇到新引用仍返回原文不可读取。
 MESSAGE = _readers(
     """

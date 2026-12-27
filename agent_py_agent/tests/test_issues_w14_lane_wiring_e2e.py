@@ -6,7 +6,6 @@ import json
 import os
 import sqlite3
 import time
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -242,9 +241,6 @@ def _live_owner(home, now, *, managed_process=True):
     log = _process_log(home, now, session_id='bg-live', terminal=False) if managed_process else None
     output = _tool_output(home, repo, now, name='live-call', settled=False)
     archive, archive_ref = _display(store, home, thread.thread_id, now, days=0)
-    # 活展示副本须由canonical消息投影实际引用，单有活线程不授予整目录永久保留。
-    thread = store.threads.update_atomic(thread.thread_id, lambda latest: replace(latest, metadata={
-        **latest.metadata, 'message': {'role': 'assistant', 'display_archive_ref': archive_ref['archive_id']}}))
     pending = _evolution(home, now, name='pending-evolution', processed=False)
     paths = [store.storage.thread_path(thread.thread_id), store.storage.message_path(thread.thread_id),
              projection / 'state.json', projection / 'events.jsonl', output, pending]
