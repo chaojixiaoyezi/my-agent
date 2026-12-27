@@ -231,3 +231,66 @@ def test_slice_file_calls(home, monkeypatch, count, width):
     assert calls['read_bytes_beneath'] == 2 * count + runs
     assert calls['task_ref_lookup_scope'] == calls['_opened_sqlite_header'] == 1
     assert calls['open_budgeted_sqlite'] == 2  # 冷 WAL 先借描述符读头，再开只读快照。
+    assert calls['list_names_beneath'] == width and calls['has_packed_stream'] == 1
+    assert not calls['_task_run_link_generation']
+    assert calls.total() <= 5 * count
+
+
+@pytest.mark.parametrize('count', [2, 4], ids=['list', 'point'])
+@pytest.mark.parametrize('before,after', [(None, 'completed'), ('completed', None), ('completed', 'interrupted')])
+@pytest.mark.parametrize('before_commit', [False, True])
+def test_slice_link_change(home, monkeypatch, count, before, after, before_commit):
+    from agent_py_agent.tests.support.slice_clock import slice_clock
+
+    path = _tasks(home, old=False, count=count) / 'task-1.json'
+    repo = _open_runs(home, 2)
+    snapshot = discovery._task_run_link_snapshot_steps
+    clock = slice_clock(monkeypatch, discovery)
+
+    def change(status):
+        if status is None:
+            return path.unlink()
+        path.write_text(json.dumps(dict(task_id='task-1', status=status)))
+
+    def pause(stores, task_id, **kwargs):
+        for proof in snapshot(stores, task_id, **kwargs):
+            if proof is not None and task_id == ('task-1' if before_commit else 'task-0'):
+                clock.now += 10
+            yield proof
+
+    change(before)
+    monkeypatch.setattr(discovery, '_task_run_link_snapshot_steps', pause)
+    first = discovery.unfinished_task_ids_slice(home, reader=repo, entry_limit=256, time_budget=5)
+    assert first.cursor is not None
+    change(after)
+    last = discovery.unfinished_task_ids_slice(home, cursor=first.cursor, entry_limit=256, time_budget=5)
+    assert last.complete
+    with repo._runtime_connection() as conn:
+        reasons = [json.loads(row[0])['reason'] for row in conn.execute(
+            "SELECT payload_json FROM runtime_events WHERE event_type='task_run.closed'")]
+    expected = f'conversation_task_{after}' if after else 'no_conversation_task'
+    assert reasons == ([] if before_commit else [expected])
+
+
+@pytest.mark.parametrize('channel', ['local_main', 'feishu'])
+def test_slice_reads_packed_links(tmp_path, channel):
+    from unittest.mock import patch
+
+    from agent_py_agent.tests import test_fr_monitor_task_record_pack as monitor
+
+    env = monitor._home(tmp_path, channel, 'workspace')
+    monitor._activate(env)
+    keys = [monitor._run(env, i) for i in range(2)]
+    monitor._maintain(env, time.time() + monitor.GRACE + 60)
+    repo = RuntimeRepository(env.root / 'runtime.db')
+    for key in keys:
+        assert not env.store.storage.task_path(key).exists()
+        run = repo.record_run_creation(owner_id=env.home.owner_id, conversation_task_id=key, run_id=key, role='main')
+        repo.settle_agent_run(agent_run_id=run['agent_run_id'], status='done', attempt_id=run['attempt_id'])
+    with patch.object(task_record_pack, 'has_packed_stream', wraps=task_record_pack.has_packed_stream) as probe:
+        assert discovery.unfinished_task_ids_slice(env.root, reader=repo, entry_limit=256, time_budget=5).complete
+        probe.assert_called_once_with(env.root, task_record_pack.TASK_RECORD_STREAM)
+    with repo._runtime_connection() as conn:
+        closed = {json.loads(r[0])['task_id']: json.loads(r[0])['reason'] for r in conn.execute(
+            "SELECT payload_json FROM runtime_events WHERE event_type='task_run.closed'")}
+    assert closed == dict.fromkeys(keys, 'conversation_task_completed')
