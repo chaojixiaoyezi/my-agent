@@ -284,6 +284,43 @@ def test_upgrade_three_people(tmp_path):
         assert list(env.store.tasks.iter_task_ids(env.thread)) == env.ids
 
 
+@pytest.mark.parametrize("channel", CHANNELS)
+@pytest.mark.parametrize("count", [1000, 10000])
+def test_old_round_page_cost_and_continuation(tmp_path, monkeypatch, channel, count):
+    from agent_py_agent.cli import gateway_loops as loops
+    from agent_py_agent.tests.test_b2w2_lead_maintenance_continuation import _context
+
+    env = _home(tmp_path, channel, "workspace")
+    _old_pairs(env, count)
+    _activate(env)
+    pack = importlib.import_module(PACK)
+    reads, read = [], pack._read_leaf
+
+    def observe(*args):
+        reads.append(args[2])
+        return read(*args)
+
+    monkeypatch.setattr(pack, "_read_leaf", observe)
+    monkeypatch.setattr(pack, "_TASK_RECORD_PACK_PAGE_MS", 60000)  # 只比较工作量
+    hints = loops._OwnerWakeHints(_context(tmp_path)[0])
+    try:
+        hints.note_maintenance_tick(0.1, 0.1)
+        step = pack.pack_task_records_slice(env.home, {}, now=time.time() + GRACE + 60)
+        # 首片领取目录项，后两片消费同一批名字。
+        assert len(step["cursor"]["queue"]) <= pack._TASK_RECORD_PACK_PAGE_ENTRIES and not reads
+        for epoch in (1, 2):
+            reads.clear()
+            step = pack.pack_task_records_slice(env.home, step, now=time.time() + GRACE + 60)
+            assert step["pending"] and step["packed"] == pack._TASK_RECORD_PACK_PAGE_RECORDS
+            assert len(reads) == 2 * step["packed"]
+            marker = dict(maintenance_epoch=epoch, maintenance_partial=True, storage_maintenance=dict(task_record_pack=step))
+            assert hints._continuation_due(channel, marker, 100) == pytest.approx(100.3)
+        marker["maintenance_epoch"] += 1
+        assert hints._continuation_due(channel, marker, 101) is None
+    finally:
+        hints.close()
+
+
 @pytest.mark.parametrize("where", WHERE)
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_settled_new_monitor_runs_leave_no_loose_task_files(tmp_path, channel, where):
