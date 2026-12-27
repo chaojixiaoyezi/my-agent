@@ -132,17 +132,15 @@ def _current_workspace(agent, current, task_id, task_path):
     """接收新代次前核对原件，防止把换了主人的工作区重新激活成旧执行。"""
     from ..common.nofollow_fs import read_bytes_beneath
 
+    from ..user_space.run_workspace import read_workspace_state_bytes
+
     owner = Path(agent.home_paths.owner_home_dir)
-    work = (Path(task_path) / "work").relative_to(owner)
-
-    def read(name):
-        raw = read_bytes_beneath(owner, (*work.parts, name))
-        record = json.loads(raw) if raw else None
-        if not isinstance(record, dict):
-            raise ValueError(f"工作区记录缺失或格式不符，工具未启动，请核对原件 {owner / work / name}")
-        return record
-
-    identity, state = read("run_workspace.json"), read("state.json")
+    work = Path(task_path) / "work"
+    raw = read_bytes_beneath(owner, (*work.relative_to(owner).parts, "run_workspace.json"))
+    identity = json.loads(raw) if raw else None
+    state = json.loads(read_workspace_state_bytes(owner, work / "state.json"))
+    if not isinstance(identity, dict) or not isinstance(state, dict):
+        raise ValueError(f"工作区记录缺失或格式不符，工具未启动，请核对原件 {work}")
     return (identity.get("owner_home") == str(owner) and identity.get("owner_id") == agent.home_paths.owner_id
             and identity.get("task_root") == task_path and identity.get("task_id") == state.get("task_id") == task_id
             and identity.get("request_id") == current.request_id and identity.get("run_id") == current.run_id

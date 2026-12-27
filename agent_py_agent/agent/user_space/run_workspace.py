@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common import step_looks
+from ..common.cache_freshness import cache_stat_signature
 from ..common.json_io import (
     _sync_parent_directory,
     ensure_durable_private_dir,
@@ -30,6 +31,8 @@ from ..common.nofollow_fs import (
     BinaryFileSnapshot,
     ensure_private_dir,
     open_directory_beneath,
+    open_readonly_file_beneath,
+    read_bytes_beneath,
     read_bytes_snapshot_beneath,
     read_tail_snapshot_beneath,
 )
@@ -590,6 +593,26 @@ def _initial_state(identity: dict) -> dict[str, object]:
         "child_run_ids": [],
         "updated_at": time.time(),
     }
+
+
+def read_workspace_state_bytes(owner: Path, path: Path) -> bytes:
+    """在原户根下读取完整状态。代次核对覆盖替换和原位写入，不把清理器的字节预算带进执行。"""
+    parts = path.relative_to(owner).parts
+    if os.name == "nt":
+        before = path.lstat()
+        raw = read_bytes_beneath(owner, parts)
+    else:
+        descriptor = open_readonly_file_beneath(owner, parts)
+        try:
+            before = os.fstat(descriptor)
+            with open(descriptor, "rb", closefd=False) as source:
+                raw = source.read(before.st_size)
+        finally:
+            os.close(descriptor)
+    if (raw is None or len(raw) != before.st_size or before.st_nlink != 1
+            or cache_stat_signature(before) != cache_stat_signature(path.lstat())):
+        raise ValueError(f"任务状态在读取时变化，保留原件，请重新核对 {path}")
+    return raw
 
 
 def empty_workspace_state(path: Path, *, missing_ok: bool = False) -> bool:

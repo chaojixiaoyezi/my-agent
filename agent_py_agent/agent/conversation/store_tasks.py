@@ -33,11 +33,9 @@ from ..common.json_io import (
     write_private_json_file_atomic_no_newline_unlocked,
     write_private_text_file_atomic,
 )
-from ..common.nofollow_fs import read_bytes_beneath
 from ..contracts.optimization_contracts import require_schema_generation
 from ..gateway_parts.io import (
     _mark_gateway_request_started,
-    _json_file_version,
     locked_file_transition,
     update_json_file_atomic,
 )
@@ -506,11 +504,9 @@ def sync_task_workspace_status(
                                                         task_id=link.task_id, status=projected_status)):
                 return
         with terminal_json_path(state_path, retire_empty_lock=True) as retire:
-            # 这里读的是工作区完整状态，不能套用网关信封或清理器的体积上限。
-            before = state_path.lstat()
-            raw = read_bytes_beneath(owner, state_path.relative_to(owner).parts)
-            if raw is None or _json_file_version(before) != _json_file_version(state_path.lstat()):
-                raise DataCorruptionError(f"任务状态在读取时变化，保留原件 task={link.task_id} path={state_path}")
+            from ..user_space.run_workspace import read_workspace_state_bytes
+
+            raw = read_workspace_state_bytes(owner, state_path)
             existing = json.loads(raw) if raw else {}
             if not isinstance(existing, dict):
                 raise DataCorruptionError(f"任务状态应为对象 task={link.task_id} path={state_path}")
