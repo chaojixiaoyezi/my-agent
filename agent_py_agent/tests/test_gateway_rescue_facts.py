@@ -130,3 +130,28 @@ def test_kept_independent_work_survives_without_trusting_old_coverage(opened):
         assert tuple(db.execute("SELECT * FROM gw_seg_cohort").fetchone()) == ("closed.json", 333, 1)
         assert db.execute("SELECT 1 FROM gw_seg_files").fetchone() is None
         assert db.execute("SELECT 1 FROM gw_seg_scan").fetchone() is None
+
+
+@pytest.mark.parametrize(("kind", "folder"), [("terminal", "requests/terminal"), ("receipt", "input_receipts")])
+def test_pending_and_quarantined_versions_keep_their_original_state(opened, kind, folder):
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+    root = opened.root
+    index = RecoveryPendingIndex(root)
+    keys = ("kept", "review", "settled")
+    for key in keys:
+        path = root / folder / (key + ".json")
+        kept_files.write(path, json.dumps({"id": key, "request_id": key}).encode())
+    versions = {k: rev for k, rev, _ in index.versions(kind, keys)}
+    assert index.quarantine(kind, "kept", versions["kept"], "unreadable")
+    assert kept_files.set_pending_cas(root / folder / "settled.json", 0, expected_revision=versions["settled"])
+    if kind == "terminal":
+        kept_files.write(root / "projection_state/terminal_complete/settled.json", b'{}')
+        assert kept_files.set_pending_cas(root / folder / "settled.json", 0, expected_revision=versions["settled"])
+    expected = {"kept": 2, "review": 1, "settled": 0}
+    assert {k: state for k, _, state in index.versions(kind, keys)} == expected
+    _break_elsewhere(opened)
+    again = RecoveryPendingIndex(root)
+    assert {k: state for k, _, state in again.versions(kind, keys)} == expected
+    assert [k for k, _ in again.quarantined_page(kind)] == ["kept"]
+    assert again.quarantined_count(kind) == 1

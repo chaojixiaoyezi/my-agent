@@ -11,6 +11,7 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import replace
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
@@ -61,7 +62,7 @@ def open_gateway_records(root: Path) -> None:
             for table, group in groupby(rows, key=itemgetter(0)):
                 records = (row for _, row in group)
                 if table == "kept_files":
-                    back += kept_files.put_back_rows(root, records)
+                    back += _put_back_kept(root, records)
                 else:
                     back += restore_facts(root, target, table, records)
         _LOGGER.error("GATEWAY_DATABASE_RESCUED kept_as=%s records_back=%d", aside, back)
@@ -131,6 +132,29 @@ def _intact(db: Path, *, full: bool = False) -> bool:
             raise
 
 
+def _state_families(pending):
+    from .kept_file_families import families_for_scope
+
+    def original_state(_body, _conn, _key):
+        return pending
+
+    # 正文和队列决定来自同一行。旁边的收尾标记不能按导入次序改变已隔离的状态或覆盖新库里的新版本。
+    return {family.name: replace(family, is_pending=original_state, terminal_marker_settles_canonical=False)
+            for family in families_for_scope("gateway")}
+
+
+def _put_back_kept(root, records):
+    families = {state: _state_families(state) for state in (0, 1, 2)}
+    back = 0
+    for state, group in groupby(records, key=itemgetter(4)):
+        bodies = (row[:4] for row in group)
+        if state is None:  # 升级前还没有待核列的旧表，沿用接管时的正文检查。
+            back += kept_files.put_back_rows(root, bodies)
+        else:
+            back += kept_files.put_back_rows(root, bodies, families=families[state])
+    return back
+
+
 def _readable_rows(aside: Path) -> Iterator[tuple[str, tuple]]:
     """先取业务正文，再取不能从正文重建的各表记录。"""
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
@@ -150,7 +174,10 @@ def _readable_rows(aside: Path) -> Iterator[tuple[str, tuple]]:
                             or not isinstance(row[3], bytes) or type(row[4]) is not int):
                         lost += 1
                         continue
-                    yield "kept_files", row[1:5]
+                    if len(row) >= 7 and (type(row[6]) is not int or row[6] not in (0, 1, 2)):
+                        lost += 1
+                        continue
+                    yield "kept_files", (*row[1:5], row[6] if len(row) >= 7 else None)
             yield from fact_rows(conn, RETENTION_SCAN_SLICE_ENTRIES)
     except (sqlite3.Error, UnicodeDecodeError) as error:
         require_damage(error)
