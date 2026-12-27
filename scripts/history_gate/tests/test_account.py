@@ -13,9 +13,12 @@ def test_account(tmp_path):
 
 def check_account():
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
-    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.agent.user_space import context_bundle, kept_files
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_resolver import ensure_owner_home, home_paths_with_owner
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        ensure_owner_home,
+        home_paths_with_owner,
+    )
     from scripts.history_gate import assets, history, receipts, runtime
     from scripts.history_gate.make_home import HistoryArchive
 
@@ -51,14 +54,18 @@ def check_account():
         with tarfile.open("snapshots.tar", "x") as output:
             files = HistoryArchive(output, Path.cwd(), now)
             assert assets.snapshots(home, 1900, now, files) == 1900
+        snapshots = owner.home_dir / "memory_archive/snapshots/context_bundles"
+        first, = snapshots.glob("*/*.md")
         with tarfile.open("snapshots.tar", "r:") as archive:
             archive.extractall(Path.cwd(), filter="data")
-        days = list((owner.home_dir / "memory_archive/snapshots/context_bundles").iterdir())
+        days = list(snapshots.iterdir())
         assert len(days) == 30
         for day in days:
             names = {p.name for p in day.glob("*.md")}
             assert len(names) in (63, 64)
             assert {p.name for p in day.glob("*.lock")} == {name + ".lock" for name in names}
+            packed = next(day / name for name in names if day / name != first)
+            assert context_bundle.read_context_bundle_markdown(packed) == packed.read_text(encoding="utf-8")
     finally:
         kept_files.close_connections()
 
