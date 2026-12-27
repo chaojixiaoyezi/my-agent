@@ -3,6 +3,8 @@ from collections import OrderedDict
 from itertools import count
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.gateway_parts import control_operation_service as ops
 from agent_py_agent.agent.gateway_parts import request_context as history
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -11,7 +13,13 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.cli.gateway_lane_retry import BackgroundLaneRetry
 from agent_py_agent.tests.test_r5_idle_maintenance import _world
-from agent_py_agent.tests.test_s4_5g_idle_floor import DAY, _full_pass, _receipt, _settle_directory
+from agent_py_agent.tests.test_s4_5g_idle_floor import (
+    DAY,
+    _fs_calls,
+    _full_pass,
+    _receipt,
+    _settle_directory,
+)
 
 
 def test_takeover_does_not_defer_an_already_ready_job(monkeypatch):
@@ -44,9 +52,61 @@ def test_in_place_repair_beyond_receipt_cache_is_found_at_next_audit(tmp_path, m
     late.write_bytes(saved[late])
     _full_pass(paths, now=now)
     assert late.exists()
-    clock[0] += 31
+    clock[0] += ops._CONTROL_FULL_AUDIT_SECONDS
     _full_pass(paths, now=now)
     assert not late.exists()
+
+
+@pytest.mark.parametrize("size", [133, 1330])
+def test_hourly_audit_rotates_unresolved_receipts(tmp_path, monkeypatch, size, capsys):
+    clock = [100.0]
+    monkeypatch.setattr(ops, "time", SimpleNamespace(monotonic=lambda: clock[0], time=ops.time.time))
+    paths = gateway_paths_from_root(tmp_path)
+    owners = (OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_synthetic"))
+    now = DAY * 100
+    saved = {}
+    for i in range(size):
+        path = _receipt(paths, f"damaged-{i}", updated_at=now - DAY * 9, owner=owners[i % 2])
+        saved[path] = path.read_bytes()
+        path.write_bytes(b"{")
+    _settle_directory(paths)
+    hour = ops._CONTROL_FULL_AUDIT_SECONDS
+    limit = ops._CONTROL_RECHECK_LIMIT
+    # 含第一次建证明，整点之前每 30 秒跑一轮。复核页会改变队列顺序，不能挪动下次审计的起点。
+    with _fs_calls() as calls:
+        _full_pass(paths, now=now)
+        first = tuple(ops._CONTROL_RETENTION_PROOFS[paths.root].recheck)
+        for elapsed in range(30, hour, 30):
+            clock[0] = 100.0 + elapsed
+            _full_pass(paths, now=now + elapsed)
+    with capsys.disabled():
+        print(f"回执 {size} 条，首小时列目录 {calls['scandir']} 次")
+    assert calls["scandir"] == 1
+    assert len(first) == limit
+    proof = ops._CONTROL_RETENTION_PROOFS[paths.root]
+    assert set(first) == set(proof.recheck) and first != tuple(proof.recheck)
+    seen = set(first)
+    for turn in range(1, (size + limit - 1) // limit):
+        clock[0] = 100.0 + turn * hour
+        _full_pass(paths, now=now + turn * hour)
+        page = ops._CONTROL_RETENTION_PROOFS[paths.root].recheck
+        assert len(page) == limit
+        assert len(set(page) - seen) == min(size - len(seen), limit)
+        seen.update(page)
+    assert seen == {path.name for path in saved}
+    # 末页内原地修复，不等下一次目录审计就能按原事务退役。
+    repaired = next(path for path in saved if path.name in page and path.name not in first)
+    repaired.write_bytes(saved[repaired])
+    for _ in range(limit // ops._ControlRetentionScan.recheck_page_size):
+        _full_pass(paths, now=now + turn * hour)
+        if not repaired.exists():
+            break
+    assert not repaired.exists()
+    _settle_directory(paths)
+    _full_pass(paths, now=now + turn * hour)
+    new = _receipt(paths, "newly-arrived", updated_at=now - DAY * 9, owner=owners[1])
+    _full_pass(paths, now=now + turn * hour)
+    assert not new.exists()
 
 
 def test_background_pin_tracks_soft_promotion_and_eviction(tmp_path):

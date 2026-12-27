@@ -245,7 +245,9 @@ def test_task_folders(tmp_path, channel):
         _tool_record(root, restored, missing, owner_id, now)
         _publish(case.agent.home_paths.global_index_active_tasks_jsonl, json.dumps({
             "task_id": missing, "owner_id": owner_id, "task_path": str(restored)}) + "\n")
-        settled = usage.run_owner_usage_maintenance(case.agent.home_paths, now=now + 2)
+        early = usage.run_owner_usage_maintenance(case.agent.home_paths, now=now + 899)
+        assert early["partial"] and early["calls"] == 0
+        settled = usage.run_owner_usage_maintenance(case.agent.home_paths, now=now + 900)
         outcomes[-1] += (settled["calls"], settled["partial"])
         case.agent.tools.close_mcp_clients()
     print(channel, "任务目录（使用账、策展）", costs, outcomes)
@@ -326,12 +328,13 @@ def test_changed_scripts(tmp_path, provider):
             os.utime(path, (now - 600, now - 600))
         paths = (registered, plain, unchanged, copy)
         command = " && ".join(f"python3 {path}" for path in paths)
-        ids = [history._pending(root, i, now, command)["run_id"] for i in range(50001, 50004)]
+        ids = {history._pending(root, i, now, command)["run_id"] for i in range(50001, 50004)}
         original = usage.extract_rounds
-        reads = []
+        reads, order = [], []
 
         # 函数用途: 只在前一批事务提交后改写，逐批统计实际打开的脚本正文。
         def extract(owner_home, rounds, *, now, allow_full_scan, pending_only, scripts):
+            order.extend(item["run_id"] for item in rounds)
             with _file_calls() as calls:
                 result = original(owner_home, rounds, now=now, allow_full_scan=allow_full_scan,
                                   pending_only=pending_only, scripts=scripts)
@@ -343,10 +346,11 @@ def test_changed_scripts(tmp_path, provider):
         with patch.object(usage, "extract_rounds", extract):
             outcome = usage.run_owner_usage_maintenance(home, now=now, max_rounds=1)
         assert outcome["rounds"] == 3
+        assert len(order) == 3 and set(order) == ids
         with usage.usage_connection(root) as db:
             batches = [[tuple(row) for row in db.execute(
                 "SELECT content_sha256,asset_id FROM usage_invocations WHERE run_id=? ORDER BY seq", (run,))]
-                       for run in ids]
+                       for run in order]
         expected = [(hashlib.sha256(path.read_bytes()).hexdigest(), asset) for path, asset in
                     zip(paths, ("item00001", "item00001", "item00002", "item00003"), strict=True)]
         assert [row[1] for row in batches[0]] == ["item00001", "item00001", "item00002", "item00001"]

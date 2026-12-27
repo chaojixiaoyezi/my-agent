@@ -98,6 +98,12 @@ def readonly_usage_connection(owner_home, table='usage_skill_outcomes'):
         yield conn if ready else None
 
 
+def _usage_indexes_ready(conn):
+    return conn.execute("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ("
+                        "'usage_rounds_expiry','usage_skill_events_expiry','usage_skill_outcomes_expiry',"
+                        "'run_asset_summary_expiry','usage_skill_outcomes_time')").fetchone()[0] == 5
+
+
 # LLM: 复用 RunSummaryIndex.connection（既有 index_connection 短连接 + 原 locked_json_path），只补建本模块的表；
 #   user_version 不改，旧版本按原条件建自己的表，不会因多出的表报错。
 # 函数用途: 打开一个带完整事务的使用账连接（退出时提交，异常回滚）。
@@ -107,9 +113,7 @@ def usage_connection(owner_home):
 
     with RunSummaryIndex(owner_home).connection() as conn:
         # 老库或建索引中断后只补缺项；补列与补索引可在同一次打开完成。
-        if conn.execute("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ("
-                        "'usage_rounds_expiry','usage_skill_events_expiry','usage_skill_outcomes_expiry',"
-                        "'run_asset_summary_expiry','usage_skill_outcomes_time')").fetchone()[0] != 5:
+        if not _usage_indexes_ready(conn):
             conn.executescript(_DDL)
         if not any(row[1] == "cwd" for row in conn.execute("PRAGMA table_info(usage_invocations)")):
             # 早期构建建的调用表没有 cwd 列：补上（旧行为空串，S5 找源文件时退回其它根）。
@@ -150,8 +154,14 @@ def round_facts(run) -> dict | None:
     if not run_id.startswith("srun_") or status not in _ROUND_STATUSES or started <= 0.0 or ended < started:
         return None
     target = run.get("execution_target") if isinstance(run.get("execution_target"), dict) else None
+    # 直跑工具、固定目标和安静结束的先跑脚本都由调度宿主收口。修复转入模型时仍须等工作区定位。
+    observation = run.get("pre_script_observation")
+    host_only = (not run.get("started_at") or run.get("use_llm") is False or target is not None
+                 or run.get("delivery_reason") in ("pre_script_quiet", "tool_only_internal_result", "tool_rule_result")
+                 or isinstance(observation, dict) and observation.get("status") == "quiet")
     return {"run_id": run_id, "job_id": str(run.get("job_id") or ""), "rule_id": str(run.get("rule_id") or ""),
             "status": status, "started_at": started, "ended_at": ended, "seconds": round(ended - started, 3),
+            "host_only": host_only and run.get("model_call_count", 0) == 0,
             "target": ({"kind": str(target.get("kind") or ""), "asset_id": str(target.get("asset_id") or "")}
                        if target else None)}
 
@@ -159,12 +169,14 @@ def round_facts(run) -> dict | None:
 # LLM: pending 行先给出轮次时长与状态，抽取完成后由同一主键整行覆盖；已抽取过的轮次不会被降回 pending。
 # 函数用途: 写入一条待抽取轮次。
 def _insert_pending(conn, facts, *, now):
-    conn.execute(
+    added = conn.execute(
         "INSERT OR IGNORE INTO usage_rounds(run_id,job_id,rule_id,status,first_exit,started_at,ended_at,seconds,"
         "tool_calls,shell_calls,fixed_script,adhoc_inline,template,doc_read,retries,coverage,extracted_at,extractor,"
         "target) VALUES(?,?,?,?,NULL,?,?,?,0,0,0,0,0,0,0,'pending',?,?,?)",
         (facts["run_id"], facts["job_id"], facts["rule_id"], facts["status"], facts["started_at"],
          facts["ended_at"], facts["seconds"], now, _EXTRACTOR, _target_text(facts.get("target"))))
+    if added.rowcount and facts.get("host_only"):
+        _save_state(conn, "lookup_retry:" + facts["run_id"], {"host_only": True})
 
 
 # LLM: 执行目标只存"种类:资产ID"短串；空串表示模型执行的轮次。
@@ -260,25 +272,46 @@ def _round_days(rounds, errors):
 
 
 # 函数用途: 一批只读一次公共来源，优先取实际绑定的工作区，未定位的再按轮次日期找。
-def _round_index_paths(owner_home: Path, days, bound) -> tuple[Path, ...]:
+def _bound_run_indexes(owner_home: Path, days, bound, deferred, unreadable) -> tuple[Path, ...]:
     from ..common.tool_output_paths import (
         check_tool_output_index_deadline,
         task_tool_output_index,
         tool_output_index_paths_for_lookup,
     )
+    from ..memory_archive.control_plane import _verified_index
+    from ..user_space import packed_runs_present, read_packed_run_files
+    from ..user_space.home_indexes import task_ref_lookup_scope
 
     check_tool_output_index_deadline()
-    runs, own = owner_home / "runs", []
+    runs, own, states = owner_home / "runs", [], {}
     for run_id, (first, last) in days.items():
-        if run_id in bound:
-            own.append(bound[run_id])
+        if run_id in bound or run_id in deferred:
             continue
         key = owner_run_storage_key(run_id)
         for offset in range((last - first).days + 1):
             folder = runs / (first + timedelta(days=offset)).isoformat() / key
-            if (index := task_tool_output_index(owner_home, folder)) is not None:
+            states[folder / "work/state.json"] = run_id
+    # 后台调度的任务链接可能没有 task_path。目录打包后仍按本户的状态核实归属。
+    if states:
+        scope = task_ref_lookup_scope(owner_home)
+        try:
+            archived = read_packed_run_files(states) if packed_runs_present(owner_home) else {}
+        # keep: 整批月包状态读取失败时保留未定位的待办，不影响已核实的目录和宿主直跑。
+        except OSError as exc:
+            unreadable.append(f"state.json:{type(exc).__name__}")
+            deferred.update(states.values())
+            archived = {}
+        for state, task in states.items():
+            check_tool_output_index_deadline()
+            folder = state.parent.parent
+            if state in archived or state.is_file():
+                if index := _verified_index(scope, task, str(folder)):
+                    bound[task] = index
+                else:
+                    deferred.add(task)
+            elif folder.parent.is_dir() and (index := task_tool_output_index(owner_home, folder)) is not None:
                 own.append(index)
-    return (*tool_output_index_paths_for_lookup(owner_home, include_history=False), *dict.fromkeys(own))
+    return (*tool_output_index_paths_for_lookup(owner_home, include_history=False), *bound.values(), *own)
 
 
 # LLM: 摘要只覆盖偏移前至多 4 KiB，用来识别"同一 inode 被原地改写"；偏移为 0 时为空串。
@@ -393,7 +426,7 @@ def _observation_key(call):
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
 def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
                         margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None,
-                        date_errors=None, unlocated=None):
+                        date_errors=None, unlocated=None, host_only=()):
     from ..common.nofollow_fs import open_readonly_file_beneath
     from ..common.tool_output_paths import (
         ToolOutputIndexLookupTimeout,
@@ -458,11 +491,14 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
 
     if expired():
         return {task: [] for task in wanted}, unreadable, observed, set(wanted)
-    bound = bound_tool_indexes(anchor, wanted, read_refs=maintain_task_refs)
-    if unlocated is not None:
-        unlocated.update(wanted - bound.keys())
+    # 宿主直接收口的轮次只在共享索引中匹配，不逐个打开任务链接和日期目录。
+    for task in host_only:
+        days.pop(task, None)
+    bound = bound_tool_indexes(anchor, days.keys(), read_refs=maintain_task_refs, invalid=deferred)
+    deferred.difference_update(bound)
+    paths = _bound_run_indexes(anchor, days, bound, deferred, unreadable)
     by_path = {path: run_id for run_id, path in bound.items()}
-    for path in _round_index_paths(anchor, days, bound):
+    for path in paths:
         if _sealed_before(path.name, floor):
             continue
         run_id = by_path.get(path)
@@ -517,8 +553,11 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
             deferred.update(affected)
         finally:
             os.close(descriptor)
-    # 缺少可核实的目录且没有任何正证据时，保留原待办，不能固化成 no_calls 或 target。
-    deferred.update(run_id for run_id in wanted - bound.keys() if not found[run_id])
+    missing = days.keys() - bound.keys() - deferred
+    if unlocated is not None:
+        unlocated.update(missing)
+    else:
+        deferred.update(task for task in missing if not found[task])
     return ({run_id: sorted(calls.values(), key=lambda call: call["at"]) for run_id, calls in found.items()},
             unreadable, observed, deferred)
 
@@ -795,9 +834,9 @@ def _observations(calls):
 
 
 # 函数用途: 只读取已有部分结论的轮次，复用调用明细主键，不在续点另存原始命令。
-def _observed_invocations(conn, run_id):
-    cursor = conn.execute("SELECT kind,fingerprint,path,content_sha256,args,label,cwd FROM usage_invocations "
-                          "WHERE run_id=? ORDER BY seq", (run_id,))
+def _observed_invocations(conn, run_id, *, stored):
+    cursor = conn.execute("SELECT kind,fingerprint,path,content_sha256,args,label,cwd,CASE WHEN ? THEN asset_id END "
+                          "AS asset_id FROM usage_invocations WHERE run_id=? ORDER BY seq", (stored, run_id))
     fields = [col[0] for col in cursor.description]
     return [dict(zip(fields, row, strict=True)) for row in cursor]
 
@@ -832,8 +871,10 @@ def build_round_rows(facts, calls, scripts, *, now, coverage=None) -> dict:
             continue
         shell_calls += 1
         for index, record in enumerate(call["records"]):
-            asset_id = (scripts.lookup(record["content_sha256"])
-                        if record["kind"] == "script" and record["content_sha256"] else "")
+            asset_id = record.get("asset_id")
+            if asset_id is None:
+                asset_id = (scripts.lookup(record["content_sha256"])
+                            if record["kind"] == "script" and record["content_sha256"] else "")
             if asset_id is None:
                 unverified.append(record["content_sha256"])
                 asset_id = ""
@@ -926,8 +967,10 @@ def _round_skill_events(conn, run_ids) -> dict[str, list[dict]]:
 
 
 # 退避只有两档：到期的第三次失败才结束；墙钟大幅回拨时不让未来的戳卡死本轮。
-def _lookup_delayed(state, now):
+def _lookup_delayed(state, now, extracted_at=0):
     until = state.get("retry_after")
+    if until is None and state.get("reason") == "incomplete_sources" and type(extracted_at) in (int, float):
+        until = extracted_at + 900.0
     return type(until) in (float, int) and 0 < until - now <= 900.0
 
 
@@ -979,42 +1022,55 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
     elif scripts.owner != Path(owner_home).absolute():
         raise ValueError("脚本指纹属于其他用户，未开始抽取，请按本轮用户重新建立指纹表")
     scripts.begin_batch()
-    observations, details = {}, {}
+    observations, details, host_only, lookup = {}, {}, set(), []
     with usage_connection(owner_home) as conn:
         marks = _state(conn, "index_marks", {})
         for item in rounds:
             run_id = item["run_id"]
             state = (_decode_state(item["snapshot"][1], {}) if pending_only
                      else _state(conn, "lookup_retry:" + run_id, {}))
+            if item.get("host_only") or state.get("host_only"):
+                host_only.add(run_id)
+            # 旧版没有二查时间，旧账只用已存的调用明细和脚本归属。
+            stored = (state.get("reason") == "incomplete_sources" and "retry_after" not in state
+                      and "observations" in state)
+            if not stored:
+                lookup.append(item)
             if "observations" in state:
                 observations[run_id] = state
-                details[run_id] = _observed_invocations(conn, run_id)
+                details[run_id] = _observed_invocations(conn, run_id, stored=stored)
     timed_out, date_errors, unlocated = set(), {}, set()
     calls, unreadable, observed, deferred = collect_round_calls(
-        owner_home, rounds, marks, allow_full_scan=allow_full_scan, deadline=deadline,
+        owner_home, lookup, marks, allow_full_scan=allow_full_scan, deadline=deadline, host_only=host_only,
         timed_out=timed_out if pending_only else None, date_errors=date_errors, unlocated=unlocated)
-    if any(calls[task] for task in unlocated) and not _only_shared_sources(owner_home):
-        deferred.update(unlocated)
+    unlocated = {task for task in unlocated if observations.get(task, {}).get("reason") != "incomplete_sources"}
+    if any(calls[task] for task in unlocated) and _only_shared_sources(owner_home):
+        unlocated = {task for task in unlocated if not calls[task]}
+    deferred.update(unlocated)
     timeouts = errors = 0
     if pending_only and any(calls.values()):
         # 工具索引读取期间另一拍可能已结算。先排除失效轮，再在落账时复核一次。
-        with usage_connection(owner_home) as conn:
-            rounds = _still_pending(conn, rounds)
+        with readonly_usage_connection(owner_home, "usage_rounds") as conn:
+            rounds = _still_pending(conn, rounds) if conn is not None else []
     prepared, failed, partial = {}, set(), {}
     for item in rounds:
         run_id = item["run_id"]
-        if run_id in timed_out or run_id in date_errors or (run_id in deferred and not calls.get(run_id)):
+        if (run_id in timed_out or run_id in date_errors
+                or run_id in deferred and run_id not in unlocated and not calls.get(run_id)):
             continue
         try:
-            merged = _merge_observations(calls[run_id], observations.get(run_id, {}), details.get(run_id, ()))
+            merged = _merge_observations(calls.get(run_id, []), observations.get(run_id, {}), details.get(run_id, ()))
             prepared[run_id] = build_round_rows(item, merged, scripts, now=current,
                                                 coverage="pending" if run_id in deferred else None)
             if unverified := prepared[run_id]["unverified"]:
                 deferred.add(run_id)
                 partial[run_id] = {"reason": "script_attribution_unverified", "digests": unverified,
                                    "observations": _observations(merged)}
+            elif run_id in unlocated:
+                partial[run_id] = {"reason": "incomplete_sources", "observations": _observations(merged),
+                                   "retry_after": current + 900.0}
             elif run_id in deferred:
-                partial[run_id] = {"reason": "incomplete_sources", "observations": _observations(merged)}
+                partial[run_id] = {"reason": "unreadable_sources", "observations": _observations(merged)}
         except ToolOutputIndexLookupTimeout:
             if not pending_only:
                 raise
@@ -1041,6 +1097,8 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
                     _save_state(conn, "lookup_retry:" + run_id, date_errors[run_id])
                 continue
             if run_id in partial:
+                if run_id in host_only:
+                    partial[run_id]["host_only"] = True
                 if not pending_only:
                     _insert_pending(conn, item, now=current)
                     if not conn.execute("SELECT 1 FROM usage_rounds WHERE run_id=? AND coverage='pending'",
@@ -1136,7 +1194,7 @@ def history_window(home, start, *, now, limit, span):
 
 # LLM: 镜像只按原账本序号前进；序号出现缺口（原账本已裁掉）记 gap 而不补造；每拍最多一页。
 # 函数用途: 把本 owner skill 使用账本的新事件镜像进使用账，供窗口统计与轮次归属。
-def mirror_skill_events(owner_home, conn, *, limit=2000) -> dict:
+def mirror_skill_events(owner_home, conn, *, limit=2000, check_only=False) -> dict | None:
     from ..capability.skill_usage_ledger import _canonical_skill_id, _ledger_rows, _usage_store
 
     try:
@@ -1145,6 +1203,8 @@ def mirror_skill_events(owner_home, conn, *, limit=2000) -> dict:
         return {"copied": 0, "error": "skill_ledger_unreadable"}
     state = _state(conn, "skill_mirror", {"sequence": 0, "gaps": 0})
     fresh = [row for row in rows if type(row.get("sequence")) is int and row["sequence"] > state["sequence"]][:limit]
+    if check_only:
+        return None if fresh else {"copied": 0, "gaps": state["gaps"]}
     if fresh and state["sequence"] and fresh[0]["sequence"] != state["sequence"] + 1:
         state["gaps"] += 1
     values = []
@@ -1252,6 +1312,33 @@ def _record_failure(conn, *, now=None):
     return count
 
 
+def _idle_usage(owner_home, now):
+    # 历史没有待导入的文件时，只读核对等待时间、镜像水位和各清理索引的起点。
+    with readonly_usage_connection(owner_home, None) as conn:
+        if conn is None or not _usage_indexes_ready(conn) or _state(conn, "maintenance_failure", {}):
+            return None
+        pending = False
+        for payload, at in conn.execute("SELECT s.payload,r.extracted_at" + _PENDING_SOURCE):
+            if not payload or not _lookup_delayed(_decode_state(payload, {}), now, at):
+                return None
+            pending = True
+        cursor = _state(conn, "prune", {"ended_at": 0, "run_id": ""})
+        if not isinstance(cursor.get("run_id"), str) or type(cursor.get("ended_at")) not in (int, float):
+            return None
+        if conn.execute("""SELECT 1 FROM summary_runs WHERE rowid>?
+            UNION ALL SELECT 1 FROM usage_rounds WHERE (ended_at,run_id)>(?,?) AND ended_at>0 AND ended_at<?
+            UNION ALL SELECT 1 FROM usage_rounds WHERE ended_at>0 AND ended_at<?5
+            UNION ALL SELECT 1 FROM usage_skill_events WHERE at<?5
+            UNION ALL SELECT 1 FROM usage_skill_outcomes WHERE at<?5
+            UNION ALL SELECT 1 FROM run_asset_usage INDEXED BY run_asset_summary_expiry
+            WHERE run_id>='summary:' AND run_id<'summary;' AND ended_at<?5 LIMIT 1""",
+            (_state(conn, "runner_mirror", {}).get("rowid", 0), cursor["ended_at"], cursor["run_id"],
+             now - 31 * 86400, now - 92 * 86400)).fetchone():
+            return None
+        if skills := mirror_skill_events(owner_home, conn, check_only=True):
+            return {"partial": pending, "pruned": 0, "runner": {"copied": 0}, "skills": skills}
+
+
 def _log_failure(home, progress, error_type, *, count=None, event="ASSET_USAGE_MAINTENANCE_FAILED"):
     # 与 AutomaticStorageUpgrade._report 对齐；即使库本身失效，也不输出原路径、身份、轮号或异常正文。
     owner_ref = "unavailable"
@@ -1285,6 +1372,8 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
         return {"executed": False, "reason": "no_scheduler_history"}
     deadline = time.monotonic() + max_seconds
     result = {"executed": True, "rounds": 0, "calls": 0, "partial": False}
+    if not history.is_file() and (idle := _idle_usage(owner_home, current)):
+        return {**result, **idle}
     with usage_connection(owner_home) as conn:
         result["skills"] = mirror_skill_events(owner_home, conn)
         result["runner"] = mirror_runner_runs(conn)
@@ -1314,17 +1403,17 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
             break
         with usage_connection(owner_home) as conn:
             # 首批从索引的真实起点取，负时间也需要逐行记录错误。
-            seek = "AND (ended_at,r.rowid)>(?,?) " if after else ""
+            seek = "AND (ended_at,r.rowid)<(?,?) " if after else ""
             pending = conn.execute(
-                "SELECT run_id,job_id,rule_id,status,started_at,ended_at,seconds,target,r.rowid,s.payload" +
-                _PENDING_SOURCE + seek + "ORDER BY ended_at,r.rowid LIMIT ?",
+                "SELECT run_id,job_id,rule_id,status,started_at,ended_at,seconds,target,r.rowid,s.payload,extracted_at" +
+                _PENDING_SOURCE + seek + "ORDER BY ended_at DESC,r.rowid DESC LIMIT ?",
                 (*after, max_rounds)).fetchall()
         if not pending:
             break
         after = (pending[-1][5], pending[-1][8])
         batch = [{"run_id": row[0], "job_id": row[1], "rule_id": row[2], "status": row[3], "started_at": row[4],
-                  "ended_at": row[5], "seconds": row[6], "target": _target_from_text(row[7]), "snapshot": row[8:]}
-                 for row in pending if row[9] is None or not _lookup_delayed(_decode_state(row[9], {}), current)]
+                  "ended_at": row[5], "seconds": row[6], "target": _target_from_text(row[7]), "snapshot": row[8:10]}
+                 for row in pending if row[9] is None or not _lookup_delayed(_decode_state(row[9], {}), current, row[10])]
         if not batch:
             continue
         progress.batch_size = len(batch)

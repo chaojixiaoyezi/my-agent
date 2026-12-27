@@ -113,9 +113,9 @@ _CONTROL_OPERATION_ID = re.compile(r"^gwctl-msg-[0-9a-f]{32}$")
 # 各根只保留一个续扫句柄，上限防止长期开启的维护进程累计句柄。
 _CONTROL_RETENTION_MAX_CURSORS = 32
 _CONTROL_RETENTION_SCANS = OrderedDict()
-# 证明只覆盖稳定历史。未决操作仍逐轮驱动，损坏文件只缓存身份，不保存正文。
+# 证明只覆盖稳定历史。停止义务仍由停止车道推进，损坏文件只缓存身份，不保存正文。
 _CONTROL_RETENTION_PROOFS = OrderedDict()
-# 每根可单独复核的控制回执数量上限，超出时保留完整扫描。
+# 每根单独复核的回执数量上限，整点审计时换下一批。
 _CONTROL_RECHECK_LIMIT = 128
 # 即使目录一直静置也重新核验所有控制回执的间隔。
 _CONTROL_FULL_AUDIT_SECONDS = 3600
@@ -645,6 +645,7 @@ class _ControlRetentionProof:
     recheck: OrderedDict[str, tuple | None]
     calendar: _ReceiptCalendar
     registration_stamp: tuple | None
+    rotate_after: str
 
 
 @dataclass
@@ -660,13 +661,27 @@ class _ControlRetentionScan:
     oldest: float = math.inf
     remaining: int = 0
     recheck: OrderedDict[str, tuple | None] = field(default_factory=OrderedDict)
-    overflowed: bool = False
+    rotate_after: str = ""
+    candidates: list[tuple[bool, str, tuple | None]] = field(default_factory=list)
     interrupted: tuple[str, tuple | None, os.DirEntry | None] | None = None
     blocked: bool = False
 
     def close(self):
         if self.entries is not None:
             self.entries.close()
+
+    def remember(self, name, damaged):
+        if self.entries is None:
+            # 普通复核只把本次取出的未决项放回队尾，不改变小时游标。
+            self.recheck[name] = damaged
+            return
+        # 列名顺序不稳定。按上批末名之后、再从头的顺序，只保留下批最前面的 128 条。
+        key = (name <= self.rotate_after, name)
+        pos = bisect_left(self.candidates, key)
+        if pos < _CONTROL_RECHECK_LIMIT:
+            if len(self.candidates) == _CONTROL_RECHECK_LIMIT:
+                self.candidates.pop()
+            self.candidates.insert(pos, (*key, damaged))
 
     def take(self):
         if self.interrupted is not None:
@@ -704,6 +719,7 @@ def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadli
         if proof is not None and proof.stamp == stamp:
             scan = _ControlRetentionScan(stamp, proof.audit_after, proof.calendar, oldest=proof.oldest,
                                          registration_stamp=proof.registration_stamp,
+                                         rotate_after=proof.rotate_after,
                                          remaining=min(_ControlRetentionScan.recheck_page_size, len(proof.recheck)),
                                          recheck=proof.recheck)
         else:
@@ -711,13 +727,15 @@ def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadli
 
             if previous is not None and previous.stamp[:2] == stamp[:2]:
                 calendar = previous.calendar
+                rotate_after = previous.rotate_after
             else:
                 calendar = _ReceiptCalendar(stamp)
                 calendar.load(key, result)
+                rotate_after = ""
             registered, registration_stamp = registered_stop_proofs(paths)
             scan = _ControlRetentionScan(
                 stamp, time.monotonic() + _CONTROL_FULL_AUDIT_SECONDS, calendar, entries=os.scandir(directory),
-                registered=registered, registration_stamp=registration_stamp,
+                registered=registered, registration_stamp=registration_stamp, rotate_after=rotate_after,
                 blocked=(info.st_mtime > _retention_wall_clock() - _CONTROL_RETENTION_RACY_STAMP_SECONDS
                          or registration_stamp is not None and not cache_entry_trustworthy(registration_stamp[3])),
             )
@@ -754,11 +772,7 @@ def _scan_control_receipts(paths, directory, *, now, cutoff, max_entries, deadli
                 scan.interrupted = item
                 break
             if outcome is None or isinstance(outcome, tuple):
-                if len(scan.recheck) < _CONTROL_RECHECK_LIMIT:
-                    scan.recheck[name] = outcome
-                else:
-                    # 超出缓存上限的条目仍由下一轮目录审计复核；不能因此每拍重读整个目录。
-                    scan.overflowed = True
+                scan.remember(name, outcome)
             else:
                 scan.oldest = min(scan.oldest, outcome)
         result["budget_exhausted"] = True
@@ -782,9 +796,11 @@ def _publish_control_retention_proof(key, directory, scan, fence, now, held_unti
     info = os.fstat(directory) if fence.native else directory.lstat()
     if _control_retention_stamp(info) != scan.stamp or not cache_entry_trustworthy(info.st_mtime_ns):
         return
-    audit_after = time.monotonic() + 30.0 if scan.overflowed else scan.audit_after
-    proof = _ControlRetentionProof(scan.stamp, scan.oldest, audit_after, now, held_until, scan.recheck, scan.calendar,
-                                   scan.registration_stamp)
+    if scan.candidates:
+        scan.rotate_after = scan.candidates[-1][1]
+        scan.recheck.update((name, damaged) for _, name, damaged in scan.candidates)
+    proof = _ControlRetentionProof(scan.stamp, scan.oldest, scan.audit_after, now, held_until, scan.recheck,
+                                   scan.calendar, scan.registration_stamp, scan.rotate_after)
     with _CONTROL_RETENTION_SCAN_LOCK:
         _CONTROL_RETENTION_PROOFS[key] = proof
         while len(_CONTROL_RETENTION_PROOFS) > _CONTROL_RETENTION_MAX_CURSORS:

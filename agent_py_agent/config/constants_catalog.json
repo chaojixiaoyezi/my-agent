@@ -7113,7 +7113,7 @@
       "value": 128,
       "unit": "条回执",
       "category": "上限预算",
-      "description": "每根可单独复核的控制回执数量上限，超出时保留完整扫描。"
+      "description": "每根单独复核的回执数量上限，整点审计时换下一批。"
     },
     {
       "name": "_CONTROL_RETENTION_MAX_CURSORS",

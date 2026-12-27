@@ -318,7 +318,7 @@ def _verified_index(scope, task_id, candidate):
 
 
 # 函数用途: 直接读取本户指定任务的关联，不列会话、任务或日期目录。
-def _linked_index(scope, root, task_id):
+def _linked_index(scope, root, task_id, invalid):
     from ..common.opaque_id import validate_opaque_id
 
     try:
@@ -331,15 +331,19 @@ def _linked_index(scope, root, task_id):
             return None
         link = json.loads(raw)
         if isinstance(link, dict) and link.get("task_id") == task_id:
-            return _verified_index(scope, task_id, link.get("task_path"))
+            if not link.get("task_path"):
+                return None
+            if index := _verified_index(scope, task_id, link["task_path"]):
+                return index
     # keep: 单条关联损坏时只查该任务的位置投影，不能拿损坏的路径读工具记录。
     except (ValueError, OSError, RecursionError) as exc:
         logging.getLogger(__name__).warning("TOOL_INDEX_LINK_UNREADABLE task=%s error=%s", task_id, type(exc).__name__)
+    invalid.add(task_id)
     return None
 
 
 # 函数用途: 一批共用定位快照，仅点查未命中会话关联的任务，不启动旧工作区目录扫描。
-def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=None):
+def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=None, invalid=None):
     from ..user_space.home_indexes import task_ref_lookup_scope
     from ..user_space.managed_dispatch_recovery import (
         canonical_conversation_root,
@@ -347,6 +351,7 @@ def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=Non
     )
 
     indexes = {}
+    invalid = set() if invalid is None else invalid
     if not task_ids:
         return indexes
     try:
@@ -356,7 +361,7 @@ def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=Non
         for task_id in task_ids:
             check_tool_output_index_deadline()
             for root in roots:
-                if root is not None and (path := _linked_index(scope, root, task_id)) is not None:
+                if root is not None and (path := _linked_index(scope, root, task_id, invalid)) is not None:
                     indexes[task_id] = path
                     break
         missing = task_ids - indexes.keys()
@@ -372,9 +377,12 @@ def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=Non
                 path = _verified_index(scope, task_id, result["paths"][0])
                 if path is not None:
                     indexes[task_id] = path
+            if result["paths"] and task_id not in indexes:
+                invalid.add(task_id)
     # keep: 定位库不可读时保留已经核实的任务，未核实的轮次留在待办。
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         logging.getLogger(__name__).warning("TOOL_INDEX_LOCATOR_UNREADABLE error=%s", type(exc).__name__)
+        invalid.update(task_ids - indexes.keys())
     return indexes
 
 
