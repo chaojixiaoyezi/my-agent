@@ -262,3 +262,16 @@ def test_history_yield_after_dispatch(tmp_path, kind, n, monkeypatch):
 
     monkeypatch.setattr(repo, "_advance_history_index_slice", exhausted)
     _assert_dispatch(repo, service, _tick(service, 1002), job, 1002)
+
+
+@histories
+def test_active_schedule_shortcuts_retirement(tmp_path, kind, n, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery as wake
+
+    agent, repo, _, job = _history_case(tmp_path, kind, n)
+    home, seen, roots = agent.home_paths.owner_home_dir, [], wake._retirement_store_roots
+    monkeypatch.setattr(wake, "_retirement_store_roots", lambda *a: seen.append(1) or roots(*a))
+    assert wake.owner_retirement_readiness(home) == wake.OwnerRetirementState.PRESENT
+    repo.pause_job(job["job_id"], expected_version=job["version"], now=930)
+    wake.owner_retirement_readiness(home)
+    assert seen == [1], seen
