@@ -320,20 +320,18 @@ class PathAccessPolicy:
     ) -> PathAccessPolicy:
         memo: dict[str, Path] = {}
         normalized_mode = normalize_path_access_mode(mode)
-        home = _current_user_home()
-        roots = _resolve_dangerous_roots(dangerous_roots or DEFAULT_DANGEROUS_PATH_ROOTS, memo)
         scope = _resolve_normalized_root(owner_scope_root, memo) if owner_scope_root else None
+        home = _current_user_home() if scope is None else None
+        if home is not None:
+            memo[str(home)] = home
+        roots = _resolve_dangerous_roots(dangerous_roots or DEFAULT_DANGEROUS_PATH_ROOTS, memo)
         # 当前用户 home 的整根放行只属于无 owner scope 的本地管理员：root 部署时否则会误伤
         # /root/my-agent-src。远程 owner 必须保留 /root 等宿主 home 危险根；它自己的数据目录会先经
         # MY_AGENT_HOME + owner_scope_root 窄白名单放行，不能借宿主进程身份读取 /root/secret。
-        if scope is None:
-            roots = tuple(root for root in roots if root is not None and root != home)
-        else:
-            roots = tuple(root for root in roots if root is not None)
-        roots = _share_resolved_roots(tuple(dict.fromkeys(roots)))
+        roots = _share_resolved_roots(tuple(dict.fromkeys(root for root in roots if root != home)))
         data_root = _resolve_normalized_root(agent_home_root, memo) if agent_home_root else None
         if data_root is None:
-            data_root = _home_root_from_owner_scope(scope) if scope else _my_agent_home_root()
+            data_root = (_data_root_above(scope) if scope else None) or _my_agent_home_root()
         exclusive = tuple(dict.fromkeys(path for value in host_exclusive_roots if (path := _resolve_normalized_root(value, memo)) is not None))
         workspaces = tuple(dict.fromkeys(path for value in workspace_roots if (path := _resolve_normalized_root(value, memo)) is not None))
         return cls(mode=normalized_mode, dangerous_roots=roots, owner_scope_root=scope, agent_home_root=data_root,
@@ -909,7 +907,7 @@ def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) ->
     if settled is not None and "kinds_now" in vars(settled) and os.name == "posix":
         groups: dict[Path, list[Path]] = {}
         for key, raw in paths.items():
-            if key in UNINHERITABLE_ROOT_DIRS or key in memo:
+            if key in memo or key in UNINHERITABLE_ROOT_DIRS or key in DEFAULT_DANGEROUS_PATH_ROOTS:
                 continue
             if raw.anchor == "/" and raw.name and ".." not in raw.parts:
                 groups.setdefault(raw.parent, []).append(raw)
@@ -928,7 +926,8 @@ def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) ->
     for key, raw in paths.items():
         try:
             if key not in memo:
-                memo[key] = _system_root_path(key) if key in UNINHERITABLE_ROOT_DIRS else _resolve_root_path(raw)
+                system = key in UNINHERITABLE_ROOT_DIRS or key in DEFAULT_DANGEROUS_PATH_ROOTS
+                memo[key] = _system_root_path(key) if system else _resolve_root_path(raw)
             result.append(memo[key])
         except (OSError, RuntimeError, ValueError):  # absent: 当前声明没有可解析的位置，其他声明继续有效。
             continue
@@ -973,20 +972,6 @@ def _my_agent_home_root() -> Path | None:
         return _resolve_root_path(Path(os.path.expandvars(raw)).expanduser())
     except (OSError, RuntimeError, ValueError):
         return None
-
-
-# LLM: 从已可信的owner_scope_root向上反推规范my-agent数据根目录，兼容未导出MY_AGENT_HOME的自定义宿主根。
-# 函数用途: 根据owner专属目录路径推导所属的my-agent宿主根目录。
-def _home_root_from_owner_scope(owner_scope_root: Path) -> Path | None:
-    """Derive the canonical my-agent home from an already trusted owner path.
-
-    Runtime configs may point at a non-default home without exporting
-    ``MY_AGENT_HOME``.  The owner scope itself is the structured authority, so
-    shared/cross-owner decisions must not fall back to a process-global env
-    guess.
-    """
-
-    return agent_home_root_for_owner(owner_scope_root) or _my_agent_home_root()
 
 
 # LLM: 任何需要区分"用户工作目录"与"my-agent 运行记录区"的模块都必须用这一个推导，
