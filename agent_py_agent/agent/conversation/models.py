@@ -79,8 +79,7 @@ THREAD_TASK_LINK_INACTIVE_STATUSES = frozenset(
 THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES = frozenset(
     {*THREAD_TASK_LINK_INACTIVE_STATUSES, "interrupted"}
 )
-# 本版调度首次建立监控运行任务链接时写入的归属标记（ThreadTaskLink.pack_origin），之后不改；只有带它的
-# 已结算记录才打包进本户月段。旧版写的链接没有它，旧版重写时也会丢掉它，这些记录永远留散件。
+# 本版调度和前台晋升首次建链时写入的打包标记。旧调度根链接另按运行号和建链字段识别。
 TASK_LINK_PACK_ORIGIN = "monitor_run.v1"
 
 # Runtime lifecycle events that belong in the active root turn's structured

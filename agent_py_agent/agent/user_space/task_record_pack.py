@@ -1,12 +1,12 @@
-"""本版调度建立的监控运行任务记录（TaskLink）和它的历史成员，结算满宽限后成对打包进本户月段，读回核对后删原件。
+"""监控运行任务记录（TaskLink）和它的历史成员，结算满宽限后成对打包进本户月段，读回核对后删原件。
 
 热路径照旧写原文件。打包门、月段和修订号与每轮文件打包（turn_file_pack）同一套：已装版本已升代、无导回、
 本户 K0 见证已确认才写；修订号带原 mtime、权限和摘要。一对的次序固定：两帧追加并发表 → 读回逐字节核对 →
 先在线程 JSON 锁内核 inode 删成员 → 再借原转场锁、持记录 JSON 锁核 inode 删记录，最后删它的 JSON 锁。
 先删成员：中途崩溃只会留下“记录在、成员已打包”，1208/1117 的 heal 只把“成员在、记录缺”的当幽灵，不会误删。
 
-只打包带本版归属标记的记录（ThreadTaskLink.pack_origin，调度首次建链时写入，之后不改）；旧版写的、或被旧版
-重写丢了标记的都留散件（主人 12-18：旧件只保证能读）。会话库有两处：户级 conversations/，和真实运行实际写的
+除本版首次建链时写入打包标记的记录外，还接收旧版调度用运行号直接建的根链接。
+会话库有两处：户级 conversations/，和真实运行实际写的
 workspace/runtime/workspaces/<scope>/conversations/ 工作区会话库；两处同一套规则，月段键是相对户根的原路径。结算证明复用运行工作区锁退役的同一组既有事实：链接已
 关闭且静置满宽限、不在活动集、控制面执行态不含它、无待投 guidance/wake、调度库没有它的活动运行或待停。
 
@@ -20,6 +20,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -245,7 +246,7 @@ def _pair_for(root, store, task_id, link, page):
     manifest = task_history._read(history, ("index.json",))
     parts = (*relative, *task_history._member_parts(task_id))
     try:
-        member = _read_leaf(root, parts[:-1], parts[-1], page.now, page.activated_ns)
+        member = _read_leaf(root, parts[:-1], parts[-1], page.now, page.activated_ns if "pack_origin" in link else 0)
     except FileNotFoundError:  # absent: the member original is gone (packed earlier); its packed copy is read next
         member = None
     if member is not None:
@@ -265,13 +266,12 @@ def _pair_for(root, store, task_id, link, page):
 
 def _discover(root, store, after, page, held, busy):
     """一个物理续点走完本户全部会话库：先户级会话库，再 workspace/runtime/workspaces 下逐个工作区会话库；库按目录
-    物理次序，库内名字也按物理次序，不全列、不排序。只取带本版归属、已关闭、静置满宽限且结算事实齐全的一对。
+    物理次序，库内名字也按物理次序，不全列、不排序。只取归属明确、已关闭、静置满宽限且结算事实齐全的一对。
 
     每次列目录（含没有 tasks/ 的工作区那一次探查）记一个目录项额度，目录流实际读过的每一项（含冷续点重放跳过的、
     点名和锁）也各记一个，看名字的代价随读出预付；额度、对数、字节或时间用尽即交还，领到还没看的库名和名字随续点
     保存，下页先看、不再记账。目录流一项也没读又没到底（流缓存满被推迟）就让出本页。每页至少读一项或看一个名字
-    才交还，一开页就超时也前进。旧件
-    （没有本版归属）只看一眼，不打包。after 是上页续点（空即从头）；store 是户级会话库（可空，用到才开）。
+    才交还，一开页就超时也前进。after 是上页续点（空即从头）；store 是户级会话库（可空，用到才开）。
     返回 (续点, 是否走完一遍)。"""
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
     from ..conversation.models import TASK_LINK_PACK_ORIGIN, THREAD_TASK_LINK_INACTIVE_STATUSES
@@ -339,16 +339,28 @@ def _discover(root, store, after, page, held, busy):
             continue
         if name.startswith(".") or not name.endswith(".json"):
             continue
+        # 1208 直接拿 srun_ + uuid4.hex 建链。只给完整运行号取消启用时间预筛，派生号和普通问题不走这里。
+        task_id = name[:-5]
+        scheduled = re.fullmatch(r"srun_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}", task_id)
         try:
-            read = _read_leaf(root, parts, name, page.now, page.activated_ns)
+            read = _read_leaf(root, parts, name, page.now, 0 if scheduled else page.activated_ns)
         except FileNotFoundError:  # absent: listed, then deleted or renamed before the read; no file is left to keep
             continue
         except OSError as exc:
             page.keep(f"record_unreadable:{type(exc).__name__}")  # 产品规则：读不了就证不了可打包，留着并计数
             continue
-        link = _json(read[1]) if read is not None else None
-        task_id = name[:-5]
-        if (link is None or link.get("pack_origin") != TASK_LINK_PACK_ORIGIN or link.get("task_id") != task_id
+        if read is None:
+            continue
+        try:
+            link = _json(read[1])
+        except ValueError:  # keep: 单条坏记录原地保留，不能挡住同页后续记录
+            page.keep("record_unreadable:ValueError")
+            continue
+        older = (scheduled and "pack_origin" not in link and link.get("work_kind") == ""
+                 and link.get("cancellation_scope") == "foreground" and "host_user_origin" not in link)
+        if not older and (link.get("pack_origin") != TASK_LINK_PACK_ORIGIN or read[0].st_mtime_ns <= page.activated_ns):
+            continue
+        if (link.get("task_id") != task_id
                 or str(link.get("status") or "") not in THREAD_TASK_LINK_INACTIVE_STATUSES
                 or not isinstance(link.get("thread_id"), str) or not link["thread_id"]):
             continue

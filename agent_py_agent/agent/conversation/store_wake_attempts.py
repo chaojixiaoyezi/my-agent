@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -109,6 +110,19 @@ class WakeQuarantineResult:
     settled: WakeSignal | None
     source_unreadable: bool = False
     ledger_preserved_at: str = ""
+
+
+def _discard_attempt(path: Path, transition) -> None:
+    unlink_quietly(path)
+    # 删账可能没成功。仍在原锁内查缺，松手时由写者核对身份再收空锁。
+    try:
+        if path.with_suffix(".json.lock").lstat().st_size == 0:
+            try:
+                path.lstat()
+            except FileNotFoundError:  # absent: 尝试账确已清掉，可以随此次解锁退掉空锁
+                transition.finished()
+    except OSError as exc:  # keep: 无法核实原件或锁时留下锁，不影响已完成的唤醒结算
+        logging.getLogger(__name__).warning("WAKE_ATTEMPT_LOCK_KEPT path=%s reason=%s", path, exc)
 
 
 # LLM: 只持有 storage、定位 pending 文件的回调和两个结掉观察的回调（按观察 ID / 按 wake_signal_id）；不访问整个 Store，
@@ -216,8 +230,8 @@ class WakeAttemptStore:
     # 函数用途: 删掉一条唤醒的尝试账；会删文件。
     def discard(self, wake_signal_id: str) -> None:
         path = self.storage.wake_attempt_path(wake_signal_id)
-        with locked_file_transition(path):
-            unlink_quietly(path)
+        with locked_file_transition(path) as transition:
+            _discard_attempt(path, transition)
 
     # LLM: 按一次尝试的判定推进状态并清掉 in_flight；成功直接删除尝试账。只有计数失败才更新 last_error。
     #   verdict 必须已按本次批大小经 verdict_for_batch 改写。连续不计数满提醒窗口时在同一把锁里记下提醒
@@ -229,7 +243,7 @@ class WakeAttemptStore:
         cancelled_cutoff_claim: str = "",
     ) -> WakeAttemptOutcome:
         path = self.storage.wake_attempt_path(signal.wake_signal_id)
-        with locked_file_transition(path):
+        with locked_file_transition(path) as transition:
             ledger = self._read_ledger(path, signal)
             # 仅把这次已领取且仍在途的单条截断取消记作同因失败。停机标记与这里共用原账锁。
             if cancelled_cutoff_claim and verdict.reason_code == WAKE_REASON_RUN_CANCELLED:
@@ -240,7 +254,7 @@ class WakeAttemptStore:
                     verdict = WakeAttemptVerdict(WAKE_VERDICT_FAILURE, WAKE_REASON_RUN_CANCELLED)
             state = next_poison_state(_ledger_state(ledger), verdict, now=now)
             if state == WakePoisonState():
-                unlink_quietly(path)
+                _discard_attempt(path, transition)
                 return WakeAttemptOutcome(state, None)
             host_park = verdict.kind == WAKE_VERDICT_NEUTRAL and verdict.reason_code == WAKE_REASON_HOST_RESTART_PARK
             alert = None if host_park else stall_alert(state, now=now)

@@ -3774,7 +3774,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         state['wake_ledger_pack'] = report
         state['continuation_pending'] |= report['pending']
 
-    # 本版调度建立的监控运行任务记录（带打包归属）和它的历史成员，结算满宽限后成对打包进本户月段；旧版写的不打包。
+    # 有归属的任务记录（含旧版调度根链接）和它的历史成员，结算满宽限后成对打包进本户月段。
     # 一拍一页，自带升代门、保全和休息期。
     def advance_task_record_pack(state):
         if not state_locked or not _canonical_owner_home(home):

@@ -4312,10 +4312,11 @@ def _lane_has_backlog(report):
 # 函数用途: 从 owner 维护标记取出各存储通道的游标文本与本片的积压通道集合。
 def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
     storage = marker.get("storage_maintenance")
-    reports = storage.get("lane_reports") if isinstance(storage, dict) else None
-    cursors = storage.get("cursors") if isinstance(storage, dict) else None
-    if not isinstance(reports, dict) or not isinstance(cursors, dict):
+    if not isinstance(storage, dict):
         return {}, frozenset()
+    reports, cursors = storage.get("lane_reports"), storage.get("cursors")
+    if not isinstance(reports, dict) or not isinstance(cursors, dict):
+        reports, cursors = {}, {}  # 首片可能只发布了独立打包续点
     pending = storage.get("pending_kinds")
     checks = storage.get("projection_check_pending")
     observed = {kind: json.dumps(_settled_progress(cursor), sort_keys=True, default=str)
@@ -4324,6 +4325,11 @@ def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
                         if (not isinstance(pending, list) or kind in pending)
                         and (not isinstance(checks, list) or kind not in checks)
                         and _lane_has_backlog(report))
+    # 成对打包单独记续点。只在还有下页且游标前进时，和其它积压一样按本拍 CPU 份额续作。
+    packing = storage.get("task_record_pack")
+    if isinstance(packing, dict) and packing.get("pending") is True and isinstance(packing.get("cursor"), dict):
+        observed["task_record_pack"] = json.dumps(_settled_progress(packing["cursor"]), sort_keys=True)
+        backlog |= {"task_record_pack"}
     return observed, backlog
 
 
