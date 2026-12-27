@@ -69,6 +69,9 @@ def write_comparison(one: dict, ten: dict, max_extra_calls: int, out: TextIO) ->
         over = delta > max_extra_calls
         writer.writerow((*key, small[key], large[key], delta, "是" if over else "否"))
         exceeded |= over
+    if one.get("log_errors") or ten.get("log_errors"):
+        print("网关日志有异常，比较只供定位。请核对两档的 log_errors 和网关日志。", file=sys.stderr)
+        return 2
     return int(exceeded)
 
 

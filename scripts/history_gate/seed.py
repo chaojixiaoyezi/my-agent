@@ -13,7 +13,7 @@ def people():
 
 
 # 函数用途: 若失败，指向保留的运行日志，不把未就绪或提前退出当作零次调用。
-def check_log(path: Path):
+def gateway_errors(path: Path):
     content = path.read_text(encoding="utf-8")
     # 维护摘要可能只给出非零失败数，不另打一行 ERROR。后续成功也不能覆盖这次失败。
     errors = re.findall(
@@ -21,8 +21,14 @@ def check_log(path: Path):
         r'"(?:failed|errors|isolated|refused)"\s*:\s*[1-9]\d*\b).*$',
         content, re.MULTILINE,
     )
-    if errors or "status=stopped" not in content or "drain_complete=true" not in content:
-        raise RuntimeError(f"网关日志异常，见 {path}，错误行 {errors[:3]}")
+    if "status=stopped" not in content or "drain_complete=true" not in content:
+        raise RuntimeError(f"网关缺少完整停机证明，见 {path}，错误行 {errors[:3]}")
+    return errors[:3]
+
+
+def check_log(path: Path):
+    if errors := gateway_errors(path):
+        raise RuntimeError(f"种子网关日志异常，见 {path}，错误行 {errors}")
 
 
 # 函数用途: 问答数量、工具次数及最终应答都来自产品回执。

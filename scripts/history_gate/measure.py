@@ -20,11 +20,11 @@ from scripts.history_gate import make_home
 from scripts.history_gate.compare import write_comparison
 from scripts.history_gate.counter import QUESTIONS, CounterFile, compile_counter
 from scripts.history_gate.gateway import READ_FILES, gateway, isolate
-from scripts.history_gate.seed import answered, check_log, check_tools, people
+from scripts.history_gate.seed import answered, check_tools, gateway_errors, people
 
 
 @contextmanager
-def recorded_gateway(root, calls, log, name):
+def recorded_gateway(root, calls, log, name, errors):
     """每代都单独核验停机证明，合并时保留失败那一代的日志。"""
     path = root / f"{name}.log"
     try:
@@ -34,12 +34,16 @@ def recorded_gateway(root, calls, log, name):
         if path.is_file():
             with path.open("rb") as source:
                 shutil.copyfileobj(source, log)
-    check_log(path)
+    # 未完整停机立即停止。已退出的网关若有业务错误，保留错误并收齐其余诊断窗口，整轮仍判异常。
+    if findings := gateway_errors(path):
+        errors[name] = findings
+        print(f"{name} 网关日志异常，本轮只供定位，见 {log.name}，错误行 {findings}", file=sys.stderr)
 
 
 def windows(root, calls, log, grace_seconds):
     durations = {}
     requests = {}
+    errors = {}
 
     def ask(name, operation, tools):
         start = time.monotonic()
@@ -51,7 +55,7 @@ def windows(root, calls, log, grace_seconds):
     with ExitStack() as stack:
         boot = time.monotonic()
         with calls.phase("warm"):
-            client = stack.enter_context(recorded_gateway(root, calls, log, "gateway"))
+            client = stack.enter_context(recorded_gateway(root, calls, log, "gateway", errors))
             answered(client.ask(), 0)
             client.control("/new")
             # 主用户有一直无法交接的待办，保护期结束后照常测量，维护调用也要计入。
@@ -79,12 +83,12 @@ def windows(root, calls, log, grace_seconds):
 
     # 两次首问必须各自重启，等就绪后整整 20 秒不发请求。
     for name in ("first.1", "first.2"):
-        with recorded_gateway(root, calls, log, name) as client:
+        with recorded_gateway(root, calls, log, name, errors) as client:
             Event().wait(20)
             ask(name, client.ask, 0)
     if len(set(requests.values())) != len(requests):
         raise ValueError(f"测量窗口复用了请求，拒绝比较 {requests}")
-    return durations, requests
+    return durations, requests, errors
 
 
 def select_samples(totals):
@@ -112,12 +116,13 @@ def measure(tree, cache, count, scale):
             from agent_py_agent.cli.gateway_loops import STARTUP_GRACE_WINDOW_SECONDS
 
             with log.open("wb") as output:
-                durations, requests = windows(root, calls, output, STARTUP_GRACE_WINDOW_SECONDS)
+                durations, requests, errors = windows(root, calls, output, STARTUP_GRACE_WINDOW_SECONDS)
             samples = calls.rows()
             chosen = select_samples(calls.totals)
             rows = {name: samples[key] for name, key in chosen.items()}
             totals = {name: calls.totals[key] for name, key in chosen.items()}
             result = {"conversations": count, "tree": str(tree), "home": manifest,
+                      "log_errors": errors,
                       "requests": {name: requests[chosen[name]] for name in QUESTIONS},
                       "seconds": {name: durations[key] for name, key in chosen.items()},
                       "samples": {"chosen": chosen, "totals": calls.totals, "seconds": durations, "requests": requests},
@@ -163,7 +168,7 @@ def main():
 
     small = collect(1)
     if args.one_home:
-        return 0
+        return 2 if small["log_errors"] else 0
     return write_comparison(small, collect(10), args.max_extra_calls, sys.stdout)
 
 

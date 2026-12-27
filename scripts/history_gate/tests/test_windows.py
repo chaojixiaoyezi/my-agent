@@ -10,7 +10,7 @@ from scripts.history_gate import measure
 from scripts.history_gate.compare import write_comparison
 from scripts.history_gate.counter import QUESTIONS
 from scripts.history_gate.measure import select_samples
-from scripts.history_gate.seed import check_tools
+from scripts.history_gate.seed import check_log, check_tools
 
 
 def test_each_first_has_its_own_ready_gateway_and_no_intervening_request(monkeypatch):
@@ -41,14 +41,15 @@ def test_each_first_has_its_own_ready_gateway_and_no_intervening_request(monkeyp
             events.append(command)
 
     @contextmanager
-    def record(root, calls, log, name):
+    def record(root, calls, log, name, errors):
         events.append("ready " + name)
         yield Client()
         events.append("stop " + name)
 
     monkeypatch.setattr(measure, "recorded_gateway", record)
     monkeypatch.setattr(measure, "Event", Clock)
-    _, requests = measure.windows(None, Calls(), None, 180)
+    _, requests, errors = measure.windows(None, Calls(), None, 180)
+    assert not errors
     assert set(requests) == {f"{name}.{n}" for name in QUESTIONS for n in (1, 2)}
     assert events.count(("local-agent", 5)) == events.count(("local-agent", 1)) == 2
     assert events.count(("terminal", 0)) == events.count((measure.people()[0], 0)) == 2
@@ -58,6 +59,30 @@ def test_each_first_has_its_own_ready_gateway_and_no_intervening_request(monkeyp
         "stop gateway", "ready first.1", 20, "first.1", ("local-agent", 0), "stop first.1",
         "ready first.2", 20, "first.2", ("local-agent", 0), "stop first.2",
     ]
+
+
+def test_finished_gateway_retains_diagnostics_without_accepting_a_bad_seed_or_partial_stop(tmp_path, monkeypatch):
+    errors = {}
+    summary = '[gateway-owner-maintenance] {"failed": 19, "ran": 21}'
+    stop = "status=stopped drain_complete=true"
+
+    @contextmanager
+    def serve(root, preload, *, log_name):
+        yield
+        (root / log_name).write_text(f"{summary}\n{stop}\n", encoding="utf-8")
+
+    monkeypatch.setattr(measure, "gateway", serve)
+    with (tmp_path / "combined.log").open("wb") as log:
+        with measure.recorded_gateway(tmp_path, measure.CounterFile(tmp_path, tmp_path), log, "gateway", errors):
+            assert not errors
+        assert errors == {"gateway": [summary]}
+        with pytest.raises(RuntimeError, match="failed"):
+            check_log(tmp_path / "gateway.log")
+        stop = "status=stopped drain_complete=false"
+        with pytest.raises(RuntimeError, match="完整停机"):
+            with measure.recorded_gateway(tmp_path, measure.CounterFile(tmp_path, tmp_path), log, "first.1", errors):
+                assert "first.1" not in errors
+    assert (tmp_path / "combined.log").read_text(encoding="utf-8").count(summary) == 2
 
 
 def test_keeps_the_cheaper_whole_request_including_first():
@@ -86,6 +111,10 @@ def test_new_windows_use_the_same_32_call_boundary(window):
     report = StringIO()
     assert write_comparison(one, profile(45000, 3033), 32, report) == 1
     assert f"{window}\towner_scan\t合计\t\t3000\t3033\t33\t是" in report.getvalue()
+    one["log_errors"] = {"gateway": ['{"failed": 19}']}
+    diagnostic = StringIO()
+    assert write_comparison(one, profile(45000, 3033), 32, diagnostic) == 2
+    assert diagnostic.getvalue() == report.getvalue()
 
 
 def test_five_successful_reads_require_five_distinct_turns(tmp_path):
