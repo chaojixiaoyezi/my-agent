@@ -39,6 +39,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
@@ -2052,6 +2053,19 @@ class _RetirementRead:
                 if self.witnesses.setdefault(scope + relative.as_posix(), observed) != observed:
                     raise BlockingIOError("owner retirement witness generation changed")
         return stamp
+
+    @contextmanager
+    def locator_probe(self, home):
+        from .user_space.home_indexes import task_ref_lookup_scope
+
+        if self.stamp(home / "cache" / "task_locator.sqlite3") is None:
+            yield None, None
+            return
+        scope = task_ref_lookup_scope(home)
+        with _quiescent_probe_connection(home, deadline=self.deadline, database=scope.projection) as conn:
+            if conn is not None:
+                conn.execute("BEGIN")
+            yield conn, scope.owner_id
 
     def verify(self):
         for path, directory in tuple(self.stamps):
@@ -4507,6 +4521,54 @@ def unfinished_task_ids(
 
 
 @dataclass
+class _WakeSlice:
+    deadline: float
+    resources: ExitStack = field(default_factory=ExitStack)
+    locator: tuple | None = None
+    unavailable: OSError | ValueError | sqlite3.Error | None = None
+    folders: dict[Path, set[str] | None] = field(default_factory=dict)
+    streams: dict[tuple[str, Path], bool] = field(default_factory=dict)
+
+    @contextmanager
+    def locator_probe(self, home):
+        check_io_deadline(self.deadline)
+        if self.unavailable is not None:
+            raise self.unavailable.with_traceback(None)
+        try:
+            if self.locator is None:
+                self.locator = self.resources.enter_context(_RetirementRead(self.deadline).locator_probe(home))
+            yield self.locator
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            # 打不开或读锁忙只等一次；单行错误仍由当前任务处理。
+            if self.locator is None or classify_sqlite_operational_error(exc) == "bounded_backoff":
+                self.unavailable = exc
+            raise
+
+    def missing(self, path):
+        names = self.folders.get(path.parent)
+        # 忽略大小写或分解重音的文件系统上，可能同名的仍按原路径核对。
+        return names is not None and unicodedata.normalize("NFD", path.name.casefold()) not in names
+
+    def link_generation(self, home, path, wanted):
+        folder = path.parent
+        if wanted > 1 and folder not in self.folders:
+            root = home if folder.is_relative_to(home) else folder
+            limit = min(wanted, STORAGE_LANE_SLICE_ENTRIES)
+            self.folders[folder] = None
+            try:
+                names = nofollow_fs.list_names_beneath(root, folder.relative_to(root).parts, limit=limit + 1)
+                if len(names) <= limit:
+                    self.folders[folder] = {unicodedata.normalize("NFD", n.casefold()) for n in names}
+            # keep: WAKE_LINK_LIST_DENIED 目录只给了搜索权时仍可按原名读取。
+            except PermissionError as exc:
+                _LOGGER.warning("WAKE_LINK_LIST_DENIED path=%s error=%s，本片按任务名逐个核对", folder, exc)
+        if self.folders.get(folder) is None:
+            return _task_run_link_generation(path)
+        # 名字在目录里时直接用正文读前、读后的核验取代次。
+        return () if self.missing(path) else None
+
+
+@dataclass
 class UnfinishedTaskCursor:
     owner_home: Path
     conversation_tasks_dir: Path | None
@@ -4516,6 +4578,7 @@ class UnfinishedTaskCursor:
     remaining: int = 0
     deadline: float = 0.0
     pending_read: Callable | None = field(default=None, repr=False)
+    current: _WakeSlice | None = field(default=None, repr=False)
 
     def advance(self):
         if self.pending_read is None:
@@ -4617,6 +4680,7 @@ def unfinished_task_ids_slice(
     cursor.deadline = deadline
     cursor.remaining = max(1, entry_limit)
     remaining_bytes = STORAGE_LANE_SLICE_BYTES
+    current = cursor.current = _WakeSlice(deadline)
     try:
         while cursor.remaining > 0 and remaining_bytes > 0:
             if time.monotonic() >= deadline:
@@ -4634,6 +4698,14 @@ def unfinished_task_ids_slice(
     except (OSError, ValueError, sqlite3.Error):
         cursor.steps = None
         return UnfinishedTaskScan(stop_reason="source_unreadable")
+    finally:
+        cursor.current = None
+        current.unavailable = None
+        try:
+            current.resources.close()
+        # keep: WAKE_LOCATOR_CHANGED 片末探针发现换库，已核实的原件仍有效，下一片重开。
+        except sqlite3.DatabaseError as exc:
+            _LOGGER.warning("WAKE_LOCATOR_CHANGED path=%s error=%s，下一片重新定位", owner_home, exc)
     return UnfinishedTaskScan(cursor=cursor)
 
 
@@ -4839,7 +4911,7 @@ def _unfinished_task_scan_steps(cursor, queue):
             if not _wake_task_name_valid(task_run["task_id"]) or task_run["task_id"] in deferred:
                 continue
             outcome = yield from _reconcile_terminal_conversation_task_run(
-                repo, task_run, page, namespace=namespace, reader=cursor.reader,
+                repo, task_run, page, namespace=namespace, cursor=cursor, wanted=len(closeout_ids),
             )
             runtime_db_busy |= outcome == "task_run_writer_busy"
             if outcome == "task_run_link_unreadable":
@@ -5105,7 +5177,7 @@ def _unfinished_task_states(cursor, task_id, link, stamps):
                 yield path
     # 旧版具名目录只读已有定位投影，不触发目录回填。
     def indexed():
-        parts = _discovery_indexed_state_path(home, task_id, _RetirementRead(cursor.deadline))
+        parts = _discovery_indexed_state_path(home, task_id, cursor.current)
         if parts is not None and len(parts) == 5 and parts[0] in ("runs", "tasks"):
             path = home.joinpath(*parts)
             if path not in checked:
@@ -5174,7 +5246,7 @@ def _unfinished_task_state_fp(path, mode):
         return ()
     if not S_ISREG(st.st_mode) or st.st_nlink != 1:
         raise OSError(f"任务记录不是独立普通文件 {path}")
-    return cache_stat_signature(st)
+    return _directory_metadata(st) if mode == "closeout" else cache_stat_signature(st)
 
 
 def _unfinished_task_dir_fp(directory):
@@ -5438,7 +5510,7 @@ class _TaskRunCloseoutPage:
         return self.stores
 
 
-def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=None, *, namespace=None, reader=None):
+def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=None, *, namespace=None, cursor=None, wanted=1):
     task_id = str(task_run["task_id"] or "").strip()
     if not task_id:
         return
@@ -5451,6 +5523,7 @@ def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=Non
 
         # 锁外只读预检代理树：树终态 CAS 此刻必拒的候选不取任何关联目录锁，下一轮再看。
         task_run_id = str(task_run["task_run_id"] or "")
+        reader = cursor.reader if cursor is not None else None
         if not (reader or repo).preview_task_run_agent_tree(task_run_id=task_run_id)["eligible"]:
             return
         stores = yield from page.prepare_stores()
@@ -5458,7 +5531,7 @@ def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=Non
             snapshot = _task_run_link_snapshot(stores, task_id)
         else:
             snapshot = None
-            for snapshot in _task_run_link_snapshot_steps(stores, task_id, home=repo.db_path.parent):
+            for snapshot in _task_run_link_snapshot_steps(stores, task_id, cursor=cursor, wanted=wanted):
                 if snapshot is not None:
                     break
                 yield
@@ -5500,37 +5573,52 @@ def _task_run_link_snapshot(stores, task_id: str):
 
 
 # 函数用途: 逐工作区收集同一任务的关联状态和提交前需要复核的文件代次。
-def _task_run_link_snapshot_steps(stores, task_id: str, *, home=None):
+def _task_run_link_snapshot_steps(stores, task_id: str, *, cursor=None, wanted=1):
     """锁外完成规范关联解析。读期间换代或关联存在但无法读出时放弃本次补关。"""
     statuses: set[str] = set()
     generations = []
     for store in stores:
-        yield
         path = store.storage.task_path(task_id)
-        generation = _task_run_link_generation(path)
-        yield
+        generation = ()
+        if cursor is None or not cursor.current.missing(path):
+            yield
+            generation = (_task_run_link_generation(path) if cursor is None
+                          else cursor.current.link_generation(cursor.owner_home, path, wanted))
         if generation:
-            if home is None:
+            yield
+        if cursor is not None and generation != ():
+            observed, payload = _unfinished_task_record(cursor.owner_home, path, "closeout", task_id)
+            if generation and observed != generation:
+                return None
+            generation = observed
+        if generation:
+            if cursor is None:
                 link = store.tasks.load(task_id)
+                if link is None or _task_run_link_generation(path) != generation:
+                    return None
             else:
                 from .conversation.models import ThreadTaskLink
 
-                # 仅在补关页出现的任务也要核对原始归属，类型化的关联不保留 owner_id。
-                _, payload = _unfinished_task_record(home, path, "link", task_id)
-                if payload is None:
-                    return None
                 link = ThreadTaskLink.from_dict(payload)
-            if link is None or _task_run_link_generation(path) != generation:
-                return None
-            statuses.add(str(link.status))
+        elif cursor is not None:
+            from .conversation.store_tasks import _read_task_link
+            from .user_space import read_packed_task_files
+
+            packed = read_packed_task_files((path,), streams=cursor.current.streams)
+            link, error = _read_task_link(path, task_id, packed=packed) if packed else (None, None)
+            del packed
+            if error is not None:
+                raise DataCorruptionError(error["message"])
+            if any(cursor.current.streams.values()):
+                yield
         else:
             # 已结算并打包进本户月段的记录：原件缺失且确有打包件时才经 load 读出（读不了抛错，本次放弃）；没有打包件
             # 不多读原件。代次仍按原件缺失比较，迟到写放回散件会改变代次，提交门随即拒绝。
             from .user_space import read_packed_task_files
 
             link = store.tasks.load(task_id) if read_packed_task_files((path,)) else None
-            if link is not None:
-                statuses.add(str(link.status))
+        if link is not None:
+            statuses.add(str(link.status))
         generations.append((path, generation))
     yield statuses, generations
 
@@ -6211,19 +6299,13 @@ def _discovery_state_path(home, raw):
 
 def _discovery_indexed_state_path(home, task_id, read):
     """定位投影只有正提示权；没有记录时保留旧目录续作。"""
-    from .user_space.home_indexes import task_ref_lookup_scope
-
-    if read.stamp(home / "cache" / "task_locator.sqlite3") is None:
-        return None
-    scope = task_ref_lookup_scope(home)
-    with _quiescent_probe_connection(home, deadline=read.deadline, database=scope.projection) as conn:
+    with read.locator_probe(home) as (conn, owner_id):
         if conn is None:
             return None
-        conn.execute("BEGIN")
         for origin in ("publisher", "legacy"):
             rows = conn.execute(
                 "SELECT path FROM task_refs WHERE owner_id=? AND task_id=? AND origin=? LIMIT 2",
-                (scope.owner_id, task_id, origin),
+                (owner_id, task_id, origin),
             ).fetchall()
             if rows:
                 return _discovery_state_path(home, rows[0][0]) if len(rows) == 1 else None

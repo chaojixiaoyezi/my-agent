@@ -176,8 +176,9 @@ def test_closeout_reuses_workspace_setup_and_retains_per_task_commit_proof(tmp_p
     scan = discovery.unfinished_task_ids_slice(home, entry_limit=4096, time_budget=5.0)
     assert scan.complete and scan.cursor is None and scan.task_ids == ()
     assert all(repo.get_task_run(run_id)["closed_at"] > 0 for run_id in task_runs)
+    # 锁外读正文时已核对前后代次，锁内仍逐任务核对全部工作区，缺失的也不能省。
     assert (workspace_setups.total(), generation_reads.total(), namespace_reads.total()) == (
-        w, k * (2 * w + 1), (k + 2) * (w + 1),
+        w, k * w, (k + 2) * (w + 1),
     )
 
 

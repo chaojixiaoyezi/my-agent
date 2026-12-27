@@ -90,14 +90,22 @@ def _locate(path: Path):
     return stream, Path(*parts[:-depth]), "/".join(parts[-depth:])
 
 
-def read_packed_task_files(paths) -> dict[Path, TurnFile]:
+def read_packed_task_files(paths, *, streams: dict[tuple[str, Path], bool] | None = None) -> dict[Path, TurnFile]:
     """同户同流的几个原路径只开一次 owner_state，返回找到的最近发表修订；打包件读不了抛 OSError。
 
     本户从没打包过这个流（没有对应分片目录）时只多一次 stat，不开库。"""
     groups: dict[tuple[str, Path], list[tuple[Path, str]]] = {}
     for path in map(Path, paths):
         located = _locate(path)
-        if located is not None and has_packed_stream(located[1], located[0]):
+        if located is None:
+            continue
+        # 只有显式传入本片记录的只读扫描共用目录检查，其他调用仍逐个看刚发表的月段。
+        present = streams.get(located[:2]) if streams is not None else None
+        if present is None:
+            present = has_packed_stream(located[1], located[0])
+            if streams is not None:
+                streams[located[:2]] = present
+        if present:
             groups.setdefault(located[:2], []).append((path, located[2]))
     found: dict[Path, TurnFile] = {}
     for (stream, root), items in groups.items():
