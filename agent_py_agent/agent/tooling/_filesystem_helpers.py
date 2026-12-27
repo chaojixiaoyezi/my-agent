@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 from ..common.cancellation import raise_if_cancelled
-from ..common.step_looks import step_real_path
 from ..common.text_file_window import artifact_stats as _artifact_stats
 from ..concurrency.daemon_executor import (
     DeferredCall,
@@ -627,15 +626,6 @@ def _discovery_result_envelope(
 
 def _ignored_discovery_fallback_notice() -> str:
     return _IGNORED_DISCOVERY_FALLBACK_NOTICE
-
-
-def _normalized_workspace_roots(primary: Path, roots: list[Path] | None) -> list[Path]:
-    resolved: list[Path] = []
-    for raw in [primary, *(roots or [])]:
-        path = step_real_path(raw)
-        if path not in resolved:
-            resolved.append(path)
-    return resolved
 
 
 # LLM: 仅把运行控制/状态投影转为结构化指引；runner 显式交给模型的 context bundle 必须可按普通文件读取。

@@ -8,15 +8,26 @@ import pytest
 
 from agent_py_agent.agent import path_access_policy as policy
 from agent_py_agent.agent.agent_core._tool_loop_service import _conversation_visible_write_roots
-from agent_py_agent.agent.capability.agents_source_files import AgentsContractError, read_source_bytes, source_descriptor
+from agent_py_agent.agent.capability.agents_source_files import (
+    AgentsContractError,
+    read_source_bytes,
+    source_descriptor,
+)
 from agent_py_agent.agent.common import step_looks as looks
 from agent_py_agent.agent.common.home_paths import canonical_task_root
 from agent_py_agent.agent.common.process_spawn import spawn_run
-from agent_py_agent.agent.contracts.gates.path_url_command import PathUrlCommandFacts, evaluate_path_url_command_gate
+from agent_py_agent.agent.contracts.gates.path_url_command import (
+    PathUrlCommandFacts,
+    evaluate_path_url_command_gate,
+)
 from agent_py_agent.agent.conversation.workspace_paths import validated_durable_work_path
 from agent_py_agent.agent.io.sqlite_scope import release_idle_scope_connections
 from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
-from agent_py_agent.agent.tooling._filesystem_read import FileSystemAccessOptions, PathAccessError, ReadFileTool
+from agent_py_agent.agent.tooling._filesystem_read import (
+    FileSystemAccessOptions,
+    PathAccessError,
+    ReadFileTool,
+)
 from agent_py_agent.agent.tooling.workspace_scopes import authoritative_workspace_scopes
 from agent_py_agent.agent.tooling.write_boundary import resolved_write_roots
 
@@ -56,6 +67,7 @@ def test_one_look_per_level(owner, monkeypatch, n):
         for _ in range(n):
             assert len(tuple(looks.path_chain(task))) == len(task.parts)
             assert looks.step_real_path(owner, strict=True) == owner
+            assert looks.workspace_roots(owner, [task, owner, str(task)]) == [owner, task]
             assert _views(owner, task) == ((f"workspace:{task}",), [str(task)])
     assert calls == Counter(map(str, (*task.parents, task, owner / "tasks")))
 
@@ -117,6 +129,7 @@ def test_repointed_parent(owner, boundary):
         assert _views(owner, task) == ((f"workspace:{other}",), [str(other)])
         with pytest.raises(AgentsContractError):
             read_source_bytes(task / "file")
+        assert looks.workspace_roots(owner, [task]) == [owner, other]
         assert (other / "file").read_bytes() == b"other"
 
 
@@ -291,3 +304,25 @@ def test_lock_folder_reused_but_creation_and_lock_verify_live(owner, n, monkeypa
         with pytest.raises(fs.NoFollowPathError):
             fs.ensure_private_dir(folder / "new")
         assert not (owner / "absent").exists()
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_existing_workspace_uses_current_directory_proof(owner, n, monkeypatch):
+    from agent_py_agent.agent.conversation.workspace_context import (
+        WorkspaceDirectoryError,
+        validate_workspace_directory,
+    )
+
+    folder = owner / "workspace"
+    folder.mkdir()
+    calls, original = [], type(folder).is_dir
+    monkeypatch.setattr(type(folder), "is_dir", lambda path: calls.append(path) or original(path))
+    with sqlite_wakeup():
+        for _ in range(n):
+            assert validate_workspace_directory(folder, owner_home=owner, is_admin=False) == folder
+        if hasattr(os, "O_NOFOLLOW_ANY"):
+            assert folder not in calls
+        folder.rename(owner / "prior")
+        folder.symlink_to(owner.parent)
+        with pytest.raises(WorkspaceDirectoryError):
+            validate_workspace_directory(folder, owner_home=owner, is_admin=False)

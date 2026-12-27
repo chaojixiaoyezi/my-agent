@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..common.step_looks import step_real_path
+from ..common.step_looks import workspace_roots as _normalized_workspace_roots
 from ..io.sqlite_probe import is_sqlite_file
 from ..path_access_policy import (
     HOST_FILE_DENIAL_CODES,
@@ -31,7 +32,6 @@ from ..user_space.owner_quota import (
     reconcile_owner_quota_slice,
 )
 from ._filesystem_helpers import (
-    _normalized_workspace_roots,
     _required_path,
 )
 from .filesystem_artifact_guard import (

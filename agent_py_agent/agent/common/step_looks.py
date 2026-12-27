@@ -365,6 +365,12 @@ def step_real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Pat
     return target if step_is_real(target, strict=strict) else target.resolve(strict=strict)
 
 
+def workspace_roots(primary: Path, roots: list[str | Path] | None) -> list[Path]:
+    """先按声明拼写合并，再按真实路径去重，主目录始终排第一。"""
+    names = dict.fromkeys(os.fspath(path) for path in (primary, *(roots or ())))
+    return list(dict.fromkeys(step_real_path(name) for name in names))
+
+
 def directory_without_links(target: Path) -> bool:
     # absent: 只有内核能一次校验目录全链时，才跳过调用方的目录检查。
     return hasattr(os, "O_NOFOLLOW_ANY") and is_real_path(target, strict=True)
