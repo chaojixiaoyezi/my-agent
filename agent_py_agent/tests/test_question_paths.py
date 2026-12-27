@@ -1,6 +1,5 @@
 """同一步只问一次目录身份。执行、换步和自己改名后仍按磁盘裁决。"""
 import os
-import subprocess
 import sys
 from collections import Counter
 from types import SimpleNamespace
@@ -12,6 +11,7 @@ from agent_py_agent.agent.agent_core._tool_loop_service import _conversation_vis
 from agent_py_agent.agent.capability.agents_source_files import AgentsContractError, read_source_bytes, source_descriptor
 from agent_py_agent.agent.common import step_looks as looks
 from agent_py_agent.agent.common.home_paths import canonical_task_root
+from agent_py_agent.agent.common.process_spawn import spawn_run
 from agent_py_agent.agent.contracts.gates.path_url_command import PathUrlCommandFacts, evaluate_path_url_command_gate
 from agent_py_agent.agent.conversation.workspace_paths import validated_durable_work_path
 from agent_py_agent.agent.io.sqlite_scope import release_idle_scope_connections
@@ -60,7 +60,7 @@ def test_one_look_per_level(owner, monkeypatch, n):
     assert calls == Counter(map(str, (*task.parents, task, owner / "tasks")))
 
 
-@pytest.mark.parametrize("boundary", ["step", "tool", "write"])
+@pytest.mark.parametrize("boundary", ["step", "tool", "write", "helper"])
 def test_repointed_parent(owner, boundary):
     task, other = owner / "runs/day/key", owner.parents[1] / "elsewhere"
     other.mkdir()
@@ -77,10 +77,25 @@ def test_repointed_parent(owner, boundary):
         assert read_source_bytes(task / "file")[0] == b"mine"
         assert canonical_task_root(owner, task) == (owner / "runs", task)
         assert validated_durable_work_path(owner, task, "task") == task
-        if boundary == "tool":
-            release_idle_scope_connections()
-        subprocess.run([sys.executable, "-I", "-c",
-                        "import os,sys; p,t=sys.argv[1:]; os.rename(p,p+'.old'); os.symlink(t,p)", task, other], check=True)
+        def swap(params=None, context=None):
+            from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
+
+            task.rename(owner / "old")
+            task.symlink_to(other)
+            return ToolHandlerOutcome("swap", True, "ok")
+
+        if boundary == "helper":
+            with looks.one_step(False):
+                spawn_run([sys.executable, "-I", "-c",
+                           "import os,sys; p,t=sys.argv[1:]; os.rename(p,p+'.old'); os.symlink(t,p)", task, other], check=True)
+        elif boundary == "tool":
+            from agent_py_agent.agent.tooling import registry_invoke as registry
+
+            request = registry.AuthorizedToolDispatchRequest("swap", SimpleNamespace(execute_scoped=swap), {}, owner, None,
+                invocation_context=registry.ToolInvocationContext(runtime_snapshot=None))
+            assert registry.execute_authorized_tool(request).output == "ok"
+        else:
+            swap()
         with pytest.raises(PathAccessError):
             tool.resolve_path(task / "file")
         assert not evaluate_path_url_command_gate(gate).allowed

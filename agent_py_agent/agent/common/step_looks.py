@@ -143,6 +143,16 @@ def forget_all() -> None:
         _STEP.since_ns = time.time_ns()
 
 
+def after_external_change() -> None:
+    """工具或子进程可能换掉任意路径。外层也要失效；正在借用的只读资源仍由原步骤负责释放。"""
+    for looks in (*_STEP.suspended, _STEP.looks):
+        if looks:
+            stack = looks.get(managed_once)
+            looks.clear()
+            if stack is not None:
+                looks[managed_once] = stack
+
+
 def _clear_looks() -> None:
     if _STEP.looks:
         stack = _STEP.looks.pop(managed_once, None)

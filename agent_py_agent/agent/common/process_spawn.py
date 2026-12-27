@@ -25,6 +25,8 @@ import subprocess
 import sys
 from typing import Any
 
+from . import step_looks
+
 # macOS <sys/syslimits.h> 的 OPEN_MAX：libc 的 posix_spawn 文件动作拒绝不小于它的 fd 号（与 RLIMIT_NOFILE 无关），用到时改走原 Popen。
 _DARWIN_OPEN_MAX_FILES = 10240
 # 查找候选可执行文件时跳过、继续试下一个的 errno（与 _posixsubprocess 的 exec 循环相同）。
@@ -233,6 +235,19 @@ def _restored_signals() -> tuple[int, ...]:
 
 # 类用途: 与 subprocess.Popen 行为一致、在 Darwin 上不 fork 当前进程的 Popen 子类。
 class SpawnPopen(subprocess.Popen):
+    def wait(self, timeout=None):
+        try:
+            return super().wait(timeout)
+        finally:
+            step_looks.after_external_change()
+
+    def poll(self):
+        running = self.returncode is None
+        status = super().poll()
+        if running and status is not None:
+            step_looks.after_external_change()
+        return status
+
     # LLM: 参数名与顺序钉住 3.14 POSIX Popen._execute_child（3.11–3.14 同形，测试断言）。契约内的调用在 Darwin 上
     #   直接 posix_spawn；其余（Linux、契约外选项、_spawn_natively 判定不适用）以原参数调用
     #   subprocess.Popen._execute_child（一次性迭代器 args 先转成等价列表）。
