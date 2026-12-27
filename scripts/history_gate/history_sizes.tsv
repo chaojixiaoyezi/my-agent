@@ -1,15 +1,21 @@
-历史类别	1×	10×
-conversations	4500	45000
-task_records	17000	170000
-run_folders	4700	47000
-task_runs	6000	60000
-attempts	10500	105000
-tool_operations	25000	250000
-model_calls	50000	50000
-control_receipts	2600	26000
-finished_background_commands	100	1000
-memory_candidates	1900	19000
-stop_registrations	20	200
-finished_monitor_rounds	300	3000
-skills	30	300
-scripts	20	200
+历史类别	1×	10×	基数
+conversations	4500	45000	会话
+task_records	17000	170000	会话
+run_folders	4700	47000	会话
+task_runs	6000	60000	会话
+attempts	10500	105000	会话
+tool_operations	25000	250000	会话
+model_calls	50000	50000	账户
+control_receipts	2600	26000	会话
+finished_background_commands	100	1000	会话
+memory_candidates	1900	19000	会话
+stop_registrations	20	200	会话
+finished_monitor_rounds	300	3000	会话
+skills	30	300	会话
+scripts	20	200	会话
+workspaces	21	210	账户
+context_snapshots	1900	19000	账户
+foreground_recoveries	8	80	账户
+pending_monitor_rounds	140	1400	账户
+undecided_controls	130	1300	账户
+protected_tools	80	800	账户

@@ -48,6 +48,10 @@ def check_tools(owner, expected):
 
 # 函数用途: 运行真实的普通、工具、终端、飞书及控制操作，停机后才允许读模板。
 def seed(root):
+    from agent_py_agent.agent.user_space.runtime_paths import _workspace_scope_id
+
+    home = root / "home"
+    owner = home / "owners/local/main"
     tools = [
         ("read_file", {"path": "notes.txt"}),
         ("remember", {"action": "add", "content": "本项目使用 UTC 保存时间", "kind": "fact",
@@ -59,18 +63,22 @@ def seed(root):
     ]
     with gateway(root) as client:
         answered(client.ask(), 0)
+        # 只记首问建出的目录，后续工具的产物和个人配置都不复制。
+        workspace = owner / "workspace/runtime/workspaces" / _workspace_scope_id(owner)
+        layout = {p.relative_to(workspace) for p in workspace.glob("**/")}
         expected = {answered(client.ask(tool), 1): tool[0] for tool in tools}
         answered(client.terminal(), 0)
         client.control("/new")
-        for user in people():
-            answered(client.ask(user=user), 0)
+        # 让子代理在飞书种子问答期间启动，避免刚创建就停止而进入两分钟退出核实。
         helper = client.ask(("create_subagents", {"items": [{"goal": "核对内容"}, {"goal": "核对日期"}]}))
         expected[helper["id"]] = "create_subagents"
+        for user in people():
+            answered(client.ask(user=user), 0)
         client.control("/stop")
     check_log(root / "gateway.log")
-    home = root / "home"
-    check_tools(home / "owners/local/main", expected)
+    check_tools(owner, expected)
     for user in people():
         db = home / "owners/providers/feishu/users" / user / "runtime.db"
         if not db.is_file():
             raise RuntimeError(f"飞书请求没有到达个人目录 {db}")
+    return layout

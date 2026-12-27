@@ -70,7 +70,7 @@ def test_history_size_plan_keeps_only_model_calls_fixed():
     source = Path(__file__).resolve().parents[1] / "history_sizes.tsv"
     with source.open(encoding="utf-8", newline="") as table:
         rows = {r["历史类别"]: (int(r["1×"]), int(r["10×"])) for r in csv.DictReader(table, delimiter="\t")}
-    assert len(rows) == 14
+    assert len(rows) == 20
     assert rows.pop("model_calls") == (50_000, 50_000)
     assert rows["conversations"] == (4500, 45_000)
     assert all(ten == 10 * one for one, ten in rows.values())

@@ -1,5 +1,6 @@
 """从归档启动真实网关，收集整进程文件调用，按相同位置比较两个历史规模。"""
 
+import argparse
 import json
 import shutil
 import sqlite3
@@ -76,11 +77,11 @@ def windows(stack, root, calls):
 
 
 # 函数用途: 只在网关进程加载原生库，保存未重复计数的总数、原生线程和完整位置明细。
-def measure(tree, cache, count):
+def measure(tree, cache, count, scale):
     with make_home.workspace(cache, count) as work:
         root = work / "run"
         isolate(tree, root)
-        manifest = make_home.unpack(root, cache / f"history-{count}.tar", count)
+        manifest = make_home.unpack(root, cache / f"history-{count}.tar", count, scale)
         print(f"已解包 {count} 个会话，启动 {tree} 的网关", file=sys.stderr)
         log = cache / f"gateway-{count}.log"
         with CounterFile(root, compile_counter(root)) as calls:
@@ -104,30 +105,36 @@ def measure(tree, cache, count):
         return result
 
 
-# 函数用途: 各规模缺包才生成；两个家各用一个进程同时测，都完整结束后才打印同一张表。
 def main():
     parser = make_home.options(__doc__)
-    parser.add_argument("--one-home", action="store_true", help="只测 --conversations 这一个规模，由主进程分头调用")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--one-home", action="store_true", help="只建并测基准档")
+    mode.add_argument("--collect", type=int, choices=(1, 10), help=argparse.SUPPRESS)
     parser.add_argument("--max-extra-calls", type=int, default=32, help="各阶段每个位置和线程允许的绝对增量")
     args = parser.parse_args()
     if args.max_extra_calls < 0:
         parser.error("--max-extra-calls 必须为非负整数")
     tree, cache = make_home.locations(args)
-    if args.one_home:
-        measure(tree, cache, args.conversations)
+    common = ["--tree", str(tree), "--cache", str(cache), "--conversations", str(args.conversations)]
+    python = [sys.executable, "-I", "-B"]
+    if args.collect:
+        count = args.conversations * args.collect
+        if not (cache / f"history-{count}.tar").exists():
+            flags = ["--tenfold"] if args.collect == 10 else []
+            subprocess.run([*python, make_home.__file__, *common, *flags], check=True)
+        measure(tree, cache, count, args.collect)
         return 0
-    sizes = (args.conversations, 10 * args.conversations)
-    for n in sizes:
-        if not (cache / f"history-{n}.tar").exists():
-            subprocess.run([sys.executable, "-I", "-B", make_home.__file__, "--tree", str(tree),
-                            "--cache", str(cache), "--conversations", str(n)], check=True)
-    runs = [subprocess.Popen([sys.executable, "-I", "-B", __file__, "--tree", str(tree), "--cache", str(cache),
-                              "--conversations", str(n), "--one-home"]) for n in sizes]
-    codes = [run.wait() for run in runs]
-    if any(codes):
-        raise RuntimeError(f"有一个规模没有测完，见 {cache} 里的日志")
-    small, large = (json.loads((cache / f"profile-{n}.json").read_text(encoding="utf-8")) for n in sizes)
-    return write_comparison(small, large, args.max_extra_calls, sys.stdout)
+
+    # 每档进程退出后才启动下一档。
+    def collect(scale):
+        subprocess.run([*python, __file__, *common, "--collect", str(scale)], check=True)
+        profile = cache / f"profile-{args.conversations * scale}.json"
+        return json.loads(profile.read_text(encoding="utf-8"))
+
+    small = collect(1)
+    if args.one_home:
+        return 0
+    return write_comparison(small, collect(10), args.max_extra_calls, sys.stdout)
 
 
 if __name__ == "__main__":
