@@ -2772,6 +2772,13 @@ def _owner_retirement_readiness_in_scope(home: Path, *, current_store=None, dead
         _restore_retirement_read(read, home, current_store, old, now)
         if current_store is not None:
             read.stamp(Path(current_store), directory=True)
+        # 已有运行或即将到期就不能退役。续页先还给原游标预算，取消复查仍留在末尾核验。
+        schedule = None
+        if (not read.proof and recheck is None
+                and read.stamp(home / "data" / "scheduler" / "store.json") is not None):
+            schedule = _retirement_scheduler_present(home, read, now)
+            if schedule is True:
+                return OwnerRetirementState.PRESENT
         runtime = _runtime_retirement_present(home, read)
         if runtime is True:
             return OwnerRetirementState.PRESENT
@@ -2784,7 +2791,8 @@ def _owner_retirement_readiness_in_scope(home: Path, *, current_store=None, dead
                 unknown |= result is None
         if _retirement_subagents_present(home, read) or _retirement_processes_present(home, read):
             return OwnerRetirementState.PRESENT
-        schedule = _retirement_scheduler_present(home, read, now, recheck)
+        if schedule is None:
+            schedule = _retirement_scheduler_present(home, read, now, recheck)
         if schedule is True:
             return OwnerRetirementState.PRESENT
         if unknown or read.incomplete:

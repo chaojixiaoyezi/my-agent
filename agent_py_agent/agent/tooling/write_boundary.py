@@ -532,13 +532,14 @@ def _boundary_paths(
     raw_paths: object,
     workspace_root: Path,
     workspace_roots: list[Path] | None = None,
+    *, resolve=None,
 ) -> list[Path]:
     if not isinstance(raw_paths, list):
         return []
     paths: list[Path] = []
     for raw in raw_paths:
         try:
-            paths.append(_resolve_boundary_path(raw, workspace_root, workspace_roots))
+            paths.append(_resolve_boundary_path(raw, workspace_root, workspace_roots, resolve=resolve))
         except ValueError:
             continue
     return paths
@@ -548,6 +549,7 @@ def _resolve_boundary_path(
     raw_path: object,
     workspace_root: Path,
     workspace_roots: list[Path] | None = None,
+    *, resolve=None,
 ) -> Path:
     text = _path_text(raw_path)
     candidate = Path(text)
@@ -555,7 +557,7 @@ def _resolve_boundary_path(
         root = workspace_roots[0] if workspace_roots else real_path(workspace_root)
         candidate = root / candidate
     try:
-        resolved = resolve_access_path(candidate)
+        resolved = (resolve or resolve_access_path)(candidate)
     except (OSError, RuntimeError) as exc:
         raise ValueError("路径解析失败，请检查路径是否有效。") from exc
     return resolved

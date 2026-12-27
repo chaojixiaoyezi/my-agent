@@ -560,10 +560,10 @@ def test_monitor_rechecks_after_tool(monitor, n, monkeypatch, tmp_path):
         assert step_looks.entry(change) is None
         return prepare(*args, **kwargs)
 
-    def invoke(request):
+    def invoke(request, *, scheduled_script):
         checks.append(("tool", step_looks.in_step()))
         change.write_text("updated")
-        return tool(request)
+        return tool(request, scheduled_script=scheduled_script)
 
     def launch(*args, **kwargs):
         checks.append(("launch", step_looks.entry(change) is not None))

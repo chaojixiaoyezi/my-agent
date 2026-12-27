@@ -165,6 +165,7 @@ class _PhaseIndex:
                 return None
             claims[key] = {name: run.get(name) for name in (
                 "status", "claim_id", "claim_epoch", "claim_expires_at", "updated_at",
+                "runner_pid", "runner_start_time",
             )}
         return claims
 
@@ -214,7 +215,7 @@ class _PhaseIndex:
         except (TypeError, ValueError, OverflowError):
             return None
         return cls(identity, trusted, waiting, cancel, bool(runs), due, event, dispatch, queue_deadline,
-                   cls._local_claims(runs) if trusted else None)
+                   cls._local_claims(runs))
 
     def still_empty(self, repo, witness, jitter, now):
         # 监督未提供本拍证据时自己复核同一代。本进程已开工的领取另在恢复阶段核实。
@@ -308,13 +309,12 @@ class SchedulerTickProgress:
 
     def _history_idle_token(self, repo):
         try:
-            is_new = getattr(repo, "_tick_history_is_new", None)
-            if callable(is_new) and is_new():
-                return ("new",)
-            hist_index = getattr(repo, "_history_index", None)
-            if hist_index is None:
+            if not isinstance(repo, SchedulerRepository):
                 return None
-            stamp = hist_index.maintenance_stamp()
+            info = repo._tick_history_info()
+            if info is None:
+                return ("new",)
+            stamp = repo._history_index.planning_stamp(info)
         except (OSError, SchedulerStateError):
             # 历史被清理或暂不可读，只撤销快路；由原历史阶段保留续点，不阻断其它阶段。
             return None
@@ -352,13 +352,12 @@ class SchedulerTickProgress:
         return generation if self._idle_store_generation(repo) == generation else None
 
     def _has_pending_recovery_intent(self, repo) -> bool:
-        from ..runtime_db.recovery_guard import runtime_db_recovery_pending
+        from ..runtime_db.recovery_guard import runtime_db_recovery_pending, sqlite_wakeup
 
-        for component in (getattr(repo, "_claim_clock", None), getattr(repo, "_history_index", None)):
-            path = getattr(component, "path", None)
-            if path is not None and runtime_db_recovery_pending(path):
-                return True
-        return False
+        # 判空只问恢复意图是否存在。现看标志，不预读借连接才用的库、抢救请求与代次锁。
+        with sqlite_wakeup(False):
+            return any(runtime_db_recovery_pending(component.path)
+                       for component in (repo._claim_clock, repo._history_index))
 
     def _supervision_idle(self, service, repo, generation):
         from .active_run_closeout import RoundSupervision
@@ -557,7 +556,7 @@ class SchedulerTickProgress:
                                 repo, witness, service.monitor_jitter_window_seconds, now,
                             )
                         if known_empty and name == "recover" and self._phase_index.recover:
-                            # 同代运行没有等待、取消和派发候选。续租和历史仍须本拍现查。
+                            # 同代运行没有等待、取消和派发候选。进程和历史仍须本拍现查。
                             known_empty = repo._local_runs_current(
                                 self._phase_index.identity[0], self._phase_index.local_claims, now, page,
                             )
@@ -578,6 +577,9 @@ class SchedulerTickProgress:
                         if (not skip and name == "recover" and index is not None and not index.waiting
                                 and now < index.queue_deadline):
                             skip = repo._tick_history_is_new()
+                        if (not skip and name == "recover" and index is not None and not index.trusted
+                                and discovery.committed_generation is not None and not index.cancel and index.local_claims):
+                            skip = repo._local_runs_current(index.identity[0], index.local_claims, now, page)
                         if name == "recover" and not skip:
                             # 缺历史证明时冷读可能用完整片。不能把尚未开始的恢复页当作已检查。
                             _check_scheduler_write_budget(deadline)
@@ -625,7 +627,11 @@ class SchedulerTickProgress:
                     self._phase_waits.pop(name, None)
                     self._held_log_at.pop(name, None)
                     if name == "history":
-                        self.history_pending = not result.get("complete", False)
+                        # 直接维护首次让片时续历史。唤醒可能刚在上一片交出，回到派发会重复交号。
+                        # 已经欠着的回填仍按原轮询让出，不能一直挡住新到期的任务。
+                        pending = not result.get("complete", False)
+                        page.resume_phase = direct_history and pending and not self.history_pending
+                        self.history_pending = pending
                     elif name == "dispatch":
                         ready_wake_ids.extend(result)
                     if page.resume_phase:
