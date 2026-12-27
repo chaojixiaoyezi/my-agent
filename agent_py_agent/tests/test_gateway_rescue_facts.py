@@ -230,3 +230,44 @@ def test_rescue_distinguishes_refusals_from_unverified_pages(opened, caplog, mon
     for reason in ("kept_files.unknown_family", "kept_files.invalid_type", "kept_files.invalid_content",
                    "kept_files.invalid_pending", "gateway_history_waiting.invalid_record", "gateway_closeout_intents.invalid_record"):
         assert reason + "=1" in line
+
+
+def test_first_adapter_read_rebuilds_from_bodies_without_resending_retained_reply(opened):
+    import time
+
+    from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply, _record_key
+    from agent_py_agent.agent.adapter.ingress import INGRESS_PENDING_AUTH, GatewayIngressRecord, GatewayIngressStore
+
+    root = opened.root
+    spool = root / "channel-delivery"
+    ingress = GatewayIngressStore(spool)
+    delivery = GatewayReplyDeliveryStore(spool)
+    now = time.time()
+    ready = GatewayIngressRecord("a" * 64, "feishu", "reader", "room", "msg", "b" * 64, "消息", {},
+                                 created_at=now, updated_at=now)
+    waiting = GatewayIngressRecord("c" * 64, "feishu", "reader", "room", "auth", "d" * 64, "消息", {},
+                                   created_at=now, updated_at=now, state=INGRESS_PENDING_AUTH)
+    assert ingress.put_if_absent(ready)[1]
+    assert ingress.put_if_absent(waiting, auth_limits=(50, 1000))[1]
+    send = PendingGatewayReply("gwreq-send", "feishu", "reader", "msg1", created_at=now)
+    retained = PendingGatewayReply("gwreq-hold", "feishu", "reader", "msg2", created_at=now)
+    for record in (send, retained):
+        assert delivery.put_if_absent(record)[1]
+    marker = "retained_pending:" + _record_key(retained.stable_id)
+    damaged = "e" * 64
+    kept_files.write(spool / "ingress/records" / f"{damaged}.json", b'{}')
+    with kept_files.transaction(root) as db:
+        db.execute("INSERT INTO ch_delivery_meta VALUES(?, 'receipt_key_present')", (marker,))
+        db.execute("UPDATE gw_ingress_auth SET user_id='stale'")
+        db.execute("INSERT INTO gw_ingress_auth VALUES(?, 'feishu','other',?)", (damaged, now))
+        db.execute("DELETE FROM gw_ingress_lane_heads")
+        db.execute("DELETE FROM ch_delivery_pending")
+    _break_elsewhere(opened)
+    with kept_files.read_connection(root) as db:
+        assert [row[0] for row in db.execute("SELECT ingress_id FROM gw_ingress_auth")] == [damaged]
+    assert [row.request_id for row in delivery.pending_page(limit=5)[0]] == [send.request_id]
+    assert [r.ingress_id for r in ingress.due_lane_heads(now + 1, urgent=False, limit=5)] == [ready.ingress_id]
+    assert [r.ingress_id for r in ingress.pending_auth("feishu", "reader", limit=5)] == [waiting.ingress_id]
+    with kept_files.read_connection(root) as db:
+        assert dict(db.execute("SELECT ingress_id,user_id FROM gw_ingress_auth")) == {
+            damaged: "other", waiting.ingress_id: "reader"}

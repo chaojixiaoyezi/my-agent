@@ -206,7 +206,7 @@ def test_a_changed_column_name_does_not_hide_rows(gateway, column, replacement):
     assert _done(gateway) == list(range(_MANY))
 
 
-def test_unfinished_import_is_resumed_once_without_overwriting_new_data(gateway, monkeypatch):
+def test_unfinished_import_is_resumed_once_without_overwriting_new_data(gateway, monkeypatch, caplog):
     db = _sudden_end(gateway)
     _damage(db, "half")
     original = gateway_db_rescue.rowid_batches
@@ -233,6 +233,7 @@ def test_unfinished_import_is_resumed_once_without_overwriting_new_data(gateway,
     (gateway / "gateway_state.json").write_text('{"status":"stopped"}')
     open_gateway_records(gateway)
     assert not pending.exists() and len(_done(gateway)) >= len(first) and 9999 in _done(gateway)
+    assert "kept_files.key_present=1" in caplog.text
     kept_files.remove(changed)
     kept_files.close_connections()
     open_gateway_records(gateway)
