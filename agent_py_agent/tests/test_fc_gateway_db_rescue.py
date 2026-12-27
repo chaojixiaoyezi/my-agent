@@ -180,7 +180,8 @@ def test_reused_pages_and_unmerged_wal_keep_every_readable_question(tmp_path):
         for number in numbers:
             try:
                 row = source.execute("SELECT key,body,mtime_ns FROM kept_files WHERE rowid=?", (number,)).fetchone()
-            except sqlite3.DatabaseError:
+            except sqlite3.DatabaseError as error:
+                assert (error.sqlite_errorcode & 255) == sqlite3.SQLITE_CORRUPT or error.sqlite_errorcode == sqlite3.SQLITE_IOERR_SHORT_READ
                 continue
             if row:
                 expected.add(row)

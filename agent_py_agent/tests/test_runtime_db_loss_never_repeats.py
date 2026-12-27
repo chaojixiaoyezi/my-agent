@@ -318,3 +318,112 @@ def test_a_child_cut_off_before_the_loss_is_handed_back_not_rerun(tmp_path, lost
         assert after.status == "FAILED" and "结果未知" in after.runner_last_error
     else:
         assert after.status == "RUNNING"
+
+
+def test_readable_rows_between_bad_pages_survive_with_receipts_and_original_event_numbers(tmp_path):
+    db, target = tmp_path / "runtime.db", tmp_path / "saved/runtime.db"
+    _worked_on(db, operations=2600)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executemany("INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,payload_json,created_at) "
+                         "VALUES(?,'answer','a','r',?,?)", ((f"event-{i}", f"event payload {i:05d} " + BIG, i) for i in range(2600)))
+        conn.executemany("INSERT INTO tok_turns VALUES('root','session',?,?,'7',?)",
+                         ((i, f"turn-{i}", f"usage payload {i:05d} " + "x" * 270) for i in range(2600)))
+        conn.executemany("UPDATE tool_operations SET outcome_json=? WHERE rowid=?",
+                         ((f"tool payload {i:05d} " + BIG, i) for i in range(1, 2601)))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        last = conn.execute("SELECT MAX(seq) FROM runtime_events").fetchone()[0]
+        usage = set(conn.execute("SELECT * FROM tok_turns"))
+        page = conn.execute("PRAGMA page_size").fetchone()[0]
+    data = bytearray(db.read_bytes())
+    for kind in ("tool", "event", "usage"):
+        for i in (500, 1900):
+            start = data.index(f"{kind} payload {i:05d} ".encode()) // page * page
+            assert data[start] in (10, 13)
+            data[start:start + page] = bytes(page)
+    db.write_bytes(data)
+    expected = {}
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as conn:
+        for table, key in (("tool_operations", "rowid=?"), ("runtime_events", "rowid=?"),
+                           ("tok_turns", "root_key='root' AND session_id='session' AND ordinal=?")):
+            expected[table] = set()
+            for n in range(last + 1):
+                try:
+                    row = conn.execute(f"SELECT * FROM {table} WHERE {key}", (n,)).fetchone()
+                except sqlite3.DatabaseError as error:
+                    assert (error.sqlite_errorcode & 255) == sqlite3.SQLITE_CORRUPT
+                    continue
+                if row:
+                    expected[table].add(row)
+            assert 2500 < len(expected[table]) < (last if table == "runtime_events" else 2600)
+
+    receipt = salvage.salvage_runtime_db(db, target)
+    with closing(sqlite3.connect(target)) as conn:
+        for table, wanted in expected.items():
+            got = set(conn.execute(f"SELECT * FROM {table}"))
+            if table == "tok_turns":
+                # 主键单查要经过坏子页时，顺序读还可能取到父页上的相邻记录。
+                assert wanted <= got < usage
+            else:
+                assert got == wanted
+            if table == "runtime_events":
+                assert receipt.events_error and receipt.events_last_seq == last and receipt.events_copied == len(wanted)
+            else:
+                row = receipt.tables[table]
+                assert row["source_rows"] in (None, 2600) and row["error"] and row["copied"] == len(got)
+
+
+def test_damaged_column_name_preserves_the_operation_body(tmp_path):
+    db = tmp_path / "runtime.db"
+    _worked_on(db, operations=1200)
+    data = db.read_bytes()
+    pos = data.index(b"outcome_json ", data.index(b"CREATE TABLE tool_operations"))
+    db.write_bytes(data[:pos] + b"\xff" + data[pos + 1:])
+    target = tmp_path / "saved/runtime.db"
+    receipt = salvage.salvage_runtime_db(db, target)
+    assert receipt.tables["tool_operations"]["copied"] == 1200
+    with closing(sqlite3.connect(target)) as conn:
+        assert conn.execute("SELECT count(*) FROM tool_operations WHERE outcome_json=?", (BIG,)).fetchone() == (1200,)
+
+
+def test_invalid_operation_text_survives_quick_check_but_cannot_block_the_next_open(tmp_path):
+    db = tmp_path / "runtime.db"
+    _, cut = _worked_on(db, operations=1200)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("UPDATE tool_operations SET outcome_json=CAST(x'ff' AS TEXT) WHERE rowid=700")
+        conn.commit()
+        assert conn.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+    repo = RuntimeRepository(db)
+    with pytest.raises(sqlite3.DatabaseError) as met, repo._runtime_connection() as conn:
+        conn.execute("SELECT * FROM tool_operations").fetchall()
+    assert met.value.runtime_db_recovery["status"] == "recovered"
+    repo = RuntimeRepository(db)
+    with repo._runtime_connection() as conn:
+        good = conn.execute("SELECT outcome_json FROM tool_operations WHERE operation_type='send_mail'").fetchall()
+        assert len(good) == 1199 and all(row[0] == BIG for row in good)
+    assert repo.records_lost()
+    assert [row["operation_type"] for row in repo.unsettled_attempt_operations(cut["attempt_id"])] == ["lost_records"]
+
+
+def test_a_misplaced_page_cannot_turn_tool_operations_into_other_receipts(tmp_path):
+    db, target = tmp_path / "runtime.db", tmp_path / "saved/runtime.db"
+    _worked_on(db, operations=1200)
+    with closing(sqlite3.connect(db)) as conn:
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+        roots = dict(conn.execute("SELECT name,rootpage FROM sqlite_master WHERE type='table'"))
+        last = conn.execute("SELECT max(seq) FROM runtime_events").fetchone()[0]
+        conn.execute("UPDATE runtime_events SET created_at='错位的文本' WHERE seq=?", (last,))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    with db.open("r+b") as stream:
+        stream.seek((roots["tool_operations"] - 1) * size)
+        page = stream.read(size)
+        stream.seek((roots["memory_feedback_receipts"] - 1) * size)
+        stream.write(page)
+    result = salvage.salvage_runtime_db(db, target)
+    assert result.tables["tool_operations"]["copied"] == 1200
+    misplaced = result.tables["memory_feedback_receipts"]
+    assert misplaced["error"] and misplaced["copied"] == 0
+    assert result.events_error and result.events_last_seq == last - 1
+    with closing(sqlite3.connect(target)) as conn:
+        assert conn.execute("SELECT seq FROM sqlite_sequence WHERE name='runtime_events'").fetchone() == (last,)
