@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..common.json_io import read_json_object_report
-from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
+from ..common.nofollow_fs import _supports_dir_fd, open_directory_beneath, open_readonly_file_beneath
 from ..gateway_parts.io import (
     _ORPHAN_LOCK_MIN_AGE_SECONDS,
     _cleanup_orphan_lock_at,
@@ -140,7 +140,7 @@ class _LedgerPass:
                 return None
             if not stat.S_ISDIR(info.st_mode):
                 raise _Keep("unsafe_path")
-        if self.anchor is not None and (self.anchor.st_dev, self.anchor.st_ino) != (os.lstat(self.root).st_dev, os.lstat(self.root).st_ino):
+        if self.anchor is not None and not os.path.samestat(self.anchor, os.lstat(self.root)):
             raise _Keep("root_changed")
         try:
             info = os.lstat(path)
@@ -357,17 +357,17 @@ class _LedgerPass:
 
     # LLM: 预检排除新归档，写门内重核年龄和inode；ENOENT只视为已消失。
     # 函数用途: 清理一个policies/claims或unreadable移动归档。
-    def archive(self, path):
-        _, due = self.archived_info(path)
+    def archive(self, path, fd=None):
+        info, due = self.archived_info(path)
         if not due:
             return "not_due"
 
         # LLM: 无其他领域读者的归档仍须在写门内按当前文件重新确认TTL。
         # 函数用途: 原地删除到期普通归档，不改任何内容。
         def operation():
-            info, due = self.archived_info(path)
-            if not due:
-                return "not_due"
+            # unlink 还会按原路径重核含两个时间的完整指纹。目录换身时不拿新叶替旧叶。
+            if fd is not None and _fingerprint(os.stat(path.name, dir_fd=fd, follow_symlinks=False)) != _fingerprint(info):
+                raise _Keep("changed")
             self.unlink(path, info)
             return "retired"
 
@@ -857,7 +857,26 @@ def _maintain_ledger_retirement_page(request: StorageLaneRequest, *, roots: tupl
         if limit <= 0:
             break
         try:
-            names, scan, directory_complete = _window(scope, directory, cursor.get('scan', {}), 1)
+            visited = 0
+            # 删除会使目录偏移跳过相邻名字。沿用逐项续点，直到有一圈目录稳定。
+            if (phase in {"ledger_policies", "ledger_claims", "quarantine_unreadable"} and not locking
+                    and _supports_dir_fd() and kept_files.active_dir(directory) is None):
+                def visit(fd, name):
+                    if not name.endswith(".json"):
+                        return False
+                    try:
+                        return scope.attempt(lambda path: scope.archive(path, fd), directory / name) == "retired"
+                    # keep: 单件核验失败保留原件并记入回执，仍让本页其他归档得到处理。
+                    except (OSError, ValueError):
+                        scope.error("ledger_retirement_failed", directory / name)
+                        return False
+
+                seen, scan, directory_complete = directory_page(scope.owner, directory.relative_to(scope.owner).parts,
+                    cursor.get('scan', {}), limit, visit=visit, deadline=budget.deadline)
+                visited = scan.get("last_scanned", len(seen))
+                names = []
+            else:
+                names, scan, directory_complete = _window(scope, directory, cursor.get('scan', {}), 1)
             scan.pop('last_scanned', None)
         except (OSError, ValueError, _Keep):
             result["protected"]["unsafe_directory"] += 1
@@ -904,7 +923,7 @@ def _maintain_ledger_retirement_page(request: StorageLaneRequest, *, roots: tupl
             cursor["after"] = name
             cursor['scan'] = scan
         if not names:
-            result['items'] += 1
+            result['items'] += max(1, visited)
             cursor['scan'] = scan
         if directory_complete:
             cursor['scan'] = {}
