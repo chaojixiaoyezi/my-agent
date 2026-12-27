@@ -125,7 +125,10 @@ class TestLedger:
         store.wakes.attempts.record(signal, WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL), now=4.0)
         ledger = _json(store.storage.wake_attempt_path(signal.wake_signal_id))
         assert ledger["in_flight"] is None and ledger["state"]["same_cause_count"] == 1
+        lock = store.storage.wake_attempt_path(signal.wake_signal_id).with_suffix(".json.lock")
+        assert lock.is_file()
         store.wakes.attempts.record(signal, WAKE_ATTEMPT_SUCCESS, now=5.0)
+        assert not lock.exists()
         assert not store.storage.wake_attempt_path(signal.wake_signal_id).exists()
         assert store.wakes.attempts.state_report(signal.wake_signal_id) == (WakePoisonState(), None)
 
@@ -528,7 +531,8 @@ class TestPreflightAndStopping:
         assert ledger["in_flight"] is None and ledger["state"]["same_cause_count"] == 1
         assert store.wakes.attempts.preflight(signal, now=4.0).abandoned is False
 
-    def test_discard_deletes_without_reading_and_tolerates_absence(self, tmp_path):
+    @pytest.mark.parametrize("count", [1000, 10000])
+    def test_discard_deletes_without_reading_and_tolerates_absence(self, tmp_path, count):
         store = _store(tmp_path)
         signal = _raise(store)
         path = store.storage.wake_attempt_path(signal.wake_signal_id)
@@ -537,6 +541,9 @@ class TestPreflightAndStopping:
         store.wakes.attempts.discard(signal.wake_signal_id)
         assert not path.exists()
         store.wakes.attempts.discard(signal.wake_signal_id)
+        for number in range(count):
+            store.wakes.attempts.discard(f"wake-{number}")
+        assert not list(path.parent.glob("*.json.lock"))
 
 
 # 第 3 步 C1：结案时信封读不出、尝试账读不出。
