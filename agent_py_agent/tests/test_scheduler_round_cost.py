@@ -452,3 +452,47 @@ def test_recovery_follows_own_claim_and_not_foreign_changes(tmp_path, kind, monk
             assert recover(993) == [key]
             assert repo.get_active_run(key) is None
     assert counts == [(0, 0, 1), (0, 0, 1)], counts
+
+
+@pytest.mark.parametrize("kind", ("main", "user"))
+def test_planner_accepts_fresh_terminal_only_while_unchanged(tmp_path, kind, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
+    from agent_py_agent.tests.test_scheduler_service import _create
+
+    counts = []
+    for n in (300, 3000):
+        _, repo, service, job = _history_case(tmp_path / str(n), kind, n)
+        run = repo.reserve_manual_run(job["job_id"], now=940)
+        key = run["run_id"]
+        claim = repo.claim_run(key, now=run["dispatch_after"], lease_seconds=120)
+        repo.mark_run_running(key, claim["claim_id"], now=951)
+        for _ in range(64):
+            assert not service.prepare_tick_slice(now=952, deadline=time.monotonic() + 1, limit=16, direct_history=True)
+            future = service.round_supervision.future
+            if future is not None:
+                future.result(timeout=10)
+            elif not service.tick_slice_pending() and repo._history_maintenance_complete:
+                break
+        else:
+            pytest.fail("未完成初次核验")
+        assert not service.tick_slice_idle(now=952)
+        repo.finish_run(key, claim["claim_id"], SchedulerRunFinish(status="done", now=953))
+        planner = service._tick_progress
+        scans = []
+        original = planner.run
+
+        def count(*args, **options):
+            scans.append(1)
+            return original(*args, **options)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(planner, "run", count)
+            assert not service.prepare_tick_slice(now=954, deadline=time.monotonic() + 1, limit=16, direct_history=True)
+            counts.append(len(scans))
+        assert not service.tick_slice_idle(now=1000)
+        other = _other_writer(repo)
+        _create(other, job["thread_id"], name="并发新计划")
+        assert not service.tick_slice_idle(now=955)
+    assert counts == [0, 0], counts

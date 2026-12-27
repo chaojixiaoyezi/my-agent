@@ -115,6 +115,7 @@ from .monitor_attention import (
     record_model_choice,
     record_pickup,
     retired_space_monitor,
+    retryable_notices,
     update_attention_due,
 )
 from .monitor_state import (
@@ -2945,38 +2946,48 @@ def _thaw_store_payload(value):
     return value
 
 
-# LLM: 集中原解析/owner校验/配额锁顺序；缓存只交换引用与代次，不因缓存缺失推断运行结束。
-# 类用途: 提供调度账本读写、恢复、身份与同job活动运行检查。
+@dataclass(frozen=True)
+class _IdleSummary:
+    generation: str | None
+    has_jobs: bool
+    can_idle: bool = False
+    min_due: float = 0.0
+    closed: bool = False
+
+
 def _summarize_store_idle_eligibility(
-    generation: str | None, store: Mapping[str, Any],
-) -> tuple[str | None, bool, bool, float]:
+    generation: str | None, store: Mapping[str, Any], *, closed=False,
+) -> _IdleSummary:
     runs = store.get("runs") or {}
     jobs = store.get("jobs") or {}
     has_jobs = bool(jobs)
-    if runs:
-        return generation, has_jobs, False, 0.0
+    if runs or closed and (len(jobs) > STORAGE_LANE_SLICE_ENTRIES or store.get("health_due")
+                           or store.get("health_dispatch") or store.get("stall_batch")):
+        return _IdleSummary(generation, has_jobs)
     min_due = math.inf
     for job in jobs.values():
         if not isinstance(job, Mapping):
-            return generation, has_jobs, False, 0.0
-        if job.get("cancel_pending_run_ids"):
-            return generation, has_jobs, False, 0.0
+            return _IdleSummary(generation, has_jobs)
+        if job.get("cancel_pending_run_ids") or closed and retryable_notices(job, include_held=True):
+            return _IdleSummary(generation, has_jobs)
         if job.get("status") != "active":
             continue
         if job.get("event_source") or job.get("event_source_state") or job.get("rules"):
-            return generation, has_jobs, False, 0.0
+            return _IdleSummary(generation, has_jobs)
         due = job.get("next_run_at")
         if not isinstance(due, (int, float)) or isinstance(due, bool) or not math.isfinite(due) or due <= 0:
-            return generation, has_jobs, False, 0.0
+            return _IdleSummary(generation, has_jobs)
         backoff = job.get("backoff_until")
         effective = float(due)
         if isinstance(backoff, (int, float)) and not isinstance(backoff, bool) and math.isfinite(backoff):
             effective = max(effective, float(backoff))
         if effective < min_due:
             min_due = effective
-    return generation, has_jobs, True, min_due
+    return _IdleSummary(generation, has_jobs, True, min_due, closed)
 
 
+# LLM: 集中原解析/owner校验/配额锁顺序；缓存只交换引用与代次，不因缓存缺失推断运行结束。
+# 类用途: 提供调度账本读写、恢复、身份与同job活动运行检查。
 class _SchedulerStoreSupport:
     """Private owner-store parsing, locking, quota admission, and validation support."""
 
@@ -3849,7 +3860,7 @@ class _SchedulerStoreSupport:
         self._recovery_history_absent = (committed.generation, stamp, proof), known
 
     def _install_committed_generation_unlocked(
-        self, store: dict[str, Any], prepared: _SchedulerStoreEncoding
+        self, store: dict[str, Any], prepared: _SchedulerStoreEncoding, *, closed=False,
     ) -> str | None:
         generation = self._claim_store_generation()
         bundle = prepared.commit_bundle
@@ -3898,6 +3909,8 @@ class _SchedulerStoreSupport:
         if isinstance(runs_map, _TrackedTable):
             runs_map.mark_committed(frozen["runs"], committed, committed.due_state.runs_by_job)
         self._carry_recovery_absence(bundle, committed)
+        # 只把本次确实写过终态、且一页可以查清的结果交给下一拍，大账继续按原游标推进。
+        summary = _summarize_store_idle_eligibility(generation, frozen, closed=True) if closed else None
         tick_source = committed.tick_source() if _SCHEDULER_TICK_DEADLINE.get() is not None else None
         with self._store_payload_cache_lock:
             discarded = self._cached_store_entry, self._committed_generation, self._bounded_store_source
@@ -3908,6 +3921,7 @@ class _SchedulerStoreSupport:
                 else weakref.ref(committed)
             )
             self._bounded_store_source = tick_source
+            self._last_tick_idle_summary = summary
             self._store_payload_cache_epoch += 1
         del discarded
         return generation
@@ -3999,7 +4013,7 @@ class _SchedulerStoreSupport:
             capture_store_preimage(self.root)
         self._store_preimage_ready = True
         write_text_file_atomic_unlocked(self.store_path, store_blob)
-        generation = self._install_committed_generation_unlocked(store, prepared)
+        generation = self._install_committed_generation_unlocked(store, prepared, closed=bool(history_rows))
         clock_delta = prepared.commit_bundle.clock_delta if prepared.commit_bundle is not None else None
         # 拍内派发可省全局投影，不能让本地续租时钟和监督提示落后一代。
         if refresh_clock or not publish_due:
@@ -4953,7 +4967,7 @@ class SchedulerRepository(
         self._history_prefixes = OrderedDict()
         self._bounded_store_source: _SchedulerStoreSource | None = None
         self._inproc_mutation_seq = 0
-        self._last_tick_idle_summary: tuple[str | None, bool, bool, float] | None = None
+        self._last_tick_idle_summary: _IdleSummary | None = None
         self._monitor_aliases_deferred = False
         self._history_read_index: OwnerReadIndex | None = None
         self._history_source_parts: tuple[str, ...] = ()
