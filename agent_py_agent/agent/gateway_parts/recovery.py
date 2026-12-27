@@ -1839,14 +1839,12 @@ def _terminal_projection_marker_matches(paths: GatewayPaths, canonical: Path, *,
     return marker is not None and marker.get("capability_closeout_pending") is False
 
 
-# LLM: 原严格核对去掉能力收口一项后的公共部分：schema、无未结输入、三份文件的stamp都与marker记录一致。
-# 函数用途: 读出与原终态三份文件当前版本一致的marker，不一致或读不出返回None。
-def _kept_terminal_marker_current(conn, key: str, marker: dict) -> bool:
-    """同一数据库快照内核对完整收尾证明与三份原件的代次，仅影响恢复待办。"""
+# 普通读取和换库复核共用凭据检查，只有合格凭据才能指定展示目录和三份原件的预期版本。
+def _kept_terminal_proof(key, marker):
     from .durable_commit import TERMINAL_COMMIT_TOKEN
 
     if not isinstance(marker, dict):
-        return False
+        return None
     folder = marker.get("projection_folder")
     token = marker.get(TERMINAL_COMMIT_TOKEN)
     fields = ("canonical_stamp", "projection_stamp", "response_stamp")
@@ -1860,8 +1858,18 @@ def _kept_terminal_marker_current(conn, key: str, marker: dict) -> bool:
             and marker.get("settlement_pending") is False
             and type(marker.get("capability_closeout_pending")) is bool
             and all(_valid_terminal_stamp(marker.get(field)) for field in fields)):
+        return None
+    return folder, (token, *(marker[field][part] for field in fields for part in ("size", "mtime_ns")),
+                    *(revisions[field] for field in fields))
+
+
+# 单条核对只取凭据指定的那份展示，抢救时由批量联查提供相同顺序的字段。
+def _kept_terminal_marker_current(conn, key: str, marker: dict) -> bool:
+    proof = _kept_terminal_proof(key, marker)
+    if proof is None:
         return False
-    canonical, projection = (kept_files.FAMILIES[f"gateway_request_{name}"] for name in ("terminal", folder))
+    folder, expected = proof
+    projection = kept_files.FAMILIES[f"gateway_request_{folder}"]
     row = conn.execute(f"""
         SELECT c.body,c.mtime_ns,{projection.size_sql("p.body")},p.mtime_ns,
                {kept_files.FAMILIES["gateway_response"].size_sql("r.body")},r.mtime_ns,
@@ -1870,17 +1878,22 @@ def _kept_terminal_marker_current(conn, key: str, marker: dict) -> bool:
         JOIN kept_files r ON r.key=c.key AND r.family='gateway_response'
         WHERE c.family='gateway_request_terminal' AND c.key=?""",
         (projection.name, key)).fetchone()
+    return _kept_terminal_matches(row, expected)
+
+
+# 按解包后的规范正文核提交标记与大小，其余尺寸、时间和代次必须在同一份快照中逐项匹配。
+def _kept_terminal_matches(row, expected):
+    from .durable_commit import TERMINAL_COMMIT_TOKEN
+
     if row is None:
         return False
-    body = canonical.plain(row[0])
+    body = kept_files.FAMILIES["gateway_request_terminal"].plain(row[0])
     try:
         record = json.loads(body)
     except ValueError:  # keep: 读不懂的规范终答没有提交标记，下面按「没有标记」比对
         record = None
     kept_token = record.get(TERMINAL_COMMIT_TOKEN) if isinstance(record, dict) else None
-    return (kept_token, len(body), *row[1:]) == (
-        token, *(marker[field][part] for field in fields for part in ("size", "mtime_ns")),
-        *(revisions[field] for field in fields))
+    return (kept_token, len(body), *row[1:]) == expected
 
 
 def _terminal_projection_current_marker(paths: GatewayPaths, canonical: Path, *, marker_report=None) -> dict | None:

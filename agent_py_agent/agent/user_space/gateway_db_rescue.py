@@ -34,6 +34,9 @@ class _RescueCounts:
     seen: int = 0
     back: int = 0
     derived: int = 0
+    history_kept: int = 0
+    history_renumbered: int = 0
+    terminal_review: Counter[str] = field(default_factory=Counter)
     refused: Counter[str] = field(default_factory=Counter)
     read_errors: Counter[str] = field(default_factory=Counter)
     first_error: str = ""
@@ -47,11 +50,14 @@ class _RescueCounts:
     def log(self, aside):
         reasons = ",".join(f"{key}={n}" for key, n in sorted(self.refused.items()) if n)
         places = ",".join(f"{table}={n}" for table, n in sorted(self.read_errors.items()))
+        review = ",".join(f"{key}={n}" for key, n in sorted(self.terminal_review.items()))
         _LOGGER.error(
             "GATEWAY_DATABASE_RESCUED kept_as=%s records_back=%d records_seen=%d records_refused=%d "
+            "history_kept=%d history_renumbered=%d terminal_review=%d review_by_reason=%s "
             "refused_by_reason=%s derived_skipped=%d read_errors=%d read_errors_by_table=%s "
             "unreadable_rows=%s first_error=%.180s 仅统计读到的记录，跳过的区间未核实",
-            aside, self.back, self.seen, self.refused.total(), reasons or "-", self.derived,
+            aside, self.back, self.seen, self.refused.total(), self.history_kept, self.history_renumbered,
+            self.terminal_review.total(), review or "-", reasons or "-", self.derived,
             self.read_errors.total(), places or "-", "unknown" if self.read_errors else "none_detected",
             self.first_error or "-",
         )
@@ -83,17 +89,23 @@ def open_gateway_records(root: Path) -> None:
     # 同目录保留着原件时文件号不会复用。归档只在提交后开始，搬到一半重启也能接上余下的文件。
     aside = db.with_name(f"{db.name}.damaged-{pending.stat().st_ino}")
     if not _has_sidecar(aside):
-        from ..gateway_rescue_facts import restore_facts
+        from ..gateway_rescue_facts import restore_facts, settle_rescued_terminals
 
         counts = _RescueCounts()
         # 正文先入库，随后才能用本次恢复出的 processing 身份核对收尾记录。所有表一道耐久提交。
         with kept_files.transaction(root, durable=True) as target, closing(_readable_rows(pending, counts)) as rows:
+            # 只记本事务开始时已结的目标行号。导入只插入、不覆盖，已有终答的决定不随坏件改变。
+            target.execute("CREATE TEMP TABLE rescue_settled(id INTEGER PRIMARY KEY)")
+            target.execute("INSERT INTO rescue_settled SELECT rowid FROM kept_files "
+                           "WHERE family='gateway_request_terminal' AND pending=0")
             for table, group in groupby(rows, key=itemgetter(0)):
                 records = (row for _, row in group)
                 if table == "kept_files":
                     _put_back_kept(root, target, records, counts)
                 else:
                     restore_facts(root, target, table, records, counts)
+            settle_rescued_terminals(target, counts)
+            target.execute("DROP TABLE temp.rescue_settled")
         counts.log(aside)
     _move_together(pending, aside)
 
@@ -186,16 +198,16 @@ def _state_families(pending):
         return pending
 
     # 正文和队列决定来自同一行。旁边的收尾标记不能按导入次序改变已隔离的状态或覆盖新库里的新版本。
-    return {family.name: replace(family, is_pending=original_state, terminal_marker_settles_canonical=False)
+    # 无待核列的旧表沿用正文检查，也不允许凭据在导入时改写已有终答。
+    return {family.name: replace(family, is_pending=family.is_pending if pending is None else original_state,
+                                 terminal_marker_settles_canonical=False)
             for family in families_for_scope("gateway")}
 
 
 def _put_back_kept(root, target, records, counts):
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
-    from .kept_file_families import FAMILIES
 
-    families = {state: _state_families(state) for state in (0, 1, 2)}
-    families[None] = FAMILIES  # 升级前还没有待核列的旧表，沿用接管时的正文检查。
+    families = {state: _state_families(state) for state in (None, 0, 1, 2)}
     for state, group in groupby(records, key=itemgetter(4)):
         bodies = (row[:4] for row in group)
         for batch in batched(bodies, RETENTION_SCAN_SLICE_ENTRIES):

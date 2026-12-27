@@ -229,6 +229,12 @@ def restore_facts(root, target, table, rows, counts):
     _install(target, table)
     width = len(columns.split(","))
     insert = f"INSERT OR IGNORE INTO {table}({columns}) VALUES({','.join('?' * width)})"
+    history = table == "gateway_history_waiting"
+    if history:
+        # 新库已有的请求只占请求号。旧项按原序进入临时表，同一请求只保留最早一项。
+        target.execute("CREATE TEMP TABLE rescue_history(seq INTEGER,request_id TEXT PRIMARY KEY) WITHOUT ROWID")
+        target.execute("INSERT OR IGNORE INTO rescue_history(request_id) SELECT request_id FROM gateway_history_waiting")
+        insert = "INSERT OR IGNORE INTO rescue_history(seq,request_id) VALUES(?,?)"
     added = 0
     for row in rows:
         try:
@@ -247,7 +253,64 @@ def restore_facts(root, target, table, rows, counts):
             added += 1
         else:
             counts.refused[f"{table}.key_present"] += 1
+    if history:
+        # 先占回所有空位，再让撞号的请求按旧序在队尾自动取号，不能抢走后续旧项的空位。
+        counts.history_kept = target.execute(
+            f"INSERT OR IGNORE INTO {table}({columns}) SELECT {columns} FROM rescue_history WHERE seq IS NOT NULL"
+        ).rowcount
+        counts.history_renumbered = target.execute(
+            "INSERT INTO gateway_history_waiting(request_id) SELECT h.request_id FROM rescue_history h "
+            "JOIN gateway_history_waiting q ON q.seq=h.seq WHERE q.request_id<>h.request_id ORDER BY h.seq"
+        ).rowcount
+        target.execute("DROP TABLE temp.rescue_history")
     if table == "gw_orphan_changes" and added:
         target.execute("INSERT INTO gw_orphan_meta SELECT 1,max(seq) FROM gw_orphan_changes WHERE 1 "
                        "ON CONFLICT(id) DO UPDATE SET seq=max(seq,excluded.seq)")
     counts.back += added
+
+
+# 正文和凭据全部入库后只重排本次接回的已结终答。旧库的展示版本不一定仍适用于新库。
+def settle_rescued_terminals(target, counts):
+    from .gateway_parts.recovery import _kept_terminal_matches, _kept_terminal_proof
+
+    # 缺件和失配只登记展示待核，实际补齐仍走原恢复页。
+    def needs_review(key, raw, body, ctime, crev, dsize, dtime, drev, fsize, ftime, frev, rsize, rtime, rrev):
+        try:
+            marker = json.loads(raw) if raw is not None else None
+        except (ValueError, TypeError, RecursionError):  # keep: 目标库已有的凭据可能损坏，按无效凭据计数并交回复核
+            marker = None
+        proof = _kept_terminal_proof(key, marker)
+        if proof is None:
+            reason = "missing_marker" if raw is None else "invalid_marker"
+        elif marker["capability_closeout_pending"]:
+            reason = "capability_pending"
+        elif rrev is None:
+            reason = "missing_response"
+        else:
+            folder, expected = proof
+            size, stamp, rev = (dsize, dtime, drev) if folder == "done" else (fsize, ftime, frev)
+            if rev is None:
+                reason = "missing_projection"
+            elif _kept_terminal_matches((body, ctime, size, stamp, rsize, rtime, crev, rev, rrev), expected):
+                return 0
+            else:
+                reason = "stamp_mismatch"
+        counts.terminal_review[reason] += 1
+        return 1
+
+    families = kept_files.FAMILIES
+    target.create_function("needs_terminal_review", 14, needs_review)
+    try:
+        target.execute(f"""UPDATE kept_files SET pending=1 WHERE rowid IN (
+            SELECT c.rowid FROM kept_files c
+            LEFT JOIN kept_files m ON m.key=c.key AND m.family='gateway_terminal_complete'
+            LEFT JOIN kept_files d ON d.key=c.key AND d.family='gateway_request_done'
+            LEFT JOIN kept_files f ON f.key=c.key AND f.family='gateway_request_failed'
+            LEFT JOIN kept_files r ON r.key=c.key AND r.family='gateway_response'
+            WHERE c.family='gateway_request_terminal' AND c.pending=0 AND c.rowid NOT IN rescue_settled
+            AND needs_terminal_review(c.key,m.body,c.body,c.mtime_ns,c.revision,
+                {families["gateway_request_done"].size_sql("d.body")},d.mtime_ns,d.revision,
+                {families["gateway_request_failed"].size_sql("f.body")},f.mtime_ns,f.revision,
+                {families["gateway_response"].size_sql("r.body")},r.mtime_ns,r.revision))""")
+    finally:
+        target.create_function("needs_terminal_review", 14, None)
