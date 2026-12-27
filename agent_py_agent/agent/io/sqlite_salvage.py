@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from contextlib import closing
 from itertools import islice
 
-from .sqlite_connection import sqlite_error_details
+from .sqlite_error_codes import sqlite_error_codes
 from .sqlite_header import scan_open_sqlite_header
 
 _ENVIRONMENT_CODES = frozenset({
@@ -21,7 +21,7 @@ _END = 1 << 63
 
 def require_damage(error: sqlite3.Error | UnicodeDecodeError) -> None:
     """环境故障不能算成记录丢失。SQLite 报错里的坏字节和行内的坏字节同样处理。"""
-    if sqlite_error_details(error).get("sqlite_primary_code") in _ENVIRONMENT_CODES:
+    if sqlite_error_codes(error)[1] in _ENVIRONMENT_CODES:
         raise error
 
 
