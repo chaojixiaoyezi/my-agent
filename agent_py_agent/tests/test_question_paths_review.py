@@ -38,21 +38,33 @@ def linked(tmp_path, request):
 
 @pytest.mark.parametrize("n", [1000, 10000])
 def test_known_child_needs_no_open(linked, monkeypatch, n):
+    from agent_py_agent.agent.common import cache_freshness
+
     home, _ = linked
     root = home.owner_home_dir
     directory = root / "workspace"
     directory.mkdir()
+    missing = directory / "absent"
+    now = time.time() + 2 * cache_freshness.CACHE_TRUST_AGE_SECONDS
+    monkeypatch.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: now))
+    with step_looks.one_step():
+        assert step_looks.kind(missing) is None
     calls = []
     with step_looks.one_step():
         assert step_looks.step_real_directory(root) == root
         assert stat.S_ISDIR(step_looks.entry(directory).st_mode)
+        assert step_looks.kind(missing / "child") is None
         with monkeypatch.context() as watch:
             for name in ("open", "lstat", "stat"):
                 original = getattr(os, name)
                 watch.setattr(os, name, lambda *a, f=original, **kw: calls.append(a[0]) or f(*a, **kw))
             for _ in range(n):
                 assert step_looks.step_real_directory(directory) == directory
+                assert step_looks.step_real_directory(missing) == missing
         assert not calls
+        missing.symlink_to(root)
+        step_looks.forget_file(missing)
+        assert step_looks.step_real_directory(missing) == root
         saved = directory.rename(root / "saved")
         directory.symlink_to(saved)
         step_looks.forget_file(directory)

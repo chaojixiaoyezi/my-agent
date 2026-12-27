@@ -256,6 +256,8 @@ def _folder_entry(folder: str) -> os.stat_result | None:
     info = looks[("entry", above)]
     if info is None or (stat.S_ISDIR(info.st_mode)
                         and settled_kind(above, leaf, (info, time.time_ns() - looked_ago_ns()), _kind_by_entry) is None):
+        # 上级代次已证明缺失，后续只读定位无需再尝试打开这个目录。
+        looks[("entry", folder)] = None
         return None
     return entry(folder)
 
