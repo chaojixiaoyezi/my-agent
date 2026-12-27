@@ -222,12 +222,21 @@ def _rows(env):
                               "('task_record','task_member') ORDER BY kind,id,revision").fetchall()
 
 
-def _strip_mark(env, task):
+def _strip_mark(env, task, days=31):
     """旧版写或重写过的记录：同样的字段，只是没有本版归属标记。"""
     path = env.store.storage.task_path(task)
     payload = json.loads(path.read_text())
     assert payload.pop("pack_origin") == "monitor_run.v1"
     path.write_text(json.dumps(payload))
+    _age(env, task, days)
+
+
+def _age(env, task, days):
+    """旧版写的记录和成员，最后一次改动在这么多天以前。"""
+    then = time.time() - days * 86400
+    for file in _files(env, [task]):
+        if file.exists():
+            os.utime(file, (then, then))
 
 
 def _old_pairs(env, count):
@@ -239,6 +248,8 @@ def _old_pairs(env, count):
         link = ThreadTaskLink(env.thread, task, "监控", "completed", time.time() - 86400)
         env.store.storage.task_path(task).write_text(json.dumps(link.to_dict()))
     env.store.tasks.update_thread_index(env.thread, ids[-1], "completed", time.time())
+    for task in ids:
+        _age(env, task, 31)
     return ids
 
 
@@ -357,14 +368,14 @@ def test_settled_new_monitor_runs_leave_no_loose_task_files(tmp_path, channel, w
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_only_settled_rounds_pack_with_or_without_mark(tmp_path, channel, where):
     env = _home(tmp_path, channel, where)
-    old = [_run(env, n) for n in range(3)]  # 启用前的旧存量
+    old = [_run(env, n) for n in range(3)]  # 启用前的旧存量，静置还不满 30 天
     for task in old:
-        _strip_mark(env, task)
+        _strip_mark(env, task, days=29)
     time.sleep(0.01)
     _activate(env)
     time.sleep(0.01)
     unmarked = _run(env, 10)  # 回退期间旧版写的记录：同样结算，没有归属标记
-    _strip_mark(env, unmarked)
+    _strip_mark(env, unmarked, days=29)
     interrupted = _run(env, 12, link="interrupted")  # 可续跑，不算结算
     busy = _run(env, 14, scheduler_done=False)  # 链接已完成，调度库还没收尾这次运行
     young = _run(env, 13)
@@ -377,16 +388,16 @@ def test_only_settled_rounds_pack_with_or_without_mark(tmp_path, channel, where)
         keep.append(task)
     files = _files(env, keep)
     before = _stat(files)
-    young_files = _files(env, [*old, unmarked, young])
-    young_before = _stat(young_files)
+    old_files, young_files = _files(env, [*old, unmarked]), _files(env, [young])
+    old_before, young_before = _stat(old_files), _stat(young_files)
     _maintain(env, time.time() + 60)  # 宽限内：已结算的也不动
-    assert _stat(young_files) == young_before and _stat(files) == before
-    _maintain(env, time.time() + GRACE + 180)
-    assert _stat(files) == before
+    assert (_stat(old_files), _stat(young_files), _stat(files)) == (old_before, young_before, before)
+    _maintain(env, time.time() + GRACE + 180)  # 旧版写的近 30 天原样留着，退回旧版照样列得出
+    assert (_stat(old_files), _stat(files)) == (old_before, before)
     assert [p for p in young_files if p.exists()] == []
-    # 再过一天也不碰手动提问、派生号和未结算的运行。
+    # 满 30 天才收；手动提问、派生号和未结算的运行一直不碰。
     _maintain(env, time.time() + 2 * 86400)
-    assert _stat(files) == before
+    assert [p for p in old_files if p.exists()] == [] and _stat(files) == before
     # 带归属、已关闭、静置满宽限却证不了的那一条按原因计数留着（调度还持有这次运行）。
     pack = importlib.import_module(PACK)
     step = pack.pack_task_records_slice(env.home, {}, now=time.time() + 2 * 86400)
@@ -681,23 +692,24 @@ def _convert_for_1117(env):
 @pytest.mark.parametrize("where", WHERE)
 @pytest.mark.parametrize("channel", CHANNELS)
 @pytest.mark.parametrize("name", ["1208", "1117", "20261226.3"])
-def test_rollback_gives_old_runs_back_and_hides_new_ones_without_ghosts_or_reruns_and_reupdate_reads_all(
+def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_all(
         tmp_path, monkeypatch, channel, name, releases, where):
     if name not in releases:
         pytest.skip("set MY_AGENT_B2_LEGACY_EXPORT to an exact 1117 Git export")
     release = releases[name]
     ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel, where)
     env.kept = name == "20261226.3"
-    old = ["question"]
-    env.store.tasks.bind(dict(thread_id=env.thread, task_id=old[0], goal="普通提问", status="completed"))
-    prior = _run(env, 1)
-    _strip_mark(env, prior)
+    env.store.tasks.bind(dict(thread_id=env.thread, task_id="question", goal="普通提问", status="completed"))
+    old = ["question", _run(env, 1)]  # 后一个是旧版近一个月里跑的监控，留原件
+    _strip_mark(env, old[1], days=29)
+    aged = _run(env, 2)
+    _strip_mark(env, aged)
     old_files = _files(env, old)
     old_before = _stat(old_files)
     time.sleep(0.01)
     wiring.finish(ctx)  # 更新：真实启用流程升代、发布见证
     time.sleep(0.01)
-    new = [prior, *(_run(env, 10 + n) for n in range(2))]
+    new = [aged, *(_run(env, 10 + n) for n in range(2))]
     new_files = _files(env, new)
     originals = {p: p.read_bytes() for p in new_files if not p.name.endswith(".lock")}
     before = _readers(env, [*old, *new])
@@ -708,32 +720,30 @@ def test_rollback_gives_old_runs_back_and_hides_new_ones_without_ghosts_or_rerun
         assert wiring.main(["storage", "export-back", "--all"]) == 0
     if name == "1117":
         _convert_for_1117(env)
-    ids, shown, hidden = [*old, *new], [*old, prior], new[1:]
+    ids = [*old, *new]
     seen = _old(release, env, "read", ids=ids)
-    assert set(seen["page"]) == set(ids if env.kept else shown) and not seen["list_errors"], seen
+    assert set(seen["page"]) == set(ids if env.kept else old) and not seen["list_errors"], seen
     if env.kept:
         assert set(seen["list"]) == set(ids) and all(row["contains"] for row in seen["rows"].values())
         assert _old(release, env, "heal", ids=ids) == {"pruned": 0, "members": old}
         next_run = _old(release, env, "schedule", ids=ids, now=time.time() + 86460, advance=True)
         assert not next_run["reruns"] and env.store.tasks.load(next_run["next"]).status == "completed"
         return
-    # 旧版写的记录都回到原处，逐字节一致，旧版照常全读；本版自己跑的看不到（None），不报坏账、不抛错。
-    given_back = [p for p in _files(env, [prior]) if p in originals]
-    assert len(given_back) == 2 and {p: p.read_bytes() for p in originals if p.exists()} == {p: originals[p] for p in given_back}
-    assert all(seen["rows"][t] == {"status": "completed", "error": False, "contains": True} for t in shown), seen
-    assert all(seen["rows"][t]["status"] is None and not seen["rows"][t]["error"] for t in hidden), seen
-    assert set(shown) <= set(seen["list"]) and not set(hidden) & set(seen["list"]) and not seen["list_errors"], seen
-    assert not seen["context_errors"] and set(shown) <= set(seen["context"]), seen
+    # 旧记录：旧版照常全读；已打包的新记录：看不到（None），不报坏账、不抛错。
+    assert all(seen["rows"][t] == {"status": "completed", "error": False, "contains": True} for t in old), seen
+    assert all(seen["rows"][t]["status"] is None and not seen["rows"][t]["error"] for t in new), seen
+    assert set(old) <= set(seen["list"]) and not set(new) & set(seen["list"]) and not seen["list_errors"], seen
+    assert not seen["context_errors"] and set(old) <= set(seen["context"]), seen
     # 旧版 heal：不剔除任何成员，也不为已打包的成员写 removed 散件。
     healed = _old(release, env, "heal", ids=ids)
-    assert healed == {"pruned": 0, "members": sorted(shown)}, healed
+    assert healed == {"pruned": 0, "members": sorted(old)}, healed
     # 旧版 owner 维护与调度入队：不崩、不重跑已打包的运行（下一期的新运行不算重跑）。
     assert _old(release, env, "maintain", now=time.time() + GRACE)["ran"]
     scheduled = _old(release, env, "schedule", ids=ids, now=time.time() + 86460, advance=True)
     assert scheduled["reruns"] == [], scheduled
     # 旧版迟到停止一条已打包的运行：找不到记录，返回空，不建新记录、不抛错。
-    assert _old(release, env, "stop", ids=hidden, now=time.time())["late"] is None
-    assert not env.store.storage.task_path(hidden[0]).exists()
+    assert _old(release, env, "stop", ids=new, now=time.time())["late"] is None
+    assert not env.store.storage.task_path(new[0]).exists()
     assert _stat(old_files) == old_before
     # 重新升级：新版逐字节读回已打包的记录和成员，读者答案不变。
     wiring.finish(ctx)

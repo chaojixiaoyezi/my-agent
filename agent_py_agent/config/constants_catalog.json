@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2234,
+  "count": 2235,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -16402,6 +16402,14 @@
       "unit": "条",
       "category": "其它",
       "description": "每条凭据保留的最近使用记录条数上限，超出丢弃最旧，365 天运行也不会无界增长。"
+    },
+    {
+      "name": "_OLD_RECORD_KEPT_SECONDS",
+      "file": "agent_py_agent/agent/user_space/task_record_pack.py",
+      "value": 2592000,
+      "unit": "秒",
+      "category": "其它",
+      "description": "旧版写的监控任务记录，最后一次改动满这么久才打包；没满的留原件，旧版照常列出和读回。"
     },
     {
       "name": "_TASK_RECORD_PACK_PAGE_ENTRIES",
