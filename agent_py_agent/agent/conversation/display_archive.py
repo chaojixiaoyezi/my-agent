@@ -16,7 +16,12 @@ from time import time
 
 from ..common import hot_json
 from ..common.bounded_read import read_at_most
-from ..common.nofollow_fs import _supports_dir_fd, ensure_private_dir, open_directory_beneath, open_private_regular
+from ..common.nofollow_fs import (
+    _supports_dir_fd,
+    ensure_private_dir,
+    open_directory_beneath,
+    open_private_regular,
+)
 from ..common.sharded_dir_routing import hex_prefix_bucket
 from ..path_access_policy import owner_home_by_layout
 
@@ -196,7 +201,6 @@ def _bundle_limit(count: int) -> int:
     return min(_MAX_DISPLAY_ARCHIVE_BUNDLE_BYTES, max(_MAX_PAGE_BYTES, _MAX_PAGE_BYTES * count))
 
 
-# LLM: bundle必须绑定同一归档与线程且逐页满足原行合同。
 # 函数用途: 校验合页内容并返回原样行列表。
 def _validate_bundle(bundle: dict, manifest: dict) -> list:
     pages = bundle.get("pages")
@@ -225,7 +229,6 @@ def validate_display_archive_reference(reference: object) -> tuple[str, str]:
 
 
 # LLM: 归档根只来自规范owner的ConversationStore，不读取客户端工作目录，也不跟随归档根链接。
-# 函数用途: 取得唯一显示归档目录，并阻止归档目录被软链接转向其它数据。
 def _archive_root(store: object) -> Path:
     root = Path(store.storage.root) / "display_archives"
     if root.is_symlink():
@@ -233,7 +236,6 @@ def _archive_root(store: object) -> Path:
     return root
 
 
-# LLM: nofollow拒绝危险叶；脱链FD不接受正文，前后fstat仍拒绝多链接。
 # 函数用途: 安全读取小型原文页；缺失、损坏或过大的文件明确报错，不透露服务器路径。
 def _read_json_bounded(path: Path, maximum: int) -> dict:
     try:
@@ -261,7 +263,6 @@ def _read_json_bounded(path: Path, maximum: int) -> dict:
 
 
 # LLM: 成功返回后所有权仅归文件对象；构造抛错时本层关闭裸FD，不二次关闭成功封装的资源。
-# 函数用途: 读取旧归档时交接文件描述符。
 def _fdopen_owned(descriptor: int):
     try:
         return os.fdopen(descriptor, "rb")
@@ -270,7 +271,6 @@ def _fdopen_owned(descriptor: int):
         raise
 
 
-# 函数用途: 按已验证的归档编号计算旧分桶路径。
 def display_archive_dir(root: Path, archive_id: str) -> Path:
     if not _ARCHIVE_ID.fullmatch(archive_id):
         raise DisplayArchiveError("DISPLAY_REF_INVALID", "原文引用格式无效。")
@@ -312,7 +312,6 @@ def _archive_directory(root: Path, parts: tuple[str, ...]):
 
 
 # LLM: 两种布局都从归档根逐段nofollow打开；不从路径形状推导其他受管根。
-# 函数用途: 通过已打开的UUID目录读取原文页。
 def _open_archive_file(path: Path, flags: int) -> int:
     directory = path.parent
     root = directory.parent

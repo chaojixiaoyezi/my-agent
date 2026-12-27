@@ -19,8 +19,8 @@ from agent_py_agent.agent.conversation import ConversationStore, message_scan
 from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
 from agent_py_agent.agent.conversation.display_archive import (
+    _day_path,
     archive_display_rows,
-    display_archive_dir,
     read_display_archive_page,
 )
 from agent_py_agent.agent.conversation.hamt_reachability import HAMT_SWEEP_GRACE_SECONDS
@@ -212,11 +212,11 @@ def _tool_output(home, repo, now, *, name, settled):
 
 
 def _display(store, home, thread_id, now, *, days):
-    ref = archive_display_rows(SimpleNamespace(conversation_store=store), thread_id=thread_id,
-        rows=[{'text': '展示原文' * 8000}])
-    root = display_archive_dir(store.storage.root / 'display_archives', ref['archive_id'])
-    _age(root / 'manifest.json', now, days)
-    return root
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("agent_py_agent.agent.conversation.display_archive.time", lambda: now - days * 86400)
+        ref = archive_display_rows(SimpleNamespace(conversation_store=store), thread_id=thread_id,
+            rows=[{'text': '展示原文' * 8000}])
+    return _day_path(store.storage.root, int(ref['archive_id'][:4], 16)), ref
 
 
 def _evolution(home, now, *, name, processed):
@@ -241,9 +241,8 @@ def _live_owner(home, now, *, managed_process=True):
     projection = _projection(home, repo, now, run_id='live-child', terminal=False)
     log = _process_log(home, now, session_id='bg-live', terminal=False) if managed_process else None
     output = _tool_output(home, repo, now, name='live-call', settled=False)
-    archive = _display(store, home, thread.thread_id, now, days=0)
+    archive, archive_ref = _display(store, home, thread.thread_id, now, days=0)
     # 活展示副本须由canonical消息投影实际引用，单有活线程不授予整目录永久保留。
-    archive_ref = json.loads((archive / 'manifest.json').read_text())
     thread = store.threads.update_atomic(thread.thread_id, lambda latest: replace(latest, metadata={
         **latest.metadata, 'message': {'role': 'assistant', 'display_archive_ref': archive_ref['archive_id']}}))
     pending = _evolution(home, now, name='pending-evolution', processed=False)
@@ -251,8 +250,7 @@ def _live_owner(home, now, *, managed_process=True):
              projection / 'state.json', projection / 'events.jsonl', output, pending]
     if log is not None:
         paths.append(log)
-    # 展示副本允许一天后无损合页；manifest 和公开读页的完整结果才是应保留的事实。
-    paths.append(archive / 'manifest.json')
+    paths.append(archive)
     from agent_py_agent.tests.kept_helpers import kept_bytes
 
     archive_pages = [read_display_archive_page(store, archive_ref, number)
@@ -292,7 +290,7 @@ def lane_world(tmp_path, monkeypatch):
     index = ImmutableJsonIndex(message_path.parent, ('archive', active.thread_id, 'index'))
     orphan = index._save({'entries': {'superseded': True}})
     orphan_path = _age(message_path.parent.joinpath(*index.parts, orphan['ref']['ref']), now, 8)
-    archive = _display(store, home, live.thread.thread_id, now, days=15)
+    archive, _ = _display(store, home, live.thread.thread_id, now, days=15)
     wake = store.wakes.raise_signal({'thread_id': live.thread.thread_id, 'reason': 'agent_event',
         'dedupe_key': 'old-handled', 'summary': '已处理的旧唤醒', 'now': now - 15 * 86400})
     store.wakes.mark_handled(wake.wake_signal_id)
@@ -364,9 +362,7 @@ def _assert_retired(world):
     assert not any(path.is_symlink() for path in world.retired_tree.rglob('*'))
     assert not (world.home.owner_compact_dir / 'conversations' / (world.retired.thread_id + '.jsonl')).exists()
     assert not world.orphan.exists()
-    manifest = json.loads((world.archive / 'manifest.json').read_text())
-    assert manifest['expired'] is True
-    assert list(world.archive.iterdir()) == [world.archive / 'manifest.json']
+    assert not world.archive.exists()
     assert not world.wake_path.exists()
     assert world.live.store.wakes.delivery_receipt(world.wake.thread_id, world.wake.dedupe_key) == ''
     assert not world.log.exists()
