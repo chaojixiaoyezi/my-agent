@@ -4,25 +4,25 @@ import time
 import pytest
 
 from agent_py_agent.agent.common.step_looks import one_step
-from agent_py_agent.agent.scheduler import repository
 from agent_py_agent.agent.conversation.store_wakes import WakePlanningCursor
+from agent_py_agent.agent.scheduler import repository
 from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
 from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_MS
-from agent_py_agent.tests.test_m1_post_storm_quiet import BOTH
+from agent_py_agent.tests.test_hist_index import _append_history, _calls
 from agent_py_agent.tests.test_scheduler_closed_tick import _assert_dispatch, _running, _tick
-from agent_py_agent.tests.test_scheduler_pre_script_lane import _consume, _create, monitor as monitor
+from agent_py_agent.tests.test_scheduler_pre_script_lane import _consume, _create
+from agent_py_agent.tests.test_scheduler_pre_script_lane import monitor as monitor
 from agent_py_agent.tests.test_scheduler_round_cost import _history_case, _other_writer
 
 histories = pytest.mark.parametrize(("kind", "n"), [(k, n) for k in ("main", "user") for n in (300, 3000)])
 
 
-@BOTH
-def test_closed_cursor_uses_remaining_slice(tmp_path, kind, monkeypatch):
-    _, repo, service, job = _history_case(tmp_path, kind, 3000)
+@histories
+def test_closed_cursor_uses_remaining_slice(tmp_path, kind, monkeypatch, n):
+    _, repo, service, job = _history_case(tmp_path, kind, n)
     claim = _running(repo, service, job)
     repo.finish_run(*claim, SchedulerRunFinish(status="done", now=953))
-    observed = []
-    page = WakePlanningCursor.page
+    observed, page = [], WakePlanningCursor.page
 
     def read(cursor, *, limit, deadline):
         observed.append(deadline)
@@ -44,17 +44,18 @@ def test_closed_cursor_uses_remaining_slice(tmp_path, kind, monkeypatch):
 
 @pytest.mark.parametrize("n", (300, 3000))
 def test_script_round_reads_definition_and_records_once(monitor, monkeypatch, n):
-    from agent_py_agent.agent.agent_core import runtime_mixin, tool_call_runtime, tool_runtime_ledger
+    from agent_py_agent.agent.agent_core import (
+        runtime_mixin,
+        tool_call_runtime,
+        tool_runtime_ledger,
+    )
     from agent_py_agent.agent.assets.descriptor import RuntimeSummary
     from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.agent.workflows import run_summary_index
-    from agent_py_agent.tests.test_hist_index import _append_history
 
     job = _create(monitor, output=False)
     _append_history(monitor.repo, job, n)
-    for _ in range(64):
-        if monitor.repo.maintain_history_index()["complete"]:
-            break
+    assert any(monitor.repo.maintain_history_index()["complete"] for _ in range(64))
     store = ScriptStore(monitor.agent.home_paths.owner_home_dir)
     key = job["pre_script"]
     definition = store._summary_snapshot(key)
@@ -66,15 +67,13 @@ def test_script_round_reads_definition_and_records_once(monitor, monkeypatch, n)
 
     def observe(module, name):
         original = getattr(module, name)
-
         monkeypatch.setattr(module, name, lambda *a, **kw: calls.append(name) or original(*a, **kw))
 
     observe(run_summary_index.RunSummaryIndex, "connection")
     observe(runtime_mixin, "_turn_skill_snapshot")
     for module in (tool_call_runtime, tool_runtime_ledger):
         observe(module, "write_boundary_with_runtime_ledger")
-    first = job["next_run_at"]
-    counts = []
+    first, counts = job["next_run_at"], []
     for number in (1, 2):
         calls.clear()
         identity = _consume(monitor, job, first + 120 * (number - 1))
@@ -95,6 +94,7 @@ def test_script_round_reads_definition_and_records_once(monitor, monkeypatch, n)
 @histories
 def test_one_path_batch_per_launch(tmp_path, kind, monkeypatch, n):
     from agent_py_agent.agent.agent_core.self_map_bootstrap import _script_runtime_options
+    from agent_py_agent.agent.conversation.store_wake_publication import _publication_guard
     from agent_py_agent.agent.tooling import registry_workspace, write_boundary
     from agent_py_agent.agent.workflows import script_runner
 
@@ -103,12 +103,10 @@ def test_one_path_batch_per_launch(tmp_path, kind, monkeypatch, n):
     work = owner / "reports"
     work.mkdir()
     paths = tuple(work / str(i) for i in range(60))
-    calls = []
-    resolve = script_runner.resolve_protection_paths
+    calls, resolve = [], script_runner.resolve_protection_paths
 
     monkeypatch.setattr(script_runner, "resolve_protection_paths", lambda g: calls.append(len(g)) or resolve(g))
-    probes = []
-    real = registry_workspace.real_path
+    probes, real = [], registry_workspace.real_path
     monkeypatch.setattr(registry_workspace, "real_path", lambda p: probes.append(p) or real(p))
     access = write_boundary.resolve_access_path
     monkeypatch.setattr(write_boundary, "resolve_access_path", lambda p: probes.append(p) or access(p))
@@ -119,7 +117,10 @@ def test_one_path_batch_per_launch(tmp_path, kind, monkeypatch, n):
                    host_exclusive_paths=paths[20:30],
                    write_protection=write_boundary.SandboxWriteProtection(paths[30:40], paths[40:50]),
                    host_path_protection=script_runner.HostSandboxPaths(readonly=paths[50:]))
-    runner = script_runner.ScriptRunner(owner, **options)
+    with _calls(owner) as checks, _publication_guard(owner, blocking=False):
+        runner = script_runner.ScriptRunner(owner, **options)
+    print(kind, n, checks)
+    assert checks["lstat"] <= 2 * len(paths) + 8 * len(work.parts), checks
     assert runner.extra_write_roots == paths[:10] and runner.write_protection.denied_roots == paths[40:50]
     assert registry_workspace.effective_registry_cwd(owner, {"execution_cwd": work}) == work
     previous = list(calls)

@@ -24,10 +24,10 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Any
 
+from ..common import step_looks
 from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.settled_files import settled_answer
-from ..common import step_looks
 from ..common.step_looks import step_real_path
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details

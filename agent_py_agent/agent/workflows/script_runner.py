@@ -74,6 +74,7 @@ from ..path_access_policy import (
     owner_home_containing,
     persona_process_protected_paths,
     real_path,
+    resolve_access_path,
     resolve_protection_paths,
 )
 from ..plugin_sandbox import resolve_python_runtime_prefixes
@@ -1542,8 +1543,8 @@ def _interpreter_runtime(interpreter: str) -> tuple[str | None, tuple[Path, ...]
     if not sys.executable:
         return None, ()
     resolved_exec = Path(sys.executable).expanduser().resolve(strict=False)
-    prefix_dir = Path(sys.prefix).expanduser().resolve(strict=False)
-    roots = resolve_python_runtime_prefixes(executable=sys.executable, strict=False)
+    prefix_dir = real_path(Path(sys.prefix).expanduser())
+    roots = resolve_python_runtime_prefixes(executable=resolved_exec, strict=False)
     candidate = prefix_dir / 'bin' / Path(sys.executable).name
     executable = str(resolved_exec)
     if candidate.is_file() and not candidate.is_symlink():
@@ -1682,22 +1683,21 @@ def _script_private_roots(owner: Path, workspace: Path | None) -> tuple[Path, ..
 def _owner_read_boundary(owner_scope_root, agent_home_root):
     home = Path(agent_home_root).expanduser() if agent_home_root is not None and str(agent_home_root).strip() else None
     if owner_scope_root is None or not str(owner_scope_root).strip():
-        return None, home.resolve(strict=False) if home is not None else None
+        return None, real_path(home) if home is not None else None
     scope = Path(owner_scope_root).expanduser()
     if home is None or not scope.is_absolute() or not home.is_absolute():
         raise ValueError('owner读取边界需要宿主冻结的绝对owner墙与app home根')
-    scope, home = scope.resolve(strict=False), home.resolve(strict=False)
+    scope, home = real_path(scope), real_path(home)
     if owner_home_containing(scope, home) is None:
         raise ValueError('owner读取边界必须位于宿主app home的规范owner布局内')
     return scope, home
 
 
-def _validate_exact_owner_roots(roots, owner_scope, app_home):
+def _validate_exact_owner_roots(resolved_roots, owner_scope, app_home):
     """exact原生读根须先与owner墙相交；不能把宽正根交给子进程后只依赖Python拒绝。"""
     if owner_scope is None:
         return
-    for root in roots:
-        target = Path(root).resolve(strict=False)
+    for target in resolved_roots:
         if app_home.is_relative_to(target) or (target.is_relative_to(app_home)
                 and not any(target.is_relative_to(allowed) for allowed in (owner_scope, app_home / 'shared'))):
             raise ValueError('SCRIPT_EXACT_READ_ROOT_OWNER_DENIED: '
@@ -1965,7 +1965,7 @@ class ScriptRunner:
                 env['MY_AGENT_CREDENTIAL_RPC_NETWORK_DISABLED'] = '1'
             if target is not None:
                 env['MY_AGENT_RUN_OUT'] = str(folder / 'run_out')
-            sdk_root = Path(__file__).resolve().parents[2]
+            sdk_root = resolve_access_path(Path(__file__)).parents[2]
             private_roots = _script_private_roots(self.owner_home, self.workspace_root) if (self.restrict_to_roots or has_cred) else ()
             host = self.host_path_protection
             protected_paths = tuple(dict.fromkeys((*self.write_protection.absolute_paths, *host.readonly)))
@@ -2041,9 +2041,10 @@ class ScriptRunner:
                 runtime_read_roots = (*runtime_read_roots, *_sdk_native_read_files(
                     executable if interpreter == 'python3' else python))
             drawer_check()
-            if exact_read_scope:
-                _validate_exact_owner_roots((folder, drawer_dir, *runtime_read_roots, sdk_root),
-                                           self.owner_scope_root, self.agent_home_root)
+            if exact_read_scope and self.owner_scope_root is not None:
+                # 临时目录和解释器只在启动前才齐备，不能沿用构造时的路径观察。
+                roots = resolve_protection_paths(tuple(map(Path, (folder, drawer_dir, *runtime_read_roots, sdk_root))))
+                _validate_exact_owner_roots(roots, self.owner_scope_root, self.agent_home_root)
             child_cwd = drawer_dir
             if self.use_sandbox:
                 shared_root = child_cwd if (self.restrict_to_roots or has_cred or offline_test) else self.owner_home

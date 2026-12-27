@@ -467,7 +467,11 @@ def _execute_pre_script_tool(agent, params, arguments, authority):
 # 函数用途: 在已绑定的宿主执行轮里调用一次 scripts run 并记账；返回 (是否成功, 结构化结果)。
 def _pre_script_host_call(agent, params, arguments, turn, name, cancellation, authority):
     from ..agent_core._tool_loop_service import _record_tool_call
-    from ..agent_core.tool_call_runtime import ScheduledScriptDispatch, ToolCallRuntimeRequest, execute_traced_tool_call
+    from ..agent_core.tool_call_runtime import (
+        ScheduledScriptDispatch,
+        ToolCallRuntimeRequest,
+        execute_traced_tool_call,
+    )
     from ..agent_core.tool_loop.round_execution import ToolCallExecuteParams, ToolCallRecordParams
     from ..agent_core.tool_only_execution import _tool_only_params
     from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
