@@ -17,10 +17,11 @@ from typing import Any
 from ..common.json_io import (
     append_private_jsonl_records,
     jsonl_lines,
+    locked_json_path,
     read_jsonl_objects,
     write_private_json_file_atomic,
-    write_private_jsonl_records,
     write_private_text_file_atomic,
+    write_private_text_file_atomic_unlocked,
 )
 from ..common.path_segments import safe_path_segment
 
@@ -276,14 +277,17 @@ def _message_signature(payload: dict[str, object]) -> tuple[object, ...]:
 
 def _merge_jsonl_by_id(path: Path, records: list[dict[str, object]]) -> list[dict[str, object]]:
     # LLM: findings/证据索引整文件重写，走私有原子写（0600/0700）；按 id 合并语义不变。
+    #   读、合并、写在原来那把锁里一次做完：两个子代理同时交结果，后写的也看得见先写的。
     # 函数用途: 按 id 合并写回 JSONL 账本并返回合并结果（写文件、可能 chmod 目录）。
-    merged = read_jsonl_objects(path)
     if not records:
-        return merged
-    positions = {str(item.get("id") or ""): index for index, item in enumerate(merged) if item.get("id")}
-    for record in records:
-        _merge_record_by_id(merged, positions, record)
-    write_private_jsonl_records(path, merged)
+        return read_jsonl_objects(path)
+    with locked_json_path(path):
+        merged = read_jsonl_objects(path)
+        positions = {str(item.get("id") or ""): index for index, item in enumerate(merged) if item.get("id")}
+        for record in records:
+            _merge_record_by_id(merged, positions, record)
+        write_private_text_file_atomic_unlocked(
+            path, "".join(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in merged))
     return merged
 
 
