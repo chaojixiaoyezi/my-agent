@@ -1,3 +1,10 @@
+## 会话任务按需建立运行目录
+
+- `agent_py_agent/agent/conversation/task_promotion.py` 和 `conversation/store_tasks.py` 负责首绑位置、同一执行的晋升回执、活动成员与终态核对。
+- `agent_py_agent/agent/agent_core/run_task_workspace_writer.py` 和 `user_space/run_workspace.py` 负责冻结交付位置、写入身份、激活既有运行及清理被替代的空目录。
+- `agent_py_agent/agent/common/json_io.py` 提供同一步内按写入描述符核对的提交回执，`conversation/task_history.py` 负责核对完整列表和分页清单。
+- `agent_py_agent/tests/test_tool_turn_workspace.py` 覆盖普通 TUI 和飞书的分页历史计数、停止与换代、跨日中断、整目录打包、1208 接续和重新升级。
+
 ## SQLite 局部损坏抢救
 
 - `agent_py_agent/agent/io/sqlite_salvage.py` 统一处理坏件读错、按位置选列、行号跳查和主键双向分批。
