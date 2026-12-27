@@ -73,3 +73,37 @@ def test_no_unrelated_attempts_in_a_long_thread(tmp_path, owner, n):
     with repo._runtime_connection() as db:
         assert _pending(db) == ("at-2", "at-3", "at-3")
         assert _pending(db, f"ar-{n}", "") == (f"at-{n}",)
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/recovery"])
+@pytest.mark.parametrize("n", [4500, 45000])
+def test_target_refill_when_either_trigger_is_lost(tmp_path, owner, n):
+    path = tmp_path / owner / "runtime.db"
+    with _runtime_db(path) as (_, db):
+        db.execute("""
+            WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<?)
+            INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,payload_json,created_at)
+            SELECT 'ev-'||i,'attempt_recovered','at-'||i,'ar-'||i,
+                   json_object('operator','foreground-user-turn'),i FROM ids
+        """, (n,))
+        db.execute("DROP TRIGGER sync_foreground_target_delete")
+        db.execute("INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,created_at) "
+                   "VALUES('sent','foreground_recovery_notice_delivered','at-2','ar-2',1)")
+        assert db.execute("SELECT count(*) FROM pending_foreground_targets").fetchone()[0] == n
+
+    with RuntimeRepository(path)._runtime_connection() as db:
+        assert db.execute("SELECT count(*) FROM pending_foreground_targets").fetchone()[0] == n - 1
+        assert _pending(db) == ()
+        db.execute("DROP TRIGGER sync_foreground_target_insert")
+        db.execute("DELETE FROM runtime_events WHERE event_id='sent'")
+        assert _pending(db) == ()
+        db.commit()
+
+    with RuntimeRepository(path)._runtime_connection() as db:
+        assert _pending(db) == ("at-2",)
+        assert db.execute("SELECT count(*) FROM pending_foreground_targets").fetchone()[0] == n
+        db.execute("DELETE FROM runtime_events WHERE event_id='ev-2'")
+        assert _pending(db) == ()
+        db.execute("UPDATE runtime_events SET agent_run_id='ar-2' WHERE event_id='ev-1'")
+        assert _pending(db) == ("at-1",)
+        db.rollback()

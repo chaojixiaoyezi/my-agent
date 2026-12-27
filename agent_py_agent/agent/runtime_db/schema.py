@@ -1262,12 +1262,19 @@ _RUNTIME_MIGRATION_SQL = (
 )
 
 
-# 函数用途: 旧库结构摘要可能随备份恢复，额外确认可重建的前台待办表仍在。
+def _foreground_schema_state(conn) -> tuple[bool, bool]:
+    # 旧版导出会连同待办表卸下两个定位触发器，重新接管时只会重建待办表。必须在补建前核对。
+    pending, targets, triggers = conn.execute(
+        "SELECT count(*) FILTER (WHERE type='table' AND name='pending_foreground_recoveries'), "
+        "count(*) FILTER (WHERE type='table' AND name='pending_foreground_targets'), "
+        "count(*) FILTER (WHERE type='trigger' AND tbl_name='pending_foreground_recoveries' "
+        "AND name IN ('sync_foreground_target_insert','sync_foreground_target_delete')) FROM sqlite_schema"
+    ).fetchone()
+    return bool(pending), bool(pending and targets and triggers == 2)
+
+
 def _runtime_schema_current(conn, fingerprint):
-    if not schema_is_current(conn, fingerprint):
-        return False
-    return (conn.execute("PRAGMA table_info(pending_foreground_recoveries)").fetchone() is not None
-            and conn.execute("PRAGMA table_info(pending_foreground_targets)").fetchone() is not None)
+    return schema_is_current(conn, fingerprint) and _foreground_schema_state(conn)[1]
 
 
 # LLM: RuntimeDB 迁移仅对内部固定表名查询 PRAGMA 元数据，操作失败返回 False；不接受外部表名，不在此执行 DDL 或提交。
@@ -1974,22 +1981,20 @@ class RuntimeSchemaMixin:
         # WK-INT: 状态机索引在迁移后统一确保（列可能由 ALTER 补上，基础
         # schema 阶段建索引会因列缺失失败；CREATE IF NOT EXISTS 幂等）。
         # 首次接管只沿按事件类型排的索引找恢复记录。建表、安装触发器、补齐旧待办与结构盖章同事务。
-        installed = conn.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_foreground_recoveries'"
-        ).fetchone()
-        targets = conn.execute("PRAGMA table_info(pending_foreground_targets)").fetchone()
+        installed, targets_current = _foreground_schema_state(conn)
         RuntimeSchemaMixin._execute_runtime_schema(conn, _RUNTIME_MIGRATION_SQL)
         if _RARE_EVENT_OLD_INDEX not in {row[1] for row in conn.execute("PRAGMA index_list(runtime_events)")}:
             conn.execute(RARE_EVENT_INDEX_SQL)
+        if targets_current:
+            return
+        conn.execute("DELETE FROM pending_foreground_targets")
         if not installed:
-            if targets:
-                conn.execute("DELETE FROM pending_foreground_targets")
             conn.execute(
                 "INSERT OR IGNORE INTO pending_foreground_recoveries(attempt_id) "
                 "SELECT e.attempt_id FROM runtime_events e "
                 f"WHERE {rare_event('e.')} AND {pending_foreground_event()}"
             )
-        elif not targets:
+        else:
             # 前一版已有待办时只按尝试号逐个补定位，不遍历已结的事件和会话。
             conn.execute(project_foreground_targets(inserted=False))
 
