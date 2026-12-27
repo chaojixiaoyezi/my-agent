@@ -291,7 +291,8 @@ def _sync_task_workspace_identity(request: _TaskWorkspaceIdentityRequest) -> Non
             WriteTaskYamlRequest(paths.task_yaml, task_id, request.task, request.now, primary_run_id=run_id)
         )
         return
-    if paths.task_yaml.exists():
+    # 父运行已有宿主身份时，子代理不能用自己的输入反向建立父任务卡。
+    if paths.task_yaml.exists() or (paths.work_dir / "run_workspace.json").exists():
         return
     write_task_yaml(
         WriteTaskYamlRequest(paths.task_yaml, task_id, request.task, request.now, primary_run_id=task_id, parent_run_id="")

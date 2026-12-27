@@ -115,9 +115,18 @@ def promote_current_conversation_task(
         or getattr(current, "prompt", "")
         or task_id
     ).strip()
+    from ..agent_core.run_task_workspace_writer import plan_new_workspace
     from .models import TASK_LINK_PACK_ORIGIN
 
     bind_options = _promotion_bind_options(agent, current, thread_id)
+    plan = None if child_run_id or explicit_task_id else plan_new_workspace(agent, current, task_goal, task_id)
+    birth = None
+
+    def reserve() -> Path:
+        nonlocal birth
+        birth = plan
+        return birth.root
+
     try:
         link = store.tasks.bind(
             {
@@ -133,14 +142,21 @@ def promote_current_conversation_task(
                 ),
             },
             pack_origin=TASK_LINK_PACK_ORIGIN,
-            **bind_options,
+            capability_selection=bind_options.get("capability_selection"),
+            host_channel_actor=bind_options.get("host_channel_actor"),
+            host_message_context=bind_options.get("host_message_context"),
+            new_workspace=reserve if plan else None,
         )
-    except Exception:
+    except (ValueError, OSError):  # keep: 绑定被拒时不得进入工作工具，原任务可能已提交，交给恢复入口核对。
         return None
     # task_attributes 是本轮结构化状态；后续派工、wait、workspace writer 都从这里继承，
     # 不再从用户自然语言猜“是不是任务”。
     attrs["conversation_task_id"] = task_id
-    selected = _materialize_promoted_workspace(agent, current, link, task_goal=task_goal) or link
+    if link.status != "active" or link.thread_id != thread_id:
+        return None
+    selected = _materialize_promoted_workspace(agent, current, link, task_goal=task_goal, birth=birth)
+    if selected is None:
+        return None
     return _activate_current_conversation_task(store, current, attrs, selected)
 
 
@@ -182,10 +198,11 @@ def _materialize_promoted_workspace(
     link: object,
     *,
     task_goal: str,
+    birth=None,
 ):
     """把已晋升会话任务绑定到真实 workspace；失败时保留任务链接但不伪造路径。"""
     attrs = getattr(current, "task_attributes", None)
-    inherited = _selected_task_workspace(getattr(link, "task_path", ""))
+    inherited = _selected_task_workspace(link.task_path) if birth is None else None
     if inherited is not None and isinstance(attrs, dict):
         # 链接已持有既有目录(续接/新执行代数继承原目录):先填进本轮工作区,
         # 下面的 materialize 命中 existing 分支只刷新身份文件(state.json/
@@ -195,7 +212,7 @@ def _materialize_promoted_workspace(
     try:
         from ..agent_core.run_task_workspace_writer import materialize_promoted_task_workspace
 
-        workspace = materialize_promoted_task_workspace(agent, current, task_goal)
+        workspace = materialize_promoted_task_workspace(agent, current, task_goal, birth=birth)
     except OSError:
         return None
     if workspace is None:
@@ -209,6 +226,15 @@ def _materialize_promoted_workspace(
     store = getattr(agent, "conversation_store", None)
     if store is None:
         return link
+    if link.task_path == str(workspace):
+        from .store_tasks import sync_task_workspace_status
+
+        latest = store.tasks.load(link.task_id)
+        if (latest is None or latest.thread_id != link.thread_id or latest.status != "active"
+                or latest.task_path != link.task_path):
+            return None
+        sync_task_workspace_status(latest, time.time(), owner_home=str(agent.home_paths.owner_home_dir))
+        return latest
     try:
         return store.tasks.bind(
             {

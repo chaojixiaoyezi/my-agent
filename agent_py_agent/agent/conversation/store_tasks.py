@@ -1003,6 +1003,7 @@ class TaskStore:
         current: float,
         *,
         durable: bool = False,
+        select_workspace: bool = False,
     ) -> ConversationThread:
         # LLM: 身份验证先于去重；只有历史及活动成员都相同时返回原字典，实际变化仍沿原时间戳规则。
         # 函数用途: 持锁合并索引并跳过无变化写入，保留并发字段。
@@ -1029,7 +1030,11 @@ class TaskStore:
             updated = replace(updated, task_ids=tuple(dict.fromkeys((*recent, *updated.active_task_ids))), task_history_version=version)
             # 标记只认锁内重读到的本线程 interrupted 链接；链接缺失时不按调用方状态标记，状态查询照常核读。
             marks = _interrupted_marks(updated, task_id, owned and canonical.status == "interrupted")
-            if (updated.task_ids == latest.task_ids and updated.active_task_ids == latest.active_task_ids
+            # 首绑的存放地已经在原链接提交，随成员一起登记位置。工具仍要等身份落盘与回合回执确认。
+            if select_workspace and owned and actual_status == "active" and canonical.task_path:
+                updated = replace(updated, workspace_task_id=task_id)
+            if (updated.workspace_task_id == latest.workspace_task_id
+                    and updated.task_ids == latest.task_ids and updated.active_task_ids == latest.active_task_ids
                     and version == latest.task_history_version):
                 if marks == latest.interrupted_task_ids:
                     return data
@@ -1307,7 +1312,7 @@ class TaskStore:
     def bind(self, request: dict, *, capability_selection: TaskCapabilitySelection | None = None,
              host_channel_actor: HostChannelActor | None = None,
              host_message_context: HostMessageContextBinding | None = None,
-             pack_origin: str = "") -> ThreadTaskLink:
+             pack_origin: str = "", new_workspace: Callable[[], Path] | None = None) -> ThreadTaskLink:
         if capability_selection is not None and (
             not isinstance(capability_selection, TaskCapabilitySelection) or capability_selection.status != "pending"
         ):
@@ -1346,9 +1351,11 @@ class TaskStore:
                 nonlocal created
                 data = _current_link_payload(path, data)
                 created = not data
+                # 散件及打包件均不存在才可占用本轮位置。回放、换代不能用新日期覆盖旧存放地。
+                initial = dict(request, task_path=str(new_workspace())) if created and new_workspace else request
                 return _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
                     data,
-                    request=request,
+                    request=initial,
                     thread_id=thread.thread_id,
                     task_id=task_id,
                     current=current,
@@ -1366,8 +1373,11 @@ class TaskStore:
                 current,
                 # 分页成员只记历史位置，独立任务的活动身份仍要随会话行落盘。
                 durable=not link.pack_origin,
+                select_workspace=created and new_workspace is not None,
             )
-            sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
+            # 此时新目录还没建立。激活成功后由原写者发布初态；失败留下可恢复的精确链接。
+            if not (created and new_workspace):
+                sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
             return link
 
     # LLM: 仅pending可领取；宿主身份、候选和准备时实际模型绑定摘要在I/O前写入原文件，claimed重启不会重新请求。
@@ -1425,6 +1435,9 @@ class TaskStore:
             )
         if link.thread_id != thread.thread_id:
             raise ValueError(f"task {task_id} is not bound to conversation thread {thread_id}")
+        if (link.status == "active" and thread.workspace_task_id == task_id
+                and task_id in thread.active_task_ids):
+            return thread
         current = now(request.get("now"))
 
         # LLM: store_tasks 的持久化合同：只更新已被线程索引的任务显示指针，不授予新的执行目录权限；修改须同步本领域调用方与存储回归。
@@ -1439,6 +1452,8 @@ class TaskStore:
                 raise ValueError(
                     f"task {task_id} is not indexed by conversation thread {thread_id}"
                 )
+            if latest.workspace_task_id == task_id:
+                return data
             return replace(
                 latest,
                 workspace_task_id=task_id,

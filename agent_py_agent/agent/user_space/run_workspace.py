@@ -14,6 +14,7 @@ from ..common.json_io import (
     append_private_jsonl_records_unlocked,
     locked_json_path,
     private_text_file_matches,
+    terminal_json_path,
     workspace_pin_owner,
     workspace_pin_publication,
     write_private_json_file_atomic,
@@ -27,6 +28,7 @@ from ..common.nofollow_fs import (
     read_tail_snapshot_beneath,
 )
 from ..contracts.state_machine import REGISTERED_STATES, VERIFICATION_STATES
+from ..path_access_policy import resolve_access_path
 from .home_layout import task_workspace_path
 from .task_title import (
     collapse_dashes,
@@ -285,6 +287,7 @@ def _finished_state_payload(
 def activate_run_workspace(
     root: str | Path,
     request: EnsureRunWorkspaceRequest,
+    *, new_link: bool = False,
 ) -> RunWorkspacePaths:
     """Project the current execution onto an existing or newly resolved task directory.
 
@@ -297,16 +300,26 @@ def activate_run_workspace(
     # 经包门面延迟取打包入口（run_dir_pack 用到 owner_state 与月段，不能成为本模块的静态依赖）。
     from . import RUN_PACK_ORIGIN, RUN_PACK_ORIGIN_KEY, restore_packed_run, run_pack_origin_due
 
-    paths = _run_workspace_paths_for_root(Path(root).expanduser().resolve(strict=False))
-    # 续作一个已整目录打包的运行：先按原字节放回缺的正文（state.json 最先；放回到一半死掉的下次补齐），
-    # 再照常激活。八份正文都在只多八次 lstat；本户从没打包过运行目录再多一次 stat。
-    restore_packed_run(paths.root)
-    _activation_identity(paths.workspace_json)
+    root = Path(root).expanduser()
+    if new_link:
+        # 只有链接原锁内核过散件与打包件均为空才会走到这里。目录被抢占时不得当成自己的新目录。
+        ensure_private_dir(root.parent)
+        if resolve_access_path(root) != root:
+            raise ValueError(f"新运行路径含别名，未创建目录，请核对宿主目录 {root}")
+        root.mkdir(mode=0o700)
+    else:
+        root = resolve_access_path(root)
+        restore_packed_run(root)
+    paths = _run_workspace_paths_for_root(root)
+    if not new_link:
+        _activation_identity(paths.workspace_json)
     ensure_private_dir(paths.work_dir)
     # work/ 下的运行投影走私有写（0600/0700），存量宽权限文件下次写入即收紧；内容逐字节不变。
     # 同一任务的交付合同首写冻结；重试不得因配置或日期变化改交付落点。
-    with locked_json_path(paths.workspace_json):
+    with terminal_json_path(paths.workspace_json, retire_empty_lock=True) as retire:
         current = _activation_identity(paths.workspace_json)
+        if new_link and current:
+            raise FileExistsError(f"运行身份已被占用，未覆盖，请按原链接恢复 {paths.workspace_json}")
         existing = bool(current)
         same_activation = _same_run_activation(current, request)
         payload = _workspace_identity_payload(request, paths)
@@ -330,19 +343,22 @@ def activate_run_workspace(
             payload["delivery_contract"] = frozen
         elif request.delivery_contract is not None:
             payload["delivery_contract"] = request.delivery_contract
-        # 每次工作工具都会重新晋升。仅同一已激活执行、冻结合同及私有身份文件完全一致时，
+        # 仅同一已激活执行、冻结合同及私有身份文件完全一致时，
         # updated_at 仍表示上次投影变更；不把每次工具调用变成一次新激活。
         repeated = _same_workspace_projection(paths, request, current, payload) if same_activation else None
         if repeated is None:
             # 同一任务原先冻结的交付位置和会话库不能从重启后的配置推断。
             write_private_json_file_atomic_unlocked(paths.workspace_json, payload)
+        if new_link:
+            retire()
     paths = replace(paths, delivery_contract=payload.get("delivery_contract"))
-    # 首次拒写后，默认选址仍能核对同一份身份和已冻结的合同。
-    _write_task_yaml(paths.task_yaml, request)
+    # 首次绑定已有会话任务记录；独立任务和既有目录沿用原任务卡。
+    if not new_link:
+        _write_task_yaml(paths.task_yaml, request)
     # 旧清单里的条目仍归续作，首次登记前无需建立空清单。
     if paths.artifact_manifest_json.exists():
         _activate_artifact_manifest(paths.artifact_manifest_json, request)
-    _activate_task_state(paths.state_json, request, repeated=repeated)
+    _activate_task_state(paths.state_json, request, repeated=repeated, new_link=new_link)
     # 初次运行的身份已经有保存时间。换代时才需要把两次身份并列记下。
     if existing and not same_activation:
         _append_run_event(paths.timeline_jsonl, current, _timeline_payload(request))
@@ -879,8 +895,11 @@ def _same_active_projection(path, owner, state, stamp, repeated: BinaryFileSnaps
 # 函数用途: 写入运行工作区的任务状态文件。
 def _activate_task_state(
     path: Path, request: EnsureRunWorkspaceRequest, *, repeated: BinaryFileSnapshot | None = None,
+    new_link: bool = False,
 ) -> None:
     incoming = _task_state_payload(request)
+    if new_link:
+        incoming["current_step"] = "RUNNING"
     with locked_json_path(path):
         if empty_workspace_state(path, missing_ok=True):
             with workspace_pin_publication(path):

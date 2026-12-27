@@ -40,6 +40,7 @@ from ..user_space.run_workspace import (
     activate_run_workspace,
     ensure_run_workspace,
     finish_run_workspace,
+    run_workspace_paths,
 )
 from ..user_space.task_title import concise_task_title
 from ._runtime_params import ArchiveRunParams
@@ -865,11 +866,39 @@ def _unpromoted_conversation_turn(params: object) -> bool:
     )
 
 
-def materialize_promoted_task_workspace(agent: object, params: object, goal: str = "") -> Path | None:
+@dataclass(frozen=True)
+class _NewWorkspace:
+    request: EnsureRunWorkspaceRequest
+    root: Path
+
+
+def plan_new_workspace(agent, params, goal: str, task_id: str) -> _NewWorkspace | None:
+    """只计算本次首绑的存放位置。旧链接、预选目录和缺少精确身份的运行按原入口激活。"""
+    # absent: 独立运行可以没有宿主目录，未绑定运行也没有可确认的请求编号。
+    if (getattr(agent, "home_paths", None) is None or getattr(params, "source", "") != "gateway"
+            or not getattr(params, "request_id", "") or not getattr(params, "run_id", "")
+            or durable_task_id(params) != task_id or _existing_workspace_paths(params.task_attributes) is not None):
+        return None
+    request = _run_workspace_location(agent, params, goal)
+    root = run_workspace_paths(request).root
+    if (not request.task_link_store or root.parent.parent != Path(request.owner_home) / "runs"
+            or os.path.lexists(root)):
+        return None
+    return _NewWorkspace(request, root)
+
+
+def materialize_promoted_task_workspace(
+    agent: object, params: object, goal: str = "", *, birth: _NewWorkspace | None = None,
+) -> Path | None:
     """TaskRun 晋升后的唯一懒建入口；同步 attrs、delivery contract 与当前工具边界。"""
     if getattr(agent, "home_paths", None) is None:
         return None
-    result = _ensure_workspace_for_run(agent, params, goal or str(getattr(params, "root_user_prompt", "") or ""))
+    if birth is None:
+        # absent: 恢复旧任务时可以没有本轮输入，沿用被冻结的交付合同。
+        result = _ensure_workspace_for_run(agent, params, goal or str(getattr(params, "root_user_prompt", "") or ""))
+    else:
+        request = replace(birth.request, delivery_contract=_host_delivery_contract(agent, params))
+        result = activate_run_workspace(birth.root, request, new_link=True)
     attrs = getattr(params, "task_attributes", None)
     if not isinstance(attrs, dict):
         return None
@@ -909,6 +938,11 @@ def _ensure_workspace_for_run(agent, params, user_prompt: str):
 # LLM: 新 run 归档写入 canonical owner_runs_dir；task_id 只决定不透明存储键，不从自然语言选择用户目录。
 # 函数用途: 生成唯一宿主运行归档请求，并带入由原业务身份绑定的独立交付合同；已有运行沿原链接恢复。
 def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspaceRequest:
+    return replace(_run_workspace_location(agent, params, user_prompt),
+                   delivery_contract=_host_delivery_contract(agent, params))
+
+
+def _run_workspace_location(agent, params, user_prompt: str) -> EnsureRunWorkspaceRequest:
     home_paths = agent.home_paths
     owner_home = getattr(home_paths, "owner_home_dir", None)
     target_home = Path(owner_home) if owner_home else Path(home_paths.root)
@@ -921,7 +955,7 @@ def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspac
     if not identity:
         raise ValueError("run workspace requires an explicit runtime identity")
     runs_root = Path(getattr(home_paths, "owner_runs_dir", target_home / "runs"))
-    relative_root = runs_root.resolve(strict=False).relative_to(target_home.resolve(strict=False))
+    relative_root = step_looks.step_real_directory(runs_root).relative_to(step_looks.step_real_directory(target_home))
     return EnsureRunWorkspaceRequest(
         home=target_home,
         template=str(relative_root / "{date}" / owner_run_storage_key(identity)),
@@ -933,7 +967,6 @@ def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspac
         owner_id=str(getattr(home_paths, "owner_id", "") or ""),
         owner_home=str(owner_home or ""),
         source=str(getattr(params, "source", "") or "run"),
-        delivery_contract=_host_delivery_contract(agent, params),
         task_link_store=_task_link_store(agent, target_home),
     )
 
@@ -941,8 +974,8 @@ def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspac
 # 函数用途: 返回这个代理写任务链接的会话库相对户根的位置（调度的 _prepare_task_link 写进同一个库）。
 #   配置的 conversation_workspace 在户外时返回空：运行目录页对这样的运行不找链接，留着并计数（task_link_store_unnamed）。
 def _task_link_store(agent, owner_home: Path) -> str:
-    root = Path(agent.conversation_store.storage.root).resolve(strict=False)
-    home = owner_home.resolve(strict=False)
+    root = step_looks.step_real_directory(agent.conversation_store.storage.root)
+    home = step_looks.step_real_directory(owner_home)
     return root.relative_to(home).as_posix() if root.is_relative_to(home) else ""
 
 

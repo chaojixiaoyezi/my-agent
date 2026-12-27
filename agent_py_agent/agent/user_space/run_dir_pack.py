@@ -25,6 +25,7 @@ from datetime import date
 from functools import partial
 from pathlib import Path
 
+from ..common import step_looks
 from ..common.bounded_read import read_at_most
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.tool_output_paths import RunPackReadError, check_tool_output_index_deadline
@@ -159,7 +160,7 @@ def run_pack_origin_due(root: Path, owner_home: str | Path, *, existing: bool, c
         return current.get(RUN_PACK_ORIGIN_KEY) == RUN_PACK_ORIGIN
     located = _locate(Path(root))
     return (located is not None and not located[2]
-            and Path(owner_home).expanduser().resolve(strict=False) == located[0])
+            and step_looks.step_real_directory(Path(owner_home).expanduser()) == located[0])
 
 
 def _revision(info, data):
