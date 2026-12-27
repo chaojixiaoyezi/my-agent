@@ -455,7 +455,7 @@ def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypat
             assert workspace._read_json_object(paths.artifact_manifest_json)["artifacts"] == []
         assert "task_id" in paths.task_yaml.read_text()
     assert paths.workspace_json.read_bytes() == old
-    assert len(paths.timeline_jsonl.read_text().splitlines()) == 1
+    assert not paths.timeline_jsonl.exists()
 
 
 @pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
@@ -689,7 +689,7 @@ def test_history_step_cost(tmp_path, monkeypatch, owner):
     assert large[0] <= small[0] + 2
     assert large[1] == small[1] <= 10
     assert large[2:] == small[2:]
-    assert large[3] == 9  # 原来根内 26 项，现在只有 work 和四份记录及锁。
+    assert large[3] == 7  # 原来根内 26 项，独立运行只建 work 和三份记录及锁。
 
 
 # 函数用途: 独立展示只看有界原页，缺页与截断的清单都返回明确的预览提示，并保留其它归档。

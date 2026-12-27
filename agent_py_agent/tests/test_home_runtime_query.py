@@ -258,7 +258,8 @@ def test_memory_resume_reads_home_task_workspace_by_task_id(tmp_path: Path, caps
     assert payload["task_fact_sources"][0]["source"] == "home_task_workspace"
     assert payload["task_fact_sources"][0]["state_path"] == str(paths.state_json)
     assert "compact" not in payload["task_fact_sources"][0]
-    assert str(paths.timeline_jsonl) in payload["resume"]["recommended_read_paths"]
+    assert str(paths.timeline_jsonl) not in payload["resume"]["recommended_read_paths"]
+    assert str(paths.state_json) in payload["resume"]["recommended_read_paths"]
 
 
 def test_saved_run_workspace_writer_uses_local_main_owner_home(tmp_path: Path):

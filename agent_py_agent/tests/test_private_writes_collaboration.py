@@ -71,7 +71,7 @@ def test_run_workspace_bookkeeping_is_private_and_tightens(tmp_path: Path) -> No
     root = tmp_path / "tasks" / "2026-10-03" / "demo"
     paths = activate_run_workspace(root, _workspace_request("run-1", "req-1"))
 
-    assert _mode(paths.timeline_jsonl) == 0o600
+    assert not paths.timeline_jsonl.exists()
     assert _mode(paths.state_json) == 0o600
     assert _mode(paths.workspace_json) == 0o600
     assert _mode(paths.task_yaml) == 0o600
@@ -87,6 +87,8 @@ def test_run_workspace_bookkeeping_is_private_and_tightens(tmp_path: Path) -> No
     assert _mode(shared.messages_jsonl) == 0o600
     assert _mode(paths.work_dir) == 0o700
 
+    activate_run_workspace(root, _workspace_request("run-new", "req-new"))
+    assert _mode(paths.timeline_jsonl) == 0o600
     # 预置宽权限后追加一条新时间线：文件收紧到 0600，旧内容逐字节保留。
     os.chmod(paths.timeline_jsonl, 0o644)
     before = paths.timeline_jsonl.read_bytes()

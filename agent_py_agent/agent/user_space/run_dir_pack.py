@@ -922,6 +922,10 @@ def restore_packed_run(root: str | Path) -> bool:
             unit = snapshot.unit(relative)
             if unit is None:
                 return False
+            # 新运行只写用过的文件。清单里的目录和正文都在时没有任何东西要放回。
+            if (all(os.path.lexists(Path(root) / rel) for rel in unit["files"])
+                    and all((Path(root) / rel).is_dir() for rel in unit["dirs"])):
+                return False
             members = {rel: snapshot.member(relative, rel) for rel in unit["files"]}
     except _read_errors() as exc:
         raise _unreadable(exc, root) from exc

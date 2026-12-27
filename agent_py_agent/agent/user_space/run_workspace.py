@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common.json_io import (
-    append_private_jsonl_records,
+    append_private_jsonl_records_unlocked,
     locked_json_path,
     private_text_file_matches,
     workspace_pin_owner,
@@ -251,18 +251,9 @@ def finish_run_workspace(request: FinishRunWorkspaceRequest) -> RunWorkspacePath
             write_private_json_file_atomic_unlocked(paths.state_json, updated)
         changed = True
     if changed:
-        append_private_jsonl_records(
-            paths.timeline_jsonl,
-            [
-                _finish_timeline_payload(
-                    request,
-                    terminal.status,
-                    terminal.verification,
-                    terminal.finished_at,
-                )
-            ],
-            sort_keys=True,
-        )
+        _append_run_event(paths.timeline_jsonl, identity, _finish_timeline_payload(
+            request, terminal.status, terminal.verification, terminal.finished_at,
+        ))
     return paths
 
 
@@ -310,14 +301,14 @@ def activate_run_workspace(
     # 续作一个已整目录打包的运行：先按原字节放回缺的正文（state.json 最先；放回到一半死掉的下次补齐），
     # 再照常激活。八份正文都在只多八次 lstat；本户从没打包过运行目录再多一次 stat。
     restore_packed_run(paths.root)
-    previous_identity = _activation_identity(paths.workspace_json)
-    same_activation = _same_run_activation(previous_identity, request)
+    _activation_identity(paths.workspace_json)
     ensure_private_dir(paths.work_dir)
     # work/ 下的运行投影走私有写（0600/0700），存量宽权限文件下次写入即收紧；内容逐字节不变。
     # 同一任务的交付合同首写冻结；重试不得因配置或日期变化改交付落点。
     with locked_json_path(paths.workspace_json):
         current = _activation_identity(paths.workspace_json)
         existing = bool(current)
+        same_activation = _same_run_activation(current, request)
         payload = _workspace_identity_payload(request, paths)
         # 本版新建的规范运行根带归属标记（只有带标记的才整目录打包）；已有的只沿用原有的，旧版建的永远不带。
         if run_pack_origin_due(paths.root, request.home, existing=existing, current=current):
@@ -351,12 +342,10 @@ def activate_run_workspace(
     # 旧清单里的条目仍归续作，首次登记前无需建立空清单。
     if paths.artifact_manifest_json.exists():
         _activate_artifact_manifest(paths.artifact_manifest_json, request)
-    if repeated is not None:
-        initial = _activate_task_state(paths.state_json, request, repeated=repeated)
-    else:
-        initial = _activate_task_state(paths.state_json, request)
-    if not same_activation or (initial and not paths.timeline_jsonl.exists()):
-        append_private_jsonl_records(paths.timeline_jsonl, [_timeline_payload(request)], sort_keys=True)
+    _activate_task_state(paths.state_json, request, repeated=repeated)
+    # 初次运行的身份已经有保存时间。换代时才需要把两次身份并列记下。
+    if existing and not same_activation:
+        _append_run_event(paths.timeline_jsonl, current, _timeline_payload(request))
     return paths
 
 
@@ -598,6 +587,18 @@ def _artifact_manifest_payload(request: EnsureRunWorkspaceRequest) -> dict[str, 
         "artifacts": [],
         "updated_at": _now_iso(),
     }
+
+
+def _append_run_event(path: Path, identity: dict, event: dict) -> None:
+    with locked_json_path(path):
+        events = []
+        if not path.exists() and identity.get("schema_version") == "run_workspace.v1" and identity.get("updated_at"):
+            saved = {name: identity.get(name, "") for name in (
+                "request_id", "run_id", "task_id", "owner_id", "owner_home", "source",
+            )}
+            events.append(dict(saved, event_type="run_workspace_saved", created_at=identity["updated_at"]))
+        events.append(event)
+        append_private_jsonl_records_unlocked(path, events, sort_keys=True)
 
 
 def _timeline_payload(request: EnsureRunWorkspaceRequest) -> dict[str, object]:
@@ -878,21 +879,19 @@ def _same_active_projection(path, owner, state, stamp, repeated: BinaryFileSnaps
 # 函数用途: 写入运行工作区的任务状态文件。
 def _activate_task_state(
     path: Path, request: EnsureRunWorkspaceRequest, *, repeated: BinaryFileSnapshot | None = None,
-) -> bool:
-    """返回本次是否从空白发表初态，供首次拒写后的续作补记激活事件。"""
-
+) -> None:
     incoming = _task_state_payload(request)
     with locked_json_path(path):
         if empty_workspace_state(path, missing_ok=True):
             with workspace_pin_publication(path):
                 # 冻结身份已经落盘，初态可重建，不让每句话再等一次同步。
                 write_private_json_file_atomic_unlocked(path, incoming, durable=False)
-            return True
+            return
         current = _read_json_object(path)
         if not current:
             # An unreadable projection is evidence worth preserving for doctor/query
             # commands; do not silently erase it while activating a new run.
-            return False
+            return
         current_task_id = str(current.get("task_id") or "").strip()
         incoming_task_id = str(incoming.get("task_id") or "").strip()
         if current_task_id == incoming_task_id:
@@ -917,13 +916,12 @@ def _activate_task_state(
             if repeated is not None and _same_active_projection(
                 path, Path(request.owner_home), current, previous_stamp, repeated,
             ):
-                return False
+                return
             with workspace_pin_publication(path):
                 write_private_json_file_atomic_unlocked(path, current)
-            return False
+            return
         with workspace_pin_publication(path):
             write_private_json_file_atomic_unlocked(path, incoming)
-        return False
 
 
 # LLM: 产物清单 JSON 走私有写（0600/0700）；结构不变。

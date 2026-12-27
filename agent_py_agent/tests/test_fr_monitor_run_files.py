@@ -62,8 +62,11 @@ def _legacy_collaboration_files(work):
     """存量锁回收测试也要覆盖已有的协作和产物记录，使用正式入口建立这些文件和锁。"""
     from agent_py_agent.agent.common.json_io import write_private_text_file_atomic
 
+    identity = json.loads((work / "run_workspace.json").read_bytes())
+    manifest = {key: identity[key] for key in ("task_id", "request_id", "run_id", "owner_id", "owner_home")}
+    manifest.update(version=1, artifacts=[], updated_at=identity["updated_at"])
     for leaf, content in (("collab/blackboard.md", "# Blackboard\n\n"), ("collab/messages.jsonl", ""),
-                          ("collab/findings.jsonl", ""), ("refs/artifacts/manifest.json", '{"artifacts":[]}')):
+                          ("collab/findings.jsonl", ""), ("refs/artifacts/manifest.json", json.dumps(manifest))):
         write_private_text_file_atomic(work / leaf, content)
 
 

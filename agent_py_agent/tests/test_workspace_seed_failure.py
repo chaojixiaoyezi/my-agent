@@ -54,7 +54,8 @@ def test_refused_publish_before_running(tmp_path, monkeypatch, owner, refused):
     restored = workspace.ensure_run_workspace(replace(request, delivery_contract={"output_dir": "second"}))
     assert restored.root == root
     assert restored.delivery_contract == request.delivery_contract
-    assert [json.loads(line)["run_id"] for line in restored.timeline_jsonl.read_text().splitlines()] == ["run"]
+    assert not restored.timeline_jsonl.exists()
+    assert json.loads(restored.workspace_json.read_bytes())["run_id"] == "run"
     assert all(not path.exists() for path in (restored.collab_blackboard_md, restored.collab_messages_jsonl,
                                          restored.collab_findings_jsonl, restored.artifact_manifest_json))
     assert home_runtime_query.home_task_workspace_payload(paths, "task")["status"] == "RUNNING"
