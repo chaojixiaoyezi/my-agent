@@ -6,6 +6,7 @@ import logging
 import os
 import stat
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -128,22 +129,58 @@ def ensure_run_workspace(request: EnsureRunWorkspaceRequest) -> RunWorkspacePath
     return activate_run_workspace(run_workspace_paths(request).root, request)
 
 
-# 调用方已经确认原任务由继任者接管。这里只认本人目录和首轮原件，协作区一旦有内容就保留。
+@dataclass
+class _DirectoryBirth:
+    root: Path
+    owner: Path
+    task_id: str
+    run_id: str
+    pid: int
+    directory: os.stat_result
+    pending: bool = True
+
+    def publish(self) -> os.stat_result:
+        if not self.pending or self.pid != os.getpid() or not os.path.samestat(self.directory, self.root.lstat()):
+            raise ValueError(f"新建目录已交出或已换件，未重复发表 {self.root}")
+        self.pending = False
+        return self.directory
+
+
+@dataclass(frozen=True)
+class WorkspaceCleanup:
+    status: str
+    files: int = 0
+    directories: int = 0
+    failed_kind: str = ""
+
+
 def remove_unmodified_run_workspace(
     root: str | Path,
     *,
     owner_home: str | Path,
     task_id: str,
-) -> bool:
-    if not task_id or not owner_home:
-        return False
+    run_id: str = "",
+    birth: _DirectoryBirth | None = None,
+) -> WorkspaceCleanup:
+    """只消费本进程仍持有的创建凭据。原件内容相似、任务被替代均不能作创建证明。"""
+    kept = WorkspaceCleanup("kept")
+    if (not task_id or not run_id or not owner_home or not isinstance(birth, _DirectoryBirth)
+            or not birth.pending or birth.pid != os.getpid() or birth.run_id != run_id or birth.task_id != task_id
+            or birth.root != Path(root) or birth.owner != Path(owner_home)):
+        return kept
+    birth.pending = False
+    files_removed = dirs_removed = 0
+    kind = "directory"
+    path = birth.root
     try:
-        owner = Path(owner_home).expanduser().resolve(strict=True)
-        root = Path(root).expanduser().absolute()
+        owner = birth.owner.resolve(strict=True)
+        root = birth.root
+        if not os.path.samestat(root.lstat(), birth.directory):
+            return kept
         relative = root.relative_to(owner)
         if (len(relative.parts) != 3 or relative.parts[0] not in ("tasks", "runs")
                 or root.resolve(strict=True) != root):
-            return False
+            return kept
         paths = _run_workspace_paths_for_root(root)
         files = {paths.task_yaml, paths.workspace_json, paths.state_json, paths.timeline_jsonl,
                  paths.collab_blackboard_md, paths.collab_messages_jsonl, paths.collab_findings_jsonl,
@@ -164,37 +201,47 @@ def remove_unmodified_run_workspace(
                         pending.append(path)
                     elif (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                           or not (path in files or (path in locks and not info.st_size))):
-                        return False
+                        return kept
                     entries[path] = info
-        if not _untouched_files(paths, owner, task_id, files.intersection(entries)):
-            return False
+        if entries and not _untouched_files(paths, owner, task_id, run_id, files.intersection(entries)):
+            return kept
         for path, info in entries.items():
             current = path.lstat()
             if (not os.path.samestat(current, info) or current.st_ctime_ns != info.st_ctime_ns
                     or current.st_size != info.st_size):
-                return False
+                return kept
         # 以本人目录为锚逐项复核，父目录换成链接时绝不沿链接删除。
-        entries = {root: root.lstat(), **entries}
+        entries = {root: birth.directory, **entries}
         for path, info in reversed(entries.items()):
+            kind = "directory" if stat.S_ISDIR(info.st_mode) else "file"
             parent = open_directory_beneath(owner, path.parent.relative_to(owner).parts, require_dir_fd=True)
             try:
                 current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
                 if not os.path.samestat(current, info):
-                    return False
-                if stat.S_ISDIR(info.st_mode):
+                    raise FileExistsError(f"清理时原件被替换 {path}")
+                if kind == "directory":
                     os.rmdir(path.name, dir_fd=parent)
+                    dirs_removed += 1
                 elif current.st_ctime_ns == info.st_ctime_ns and current.st_size == info.st_size:
                     os.unlink(path.name, dir_fd=parent)
+                    files_removed += 1
                 else:
-                    return False
+                    raise FileExistsError(f"清理时文件内容发生变化 {path}")
             finally:
                 os.close(parent)
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError):  # keep: 路径或正文变化时不再删除其余内容
-        return False
-    return True
+    # keep: 路径或原件变化即保留剩余内容，不掩盖已经发生的删除。
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        if not (files_removed or dirs_removed):
+            return kept
+        logging.getLogger(__name__).warning(
+            "RUN_WORKSPACE_PARTIAL_CLEANUP task=%s run=%s files=%d directories=%d failed_kind=%s path=%s: %s",
+            task_id, run_id, files_removed, dirs_removed, kind, path, exc,
+        )
+        return WorkspaceCleanup("partial", files_removed, dirs_removed, kind)
+    return WorkspaceCleanup("removed", files_removed, dirs_removed)
 
 
-def _untouched_files(paths, owner, task_id, files):
+def _untouched_files(paths, owner, task_id, run_id, files):
     from .run_workspace_locks import _STATE_MAX_BYTES
 
     def read(path):
@@ -206,7 +253,7 @@ def _untouched_files(paths, owner, task_id, files):
     identity = json.loads(read(paths.workspace_json))
     if (not isinstance(identity, dict) or identity.get("schema_version") != "run_workspace.v1"
             or identity.get("task_root") != str(paths.root) or identity.get("task_id") != task_id
-            or identity.get("owner_home") not in ("", str(owner))):
+            or identity.get("run_id") != run_id or identity.get("owner_home") not in ("", str(owner))):
         return False
     state = json.loads(read(paths.state_json))
     if not isinstance(state, dict) or state.get("status") not in ("RUNNING", "ABANDONED"):
@@ -338,7 +385,7 @@ def recover_first_directory(owner: Path, task_id: str, created_at: float) -> Pat
     """只补空路径首绑。目录已建时必须还是规范的私有空目录，不能接管任何已有内容。"""
     root = first_run_root(owner, task_id, created_at)
     if not os.path.lexists(root):
-        create_run_directory(root)
+        create_run_directory(root, owner=owner, task_id=task_id, run_id=task_id)
         return root
     if (root != resolve_access_path(root) or not step_looks.directory_without_links(root)
             or stat.S_IMODE(root.lstat().st_mode) != 0o700):
@@ -350,14 +397,27 @@ def recover_first_directory(owner: Path, task_id: str, created_at: float) -> Pat
     return root
 
 
-def create_run_directory(root: Path) -> os.stat_result:
-    """只在首绑锁内的身份核验之后占位。链接可见前，父目录和运行目录必须都能在重启后找到。"""
+@contextmanager
+def pending_run_directory(root: Path, *, owner: Path, task_id: str, run_id: str):
+    """凭据不跨创建作用域，交出目录、异常退出或跨进程后不能再用。"""
+    if not task_id or not run_id or root.parent.parent not in (owner / "runs", owner / "tasks"):
+        raise ValueError(f"缺少准确运行编号或本人任务根，未创建 {root}")
     ensure_durable_private_dir(root.parent)
     if resolve_access_path(root) != root:
         raise ValueError(f"新运行路径含别名，未创建目录，请核对宿主目录 {root}")
     root.mkdir(mode=0o700)
-    _sync_parent_directory(root)
-    return root.lstat()
+    birth = _DirectoryBirth(root, owner, task_id, run_id, os.getpid(), root.lstat())
+    try:
+        _sync_parent_directory(root)
+        yield birth
+    finally:
+        if birth.pending:
+            remove_unmodified_run_workspace(root, owner_home=owner, task_id=task_id, run_id=run_id, birth=birth)
+
+
+def create_run_directory(root: Path, *, owner: Path, task_id: str, run_id: str) -> os.stat_result:
+    with pending_run_directory(root, owner=owner, task_id=task_id, run_id=run_id) as birth:
+        return birth.publish()
 
 
 def activate_run_workspace(

@@ -381,12 +381,11 @@ def test_remove_unmodified_run_workspace_preserves_any_user_material(tmp_path):
     )
     untouched = ensure_run_workspace(request)
 
+    # ensure 已交出目录，不能只凭原件相似删除。
     assert remove_unmodified_run_workspace(
-        untouched.root,
-        owner_home=tmp_path,
-        task_id="request-placeholder",
-    ) is True
-    assert not untouched.root.exists()
+        untouched.root, owner_home=tmp_path, task_id=request.task_id, run_id=request.run_id,
+    ).status == "kept"
+    assert untouched.root.exists()
 
     preserved = ensure_run_workspace(request)
     user_file = preserved.root / "notes.txt"
@@ -396,7 +395,7 @@ def test_remove_unmodified_run_workspace_preserves_any_user_material(tmp_path):
         preserved.root,
         owner_home=tmp_path,
         task_id="request-placeholder",
-    ) is False
+    ).status == "kept"
     assert user_file.read_text(encoding="utf-8") == "用户内容"
 
 

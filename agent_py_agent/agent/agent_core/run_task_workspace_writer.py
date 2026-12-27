@@ -893,7 +893,9 @@ class _NewWorkspace:
 
     def create(self, created_at: float) -> _NewWorkspace:
         root = first_run_root(Path(self.request.owner_home), self.request.task_id, created_at)
-        return replace(self, root=root, directory=create_run_directory(root))
+        receipt = create_run_directory(root, owner=Path(self.request.owner_home),
+                                       task_id=self.request.task_id, run_id=self.request.run_id)
+        return replace(self, root=root, directory=receipt)
 
 
 def plan_new_workspace(agent, params, goal: str, task_id: str) -> _NewWorkspace | None:

@@ -264,7 +264,7 @@ def test_crash_after_reserving_link_keeps_original_day(tmp_path, monkeypatch, ki
 
 
 @pytest.mark.parametrize("kind", ["main", "user"])
-def test_other_workspace_never_gets_overwritten_and_only_empty_placeholder_is_removed(tmp_path, kind):
+def test_other_workspace_never_gets_overwritten_and_published_workspace_stays(tmp_path, kind):
     from agent_py_agent.agent.user_space.run_workspace import remove_unmodified_run_workspace
 
     env = _question(tmp_path, kind)
@@ -272,7 +272,8 @@ def test_other_workspace_never_gets_overwritten_and_only_empty_placeholder_is_re
     work = root / "work"
 
     def cleanup():
-        return remove_unmodified_run_workspace(root, owner_home=env.owner, task_id=env.task)
+        return remove_unmodified_run_workspace(root, owner_home=env.owner, task_id=env.task,
+                                               run_id=env.params.run_id).status == "removed"
 
     assert not cleanup()
     for path in (work / "run_workspace.json", work / "state.json"):
@@ -291,7 +292,7 @@ def test_other_workspace_never_gets_overwritten_and_only_empty_placeholder_is_re
     blackboard.symlink_to(work / "state.json")
     assert not cleanup()
     blackboard.unlink()
-    assert cleanup() and not root.exists()
+    assert not cleanup() and root.is_dir()
 
 
 @pytest.mark.parametrize("kind", ["main", "user"])
