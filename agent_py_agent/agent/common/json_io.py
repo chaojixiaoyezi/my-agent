@@ -1510,7 +1510,7 @@ def _locked_file_path(path: Path, *, blocking: bool = True, birth_commit: Callab
 
 
 @contextmanager
-def terminal_json_path(path: Path, *, blocking: bool = True):
+def terminal_json_path(path: Path, *, blocking: bool = True, retire_empty_lock: bool = False):
     """终态提交后显式申请清除 sidecar；实际脱链是退出前最后一个受保护动作。"""
     category_for_path, ordered_lock, _, _ = _lock_order_entry_points()
     handle = path_thread_lock(path)
@@ -1534,11 +1534,18 @@ def terminal_json_path(path: Path, *, blocking: bool = True):
             yield lambda: requested.append(True)
             if requested:
                 lock_path = path.with_name(path.name + ".lock")
-                try:
-                    path.lstat()
-                except FileNotFoundError:
-                    if _descriptor_matches_lock_path(descriptor, lock_path):
+                if retire_empty_lock:
+                    # 只在源写入全部结束后退役当前空锁。等候者取到旧 inode 后仍须按原协议核名。
+                    info = os.fstat(descriptor)
+                    if (stat.S_ISREG(info.st_mode) and not info.st_size and info.st_nlink == 1
+                            and _descriptor_matches_lock_path(descriptor, lock_path)):
                         lock_path.unlink()
+                else:
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        if _descriptor_matches_lock_path(descriptor, lock_path):
+                            lock_path.unlink()
 
 
 # LLM: 取锁重试循环独立成函数（压平临界区的嵌套）：每轮"打开→取锁→核对身份"；身份不符说明锁文件
@@ -1810,8 +1817,11 @@ def workspace_pin_owner(state_path: Path) -> Path | None:
         return None
     root = task.parent if task.parent.name == "audits" else task.parent.parent
     owner = root.parent
-    if _managed_pin_owner(owner) and canonical_task_root(owner, task) == (root, task):
-        return owner
+    if _managed_pin_owner(owner):
+        if root == owner / "runs" and step_looks.directory_without_links(task):
+            return owner
+        if canonical_task_root(owner, task) == (root, task):
+            return owner
     return None
 
 

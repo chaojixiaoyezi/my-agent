@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import threading
 import uuid
 from collections.abc import Callable, Iterable
@@ -24,11 +25,16 @@ from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
     jsonl_lines,
     locked_json_path,
+    terminal_json_path,
     workspace_pin_owner,
     workspace_pin_publication,
+    write_private_json_file_atomic_no_newline_unlocked,
     write_private_text_file_atomic,
 )
+from ..contracts.optimization_contracts import require_schema_generation
 from ..gateway_parts.io import (
+    _mark_gateway_request_started,
+    _read_json_dict_unlocked_report,
     locked_file_transition,
     update_json_file_atomic,
 )
@@ -462,7 +468,7 @@ def _no_task_link(answer: tuple[ThreadTaskLink | None, dict[str, Any] | None]) -
     return answer[1] is not None and answer[1].get("error_type") == "FileNotFoundError"
 
 
-# LLM: TaskLink是生命周期权威；原路径/身份拒门不变，同状态重放须补工作区及摘要，已同步则不打开state锁、不更新时间。
+# 同状态重放仍补摘要和索引。只在原状态锁内读一次原件，状态已同步时不重写也不更新时间。
 # 函数用途: 幂等同步当前任务的工作区状态和摘要，既修复部分提交，也避免覆盖复用目录中的另一任务。
 def sync_task_workspace_status(
     link: ThreadTaskLink,
@@ -476,16 +482,26 @@ def sync_task_workspace_status(
     if not task_path or not owner_path:
         return
     try:
-        task_root = validated_durable_work_path(
-            owner_path,
-            task_path,
-            str(link.work_kind or ""),
-        )
-        unresolved_state_path = task_root / "work" / "state.json"
-        if unresolved_state_path.is_symlink() or unresolved_state_path.parent.is_symlink():
-            raise ValueError("task workspace state path cannot use symbolic links")
-        state_path = resolve_access_path(unresolved_state_path)
-        state_path.relative_to(task_root)
+        owner = Path(owner_path)
+        task_root = Path(task_path)
+        state_path = task_root / "work" / "state.json"
+        # 只缩短规范 runs 目录的解析。内核逐段拒绝链接，旧目录、别名和不支持的平台照常完整校验。
+        direct = (task_root.parent.parent == owner / "runs" and str(link.work_kind).strip().lower() != "audit"
+                  and step_looks.directory_without_links(state_path.parent))
+        if direct:
+            try:
+                state_mode = state_path.lstat().st_mode
+            except FileNotFoundError:  # absent: 缺失状态只允许按冻结身份修复
+                state_mode = 0
+            if stat.S_ISLNK(state_mode):
+                raise ValueError("task workspace state path cannot use symbolic links")
+        else:
+            task_root = validated_durable_work_path(owner_path, task_path, str(link.work_kind or ""))
+            unresolved = task_root / "work" / "state.json"
+            if unresolved.is_symlink() or unresolved.parent.is_symlink():
+                raise ValueError("task workspace state path cannot use symbolic links")
+            state_path = resolve_access_path(unresolved)
+            state_path.relative_to(task_root)
     except ValueError as exc:
         _STORE_LOGGER.warning(
             "task workspace state path rejected(task=%s): %s",
@@ -533,39 +549,29 @@ def sync_task_workspace_status(
         return updated
 
     try:
-        if not state_path.is_file():
+        if not (stat.S_ISREG(state_mode) if direct else state_path.is_file()):
             from ..user_space.run_workspace import repair_empty_workspace_state
 
             if (link.status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
                     or not repair_empty_workspace_state(state_path, Path(owner_path),
                                                         task_id=link.task_id, status=projected_status)):
                 return
-        try:
-            existing_raw = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            existing_raw = None
-        if isinstance(existing_raw, dict):
-            state_task_id = str(existing_raw.get("task_id") or "").strip()
-            if state_task_id and state_task_id != link.task_id:
+        with terminal_json_path(state_path, retire_empty_lock=True) as retire:
+            existing, _, _, _ = _read_json_dict_unlocked_report(state_path, require_existing=True)
+            require_schema_generation(existing)
+            if str(existing.get("task_id") or "").strip() not in ("", link.task_id):
                 return
-            if (existing_raw.get("task_id") == link.task_id and existing_raw.get("status") == projected_status
-                    and existing_raw.get("current_step") == projected_step):
-                _sync_task_workspace_summary_status(
-                    task_root, state_path.parent / "summaries" / "current_summary.md", existing_raw,
-                )
-                _publish_task_workspace_index(task_root, Path(owner_path), existing_raw)
-                return
-        commit_scope = None
-        if workspace_pin_owner(state_path) == resolve_access_path(Path(owner_path)):
-            def commit_scope():
-                return workspace_pin_publication(state_path)
-        updated_state = update_json_file_atomic(state_path, updater, require_existing=True, commit_scope=commit_scope)
-        _sync_task_workspace_summary_status(
-            task_root,
-            state_path.parent / "summaries" / "current_summary.md",
-            updated_state,
-        )
-        _publish_task_workspace_index(task_root, Path(owner_path), updated_state)
+            updated = updater(existing)
+            require_schema_generation(updated)
+            if updated is not existing:
+                _mark_gateway_request_started()
+                managed = direct or workspace_pin_owner(state_path) == resolve_access_path(owner)
+                with workspace_pin_publication(state_path) if managed else nullcontext():
+                    write_private_json_file_atomic_no_newline_unlocked(
+                        state_path, updated, sort_keys=True, durable=False,
+                    )
+            _publish_task_workspace_index(task_root, owner, updated, link, retire)
+        _sync_task_workspace_summary_status(task_root, state_path.parent / "summaries" / "current_summary.md", updated)
     # keep: 运行证明不可读时保留原目录，链接本身已写入。
     except (DataCorruptionError, OSError, TypeError, ValueError, sqlite3.Error, OverflowError, RecursionError) as exc:
         _STORE_LOGGER.warning(
@@ -576,11 +582,11 @@ def sync_task_workspace_status(
         )
 
 
-def _publish_task_workspace_index(task_root: Path, owner_root: Path, state: dict) -> None:
+def _publish_task_workspace_index(task_root: Path, owner_root: Path, state: dict, link: ThreadTaskLink, retire) -> None:
     """任务状态原提交边刷新共享投影；未知 owner 布局不猜全局根。"""
     from dataclasses import replace
 
-    from ..user_space.home_indexes import publish_workspace_refs
+    from ..user_space.home_indexes import publish_locked_workspace_refs
     from ..user_space.home_layout import home_paths
 
     for ancestor in owner_root.parents:
@@ -593,10 +599,10 @@ def _publish_task_workspace_index(task_root: Path, owner_root: Path, state: dict
             return
         run_id = str(state.get("primary_run_id") or state.get("run_id") or "")
         if run_id:
-            publish_workspace_refs(
-                replace(home_paths(ancestor.parent), owner_id=owner_id),
+            publish_locked_workspace_refs(
+                replace(home_paths(ancestor.parent), owner_id=owner_id), state=state, retire=retire,
                 task_id=str(state.get("task_id") or ""), run_id=run_id,
-                root=task_root, title=str(state.get("task_name") or ""),
+                root=task_root, title=str(state.get("task_name") or str(link.goal or "").strip()[:160]),
             )
         return
 
@@ -618,7 +624,8 @@ def _sync_task_workspace_summary_status(
     status = str(state.get("status") or "UNKNOWN").strip().upper() or "UNKNOWN"
     # 这个函数会按行重写文件，所以边界必须与写回时用的 "\n" 一致：用 splitlines() 会把
     # 摘要正文里的 NEL/U+2028 等字符当成换行切开，重写时又被落成 LF——静默改写任务产物。
-    lines = list(jsonl_lines(summary_path.read_text(encoding="utf-8")))
+    current_text = summary_path.read_text(encoding="utf-8")
+    lines = jsonl_lines(current_text)
     next_lines: list[str] = []
     status_found = False
     step_found = False
@@ -634,7 +641,6 @@ def _sync_task_workspace_summary_status(
     if not status_found or not step_found:
         return
     next_text = "\n".join(next_lines) + ("\n" if lines else "")
-    current_text = summary_path.read_text(encoding="utf-8")
     if next_text != current_text:
         # 任务摘要含任务标题与步骤，私有落盘：目录缺失按 0700 建、文件出生 0600、原子替换；
         # 文本内容与原来逐字节一致。
@@ -1640,7 +1646,8 @@ class TaskStore:
     ) -> tuple[list[ThreadTaskLink], list[dict[str, Any]]]:
         links: list[ThreadTaskLink] = []
         load_errors: list[dict[str, Any]] = []
-        packed = _packed_links([self.storage.task_path(task_id) for task_id in task_ids])
+        # 单条读口已在缺件时精确查包，无需先为批量读取逐件查看一次。
+        packed = _packed_links([self.storage.task_path(task_id) for task_id in task_ids]) if len(task_ids) > 1 else None
         for task_id in task_ids:
             link, error = _read_task_link(self.storage.task_path(task_id), str(task_id), packed=packed)
             if link is not None:

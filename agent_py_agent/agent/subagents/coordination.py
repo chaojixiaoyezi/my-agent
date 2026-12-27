@@ -34,6 +34,7 @@ from ..concurrency.creation_scope import (
     holds_any_creation_guard as holds_any_creation_guard,
 )
 from ..concurrency.lock_order import LockLevel
+from ..path_access_policy import resolve_access_path
 
 # 每个业务任务自己的创建锁放在这个目录里。停止和回合收尾撞在同一刻就会留下它，和有没有过子代理无关。
 CREATION_ROOTS_DIRECTORY = ".creation-roots"
@@ -73,7 +74,7 @@ def _look_up_guard_path(raw_key: str) -> Path:
             if cached is not None and cached[0] == tag:
                 _GUARD_PATHS.move_to_end(raw_key)
                 return cached[1]
-    resolved = (Path(raw_key) / ".create-subagents.guard").resolve()
+    resolved = resolve_access_path(Path(raw_key) / ".create-subagents.guard")
     if tag not in ("missing", "non_dir") and _workspace_dir_tag(str(resolved.parent)) == tag:
         with _CREATION_GENERATIONS_LOCK:
             _GUARD_PATHS[raw_key] = (tag, resolved)
