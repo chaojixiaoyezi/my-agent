@@ -169,10 +169,10 @@ class OlderDataPass:
     #   转旧数据出什么错都不能挡着开门：名单列不出来、线程回不来，都记下来照常开门，没转的由后台或者他第一次用的时候接着转。
     # 函数用途: 第一次从旧版升上来，开门以前替大家转旧数据，最多转 _BEFORE_OPENING_SECONDS 秒；都转过的机器只看一眼标记。
     def before_opening(self, checkpoint: Callable[[str], None]) -> None:
-        if self._is_done():
-            return
         started, stop = time.monotonic(), threading.Event()
         try:
+            if self._is_done():
+                return
             people = self._people(stop)
         except _ONLY_THIS_ONE as exc:  # keep: 名单列不出来不能挡着开门；开门以后后台再列一次
             _LOGGER.error("OLDER_DATA_PASS_NOT_LISTED reason=%s: %.300s", type(exc).__name__, exc)
@@ -196,12 +196,12 @@ class OlderDataPass:
                 in_hand.add(one)
                 until = math.inf if one in long_ones else time.monotonic() + _FIRST_TURN_SECONDS
                 finished = self._take_over(one, lambda until=until: leaving() or time.monotonic() >= until, kinds.append)
+                in_hand.discard(one)  # 先放下再排回去：排回去以后别的线程马上可能拿走，那时再擦就擦掉了它的
                 if finished is False and not leaving():
                     long_ones.add(one)
                     waiting[one[1]].append(one[0])
                 elif not finished:
                     left.append(one)
-                in_hand.discard(one)
 
         # 函数用途: 此刻还没转完的活：排着的、没转成的、正在手上的。
         def not_finished() -> list[_Work]:

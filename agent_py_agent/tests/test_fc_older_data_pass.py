@@ -270,7 +270,8 @@ def test_one_whose_data_cannot_be_read_does_not_keep_the_door_shut(homes, monkey
     assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
 
 
-def test_a_list_that_cannot_be_read_does_not_keep_the_door_shut(homes, monkeypatch, caplog):
+@pytest.mark.parametrize("what", ["the list", "the mark"])
+def test_a_list_that_cannot_be_read_does_not_keep_the_door_shut(homes, monkeypatch, caplog, what):
     gateway, owners, main, _others = homes
     _old_home(main)
 
@@ -278,7 +279,10 @@ def test_a_list_that_cannot_be_read_does_not_keep_the_door_shut(homes, monkeypat
         raise PermissionError("owners")
 
     with monkeypatch.context() as patch:
-        patch.setattr(older_data_pass, "discover_owner_home_page", broken)
+        if what == "the list":
+            patch.setattr(older_data_pass, "discover_owner_home_page", broken)
+        else:
+            patch.setattr(OlderDataPass, "_is_done", broken)
         older = OlderDataPass(gateway, owners, main, lambda _line: None)
         older.before_opening(lambda _progress: None)
     assert "OLDER_DATA_PASS_NOT_LISTED" in caplog.text
