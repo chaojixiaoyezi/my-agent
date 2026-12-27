@@ -3726,6 +3726,41 @@ def look_again(root: Path, name: str, *, scope: KeptScope = "user") -> None:
     _CHECKED_LEGACY_FAMILIES.discard(f"{scope}:{root}:{name}")
 
 
+# 原件可能刚由另一个写者补回。只在拿到原锁后查缺，最后用同一目录句柄核对文件名。
+def retire_empty_lock_at(place: int | None, name: str, inode: int | None = None) -> bool:
+    if os.name != "posix":
+        return False
+    import fcntl
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        # BSD 的 O_EXLOCK 与 flock 共用同一把锁，打开时就尝试取得。
+        exclusive = os.O_EXLOCK if sys.platform == "darwin" else 0
+        descriptor = os.open(name, flags | exclusive, dir_fd=place)
+        try:
+            if not exclusive:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                os.stat(name[:-5], dir_fd=place, follow_symlinks=False)
+            except FileNotFoundError:  # absent: 只有原名已空才能收锁
+                pass
+            else:
+                return False
+            # 同一目录，列出时的 inode 与原子开锁后的名字必须一致。逐件移交或分两步取锁时另核句柄。
+            if not exclusive or inode is None:
+                inode = os.fstat(descriptor).st_ino
+            current = os.stat(name, dir_fd=place, follow_symlinks=False)
+            if (current.st_ino != inode or not _stat_mod.S_ISREG(current.st_mode)
+                    or current.st_size or current.st_nlink != 1):
+                return False
+            os.unlink(name, dir_fd=place)
+            return True
+        finally:
+            os.close(descriptor)
+    except (FileNotFoundError, BlockingIOError):  # keep: 已收走或正忙，不能等写者
+        return False
+
+
 def _unlink_legacy_file_and_lock(file_path: Path, stamp: _FileStamp) -> bool | None:
     """原件还是读的时候那一份就连同锁文件删掉，返回删没删；变过了不删，返回 None。看和删用同一个目录句柄。"""
     try:
@@ -3733,7 +3768,7 @@ def _unlink_legacy_file_and_lock(file_path: Path, stamp: _FileStamp) -> bool | N
             if _stamp_in(place, file_path) not in (stamp, None):
                 return None
             removed = _gone_from(place, file_path)
-            _gone_from(place, file_path.with_name(file_path.name + ".lock"))
+            retire_empty_lock_at(place, (str(file_path) if place is None else file_path.name) + ".lock")
             return removed
     except FileNotFoundError:  # absent: 连它所在的文件夹都没有了
         return False
@@ -3745,8 +3780,10 @@ def _unlink_older_database(path: Path, stamps: tuple[_FileStamp | None, ...]) ->
         with _older_place(path) as place:
             if _database_stamp_in(place, path) not in (stamps, (None, None, None)):
                 return False
-            for suffix in ("", "-wal", "-shm", "-journal", ".lock", ".generation.lock", ".recovery-intent.json"):
+            for suffix in ("", "-wal", "-shm", "-journal", ".recovery-intent.json"):
                 _gone_from(place, Path(f"{path}{suffix}"))
+            for suffix in (".lock", ".generation.lock"):
+                retire_empty_lock_at(place, (str(path) if place is None else path.name) + suffix)
     except FileNotFoundError:  # absent: 连它所在的文件夹都没有了
         pass
     return True

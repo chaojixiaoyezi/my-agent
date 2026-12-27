@@ -14,7 +14,6 @@ import time
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -70,19 +69,6 @@ from .store_io import safe_file_stem
 # 类用途: 表示当前固定切片尚未追平权威来源。
 class GuidanceIndexIncomplete(DataCorruptionError):
     pass
-
-
-def _unlink_legacy_transition_locks(directory: Path) -> None:
-    """收走旧版留在回执和回合目录里的过渡锁文件；新版用的是另一套名字，不会有人还拿着它们。"""
-    try:
-        with os.scandir(directory) as entries:
-            names = [entry.path for entry in entries
-                     if entry.name.startswith(".") and entry.name.endswith(".transition.lock")
-                     and entry.is_file(follow_symlinks=False)]
-    except FileNotFoundError:  # absent: no legacy guidance directory, so no lock files were left in it
-        return
-    for name in names:
-        Path(name).unlink(missing_ok=True)
 
 
 # LLM: 仅复用私有日志字节协议，不使用观察业务的ack/pending/迁移入口；独立路径、表与原锁序。
@@ -508,8 +494,6 @@ class GuidancePendingIndex(ObservationIndex):
                     imported += 1
                     older.also(source)
             older.also(index)
-            for folder in (self.storage.guidance_dedupe_dir, self.storage.guidance_turn_index_dir):
-                older.afterwards(partial(_unlink_legacy_transition_locks, folder))
             older.afterwards(lambda: note_conv_db_mutation(owner_root, conv_scope))
 
         active = adopt_conversation_tables(owner_root, marker, found=found, install=install,

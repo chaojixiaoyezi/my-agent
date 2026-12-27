@@ -4,8 +4,11 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
+from collections import Counter
 from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
@@ -120,6 +123,130 @@ def _open(gateway, owners, main, checkpoint=lambda _progress: None):
     said = []
     OlderDataPass(gateway, owners, main, said.append).before_opening(checkpoint)
     return said
+
+
+@pytest.mark.parametrize("count", [1000, 10000])
+def test_one_listing_and_fixed_cost_per_old_lock(homes, monkeypatch, count):
+    gateway, owners, main, others = homes
+    folders = [main / "conversations/tasks", others[0] / _TALKS / "threads"]
+    for folder in folders:
+        folder.mkdir(parents=True)
+        for i in range(count):
+            (folder / f"{i}.json.lock").touch()
+    kept_files.adopt_tables(gateway, "gw_older_data_done", scope="gateway", found=lambda: False, install=lambda *_: None)
+    calls = Counter()
+
+    def watch(key, real):
+        def call(*args, **kwargs):
+            calls[key] += 1
+            return real(*args, **kwargs)
+        return call
+
+    with monkeypatch.context() as patch:
+        for key in ("scandir", "stat", "open", "fstat", "unlink", "close"):
+            patch.setattr(os, key, watch(key, getattr(os, key)))
+        assert older_data_pass._clear_folder(main, ("conversations", "tasks")) == count
+    assert calls["scandir"] == 1 and calls["unlink"] == count and calls["open"] == calls["close"]
+    print(count, calls)
+    assert calls.total() <= (5 if sys.platform == "darwin" else 6) * count + 9
+    _open(gateway, owners, main)
+    assert not any(any(folder.iterdir()) for folder in folders)
+    assert all(kept_files.is_name_marked(home, older_data_pass._LOCKS_DONE) for home in (main, *others))
+    monkeypatch.setattr(older_data_pass, "_clear_folder", lambda *_a, **_k: pytest.fail("重复清锁"))
+    older_data_pass._clear_old_locks(others[0], gateway)
+    assert _open(gateway, owners, main) == []
+
+
+def test_only_empty_single_unbacked_record_locks_go(homes, monkeypatch):
+    gateway, owners, main, others = homes
+    directory = main / _TALKS / "tasks"
+    keep = [main / part / "x.lock" for part in ("workspace", "tasks/run/work", "runs/d/run/work", "memory",
+            "data/plugins", "workspace/runtime/workspaces/no", "memory_archive/tool_outputs", _TALKS + "/tasks/id")]
+    keep += [directory.parent / "guidance_dedupe/.one.transition.lock", directory / "live.lock",
+             directory / "multi.lock", directory / "link.lock", directory / "replaced.lock"]
+    for path in keep[:-2]:
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.touch()
+    (directory / "live").touch()
+    keep[-5].write_bytes(b"held")
+    (directory / "other").hardlink_to(keep[-3])
+    keep[-2].symlink_to(keep[0])
+    keep[-1].touch()
+    (directory.parent / "threads").symlink_to(keep[0].parent)
+    victim = others[0] / "data/context/calibration.json.lock"
+    victim.parent.mkdir(parents=True)
+    victim.touch()
+    opened = os.open
+    def swap(name, *args, **kwargs):
+        fd = opened(name, *args, **kwargs)
+        if name == "replaced.lock":
+            keep[-1].rename(directory / "first")
+            keep[-1].touch()
+        return fd
+
+    monkeypatch.setattr(os, "open", swap)
+    _run(gateway, owners, main)
+    assert not victim.exists() and all(p.exists() for p in keep)
+
+
+@pytest.mark.parametrize("when", ["opening", "locked", "checked", "unlinked", "marked"])
+def test_interrupted_lock_removal_resumes(homes, monkeypatch, when):
+    gateway, owners, main, _ = homes
+    folder = main / "conversations/threads"
+    folder.mkdir(parents=True)
+    lock = folder / ".thread-test.json.agent-thread.lock"
+    lock.touch()
+    target = kept_files if when == "marked" else os
+    name = {"opening": "open", "unlinked": "unlink", "marked": "adopt_tables"}.get(when, "stat")
+    real = getattr(target, name)
+    def interrupt(*args, **kwargs):
+        if (args[1] == older_data_pass._LOCKS_DONE if when == "marked" else
+                args[0] == (lock.name[:-5] if when == "locked" else lock.name)):
+            if when in ("checked", "unlinked", "marked"):
+                real(*args, **kwargs)
+            raise SystemExit
+        return real(*args, **kwargs)
+
+    with monkeypatch.context() as patch, pytest.raises(SystemExit):
+        patch.setattr(target, name, interrupt)
+        older_data_pass._clear_old_locks(main, gateway)
+    assert kept_files.is_name_marked(main, older_data_pass._LOCKS_DONE) == (when == "marked")
+    _run(gateway, owners, main)
+    assert not lock.exists()
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_other_process_keeps_its_write_and_reopens_unlinked_inode(homes, held):
+    gateway, _, main, _ = homes
+    path = main / "conversations/tasks/one.json"
+    path.parent.mkdir(parents=True)
+    lock = path.with_suffix(".json.lock")
+    script = """
+import os, sys
+from pathlib import Path
+from agent_py_agent.agent.common import json_io as io
+path, held = Path(sys.argv[1]), int(sys.argv[2])
+acquire, seen = io._flock_descriptor, []
+def take(fd, *, blocking):
+    seen.append(os.fstat(fd).st_ino)
+    if not held and len(seen) == 1:
+        input('opened\\n')
+    acquire(fd, blocking=blocking)
+io._flock_descriptor = take
+with io._locked_file_path(path) as fd:
+    if held:
+        input('locked\\n')
+    assert len(seen) == (1 if held else 2) and os.path.samestat(os.fstat(fd), path.with_suffix('.json.lock').stat())
+    path.write_text('published')
+"""
+    with subprocess.Popen([sys.executable, "-B", "-c", script, str(path), str(int(held))],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as writer:
+        assert writer.stdout.readline().strip() == ("locked" if held else "opened")
+        older_data_pass._clear_old_locks(main, gateway)
+        assert lock.exists() == held
+        writer.communicate("\n", timeout=30)
+        assert writer.returncode == 0
+    assert path.read_text() == "published" and lock.exists()
 
 
 def test_everybody_is_converted_before_the_door_opens_and_the_background_has_nothing_left(homes, monkeypatch):

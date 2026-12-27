@@ -17,11 +17,13 @@ from itertools import chain
 from pathlib import Path
 from types import SimpleNamespace
 
+from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..conversation.message_scan import take_over_older_dedupes
 from ..conversation.observation_index import ensure_storage_obs_db_active
 from ..conversation.store import ConversationStore
 from ..conversation.store_guidance_ledger import GuidanceLedger
+from ..conversation.store_layout import ConversationStorage
 from ..conversation.store_wake_publication import initialize_task_responsibility_index
 from ..memory_archive.tokens import take_over_older_token_ledgers
 from ..owner_wake_discovery import discover_owner_home_page
@@ -35,7 +37,9 @@ from .history_ledger import ensure_owner_gateway_history
 
 _LOGGER = logging.getLogger(__name__)
 # 所有人都转完以后在网关库里记的那一笔。退回旧版时它和别的“已进库”标记一起擦掉，下次升级会再转一遍。
-_EVERYBODY_DONE = "gw_older_data_done"
+_DATA_DONE = "gw_older_data_done"
+_EVERYBODY_DONE = "gw_older_data_and_locks_done"
+_LOCKS_DONE = "user_older_locks_done"
 # 转完一类最多歇这么久再转下一类：正等着写这个人的库的线程，SQLite 让它最多隔 0.1 秒看一次，不歇它就一直抢不到。
 _GIVE_WAY_SECONDS = 0.15  # measured: 12-26 SQLite 忙等的间隔从 1 毫秒加到 100 毫秒封顶；歇 0.15 秒，等着的人一定轮得到
 # 开门以前最多转这么久。转不完就开门，等于让还没转的人开口时自己等；安装程序等得比这更久，见 installer 的 _UPDATE_START_READY_SECONDS。
@@ -92,6 +96,60 @@ def _the_rest(home: Path) -> Iterator[None]:
     yield from take_over_older_dedupes(home)
 
 
+def _clear_folder(home: Path, parts: tuple[str, ...], *, children: frozenset[str] | None = None) -> int:
+    """只在打开的记录目录里操作。先列完再删，避免删一项让目录流漏掉下一项。"""
+    try:
+        directory = open_directory_beneath(home, parts, require_dir_fd=True)
+    except FileNotFoundError:  # absent: 这一户没用过这类记录
+        return 0
+    except (NoFollowPathError, NotADirectoryError) as exc:  # keep: 被换成链接或文件的目录不进
+        _LOGGER.warning("OLDER_LOCK_DIRECTORY_SKIPPED path=%s reason=%s", home.joinpath(*parts), exc)
+        return 0
+    removed = 0
+    try:
+        locks = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                kept_files._leave_if_asked()
+                name = entry.name
+                if name.endswith(".lock") and len(name) > 5 and entry.is_file(follow_symlinks=False):
+                    locks.append((name, entry.inode()))
+                elif ((children is None or name in children) and parts[-1] != "tasks"
+                      and name not in {"work", "workspace", "blobs", "tool_outputs", "artifacts"}
+                      and (name != "runs" or parts == ("memory_archive",)) and entry.is_dir(follow_symlinks=False)):
+                    removed += _clear_folder(home, (*parts, name))
+        for name, inode in locks:
+            kept_files._leave_if_asked()
+            try:
+                removed += kept_files.retire_empty_lock_at(directory, name, inode)
+            except OSError as exc:  # keep: 有一把锁打不开就留在原处，继续收其余的
+                _LOGGER.warning("OLDER_LOCK_KEPT path=%s reason=%s", home.joinpath(*parts, name), exc)
+    finally:
+        os.close(directory)
+    return removed
+
+
+def _clear_old_locks(home: Path, gateway: Path) -> None:
+    if os.name != "posix" or kept_files.is_name_marked(home, _LOCKS_DONE):
+        return
+    # 工作区只认会话库和网关已登记的记录目录，不能从 workspace 或运行工作目录往下扫。
+    roots = owner_conversation_roots(SimpleNamespace(owner_home_dir=home, owner_workspace_dir=home / "workspace"))
+    removed = 0
+    for root in {home / "conversations", *roots}:
+        storage = ConversationStorage(root, initialize=False)
+        folders = frozenset(path.relative_to(root).parts[0] for path in storage.managed_dirs()) | {
+            "agent_transcript_events", "subagent_tool_approvals", "input_receipts", "snapshots"}
+        removed += _clear_folder(home, root.relative_to(home).parts, children=folders)
+    for parts in (("memory_archive",), ("data", "context"), ("data", "channel-delivery")):
+        removed += _clear_folder(home, parts)
+    records = {family.relative_dir[0] for family in families_for_scope("gateway")}
+    anchor = home if gateway.is_relative_to(home) else gateway
+    for folder in records | {"client_outbox", "control_operations", "terminal_closeout_intents"}:
+        removed += _clear_folder(anchor, (*gateway.relative_to(anchor).parts, folder))
+    _LOGGER.info("OLDER_LOCKS_REMOVED home=%s count=%d", home.name, removed)
+    kept_files.adopt_tables(home, _LOCKS_DONE, found=lambda: False, install=lambda _conn, _first, _older: None)
+
+
 _Part = Callable[[Path], Iterator[None]]
 _Work = tuple[Path, _Part]
 # 转一个人的时候会碰到的错：只影响他自己，记下来接着转别人。
@@ -118,6 +176,7 @@ class OlderDataPass:
         self._tell = tell
         self._left: deque[_Work] | None = None  # 开门以前没转完的；没有那一段的，从头排
         self._all_listed = True  # 有文件夹列不出来，就不能说所有人都转完了
+        self._data_done = False
 
     def _people(self, stop: threading.Event) -> list[Path]:
         homes = {} if self._main_home is None else {Path(self._main_home): None}
@@ -132,7 +191,11 @@ class OlderDataPass:
         return sorted(homes, key=_last_used, reverse=True)
 
     def _is_done(self) -> bool:
-        return kept_files.is_name_marked(self._gateway_root, _EVERYBODY_DONE, scope="gateway")
+        if kept_files.is_name_marked(self._gateway_root, _EVERYBODY_DONE, scope="gateway"):
+            return True
+        # 上版已经转完的机器只补清空锁，不重新接管几十万份记录。
+        self._data_done = kept_files.is_name_marked(self._gateway_root, _DATA_DONE, scope="gateway")
+        return False
 
     def _note_done(self) -> None:
         if not self._all_listed:
@@ -151,11 +214,14 @@ class OlderDataPass:
         started = time.monotonic()
         try:
             with kept_files.leave_when(leaving):
-                for _ in work(home):
+                for _ in (() if self._data_done else work(home)):
                     if leaving():
                         return False
                     rest(min(time.monotonic() - started, _GIVE_WAY_SECONDS))
                     started = time.monotonic()
+                if work is _the_rest:
+                    gateway = self._gateway_root if home == self._main_home else home / "workspace/runtime/services/gateway"
+                    _clear_old_locks(home, gateway)
         except kept_files.TakeOverStopped:  # keep: 要停机、到点了或者他开口了，写到一半的已经整笔撤掉；没做完就照实交回
             return False
         except _ONLY_THIS_ONE as exc:  # keep: 一个人没转成只影响他自己；以后还会再试，再不成就留给他第一次用的时候
