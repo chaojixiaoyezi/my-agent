@@ -34,7 +34,7 @@ from functools import partial
 from itertools import batched, chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
-from weakref import WeakValueDictionary
+from weakref import WeakValueDictionary, ref
 
 from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
@@ -51,6 +51,7 @@ from ..io import sqlite_pool
 from ..io.history_maintenance import HISTORY_REPAIR_LOCK
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
+from ..io.sqlite_lease import SQLiteConnectionLease
 from ..io.sqlite_pool import open_budgeted_sqlite, sqlite_writer_turn
 from ..io.sqlite_scope import (
     SQLiteCommitDurability,
@@ -251,7 +252,7 @@ class _ReadonlyProbeState:
     attempted: bool = False
     conn: sqlite3.Connection | None = None
     error: BaseException | None = None
-    family_changes: dict[str, int] | None = None
+    family_changes: dict[str, int | None] | None = None
     db_identity: tuple[int, int] = (0, 0)
 
 
@@ -752,21 +753,46 @@ def _open_readonly_probe_conn(probe: _ReadonlyProbeState) -> sqlite3.Connection 
     return probe.conn
 
 
-def _probe_family_changes_map(probe: _ReadonlyProbeState) -> dict[str, int]:
-    if probe.family_changes is not None:
+def probe_read_version(root: Path, scope: KeptScope, conn: sqlite3.Connection) -> tuple | None:
+    """只读探针跨借用只认本步、同库同连接上的同一版本，不保存连接或未提交的结果。"""
+    if not step_looks.in_step() or conn.in_transaction:
+        return None
+    probe = _in_readonly_probe(root, scope)
+    if probe is None or probe.conn is not conn:
+        return None
+    physical = conn._target if isinstance(conn, SQLiteConnectionLease) else conn
+    if not isinstance(physical, sqlite3.Connection) or not type(physical).__weakrefoffset__:
+        return None
+    # 先取版本再读行。别的连接提交看 data_version，本连接的行和 DDL 分别看改动数和表结构版本。
+    versions = conn.execute("SELECT data_version,schema_version FROM pragma_data_version,pragma_schema_version").fetchone()
+    return probe.db_identity, ref(physical), conn.total_changes, *versions
+
+
+def _probe_family_changes_map(probe: _ReadonlyProbeState, name: str) -> dict[str, int | None]:
+    if probe.family_changes is None:
+        probe.family_changes = {}
+    if name in probe.family_changes:
         return probe.family_changes
     conn = _open_readonly_probe_conn(probe)
     if conn is None:
-        probe.family_changes = {}
         return probe.family_changes
-    # 直接问这张表：先查“有没有这张表”，要把库的整份表单从头读一遍。
+    version = probe_read_version(probe.root, probe.scope, conn)
+    if version is not None:
+        previous = step_looks.known_record(_probe_family_changes_map, (version, name))
+        if previous is not None:
+            probe.family_changes[name] = previous[0]
+            return probe.family_changes
+    # 工作区各有标记，只查本次要看的一个。零是有效的变更号，缺席另记。
     try:
-        rows = conn.execute("SELECT family, changes FROM kept_families WHERE enabled=1").fetchall()
-    except sqlite3.OperationalError as exc:
+        row = conn.execute("SELECT changes FROM kept_families WHERE family=? AND enabled=1", (name,)).fetchone()
+    except sqlite3.OperationalError as exc:  # absent: 旧库尚未安装标记表。
         if "no such table" not in str(exc):
             raise
-        rows = []  # 旧版建的库还没有这张表，等于哪一类都没搬进来
-    probe.family_changes = {str(name): int(cnt) for name, cnt in rows}
+        row = None
+    change = int(row[0]) if row is not None else None
+    probe.family_changes[name] = change
+    if version is not None:
+        step_looks.remember_record(_probe_family_changes_map, (version, name), (change,))
     return probe.family_changes
 
 
@@ -1062,7 +1088,7 @@ def is_family_marked(root: Path, family: KeptFileFamily) -> bool:
     """只读判断某类是否已在数据库打标启用，绝不触发切换；同唤醒内命中缓存时 0 次系统调用。"""
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
-        return family.name in _probe_family_changes_map(probe)
+        return _probe_family_changes_map(probe, family.name).get(family.name) is not None
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES:
         return True
@@ -1195,7 +1221,7 @@ def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
     """确保指定类可用：已打标则每进程至多巡检一次回退遗留旧文件；未打标仅在会写的进程中当场切换。"""
     probe = _in_readonly_probe(root, family.scope)
     if probe is not None:
-        return family.name in _probe_family_changes_map(probe)
+        return _probe_family_changes_map(probe, family.name).get(family.name) is not None
     fam_key = _family_cache_key(root, family)
     if fam_key in _ENABLED_FAMILIES or is_family_marked(root, family):
         if (_WRITABLE_PROCESS and fam_key not in _CHECKED_LEGACY_FAMILIES
@@ -2133,10 +2159,10 @@ def change_token(
         return None
     probe = _in_readonly_probe(resolved.root, resolved.family.scope)
     if probe is not None:
-        changes_map = _probe_family_changes_map(probe)
-        if resolved.family.name not in changes_map:
+        changes = _probe_family_changes_map(probe, resolved.family.name).get(resolved.family.name)
+        if changes is None:
             return None
-        return _family_token(probe.conn, resolved.family, changes_map[resolved.family.name])
+        return _family_token(probe.conn, resolved.family, changes)
     if not _ensure_family_active(resolved.root, resolved.family):
         return None
     with read_leaf(resolved.root, resolved.family.scope) as conn:
@@ -3655,7 +3681,7 @@ def adopt_tables(
     key = f"{scope}:{root}:{name}"
     probe = _in_readonly_probe(root, scope)
     if probe is not None:
-        return name in _probe_family_changes_map(probe)
+        return _probe_family_changes_map(probe, name).get(name) is not None
     if scope == "gateway":
         _verify_gateway_db_identity(root)
     if key in _CHECKED_LEGACY_FAMILIES:

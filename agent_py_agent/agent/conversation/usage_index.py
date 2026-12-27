@@ -960,13 +960,18 @@ def audit_window_sources(owner_root, space, since):
 def query_thread_revision(owner_root: Path, space: str, thread_id: str) -> tuple[int, ...]:
     fam_key = _family_cache_key(owner_root, space)
     with kept_files.read_leaf(owner_root, "user") as conn:
-        if not step_looks.in_step() or not isinstance(conn, RuntimeWriteFence) or conn.read_data_version is None:
+        if not step_looks.in_step():
             return _read_revision(conn, fam_key, space, thread_id)
-        from .observation_index import _physical_conn_version
+        if isinstance(conn, RuntimeWriteFence) and conn.read_data_version is not None:
+            from .observation_index import _physical_conn_version
 
-        # data_version 只认同一物理连接上的外部提交。本连接的数据和表结构变动另算。
-        schema = conn.execute("SELECT schema_version FROM pragma_schema_version").fetchone()[0]
-        key = fam_key, thread_id, _physical_conn_version(conn), conn.total_changes, schema
+            schema = conn.execute("SELECT schema_version FROM pragma_schema_version").fetchone()[0]
+            version = _physical_conn_version(conn), conn.total_changes, schema
+        else:
+            version = kept_files.probe_read_version(owner_root, "user", conn)
+            if version is None:
+                return _read_revision(conn, fam_key, space, thread_id)
+        key = fam_key, thread_id, version
         previous = step_looks.known_record(query_thread_revision, key)
         if previous is not None:
             return previous

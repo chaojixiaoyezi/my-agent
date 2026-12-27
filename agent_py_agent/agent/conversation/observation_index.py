@@ -533,11 +533,18 @@ def query_conv_turn_flags(
     local_mark = local_conv_mutation_mark(owner_root, conv_scope)
     scope = current_connection_scope() if owns_connection_scope() else None
     cache_key = ("fc119_turn_flags", str(owner_root), conv_scope)
+    probe_key = None
     fams, prefix, upper = _turn_batch_family_query_params(conv_scope)
     with kept_files.read_leaf(owner_root, "user") as conn:
         # 持有写事务时的改动还可能回滚，不能复用或发布已提交视图的结论。
         if not isinstance(conn, RuntimeWriteFence) or conn.read_data_version is None:
             scope = None
+            version = kept_files.probe_read_version(owner_root, "user", conn)
+            if version is not None:
+                probe_key = cache_key, local_mark, obs_plan_rev, version
+                prior = step_looks.known_record(query_conv_turn_flags, probe_key)
+                if prior is not None:
+                    return prior
         if scope is not None:
             conn_tok, dv = _physical_conn_version(conn)
             # 搬入标记和待办行取同一时刻；本连接自己写标记时 data_version 不变。
@@ -602,6 +609,8 @@ def query_conv_turn_flags(
     )
     if scope is not None:
         scope.remember_directory(cache_key, (conn_tok, token, flags))
+    elif probe_key is not None:
+        step_looks.remember_record(query_conv_turn_flags, probe_key, flags)
     return flags
 
 # 安装提示按文件身份淘汰，路径锁仅在持有者或等待者存活时保留。
