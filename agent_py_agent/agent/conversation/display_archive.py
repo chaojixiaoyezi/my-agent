@@ -132,14 +132,14 @@ def _read_day(root, archive_id, thread_id, index):
     size = int(archive_id[4:12], 16)
     offset = int(archive_id[13:24], 16)
     try:
-        fd = open_private_regular(_day_path(root, day))
-        try:
-            info = os.fstat(fd)
+        with os.fdopen(open_private_regular(_day_path(root, day)), "rb", buffering=0) as source:
+            info = os.fstat(source.fileno())
             if info.st_nlink != 1 or offset + size > info.st_size:
                 raise ValueError("记录已截断")
-            data = os.pread(fd, min(size, 65536), offset)
+            source.seek(offset)
+            data = source.read(min(size, 65536))
             if b"\n" not in data and size > 65536:
-                data += os.pread(fd, min(size, 1 << 20) - len(data), offset + len(data))
+                data += source.read(min(size, 1 << 20) - len(data))
             start = data.index(b"\n") + 1
             header = json.loads(data[:start])
             sizes = header["page_bytes"]
@@ -155,21 +155,24 @@ def _read_day(root, archive_id, thread_id, index):
                 raise DisplayArchiveError("DISPLAY_PAGE_INVALID", "原文页码超出范围。")
             start += sum(sizes[:index])
             length = sizes[index]
-            raw = (data[start:start + length] if start + length <= len(data)
-                   else os.pread(fd, length, offset + start))
+            if start + length <= len(data):
+                raw = data[start:start + length]
+            else:
+                source.seek(offset + start)
+                raw = source.read(length)
             if len(raw) != length or raw.find(b"\n") != length - 1:
                 raise ValueError("页已截断")
             return {"schema": DISPLAY_ARCHIVE_SCHEMA, "archive_id": archive_id, "thread_id": thread_id,
                     "page_count": count, "row_count": header["row_count"], "char_count": header["char_count"]}, json.loads(raw)
-        finally:
-            os.close(fd)
     except FileNotFoundError as exc:
         if day + 15 <= int(time() // 86400):
             raise DisplayArchiveError("DISPLAY_ARCHIVE_EXPIRED", "展示原文已按保留策略过期，请保留现有预览。") from exc
         raise DisplayArchiveError("DISPLAY_ARCHIVE_UNAVAILABLE", "原文归档不可读取。") from exc
     except DisplayArchiveError:
         raise
-    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+    except OSError as exc:
+        raise DisplayArchiveError("DISPLAY_ARCHIVE_UNAVAILABLE", "原文归档不可读取。") from exc
+    except (ValueError, TypeError, KeyError, RecursionError) as exc:
         raise DisplayArchiveError("DISPLAY_ARCHIVE_INVALID", "原文归档身份或索引损坏。") from exc
 
 

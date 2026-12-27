@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 from types import SimpleNamespace
@@ -278,8 +279,23 @@ def test_day_boundaries_and_long_read(tmp_path, monkeypatch):
     assert root.stat().st_mode & 0o777 == 0o700
     assert all(p.stat().st_mode & 0o777 == 0o600 for p in root.iterdir())
     assert large["page_count"] == 3000 and large["archive_id"][:4] == "4e20"
-    page, calls = _file_calls(lambda: read_display_archive_page(agent.conversation_store, large, 2999))
-    assert calls.count("pread") == 2 and page["rows"][-1]["text"].endswith("2999")
+    reads = []
+
+    class Counted(io.FileIO):
+        def read(self, size=-1):
+            reads.append(len(data := super().read(size)))
+            return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive.os, "fdopen", lambda fd, *_args, **_kwargs: Counted(fd, "rb"))
+        page = read_display_archive_page(agent.conversation_store, large, 2999)
+    # 整份 36 MB，翻最后一页只读页长表和这一页。
+    assert len(reads) == 2 and sum(reads) < 100_000 and page["rows"][-1]["text"].endswith("2999")
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "open_private_regular", lambda _path: (_ for _ in ()).throw(OSError(5, "磁盘读不出")))
+        with pytest.raises(DisplayArchiveError) as caught:
+            read_display_archive_page(agent.conversation_store, large, 0)
+    assert caught.value.code == "DISPLAY_ARCHIVE_UNAVAILABLE"
     path = root / "2024-10-03.pages"
     path.unlink()
     for delta, code in ((13, "DISPLAY_ARCHIVE_UNAVAILABLE"), (1, "DISPLAY_ARCHIVE_EXPIRED")):
