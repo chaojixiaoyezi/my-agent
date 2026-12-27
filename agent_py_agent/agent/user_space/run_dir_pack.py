@@ -895,7 +895,7 @@ def _restore_member(parent, name, member):
     """复原只补缺，先在目的目录写完并刷盘；同名并发写入者保留。"""
     try:
         os.stat(name, dir_fd=parent, follow_symlinks=False)
-    except FileNotFoundError:  # absent: 只发布缺少的成员。
+    except FileNotFoundError:  # absent: 当前目录还没有这个成员，才可发布包内副本。
         pass
     else:
         return

@@ -115,7 +115,7 @@ def _private_parent(path: Path, ensure_parent: Callable | None = None):
 def _same_stage(parent, tmp, original) -> bool:
     try:
         named = os.stat(tmp.name if parent is not None else tmp, dir_fd=parent, follow_symlinks=False)
-    except FileNotFoundError:  # absent: 舞台文件被移走，不能继续发布或清理。
+    except FileNotFoundError:  # absent: 暂存文件被移走，不能继续发布或清理。
         return False
     return named.st_nlink == 1 and stat.S_ISREG(named.st_mode) and os.path.samestat(original, named)
 
@@ -160,7 +160,7 @@ def _publish_private_bytes(path, data, *, ensure_parent, durable, replace_once=F
             if not published and initial is not None and _same_stage(parent, tmp, initial):
                 try:
                     os.unlink(name, dir_fd=parent)
-                except FileNotFoundError:  # absent: 不再补删同名后来者。
+                except FileNotFoundError:  # absent: 暂存文件已经被移走，不再补删同名后来者。
                     pass
 
 
@@ -875,7 +875,7 @@ def append_private_jsonl_records_unlocked(
 def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int, Path | None, int], None] | None = None) -> str:
     try:
         handle = os.fdopen(open_private_regular(path, os.O_RDWR), "r+b", buffering=0)
-    except FileNotFoundError:  # absent: 首次追加没有残尾。
+    except FileNotFoundError:  # absent: 首次追加还没有正文，无需检查残尾。
         return ""
     with handle:
         size = os.fstat(handle.fileno()).st_size

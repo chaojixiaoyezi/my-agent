@@ -4330,6 +4330,7 @@ def _wake_signal_root_is_inactive(store: object, signal: WakeSignal, *, agent: o
             return False
         if str(getattr(link, "thread_id", "") or "") != str(signal.thread_id or ""):
             return False
+        # absent: 链接未提供状态时沿用原来的非活动判断。
         status = str(getattr(link, "status", "") or "").strip().lower()
         if status == "interrupted" and signal.reason == "thread_goal_continue":
             # 目标的唤醒还有自己的活动身份和停止围栏，执行前另在换代锁内复核新请求。

@@ -61,6 +61,7 @@ def promote_conversation_task_for_run(agent: object, params: object):
 def _project_binding(current, params):
     # absent: 独立宿主和能力入口可以没有循环投影。
     authoritative = getattr(current, "task_attributes", None)
+    # absent: 能力入口可以只带调用参数，无需同步循环投影。
     projection = getattr(params, "task_attributes", None)
     if isinstance(authoritative, dict) and isinstance(projection, dict) and projection is not authoritative:
         projection.clear()
@@ -74,6 +75,7 @@ def _project_binding(current, params):
 def _promote_and_project(agent, params):
     # absent: 只有主运行携带临时回执，旧回执不得跨过一次失败的完整晋升。
     previous = getattr(agent, "_current_run_params", None)
+    # absent: 首次晋升或非主运行没有可撤销的回执。
     if getattr(previous, "work_tool_binding", None) is not None:
         previous.work_tool_binding = None
     link = promote_current_conversation_task(agent)
