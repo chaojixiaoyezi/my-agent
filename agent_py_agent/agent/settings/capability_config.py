@@ -620,7 +620,11 @@ def load_capability_config_report(
 
 
 def _config_report(path: Path):
+    if path != _BUNDLED_CAPABILITY_CONFIG_PATH:
+        step_looks.require_unlinked_directory(path.parent)
     stat_key = _config_stat_key(path)
+    if stat_key[1] == -1 and path.is_symlink():
+        raise ValueError(f"能力配置为符号链接，未加载。请恢复普通文件 {path}")
     cacheable = stat_key[1] != -1 and cache_entry_trustworthy(max(stat_key[-2:]) + step_looks.looked_ago_ns())
     with _CAPABILITY_CONFIG_CACHE_LOCK:
         if cacheable and stat_key in _CAPABILITY_CONFIG_CACHE:
@@ -639,11 +643,9 @@ def _config_report(path: Path):
 def _config_stat_key(resolved_path: Path, *, fresh: bool = False) -> tuple[str, int, int, int, int, int]:
     missing = (str(resolved_path), -1, -1, -1, -1, -1)
     try:
-        info = resolved_path.stat() if fresh else step_looks.entry(resolved_path)
-        if info is None:
+        info = resolved_path.lstat() if fresh else step_looks.entry(resolved_path)
+        if info is None or stat.S_ISLNK(info.st_mode):
             return missing
-        if stat.S_ISLNK(info.st_mode):
-            info = resolved_path.stat()
     except OSError:  # absent: 文件代次无法核实，不能沿用旧的成功结果。
         return missing
     return str(resolved_path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns

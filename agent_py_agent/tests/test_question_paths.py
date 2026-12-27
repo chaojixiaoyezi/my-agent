@@ -8,28 +8,20 @@ import pytest
 
 from agent_py_agent.agent import path_access_policy as policy
 from agent_py_agent.agent.agent_core._tool_loop_service import _conversation_visible_write_roots
-from agent_py_agent.agent.capability.agents_source_files import (
-    AgentsContractError,
-    read_source_bytes,
-    source_descriptor,
-)
+from agent_py_agent.agent.capability import agents_source_files as source
 from agent_py_agent.agent.common import step_looks as looks
 from agent_py_agent.agent.common.home_paths import canonical_task_root
 from agent_py_agent.agent.common.process_spawn import spawn_run
-from agent_py_agent.agent.contracts.gates.path_url_command import (
-    PathUrlCommandFacts,
-    evaluate_path_url_command_gate,
-)
+from agent_py_agent.agent.contracts.gates import path_url_command as gates
+from agent_py_agent.agent.conversation import workspace_context as workspace
 from agent_py_agent.agent.conversation.workspace_paths import validated_durable_work_path
 from agent_py_agent.agent.io.sqlite_scope import release_idle_scope_connections
 from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
-from agent_py_agent.agent.tooling._filesystem_read import (
-    FileSystemAccessOptions,
-    PathAccessError,
-    ReadFileTool,
-)
+from agent_py_agent.agent.subagents import role_templates as roles
+from agent_py_agent.agent.tooling import _filesystem_read as files
 from agent_py_agent.agent.tooling.workspace_scopes import authoritative_workspace_scopes
 from agent_py_agent.agent.tooling.write_boundary import resolved_write_roots
+from agent_py_agent.agent.user_space import owner_policy
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="需要真实目录句柄和符号链接")
 
@@ -39,6 +31,11 @@ def owner(tmp_path, request):
     home = tmp_path.resolve() / "owners" / request.param
     (home / "runs/day/key").mkdir(parents=True)
     return home
+
+
+@pytest.fixture(params=[1000, 10000])
+def n(request):
+    return request.param
 
 
 def _count_lookups(monkeypatch):
@@ -59,7 +56,6 @@ def _views(owner, target):
     return scopes, visible
 
 
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_one_look_per_level(owner, monkeypatch, n):
     task = owner / "runs/day/key"
     calls = _count_lookups(monkeypatch)
@@ -78,15 +74,15 @@ def test_repointed_parent(owner, boundary):
     other.mkdir()
     (task / "file").write_bytes(b"mine")
     (other / "file").write_bytes(b"other")
-    tool = ReadFileTool(owner, 1024, access_options=FileSystemAccessOptions(owner_scope_root=str(owner)))
-    gate = PathUrlCommandFacts({"path": str(task / "file")}, owner, owner_scope_root=str(owner))
+    tool = files.ReadFileTool(owner, 1024, access_options=files.FileSystemAccessOptions(owner_scope_root=str(owner)))
+    gate = gates.PathUrlCommandFacts({"path": str(task / "file")}, owner, owner_scope_root=str(owner))
     roots = {"allowed_write_roots": [str(task)]}
     with sqlite_wakeup():
         assert tool.resolve_path(task / "file") == task / "file"
-        assert evaluate_path_url_command_gate(gate).allowed
+        assert gates.evaluate_path_url_command_gate(gate).allowed
         assert resolved_write_roots(roots, owner) == [task]
         assert _views(owner, task) == ((f"workspace:{task}",), [str(task)])
-        assert read_source_bytes(task / "file")[0] == b"mine"
+        assert source.read_source_bytes(task / "file")[0] == b"mine"
         assert canonical_task_root(owner, task) == (owner / "runs", task)
         assert validated_durable_work_path(owner, task, "task") == task
         def swap(params=None, context=None):
@@ -108,12 +104,12 @@ def test_repointed_parent(owner, boundary):
             assert registry.execute_authorized_tool(request).output == "ok"
         else:
             swap()
-        with pytest.raises(PathAccessError):
+        with pytest.raises(files.PathAccessError):
             tool.resolve_path(task / "file")
-        assert not evaluate_path_url_command_gate(gate).allowed
+        assert not gates.evaluate_path_url_command_gate(gate).allowed
         assert resolved_write_roots(roots, owner) == [other]
-        with pytest.raises(AgentsContractError):
-            with source_descriptor(task / "file", writable=True):
+        with pytest.raises(source.AgentsContractError):
+            with source.source_descriptor(task / "file", writable=True):
                 pytest.fail("不能写入换链后的文件")
         assert canonical_task_root(owner, task) is None
         with pytest.raises(ValueError, match="outside"):
@@ -123,21 +119,20 @@ def test_repointed_parent(owner, boundary):
         if boundary != "step":
             assert _views(owner, task) == ((f"workspace:{other}",), [str(other)])
     with sqlite_wakeup():
-        with pytest.raises(PathAccessError):
+        with pytest.raises(files.PathAccessError):
             tool.resolve_path(task / "file")
-        assert not evaluate_path_url_command_gate(gate).allowed
+        assert not gates.evaluate_path_url_command_gate(gate).allowed
         assert _views(owner, task) == ((f"workspace:{other}",), [str(other)])
-        with pytest.raises(AgentsContractError):
-            read_source_bytes(task / "file")
+        with pytest.raises(source.AgentsContractError):
+            source.read_source_bytes(task / "file")
         assert looks.workspace_roots(owner, [task]) == [owner, other]
         assert (other / "file").read_bytes() == b"other"
 
 
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_check_and_use_share_one_resolution(owner, monkeypatch, n):
     path = owner / "runs/day/key/record"
     path.touch()
-    tool = ReadFileTool(owner, 1024, access_options=FileSystemAccessOptions(owner_scope_root=str(owner)))
+    tool = files.ReadFileTool(owner, 1024, access_options=files.FileSystemAccessOptions(owner_scope_root=str(owner)))
     calls, resolve = Counter(), policy._resolve_access_leaf
 
     def count(target, home):
@@ -151,7 +146,6 @@ def test_check_and_use_share_one_resolution(owner, monkeypatch, n):
     assert calls == {path: n}
 
 
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_system_roots_shared_but_owner_link_live(owner, monkeypatch, n):
     calls, resolve = [], policy.real_path
     monkeypatch.setattr(policy, "real_path", lambda path: calls.append(path) or resolve(path))
@@ -168,7 +162,6 @@ def test_system_roots_shared_but_owner_link_live(owner, monkeypatch, n):
         assert policy._resolve_dangerous_roots((link,), {}) == (after,)
 
 
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_index_rechecks_generation_after_lock(owner, monkeypatch, n):
     from agent_py_agent.agent.user_space import home_indexes as index
 
@@ -190,10 +183,8 @@ def test_index_rechecks_generation_after_lock(owner, monkeypatch, n):
     assert index._index_cache_key(path, row, ("id",)) == index._index_cache_key(owner / "old", row, ("id",))
 
 
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_policy_stamps_and_fresh_authority(owner, monkeypatch, n):
     from agent_py_agent.agent.settings import capability_config as config
-    from agent_py_agent.agent.user_space import owner_policy
 
     path, yaml = owner / "permissions.json", owner / "capability_config.yaml"
     path.write_text('{"schema_version":"permissions.v1","network":{"enabled":true}}')
@@ -221,12 +212,14 @@ def test_policy_stamps_and_fresh_authority(owner, monkeypatch, n):
         yaml.write_text("background_user_action_notice_enabled: true")
         assert config._config_stat_key(yaml) != key
         assert config.load_capability_config(yaml).background_user_action_notice_enabled
+        yaml.unlink()
+        yaml.symlink_to(owner / "prior")
+        release_idle_scope_connections()
+        with pytest.raises(ValueError, match="符号链接"):
+            config.load_capability_config(yaml)
 
 
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_builtins_shared_and_user_template_link_rejected(owner, monkeypatch, n):
-    from agent_py_agent.agent.subagents import role_templates as roles
-
     calls, paths = [], roles._builtin_template_paths
     monkeypatch.setattr(roles, "_builtin_template_paths", lambda: calls.append(1) or paths())
     for _ in range(n):
@@ -239,8 +232,23 @@ def test_builtins_shared_and_user_template_link_rejected(owner, monkeypatch, n):
         assert roles.load_role_template_store(owner).issues
 
 
+def test_relinked_directory_same_leaf(owner):
+    folder = owner / "roles"
+    folder.mkdir()
+    (folder / "entry.json").write_text("[]")
+    path = owner / "permissions.json"
+    path.write_text('{"schema_version":"permissions.v1","network":{"enabled":true}}')
+    with sqlite_wakeup():
+        assert not roles.load_role_template_store(folder).issues
+        assert not owner_policy._read_permissions_snapshot_at(path).report.load_error
+    for original in (folder, owner):
+        original.symlink_to(original.rename(original.with_suffix(".saved")))
+    with sqlite_wakeup():
+        assert roles.load_role_template_store(folder).issues
+        assert owner_policy._read_permissions_snapshot_at(path).report.load_error
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="仅 macOS 配备 Seatbelt")
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_system_binary_probe_and_launch(owner, monkeypatch, n):
     from agent_py_agent.agent.attempt import sandbox
 
@@ -257,7 +265,6 @@ def test_system_binary_probe_and_launch(owner, monkeypatch, n):
         sandbox.AttemptExecutionSandbox(spec)._macos_argv(["true"])
 
 
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_skill_roots_use_one_catalog(owner, monkeypatch, n):
     from agent_py_agent.agent.capability import skill_service as skills
 
@@ -281,7 +288,6 @@ def test_skill_roots_use_one_catalog(owner, monkeypatch, n):
         assert "SKILL_PATH_ESCAPE" in {error.code for error in skills._discover_root(public)[1]}
 
 
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_lock_folder_reused_but_creation_and_lock_verify_live(owner, n, monkeypatch):
     from agent_py_agent.agent.common import json_io
     from agent_py_agent.agent.common import nofollow_fs as fs
@@ -306,23 +312,17 @@ def test_lock_folder_reused_but_creation_and_lock_verify_live(owner, n, monkeypa
         assert not (owner / "absent").exists()
 
 
-@pytest.mark.parametrize("n", [1000, 10000])
 def test_existing_workspace_uses_current_directory_proof(owner, n, monkeypatch):
-    from agent_py_agent.agent.conversation.workspace_context import (
-        WorkspaceDirectoryError,
-        validate_workspace_directory,
-    )
-
     folder = owner / "workspace"
     folder.mkdir()
     calls, original = [], type(folder).is_dir
     monkeypatch.setattr(type(folder), "is_dir", lambda path: calls.append(path) or original(path))
     with sqlite_wakeup():
         for _ in range(n):
-            assert validate_workspace_directory(folder, owner_home=owner, is_admin=False) == folder
+            assert workspace.validate_workspace_directory(folder, owner_home=owner, is_admin=False) == folder
         if hasattr(os, "O_NOFOLLOW_ANY"):
             assert folder not in calls
         folder.rename(owner / "prior")
         folder.symlink_to(owner.parent)
-        with pytest.raises(WorkspaceDirectoryError):
-            validate_workspace_directory(folder, owner_home=owner, is_admin=False)
+        with pytest.raises(workspace.WorkspaceDirectoryError):
+            workspace.validate_workspace_directory(folder, owner_home=owner, is_admin=False)

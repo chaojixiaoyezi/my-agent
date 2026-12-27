@@ -19,6 +19,7 @@ from typing import Any
 
 from ..common.nofollow_fs import read_bytes_beneath
 from ..common.owner_memory import MEMORY_WRITE_TOOLS
+from ..common.step_looks import require_unlinked_directory
 from ..common.value_parsing import StringListOptions, string_list
 from ..tooling.write_boundary import WRITE_TOOL_ORDER
 
@@ -225,7 +226,8 @@ def load_role_template_store(
     # 内置目录随程序发布。各户从同一份内置库的容器副本开始，只重读自己变过的文件。
     if directories:
         store = load_role_template_store()
-        for path, _ in fingerprint:
+        store.issues.extend(fingerprint[1])
+        for path, _ in fingerprint[0]:
             _load_template_file(path, store.templates, store.issues, source="user", source_hashes=store.source_hashes)
     else:
         store = RoleTemplateStore({})
@@ -248,8 +250,13 @@ def _role_template_store_copy(store: RoleTemplateStore) -> RoleTemplateStore:
 
 def _template_sources_fingerprint(directories: list[Path], excluded: set[Path]) -> tuple:
     """枚举一次用户文件，解析与核对使用同一批名字，排除路径和隐藏文件不参与。"""
-    entries = []
+    entries, issues = [], []
     for directory in directories:
+        try:
+            require_unlinked_directory(directory)
+        except OSError as exc:
+            issues.append(RoleTemplateIssue("", str(directory), str(exc)))
+            continue
         for path in sorted(directory.glob("*.json")):
             if path.name.startswith(".") or path in excluded:
                 continue
@@ -259,7 +266,7 @@ def _template_sources_fingerprint(directories: list[Path], excluded: set[Path]) 
             except OSError:  # absent: 名字存在但无法核实名字对应的文件，加载时仍会给出原诊断。
                 identity = None
             entries.append((path, identity))
-    return tuple(entries)
+    return tuple(entries), tuple(issues)
 
 
 def template_for_role(
