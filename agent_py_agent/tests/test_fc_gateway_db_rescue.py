@@ -12,12 +12,13 @@ import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore
-from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space import gateway_db_rescue, kept_files
 from agent_py_agent.agent.user_space.gateway_db_rescue import open_gateway_records
 
 _REPO, _MANY = Path(__file__).resolve().parents[2], 300
@@ -143,3 +144,154 @@ def test_the_feishu_adapter_goes_on_after_the_database_was_replaced_under_it(gat
         except sqlite3.OperationalError as error:
             answers.append(str(error))
     assert answers[1:] == [([], None)] * 2, answers
+
+
+def test_reused_pages_and_unmerged_wal_keep_every_readable_question(tmp_path):
+    root = tmp_path / "owners/local/main/workspace/runtime/services/gateway"
+    root.mkdir(parents=True)
+    open_gateway_records(root)
+    db = _sudden_end(root)
+    with closing(sqlite3.connect(db)) as conn:
+        def append(first, last):
+            conn.executemany("INSERT INTO kept_files VALUES('gateway_request_pending',?,?,?,1,1)", (
+                (f"gwreq-{i}.json", json.dumps({"id": f"gwreq-{i}", "status": "pending", "created_at": i,
+                 "source": "feishu" if i % 2 else "tui", "prompt": "问题" * 40}).encode(), i)
+                for i in range(first, last)))
+            conn.commit()
+
+        append(0, 6000)
+        conn.execute("DELETE FROM kept_files WHERE rowid BETWEEN 1001 AND 3100")
+        conn.commit()
+        freed = conn.execute("PRAGMA freelist_count").fetchone()[0]
+        append(6000, 10600)
+        assert conn.execute("PRAGMA freelist_count").fetchone()[0] < freed
+        page = conn.execute("PRAGMA page_size").fetchone()[0]
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        conn.execute("UPDATE kept_files SET mtime_ns=123456 WHERE rowid=1")
+        conn.commit()
+        numbers = [r[0] for r in conn.execute("SELECT rowid FROM kept_files NOT INDEXED")]
+    wal = Path(f"{db}-wal").read_bytes()
+    assert wal
+    os.truncate(db, (db.stat().st_size // (2 * page)) * page)
+    expected = set()
+    with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)) as source:
+        source.execute("PRAGMA writable_schema=ON")
+        for number in numbers:
+            try:
+                row = source.execute("SELECT key,body,mtime_ns FROM kept_files WHERE rowid=?", (number,)).fetchone()
+            except sqlite3.DatabaseError:
+                continue
+            if row:
+                expected.add(row)
+    assert len(expected) > 3000 and any(row[2] == 123456 for row in expected)
+    try:
+        open_gateway_records(root)
+        with kept_files.read_connection(root, scope="gateway") as conn:
+            assert set(conn.execute("SELECT key,body,mtime_ns FROM kept_files")) == expected
+        aside, = db.parent.glob(db.name + ".damaged-*-wal")
+        assert aside.read_bytes() == wal
+    finally:
+        kept_files.close_connections()
+
+
+@pytest.mark.parametrize("column, replacement", [(b"body", b"cody"), (b"mtime_ns", b"ntime_ns"), (b"mtime_ns", b"\xedtime_ns")])
+def test_a_changed_column_name_does_not_hide_rows(gateway, column, replacement):
+    db = _sudden_end(gateway)
+    data = db.read_bytes()
+    pos = data.index(column + b" ", data.index(b"CREATE TABLE kept_files"))
+    db.write_bytes(data[:pos] + replacement + data[pos + len(column):])
+    open_gateway_records(gateway)
+    assert _done(gateway) == list(range(_MANY))
+
+
+def test_unfinished_import_is_resumed_once_without_overwriting_new_data(gateway, monkeypatch):
+    db = _sudden_end(gateway)
+    _damage(db, "half")
+    original = gateway_db_rescue.rowid_batches
+    first = []
+
+    def interrupted(conn, schema, table, batch_rows):
+        with closing(original(conn, schema, table, batch_rows)) as batches:
+            rows, error = next(batches)
+            first.extend(row[2] for row in rows)
+            yield rows, error
+        full = sqlite3.OperationalError("磁盘写满")
+        full.sqlite_errorcode = sqlite3.SQLITE_FULL
+        raise full
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gateway_db_rescue, "rowid_batches", interrupted)
+        with pytest.raises(sqlite3.OperationalError, match="磁盘写满"):
+            open_gateway_records(gateway)
+    pending = db.with_name(db.name + ".damaged-pending")
+    assert first and pending.is_file() and not _done(gateway)
+    changed = gateway / "requests/done" / first[0]
+    kept_files.write(changed, b'{"n":9999}')
+    kept_files.close_connections()
+    (gateway / "gateway_state.json").write_text('{"status":"stopped"}')
+    open_gateway_records(gateway)
+    assert not pending.exists() and len(_done(gateway)) >= len(first) and 9999 in _done(gateway)
+    kept_files.remove(changed)
+    kept_files.close_connections()
+    open_gateway_records(gateway)
+    assert not kept_files.exists(changed)
+
+
+@pytest.mark.parametrize("count", [4500, 45000])
+def test_one_bad_page_needs_no_per_row_queries(tmp_path, monkeypatch, count):
+    from agent_py_agent.tests.test_rdb_w3_runtime_db_salvage import _wipe_a_middle_leaf
+
+    root = tmp_path / "owners/local/main/workspace/runtime/services/gateway"
+    root.mkdir(parents=True)
+    open_gateway_records(root)
+    db = _sudden_end(root)
+    with closing(sqlite3.connect(db)) as conn:
+        # 跨过零且相邻行号间隔超过万亿，逐号探测在这里无法结束。
+        conn.executemany("INSERT INTO kept_files(rowid,family,key,body,mtime_ns,revision,pending) "
+                         "VALUES(?,'gateway_request_done',?,?,1,1,0)",
+                         (((i - count // 2) << 42, f"gwreq-{i}.json", b'{"n": 1}') for i in range(count)))
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+
+    connect, seen = sqlite3.connect, []
+
+    def traced(*args, **options):
+        conn = connect(*args, **options)
+        conn.set_trace_callback(seen.append)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    for status in ("running", "stopped"):
+        (root / "gateway_state.json").write_text(json.dumps({"status": status}))
+        kept_files.enable_gateway_on_startup(root)
+        kept_files.close_connections()
+        baseline = len(seen)
+        seen.clear()
+        open_gateway_records(root)
+        kept_files.close_connections()
+        assert len(seen) == baseline + (status == "running")
+        seen.clear()
+    _wipe_a_middle_leaf(db, "kept_files")
+    seen.clear()
+    copied = sum(1 for _ in gateway_db_rescue._readable_rows(db))
+    assert count - 250 < copied < count
+    assert len(seen) < 2 * 64 + 10  # 最宽的 64 位行号空洞也只倍增、二分各一趟
+
+
+def test_an_index_key_can_be_wrong_even_when_quick_check_says_ok(gateway):
+    db = _sudden_end(gateway)
+    with closing(sqlite3.connect(db)) as conn:
+        page = conn.execute("PRAGMA page_size").fetchone()[0]
+        number = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='sqlite_autoindex_kept_files_1'").fetchone()[0]
+    data = bytearray(db.read_bytes())
+    start = (number - 1) * page
+    while data[start] == 2:  # 索引内页的最右子页
+        start = (int.from_bytes(data[start + 8:start + 12]) - 1) * page
+    assert data[start] == 10
+    data[data.index(b".json", start, start + page) + 1] ^= 1
+    db.write_bytes(data)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+    open_gateway_records(gateway)
+    assert _done(gateway) == list(range(_MANY))
