@@ -156,6 +156,11 @@ def test_system_roots_shared_but_owner_link_live(owner, monkeypatch, n):
         for _ in range(n):
             assert policy._resolve_dangerous_roots(("/usr", "/usr"), {}) == (expected,)
         assert calls == ["/usr"]
+        siblings = ("/var/db", "/var/root", "/usr/bin", "/usr/sbin")
+        actual = tuple(resolve(name) for name in siblings)
+        for _ in range(n):
+            assert policy._resolve_dangerous_roots(siblings, {}) == actual
+        assert calls.count("/var") == calls.count("/usr") == 1
         assert policy._resolve_dangerous_roots((link,), {}) == (before,)
         link.unlink()
         link.symlink_to(after)

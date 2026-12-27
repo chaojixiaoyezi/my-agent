@@ -1656,12 +1656,24 @@ def granted_external_work_roots(write_boundary: object, owner_scope: object) -> 
     return tuple(granted)
 
 
-# 函数用途: 不可继承的系统目录同时出现在危险根时，同一步共用它的真实位置。独立 SDK 仍直接解析。
+# 固定系统目录按步共用位置。相邻目录共用真实父目录，不能把同样的结论用于用户目录。
 def _system_root_path(item: str) -> Path:
     step = sys.modules.get(f"{__package__}.common.step_looks")
-    if step is not None and "once" in vars(step) and os.name == "posix":
-        return step.once(("system work root", item), lambda: real_path(item))
-    return real_path(item)
+    if step is None or "in_step" not in vars(step) or os.name != "posix" or not step.in_step():
+        return real_path(item)
+
+    def resolve():
+        parent, name = os.path.split(item)
+        if parent not in ("", "/") and item not in UNINHERITABLE_ROOT_DIRS:
+            try:
+                candidate = _system_root_path(parent) / name
+                if step.kind(candidate) != stat.S_IFLNK:
+                    return candidate
+            except OSError:  # keep: 父目录不可查时仍按原来的非严格解析保留这条系统边界。
+                return real_path(item)
+        return real_path(item)
+
+    return step.once(("system work root", item), resolve)
 
 
 # LLM: 唯一权威常量仍是 UNINHERITABLE_ROOT_DIRS；这里只补每个常量当前宿主上的解析形态，供归一化后的路径比对。
