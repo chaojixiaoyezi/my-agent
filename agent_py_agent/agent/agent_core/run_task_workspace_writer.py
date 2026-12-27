@@ -16,7 +16,6 @@ from pathlib import Path
 
 from ..common import step_looks
 from ..common.home_paths import owner_run_storage_key
-from ..common.json_io import append_private_jsonl_records
 from ..common.nofollow_fs import (
     NoFollowPathError,
     _openat_directory,
@@ -38,6 +37,7 @@ from ..user_space.run_workspace import (
     FinishRunWorkspaceRequest,
     _now_iso,
     activate_run_workspace,
+    append_run_event,
     create_run_directory,
     ensure_run_workspace,
     finish_run_workspace,
@@ -210,19 +210,14 @@ def _publish_sandbox_tmp_outputs(root: Path, run_id: str) -> list[str]:
             descriptors.callback(publisher.close)
             published = publisher.publish_directory(source_fd, ())
         if published:
-            append_private_jsonl_records(
-                root / "work" / "timeline.jsonl",
-                [
-                    {
-                        "created_at": _now_iso(),
-                        "event_type": "sandbox_tmp_published",
-                        "run_id": run_id,
-                        "count": len(published),
-                        "source": str(root.joinpath(*source_parts)),
-                        "target": str(root / "output" / _SANDBOX_TMP_DIR),
-                    }
-                ],
-            )
+            append_run_event(root / "work" / "timeline.jsonl", {
+                "created_at": _now_iso(),
+                "event_type": "sandbox_tmp_published",
+                "run_id": run_id,
+                "count": len(published),
+                "source": str(root.joinpath(*source_parts)),
+                "target": str(root / "output" / _SANDBOX_TMP_DIR),
+            })
         return published
     except OSError:
         return []

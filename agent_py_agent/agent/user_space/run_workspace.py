@@ -297,9 +297,9 @@ def finish_run_workspace(request: FinishRunWorkspaceRequest) -> RunWorkspacePath
             write_private_json_file_atomic_unlocked(paths.state_json, updated)
         changed = True
     if changed:
-        _append_run_event(paths.timeline_jsonl, identity, _finish_timeline_payload(
+        append_run_event(paths.timeline_jsonl, _finish_timeline_payload(
             request, terminal.status, terminal.verification, terminal.finished_at,
-        ))
+        ), identity=identity)
     return paths
 
 
@@ -435,7 +435,7 @@ def activate_run_workspace(
     _activate_task_state(paths.state_json, request, repeated=repeated, new_link=new_link is not None)
     # 初次运行的身份已经有保存时间。换代时才需要把两次身份并列记下。
     if existing and not same_activation:
-        _append_run_event(paths.timeline_jsonl, current, _timeline_payload(request))
+        append_run_event(paths.timeline_jsonl, _timeline_payload(request), identity=current)
     return paths
 
 
@@ -678,14 +678,23 @@ def _artifact_manifest_payload(request: EnsureRunWorkspaceRequest) -> dict[str, 
     }
 
 
-def _append_run_event(path: Path, identity: dict, event: dict) -> None:
+def append_run_event(path: Path, event: dict, *, identity: dict | None = None, duplicate=None) -> None:
+    """父任务、子代理和沙箱共用原时间线锁，首写同一批保存父运行的出生记录和本次事件。"""
     with locked_json_path(path):
+        try:
+            first = path.lstat().st_size == 0
+        except FileNotFoundError:  # absent: 尚无事件时由首个写者补首行。
+            first = True
+        if not first and duplicate is not None and duplicate(path, event):
+            return
         events = []
-        if not path.exists() and identity.get("schema_version") == "run_workspace.v1" and identity.get("updated_at"):
-            saved = {name: identity.get(name, "") for name in (
-                "request_id", "run_id", "task_id", "owner_id", "owner_home", "source",
-            )}
-            events.append(dict(saved, event_type="run_workspace_saved", created_at=identity["updated_at"]))
+        if first:
+            parent = identity if identity is not None else _activation_identity(path.with_name("run_workspace.json"))
+            if parent.get("schema_version") == "run_workspace.v1" and parent.get("updated_at"):
+                saved = {name: parent.get(name, "") for name in (
+                    "request_id", "run_id", "task_id", "owner_id", "owner_home", "source",
+                )}
+                events.append(dict(saved, event_type="run_workspace_saved", created_at=parent["updated_at"]))
         events.append(event)
         append_private_jsonl_records_unlocked(path, events, sort_keys=True)
 
