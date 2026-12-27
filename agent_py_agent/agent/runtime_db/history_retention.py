@@ -111,7 +111,8 @@ def _save_history_meta(conn, key: str, value: str) -> None:
 # LLM: S2-4：老化游标（上面的窗口）遇到第一条近期行就停并归零，便宜地复访暂受保护的旧行，但排在近期行之后的
 #   乱序旧行要等它过期才会被看到。前沿游标沿同一单调键（rowid/seq）只前进、从不归零，时间只决定某行此刻
 #   是否到期，不决定覆盖：每行至少被判定一次，到期且合格的乱序旧行首次被看到时就处理。老化扫过的键已判定，
-#   前沿直接抬到那里；前沿只用老化剩下的预算。老化整轮用尽预算、前沿仍落后时记一笔，下一拍先推进前沿。
+#   前沿直接抬到那里；前沿只用老化剩下的预算。老化走完一圈、前沿仍落后时记一笔，此后整片额度都给前沿，追平才算完成；
+#   追平前不再从头复访同一批暂受保护的旧行，它们等下一个维护周期。
 #   已有库首次运行时前沿从 0 开始，即一次性回扫，按每拍预算分批续做，未追平前通道回执保持未完成。
 #   资格判定（终态、settled、行动中 attempt 等）完全不变，变的只是哪些行会被判定。
 # 函数用途: 合并老化窗口与前沿窗口，返回 (按键去重的到期行, 老化续点, 是否整轮完成, 本拍读取行数)。
@@ -137,26 +138,25 @@ def _history_scan(conn, *, table: str, key: str, query: str, cutoff: float, max_
 
     caught_up = None
     if first == "1":
-        caught_up = advance(max(1, max_rows // 2))
-    aging_ran = items < max_rows
-    if aging_ran:
+        # 上一圈老化已走完并把续点归零，这一片只追前沿。
+        caught_up = advance(max_rows)
+        cursor = _history_cursor(conn, label)
+        aging_complete = cursor == 0
+    else:
         old, cursor, aging_complete, read, seen = _history_window(
-            conn, table=label, query=query, cutoff=cutoff, max_rows=max_rows - items, time_column=time_column)
+            conn, table=label, query=query, cutoff=cutoff, max_rows=max_rows, time_column=time_column)
         due.extend(old)
         items += read
         if seen is not None and seen > frontier:
-            frontier, caught_up = seen, None
-    else:
-        cursor = _history_cursor(conn, label)
-        aging_complete = cursor == 0
-    if items < max_rows:
-        caught_up = advance(max_rows - items)
-    elif not caught_up:
+            frontier = seen
+        if items < max_rows:
+            caught_up = advance(max_rows - items)
+    if not caught_up:
         caught_up = conn.execute(f"SELECT 1 FROM {table} WHERE {key}>? LIMIT 1", (frontier,)).fetchone() is None
     # 只在值变化时写 metadata，不给每拍的写事务再加无效行改写。
     if str(frontier) != stored:
         _save_history_meta(conn, frontier_key, str(frontier))
-    starved = "1" if aging_ran and aging_complete and not caught_up else "0"
+    starved = "1" if aging_complete and not caught_up else "0"
     if starved != (first or "0"):
         _save_history_meta(conn, first_key, starved)
     unique = list({row[0]: row for row in due}.values())
@@ -471,72 +471,38 @@ def _advance_retire_cycle(conn, *, keys, mode, retired, verdicts, complete, now)
 
 # 函数用途: 在写锁外预读本批待删除核验的候选行 (rowid, operation_id, settled_at) 及其扫描位置。
 def _preview_retire_candidates(conn, *, cutoff: float, max_rows: int, archived_through: int,
-                               unarchived: frozenset[int]) -> tuple[list[tuple[int, str, float, int]], bool]:
+                               unarchived: frozenset[int]) -> list[tuple[int, str, float, int]]:
     present = {row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' "
         "AND name IN ('tool_operation_tombstones','attempt_tool_generations')").fetchall()}
     if len(present) != 2:
-        return [], False
+        return []
     mode = _history_meta(conn, _RETIRE_MODE_KEY) or "shadow"
     tail = conn.execute("SELECT max(rowid) FROM tool_operations").fetchone()[0]
-    raw_rows: list[tuple[int, str, str, float, int]] = []
-    used_first_frontier = False
+    # 只读 outcome_json 之前的列（rowid, operation_id, status, settled_at），避免写锁外预读走 73KB 溢出页链。
+    query = "SELECT rowid,operation_id,status,settled_at FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?"
     if mode == "enforce":
+        # 与 _history_scan 同一顺序：专追前沿的一片不读老化窗口。
         label = "tool_operations_retire"
         stored = _history_meta(conn, "history_retention_frontier:" + label)
-        first = _history_meta(conn, "history_retention_frontier_first:" + label)
-        frontier = max(0, int(stored)) if stored is not None else 0
-        # 只读 outcome_json 之前的列（rowid, operation_id, status, settled_at），避免写锁外预读走 73KB 溢出页链。
-        query = ("SELECT rowid,operation_id,status,settled_at FROM tool_operations "
-                 "WHERE rowid>? ORDER BY rowid LIMIT ?")
-        items = 0
-        seen_ids: set[int] = set()
-        if first == "1":
-            used_first_frontier = True
-            f_rows = conn.execute(query, (frontier, max(1, max_rows // 2))).fetchall()
-            if f_rows:
-                frontier = f_rows[-1][0]
-            items += len(f_rows)
-            for r in f_rows:
-                if r[0] not in seen_ids:
-                    seen_ids.add(r[0])
-                    raw_rows.append((*r, items))
-        if items < max_rows:
-            cursor = _history_cursor(conn, label)
-            a_rows = conn.execute(query, (cursor, max_rows - items)).fetchall()
-            seen = None
-            for r in a_rows:
-                items += 1
-                seen = r[0]
-                if r[0] not in seen_ids:
-                    seen_ids.add(r[0])
-                    raw_rows.append((*r, items))
-            if seen is not None and seen > frontier:
-                frontier = seen
-        if items < max_rows:
-            t_rows = conn.execute(query, (frontier, max_rows - items)).fetchall()
-            for r in t_rows:
-                items += 1
-                if r[0] not in seen_ids:
-                    seen_ids.add(r[0])
-                    raw_rows.append((*r, items))
+        frontier, raw_rows = max(0, int(stored)) if stored is not None else 0, []
+        if _history_meta(conn, "history_retention_frontier_first:" + label) != "1":
+            raw_rows = conn.execute(query, (_history_cursor(conn, label), max_rows)).fetchall()
+            if raw_rows:
+                frontier = max(frontier, raw_rows[-1][0])
+        if len(raw_rows) < max_rows:
+            raw_rows += conn.execute(query, (frontier, max_rows - len(raw_rows))).fetchall()
     else:
-        start = _history_cursor(conn, _RETIRE_SHADOW_CURSOR)
-        s_rows = conn.execute(
-            "SELECT rowid,operation_id,status,settled_at FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?",
-            (start, max_rows),
-        ).fetchall()
-        for pos, r in enumerate(s_rows, start=1):
-            raw_rows.append((*r, pos))
+        raw_rows = conn.execute(query, (_history_cursor(conn, _RETIRE_SHADOW_CURSOR), max_rows)).fetchall()
     candidates = [
-        (rowid, operation_id, settled_at, scan_pos)
-        for rowid, operation_id, status, settled_at, scan_pos in raw_rows
+        (rowid, operation_id, settled_at, position)
+        for position, (rowid, operation_id, status, settled_at) in enumerate(raw_rows, start=1)
         if status in (OP_SUCCEEDED, OP_FAILED, OP_CANCELLED)
         and 0 < settled_at < cutoff
         and rowid <= archived_through and rowid not in unarchived
         and rowid != tail
     ]
-    return candidates, used_first_frontier
+    return candidates
 
 
 # 函数用途: 批量查询候选操作当前登记在热库里的外置正文引用 (rowid -> blob_ref)，供冷档核验正文绑定。
@@ -581,13 +547,13 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
         if view is not None:
             archived_through = view.highwater
             unarchived = view.unarchived
-            preview, used_first = _preview_retire_candidates(
+            preview = _preview_retire_candidates(
                 conn, cutoff=cutoff, max_rows=max_rows, archived_through=archived_through, unarchived=unarchived)
             archive_guard = prepare_runtime_archive_batch(
                 Path(owner_home), view, [(r, op, st) for r, op, st, _ in preview],
                 audit_cutoff=audit_cutoff, expected_blob_refs=_preview_expected_blob_refs(conn, preview),
             )
-            if archive_guard.budget_stop_index is not None and archive_guard.budget_stop_index > 0 and not used_first:
+            if archive_guard.budget_stop_index:
                 max_rows = max(1, preview[archive_guard.budget_stop_index][3] - 1)
     with _history_transaction(conn):
         present = {row[0] for row in conn.execute(
@@ -1133,7 +1099,7 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                     if reloaded.manifest_error is not None:
                         merge_archive_error(reloaded.manifest_error, ())
                 manifest_reload_needed = False
-            preview, used_first = _preview_retire_candidates(
+            preview = _preview_retire_candidates(
                 conn, cutoff=request.now - step_days * 86400, max_rows=step_limit,
                 archived_through=archived[0], unarchived=archived[1])
             current_archive_guard = prepare_runtime_archive_batch(
@@ -1158,8 +1124,7 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                 archive_budget_deferred = True
                 if current_archive_guard.budget_stop_index == 0:
                     return 0, True
-                if not used_first:
-                    return max(1, preview[current_archive_guard.budget_stop_index][3] - 1), False
+                return max(1, preview[current_archive_guard.budget_stop_index][3] - 1), False
             return step_limit, False
 
         def record_step_diagnostics(step_table: str) -> None:
