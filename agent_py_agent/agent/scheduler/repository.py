@@ -4274,8 +4274,10 @@ class _SchedulerStoreSupport:
             store["runs"].pop(run_id, None)
         return cancelled
 
-    # 已开工的本进程仍活着时，即使租约过期也不能恢复。无终态的证明必须仍覆盖本页每一条。
-    def _local_runs_current(self, generation, runs, page):
+    # 只有本拍拿到刚提交的原账并确认执行者仍在运行，才无需查续租。跨拍判空仍现查独立时钟。
+    def _local_runs_current(self, generation, runs, now, page):
+        from .recovery import _read_recovery_claims
+
         if len(runs) > page.limit:
             return False
         info = self._tick_history_info()
@@ -4287,8 +4289,14 @@ class _SchedulerStoreSupport:
                     or not absent[1].issuperset(runs)
                     or self._history_index.planning_stamp(info) != proof[0]):
                 return False
-        return all(not page.expired() and row["runner_pid"] == os.getpid() and row["runner_start_time"]
-                   and _runner_liveness(row) == "alive" for row in runs.values())
+        if page.discovery is not None and page.discovery.committed_generation is not None:
+            return all(not page.expired() and row["runner_pid"] == os.getpid() and row["runner_start_time"]
+                       and _runner_liveness(row) == "alive" for row in runs.values())
+        renewed = _read_recovery_claims(
+            self, runs, {key: row["claim_id"] for key, row in runs.items()}, deadline=page.deadline,
+        )
+        return all(type(expiry := row["claim_expires_at"]) in (int, float) and expiry > now
+                   for row in renewed.values())
 
     def _tick_history_is_new(self):
         return self._tick_history_info() is None

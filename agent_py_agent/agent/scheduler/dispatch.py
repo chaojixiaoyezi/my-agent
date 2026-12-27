@@ -164,6 +164,7 @@ class _PhaseIndex:
                     or run.get("run_id") != key or not _claim_matches(run, run.get("claim_id"))):
                 return None
             claims[key] = {name: run.get(name) for name in (
+                "status", "claim_id", "claim_epoch", "claim_expires_at", "updated_at",
                 "runner_pid", "runner_start_time",
             )}
         return claims
@@ -557,7 +558,7 @@ class SchedulerTickProgress:
                         if known_empty and name == "recover" and self._phase_index.recover:
                             # 同代运行没有等待、取消和派发候选。进程和历史仍须本拍现查。
                             known_empty = repo._local_runs_current(
-                                self._phase_index.identity[0], self._phase_index.local_claims, page,
+                                self._phase_index.identity[0], self._phase_index.local_claims, now, page,
                             )
                         if not known_empty and (discovery is None or discovery is not repo._bounded_store_source):
                             discovery = repo._tick_store_source(asset_lock=False)
@@ -577,8 +578,8 @@ class SchedulerTickProgress:
                                 and now < index.queue_deadline):
                             skip = repo._tick_history_is_new()
                         if (not skip and name == "recover" and index is not None and not index.trusted
-                                and not index.cancel and index.local_claims):
-                            skip = repo._local_runs_current(index.identity[0], index.local_claims, page)
+                                and discovery.committed_generation is not None and not index.cancel and index.local_claims):
+                            skip = repo._local_runs_current(index.identity[0], index.local_claims, now, page)
                         if name == "recover" and not skip:
                             # 缺历史证明时冷读可能用完整片。不能把尚未开始的恢复页当作已检查。
                             _check_scheduler_write_budget(deadline)
