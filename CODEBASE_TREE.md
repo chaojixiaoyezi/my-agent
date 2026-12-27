@@ -1,3 +1,10 @@
+## SQLite 局部损坏抢救
+
+- `agent_py_agent/agent/io/sqlite_salvage.py` 统一处理坏件读错、行号跳查和有界分批。
+- `agent_py_agent/agent/io/sqlite_error_codes.py` 提供普通连接和抢救共用的 SQLite 原始码及主码，区分截断短读与其他读盘故障。
+- `agent_py_agent/agent/user_space/gateway_db_rescue.py` 接回共享记录并续接中断的导入。`agent_py_agent/agent/runtime_db/salvage.py` 保留个人库逐表回执、事件水位与丢失标记，`runtime_db/repository.py` 将坏文本交给原恢复入口。
+- `agent_py_agent/tests/test_fc_gateway_db_rescue.py` 和 `agent_py_agent/tests/test_runtime_db_loss_never_repeats.py` 对照损坏副本逐行验证，并覆盖写前日志、页复用、坏索引与中断重启。
+
 ## 静置网关的逐户检查和分片维护
 
 - `agent_py_agent/agent/owner_wake_discovery.py` 按唤醒来源核对安静依据，`agent_py_agent/agent/user_space/owner_quiet_revisions.py` 管理原有描述符额度内的目录通知。
