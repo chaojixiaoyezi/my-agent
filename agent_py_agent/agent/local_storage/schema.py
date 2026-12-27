@@ -552,7 +552,7 @@ class LocalStoreSchemaMixin:
             before = conn.total_changes
             yield conn
             if self._operations_elsewhere and conn.total_changes != before:
-                sqlite_pool.request_wal_checkpoint(self.db_path, _checkpoint_search)
+                sqlite_pool.request_wal_checkpoint(self.db_path, _checkpoint_search, conn=conn)
 
     # 托管执行的用户，操作账在 runtime.db，对话在会话目录；这里是检索记录、工具正文和任务投影，文件丢了本来就从空库开始。
     # 写坏了同样办理，坏文件留在旁边：否则这位用户再也得不到回答，管理员的坏了整个网关起不来。

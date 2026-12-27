@@ -1769,6 +1769,28 @@ def wal_checkpoint_due(path: Path) -> bool:
     return _wal_bytes(path) >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 
 
+def committed_wal_frames(conn) -> int | None:
+    # 旧版会将不认识的 NOOP 当成 PASSIVE，在提交者线程里回填，不能试探。
+    if sqlite3.sqlite_version_info < (3, 51, 0) or conn.in_transaction:
+        return None
+    with closing(conn.execute("PRAGMA main.wal_checkpoint(NOOP)")) as cursor:
+        cursor.row_factory = None
+        busy, frames, _ = cursor.fetchone()
+    return frames if not busy and frames >= 0 else None
+
+
+def _committed_wal_due(path: Path, conn) -> bool:
+    frames = committed_wal_frames(conn) if conn is not None else None
+    if frames is None:
+        return wal_checkpoint_due(path)
+    # 回绕后上代留下的空位不用再次回填。按 SQLite 最大页长仍不到线时，连页长也不必查。
+    if 32 + frames * (65536 + 24) < SQLITE_JOURNAL_SIZE_LIMIT_BYTES:
+        return False
+    with closing(conn.execute("PRAGMA main.page_size")) as cursor:
+        cursor.row_factory = None
+        return 32 + frames * (cursor.fetchone()[0] + 24) >= SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+
+
 def _run_checkpoint(registry: _Registry, maintain: Callable[[Path], bool | None], path: Path) -> None:
     complete = False
     try:
@@ -1816,12 +1838,12 @@ def _dispatch_checkpoint(registry: _Registry, *, maintenance: bool = False) -> N
         logging.getLogger(__name__).warning("SQLITE_WAL_SUBMIT_DEFERRED path=%s 已提交，保留日志待下次维护：%s", path, exc)
 
 
-def request_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None]) -> None:
+def request_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None], *, conn=None) -> None:
     """只登记库路径和入口。工位满时保留先后次序，不占连接名额。"""
     try:
-        if not wal_checkpoint_due(path):
+        if not _committed_wal_due(path, conn):
             return
-    except OSError as exc:  # keep: 本次提交已成功，大小不明也必须交给后台核对。
+    except (OSError, sqlite3.Error) as exc:  # keep: 本次提交已成功，大小不明也必须交给后台核对。
         logging.getLogger(__name__).warning("SQLITE_WAL_STAT_FAILED path=%s 已提交，交后台核对日志：%s", path, exc)
     schedule_wal_checkpoint(path, maintain)
 

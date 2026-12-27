@@ -1540,7 +1540,7 @@ class RuntimeWriteFence:
         active = self._connection.in_transaction
         self._connection.commit()
         if active:
-            sqlite_pool.request_wal_checkpoint(self._db_path, self._checkpoint)
+            sqlite_pool.request_wal_checkpoint(self._db_path, self._checkpoint, conn=self._connection)
 
     # 函数用途: 还没有写事务时先拿写锁并在锁内重核代际；语句本身就是 BEGIN 时返回它的游标。
     def _begin_write(self, command):

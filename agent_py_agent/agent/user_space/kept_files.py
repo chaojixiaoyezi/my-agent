@@ -393,10 +393,9 @@ def _gateway_log_end(conn, fd: int, size: int) -> tuple[bytes, int, bool]:
     if len(header) < 32:
         return b"", 0, False
     salt = header[16:24]
-    if sqlite3.sqlite_version_info >= (3, 51, 0):
-        busy, frames, _ = conn.execute("PRAGMA main.wal_checkpoint(NOOP)").fetchone()
-        if not busy and frames >= 0:
-            return salt, frames, True
+    frames = sqlite_pool.committed_wal_frames(conn)
+    if frames is not None:
+        return salt, frames, True
     # 检查点正忙或旧版没有 NOOP 时，按盐值二分隔开上代尾巴。帧号是 32 位，至多 32 次定位。
     # 大事务撤销后可能留有溢写帧。末帧没有提交标记时仍等磁盘，但不认领这段尾巴。
     stride = _gateway_page_size(conn) + 24
@@ -420,6 +419,11 @@ def _sync_gateway_wal(
     """已交还写权，仍独占本连接。返回是否要在归还连接后交后台回填。"""
     wal = Path(f"{path}-wal")
     try:
+        if full is None:
+            frames = sqlite_pool.committed_wal_frames(conn)
+            if (frames is not None and frames < 1000
+                    and 32 + frames * (_gateway_page_size(conn) + 24) < SQLITE_JOURNAL_SIZE_LIMIT_BYTES):
+                return False
         try:
             info = os.stat(wal, follow_symlinks=False)
         except FileNotFoundError:  # absent: 关库时 SQLite 已收完并移除日志。
