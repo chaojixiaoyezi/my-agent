@@ -51,13 +51,12 @@ def test_source_plan_notices_changes_before_and_after_iteration(usage):
         list(rows)
 
 
-def test_export_compares_both_artifacts_before_writing_and_reuses_equal_files(usage, tmp_path):
+def test_export_keeps_a_different_original_beside_it_and_reuses_equal_files(usage, tmp_path):
     from agent_py_agent.agent.memory_archive.tokens import (
         TurnTokenUsage,
         append_session_token_usage,
     )
     from agent_py_agent.agent.user_space.fr_export_fc_e import (
-        TokenLedgerExportConflict,
         count_token_ledger_state,
         export_token_ledgers_to_1208,
     )
@@ -69,11 +68,10 @@ def test_export_compares_both_artifacts_before_writing_and_reuses_equal_files(us
     folder.mkdir(parents=True)
     json_file = folder / "sample.json"
     json_file.write_bytes(b'{"previous":"retained"}')
-    with pytest.raises(TokenLedgerExportConflict, match="different_target") as conflict:
-        export_token_ledgers_to_1208(owner, target_root=target)
-    assert conflict.value.count == 1
-    assert json_file.read_bytes() == b'{"previous":"retained"}'
-    assert not (folder / "sample.sqlite3").exists()
+    (folder / "sample.sqlite3").write_bytes(b"not a database")
+    export_token_ledgers_to_1208(owner, target_root=target)
+    assert [one.read_bytes() for one in folder.glob("sample.json.older-*")] == [b'{"previous":"retained"}']
+    assert [one.read_bytes() for one in folder.glob("sample.sqlite3.older-*")] == [b"not a database"]
     assert count_token_ledger_state(owner) == (1, 1)
     other = tmp_path / "empty"
     written = export_token_ledgers_to_1208(owner, target_root=other)

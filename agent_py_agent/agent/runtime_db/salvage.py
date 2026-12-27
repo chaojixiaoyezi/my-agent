@@ -135,29 +135,54 @@ def _read_batch(conn, sql, parameters):
 
 
 def _row_order(conn, table):
-    """一行行读时按什么排：有行号的表按 rowid，WITHOUT ROWID 的表按它的主键。"""
-    if not _rows(conn, "SELECT wr FROM pragma_table_list WHERE schema='src' AND name=?", (table,))[0][0]:
+    """一行行读时按什么排：有行号的表按 rowid，WITHOUT ROWID 的表按它的主键；目录页坏了、这张表的定义读不懂时没有可排的。"""
+    kind = _rows(conn, "SELECT wr FROM pragma_table_list WHERE schema='src' AND name=?", (table,))
+    if not kind:
+        return ()
+    if not kind[0][0]:
         return ("rowid",)
     columns = _rows(conn, f"PRAGMA src.table_info({_quote(table)})")
     return tuple(_quote(row[1]) for row in sorted(columns, key=lambda row: row[5]) if row[5])
+
+
+def _place_in_order(value):
+    """按 SQLite 排序的规矩比大小：空值最小，然后是数字、文字、二进制；坏页里同一列可能冒出不同类型。"""
+    return (0, 0) if value is None else (1, value) if isinstance(value, int | float) else (2, value) if isinstance(value, str) else (3, value)
+
+
+# LLM: 被截断的库里，坏页会交出行号倒回去的行（多半是 0）。拿它当下一批的起点，就又从头读一遍，永远读不完，
+#   这个人的库、甚至整个网关就一直起不来（12-26 GitHub 上量到）。
+# 函数用途: 只留下一直往前走的那几行；从倒回去的那行起都是坏页里的，不要。
+def _still_going_on(batch, width, last, backwards):
+    for number, row in enumerate(batch):
+        place = tuple(map(_place_in_order, row[:width]))
+        if last is not None and (place >= last if backwards else place <= last):
+            return batch[:number]
+        last = place
+    return batch
 
 
 def _copy_readable_rows(conn, table):
     """坏一行只丢那一行，坏一页只丢那一页：从头读到坏页，再从尾倒着读到坏页，两段都留下。先读完一批再写，坏页的读错不落在写事务里。"""
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 
+    keys = _row_order(conn, table)
+    if not keys:
+        return 0
     names = ",".join(map(_quote, _columns(conn, table)))
     insert = f"INSERT OR IGNORE INTO main.{_quote(table)}({names}) VALUES({','.join('?' * (names.count(',') + 1))})"
-    keys = _row_order(conn, table)
     marks = ",".join("?" * len(keys))
     before, edges = conn.total_changes, {}
 
     def read(columns, order, limit):
         unread = " AND ".join(f"({','.join(keys)}) {sign} ({marks})" for sign in edges) or "1"
-        return _read_batch(
+        batch, damaged = _read_batch(
             conn, f"SELECT {columns} FROM src.{_quote(table)} NOT INDEXED WHERE {unread} "
             f"ORDER BY {','.join(f'{key} {order}' for key in keys)} LIMIT ?",
             (*(value for edge in edges.values() for value in edge), limit))
+        last = tuple(map(_place_in_order, edges[beyond])) if beyond in edges else None
+        good = _still_going_on(batch, len(keys), last, order == "DESC")
+        return good, damaged or ("rows out of order" if len(good) < len(batch) else "")
 
     whole = f"{','.join(keys)},{names}"
     for order, beyond in (("ASC", ">"), ("DESC", "<")):
@@ -284,6 +309,8 @@ def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = N
     tables, events_copied, events_last_seq, events_error = {}, 0, 0, ""
     with _source_pinned_connection(source, target) as conn:
         attached = False
+        # 坏页里的文字不一定是合法的 UTF-8：换成替代字符接着读，不能让一个列名或一段正文挡住整次抢救。
+        conn.text_factory = lambda raw: raw.decode("utf-8", "replace")
         try:
             try:
                 # 文件比头部写的页数短（断电截断）时，SQLite 默认整份拒读；这样前半段仍读得出来。源库只读挂载，不会被改。
@@ -381,6 +408,8 @@ def _verify_source(db):
             verdict = _rows(conn, "PRAGMA quick_check(1)")
             if verdict == [("ok",)]:
                 return True
+    except UnicodeDecodeError:  # keep: SQLite 的报错里都带着坏字节，这就是目录页坏了，交给抢救
+        return False
     except sqlite3.Error as error:
         if sqlite_error_details(error).get("sqlite_primary_code") not in (11, 26):
             raise

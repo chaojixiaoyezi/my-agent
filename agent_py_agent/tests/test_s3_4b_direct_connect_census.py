@@ -69,7 +69,10 @@ _REGISTERED = {
     ("agent/gateway_parts/history_ledger.py", "export_gateway_history_for_1208"): (1, "退回 1208 离线导出旧网关历史账本库"),
     ("agent/observability/task_call_retention.py", "export_task_calls_sqlite_for_rollback"): (1, "退回 1208 离线导出旧工具调用库"),
     ("agent/owner_activity_index.py", "_export_owner_activity"): (1, "退回 1208 离线导出旧活跃索引库"),
-    ("agent/user_space/fr_export_fc_e.py", "_existing_export"): (1, "退回 1208 离线只读核验已有导回库"),
+    ("agent/user_space/fr_export_fc_e.py", "_database_is_there"): (1, "退回 1208 离线只读核验已有导回库"),
+    ("agent/user_space/fr_export_state.py", "_forget_ledger_positions"): (1, "退回 1208 离线清空旧用量索引里的账本位置"),
+    ("agent/user_space/fr_export_state.py", "_verify_existing_retirement_sqlite"): (1, "退回 1208 离线只读核对原来的退役记录"),
+    ("agent/user_space/fr_export_state.py", "_build_legacy_owner_usage_sqlite"): (1, "退回 1208 离线写出旧用量索引"),
     ("agent/user_space/fr_export_fc_e.py", "_write_legacy_session_sqlite"): (1, "退回 1208 离线写出旧会话 SQLite"),
 }
 

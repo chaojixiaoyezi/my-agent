@@ -282,7 +282,7 @@ def test_legacy_dedupe_sqlite_switch_recovers_from_mid_write_kill_and_keeps_rota
 
     kept_files.close_connections()
     with _killed_during_adoption(cutpoint), pytest.raises(RuntimeError, match=f"killed_at_{cutpoint}"):
-        message_scan.ensure_owner_message_dedupe(owner_root)
+        message_scan.ensure_owner_message_dedupe(owner_root, None)
     assert legacy_db.exists()
 
     # 模拟强杀重启后的新进程恢复：不丢跨段轮转血统、不重写历史幂等行、旧小库被清理。

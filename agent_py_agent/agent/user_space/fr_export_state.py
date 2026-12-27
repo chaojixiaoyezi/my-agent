@@ -3,9 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
-from contextlib import contextmanager
+import shutil
+import sqlite3
+import stat
+import time
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from functools import cached_property
 from heapq import merge
@@ -18,6 +23,7 @@ from ..contracts.pack_handoff import PENDING_PACK_HANDOFF
 from ..io.sqlite_scope import sqlite_owner_lane
 from ..local_storage.segment_store import SegmentStore
 from ..local_storage.stream_frames import SegmentError
+from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
 from . import kept_files as kept_store
 from . import owner_state as state
 from . import run_dir_pack as runs
@@ -26,6 +32,10 @@ from .owner_state_row_schema import EXPORT_WATERMARK_KEY
 from .turn_file_pack import _LATEST, parse_revision
 from .turn_file_pack import _SEGMENT_ROOT as ARCHIVE
 
+_LOGGER = logging.getLogger(__name__)
+# 旧版用量索引里只记账本位置和合计的表，都能从账本重建；不在这里的是退役记录和库自己的说明。
+_USAGE_POSITION_TABLES = ('thread_meta', 'events', 'archives', 'totals', 'active_totals', 'carried_totals',
+                          'diagnostics', 'active_diagnostics', 'carried_diagnostics')
 # Public FileRows forbids NUL in canonical keys. Never treat a business outbox row as our journal.
 _KEY = EXPORT_WATERMARK_KEY
 _RELEASES = ('155d6e71a514093a82a6c9c988487b53176a606f', '1c0e8c325dd6332915bf5089c6e300bef8e35d44')
@@ -555,13 +565,11 @@ def _build_legacy_owner_usage_sqlite(
     dest_tmp: Path,
     retirement_rows: list[tuple[str, str, int, float, str]],
 ) -> None:
-    import sqlite3 as _sqlite3
     import uuid as _uuid
-    from contextlib import closing as _closing
 
     from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 
-    with _closing(_sqlite3.connect(dest_tmp)) as conn:
+    with closing(sqlite3.connect(dest_tmp)) as conn:
         conn.execute('PRAGMA journal_mode=DELETE')
         conn.execute('PRAGMA auto_vacuum=INCREMENTAL')
         conn.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
@@ -613,20 +621,14 @@ def _verify_existing_retirement_sqlite(
     db_path: Path,
     expected_rows: list[tuple[str, str, int, float, str]],
 ) -> bool:
-    import sqlite3 as _sqlite3
-    import stat as _stat
-    from contextlib import closing as _closing
-
     try:
         info = db_path.lstat()
     except FileNotFoundError:  # absent: destination sqlite file does not exist
         return False
-    if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        return False
-    if any(os.path.lexists(f'{db_path}{ext}') for ext in ('-wal', '-shm', '-journal')):
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         return False
     try:
-        with _closing(_sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
             has_tbl = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_retirements' LIMIT 1"
             ).fetchone()
@@ -639,9 +641,54 @@ def _verify_existing_retirement_sqlite(
                     'FROM legacy_retirements ORDER BY thread_id'
                 ).fetchall()
             ]
-    except _sqlite3.Error:  # keep: unreadable target SQLite treated as export conflict, original file preserved
+    except sqlite3.Error:  # keep: 读不懂的原件当作内容不同，改名留在旁边
         return False
     return actual == expected_rows
+
+
+# LLM: 升级后不久就退回时，原件可能还没收完：旧账本和它的封存段都还在原处，库里又多了新的几行。
+#   清单里的封存段就是库里这份账开头的那一截，留着不动，热文件只写它后面的，旧版读到的不多也不少。
+#   清单先被收走、段还没收完的，旧版会照着剩下的段重建清单、把它们再算一遍；库里都有，所以把剩下的也收走。
+#   写到一半被打断，再来一次结果还是一样。原件里有库里没有的内容，就改名放到旁边，不丢，也不挡着所有人退回。
+# 函数用途: 这个会话的账，写回热文件的是哪些字节，原处已经是它了就交回空；原件整个都在库里的收走，对不上的让到旁边。
+def _hot_usage_beside_originals(dest: Path, payload: bytes) -> bytes | None:
+    archive = dest.parent / 'archive' / dest.stem
+    manifest = archive / 'manifest.json'
+    try:
+        listed = [entry['file'] for entry in json.loads(manifest.read_bytes())['segments']] if manifest.exists() else []
+        sealed = b''.join((archive / name).read_bytes() for name in listed)
+        hot, there = payload[len(sealed):], dest.read_bytes() if dest.is_file() else None
+        done = [path for path in archive.glob('seg-*.jsonl') if path.name not in listed]
+        fits = payload.startswith(sealed) and all(path.read_bytes() in payload for path in done)
+    except (OSError, ValueError, KeyError, TypeError):  # keep: 读不懂的原件和对不上的一样，改名留在旁边
+        fits = False
+    if not fits:
+        if archive.exists():
+            kept_store.set_aside(archive, folder=dest.parent)
+        return payload
+    if there is not None and there != hot and there in payload:
+        done.append(dest)
+    for path in done:
+        path.unlink()
+    if not listed and archive.is_dir() and all(path.suffix == '.lock' for path in archive.iterdir()):
+        shutil.rmtree(archive)  # 段都不在了，只剩空架子：留着它，再升级时会被当成一份丢了清单的封存账
+    return None if there == hot else hot
+
+
+# LLM: 旧版自己的用量索引除了退役记录都能从账本重建，可它记着每份账本有几段封存；段已经收走、索引还在，旧版就认定账不全、不再给数。
+#   在它自己的一笔事务里清空，断在半路也还是原来的样子。
+# 函数用途: 原来的用量索引还在原处时，让它忘掉账本的位置，旧版用到时自己重建；读不懂的改名留在旁边。
+def _forget_ledger_positions(index: Path) -> None:
+    if not index.is_file():
+        return
+    try:
+        with closing(sqlite3.connect(index)) as conn, conn:
+            present = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in sorted(present.intersection(_USAGE_POSITION_TABLES)):
+                conn.execute(f'DELETE FROM {table}')
+    except sqlite3.DatabaseError as exc:  # keep: 索引坏了旧版会从账本重建，不能挡着退回
+        _LOGGER.warning('OLDER_SOURCE_UNREADABLE source=%s reason=%s', index, type(exc).__name__)
+        kept_store.set_aside(index, beside=SQLITE_SIDECAR_SUFFIXES)
 
 
 def export_model_usage(
@@ -650,7 +697,6 @@ def export_model_usage(
     target_root: Path | None = None,
 ) -> list[Path]:
     """退回 1208 导回：按空间与会话逐字节、原顺序写回 model_usage/<thread>.jsonl，并还原 legacy_retirements。"""
-    import stat as _stat
     import uuid as _uuid
 
     from ..common.nofollow_fs import ensure_private_dir
@@ -664,7 +710,7 @@ def export_model_usage(
     if not os.path.exists(db_path):
         return []
 
-    jsonl_plans: list[tuple[Path, bytes, int | None]] = []
+    written: list[Path] = []
     retire_plans: dict[str, list[tuple[str, str, str, int, float, str]]] = {}
 
     with kept_store._borrow_read_connection(owner_root, 'user', writable_hint=False) as conn:
@@ -714,54 +760,55 @@ def export_model_usage(
             return []
 
         seen_targets: set[Path] = set()
-        for space_val, tid_val in threads:
-            space = str(space_val)
-            thread_id = str(tid_val)
-            if not valid_usage_space(space):
-                raise ValueError(f'MODEL_USAGE_EXPORT_INVALID_SPACE: {space}')
-            stem = safe_file_stem(thread_id)
-            if not stem or stem in ('.', '..') or '/' in stem or '\\' in stem:
-                raise ValueError(f'MODEL_USAGE_EXPORT_INVALID_THREAD: {thread_id}')
-            dest = dest_root.joinpath(*space.split('/'), f'{stem}.jsonl')
-            if dest in seen_targets:
-                raise ValueError(f'MODEL_USAGE_EXPORT_STEM_COLLISION: {dest}')
-            seen_targets.add(dest)
 
-            chunks: list[bytes] = []
-            expected_offset = 0
-            prev_chunk: bytes | None = None
-            max_ts: float | None = None
-            for offset_val, created_val, kind_val, raw_blob in conn.execute(
-                'SELECT byte_offset, created_at, row_kind, raw_line FROM model_usage_events '
-                'WHERE space=? AND thread_id=? ORDER BY byte_offset',
-                (space, thread_id),
-            ).fetchall():
-                offset = int(offset_val)
-                raw = unpack(raw_blob)
-                if offset != expected_offset:
-                    raise ValueError(
-                        f'MODEL_USAGE_EXPORT_NON_CONTIGUOUS: space={space} thread={thread_id} '
-                        f'expected={expected_offset} actual={offset}'
-                    )
-                if prev_chunk is not None and not prev_chunk.endswith(b'\n'):
-                    raise ValueError(
-                        f'MODEL_USAGE_EXPORT_MISSING_NEWLINE: space={space} thread={thread_id} offset={offset}'
-                    )
-                chunks.append(raw)
-                expected_offset += len(raw)
-                prev_chunk = raw
-                if int(kind_val) == 0:
-                    ts = float(created_val)
-                    if max_ts is None or ts > max_ts:
-                        max_ts = ts
+        # 用得久的人有几个 GB 的账，读一份、对一份、写一份，不都攒在内存里。
+        def ledgers():
+            for space_val, tid_val in threads:
+                space = str(space_val)
+                thread_id = str(tid_val)
+                if not valid_usage_space(space):
+                    raise ValueError(f'MODEL_USAGE_EXPORT_INVALID_SPACE: {space}')
+                stem = safe_file_stem(thread_id)
+                if not stem or stem in ('.', '..') or '/' in stem or '\\' in stem:
+                    raise ValueError(f'MODEL_USAGE_EXPORT_INVALID_THREAD: {thread_id}')
+                dest = dest_root.joinpath(*space.split('/'), f'{stem}.jsonl')
+                if dest in seen_targets:
+                    raise ValueError(f'MODEL_USAGE_EXPORT_STEM_COLLISION: {dest}')
+                seen_targets.add(dest)
 
-            payload = b''.join(chunks)
-            mtime_ns = int(max_ts * 1_000_000_000) if max_ts is not None and max_ts > 0 else None
-            if os.path.lexists(dest):
-                info = dest.lstat()
-                if not _stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or dest.read_bytes() != payload:
-                    raise ValueError(f'MODEL_USAGE_EXPORT_CONFLICT: {dest}')
-            jsonl_plans.append((dest, payload, mtime_ns))
+                chunks: list[bytes] = []
+                expected_offset = 0
+                prev_chunk: bytes | None = None
+                max_ts: float | None = None
+                for offset_val, created_val, kind_val, raw_blob in conn.execute(
+                    'SELECT byte_offset, created_at, row_kind, raw_line FROM model_usage_events '
+                    'WHERE space=? AND thread_id=? ORDER BY byte_offset',
+                    (space, thread_id),
+                ).fetchall():
+                    offset = int(offset_val)
+                    raw = unpack(raw_blob)
+                    if offset != expected_offset:
+                        raise ValueError(
+                            f'MODEL_USAGE_EXPORT_NON_CONTIGUOUS: space={space} thread={thread_id} '
+                            f'expected={expected_offset} actual={offset}'
+                        )
+                    if prev_chunk is not None and not prev_chunk.endswith(b'\n'):
+                        raise ValueError(
+                            f'MODEL_USAGE_EXPORT_MISSING_NEWLINE: space={space} thread={thread_id} offset={offset}'
+                        )
+                    chunks.append(raw)
+                    expected_offset += len(raw)
+                    prev_chunk = raw
+                    if int(kind_val) == 0:
+                        ts = float(created_val)
+                        if max_ts is None or ts > max_ts:
+                            max_ts = ts
+
+                hot = _hot_usage_beside_originals(dest, b''.join(chunks))
+                if hot is None:
+                    written.append(dest)
+                    continue
+                yield dest, hot, int(max_ts * 1_000_000_000) if max_ts is not None and max_ts > 0 else time.time_ns()
 
         for r in retire_rows:
             space = str(r[0])
@@ -771,40 +818,16 @@ def export_model_usage(
                 (str(r[1]), str(r[2]), str(r[3]), int(r[4]), float(r[5]), str(r[6]))
             )
 
-    for space, rows_for_space in retire_plans.items():
-        db_dest = dest_root.joinpath(*space.split('/'), '.owner-usage-index.sqlite3')
-        if os.path.lexists(db_dest) and not _verify_existing_retirement_sqlite(db_dest, rows_for_space):
-            raise ValueError(f'MODEL_USAGE_EXPORT_CONFLICT: {db_dest}')
+        for space, rows_for_space in retire_plans.items():
+            db_dest = dest_root.joinpath(*space.split('/'), '.owner-usage-index.sqlite3')
+            if os.path.lexists(db_dest) and not _verify_existing_retirement_sqlite(db_dest, rows_for_space):
+                kept_store.set_aside(db_dest, beside=SQLITE_SIDECAR_SUFFIXES)
 
-    written: list[Path] = []
+        for space in {str(space_val) for space_val, _ in threads}:
+            _forget_ledger_positions(dest_root.joinpath(*space.split('/'), '.owner-usage-index.sqlite3'))
+        written += kept_store.write_back(ledgers())
+
     synced_dirs: set[Path] = set()
-
-    for dest, payload, mtime_ns in jsonl_plans:
-        if os.path.lexists(dest):
-            written.append(dest)
-            continue
-        ensure_private_dir(dest.parent)
-        tmp = dest.parent / f'.{dest.name}.{_uuid.uuid4().hex}.tmp'
-        replaced = False
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, 'wb') as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            if mtime_ns is not None:
-                os.utime(tmp, ns=(mtime_ns, mtime_ns))
-            tmp.replace(dest)
-            replaced = True
-            synced_dirs.add(dest.parent)
-            written.append(dest)
-        finally:
-            if not replaced:
-                try:
-                    tmp.unlink()
-                except FileNotFoundError:  # absent: export temp file was not created or already cleaned up
-                    pass
-
     for space, rows_for_space in sorted(retire_plans.items()):
         db_dest = dest_root.joinpath(*space.split('/'), '.owner-usage-index.sqlite3')
         if os.path.lexists(db_dest):

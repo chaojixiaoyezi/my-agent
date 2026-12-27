@@ -8,10 +8,8 @@
 from __future__ import annotations
 
 import os
-import uuid
 from pathlib import Path
 
-from ..common.nofollow_fs import ensure_private_dir
 from . import kept_files
 from .kept_file_families import FAMILIES
 
@@ -26,17 +24,6 @@ WAKE_KEPT_FAMILY_NAMES: tuple[str, ...] = (
     "user_ws_wake_urgent",
 )
 WAKE_LOCATOR_FAMILY_PREFIX = "wake_task_responsibility:"
-
-
-def _sync_parent_dir(directory: Path) -> None:
-    if os.name == "nt":
-        return
-    dir_flags = os.O_RDONLY | (os.__dict__.get("O_DIRECTORY", 0))
-    fd = os.open(directory, dir_flags)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def count_wake_locator_state(owner_root: Path) -> tuple[int, int]:
@@ -105,32 +92,10 @@ def export_wake_state_to_1208(
                 for r in conn.execute("SELECT DISTINCT root_key FROM wake_meta ORDER BY root_key").fetchall()
             ]
 
-    written: list[Path] = []
-    synced_dirs: set[Path] = set()
-    for family_name, key, body, mtime_ns in rows:
-        family = FAMILIES[str(family_name)]
-        rel_parts = family.materialize_relative_path(str(key))
-        dest = dest_root.joinpath(*rel_parts)
-        ensure_private_dir(dest.parent)
-        tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
-        replaced = False
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(bytes(body))
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.utime(tmp, ns=(int(mtime_ns), int(mtime_ns)))
-            tmp.replace(dest)
-            replaced = True
-            synced_dirs.add(dest.parent)
-            written.append(dest)
-        finally:
-            if not replaced:
-                try:
-                    tmp.unlink()
-                except FileNotFoundError:  # absent: temp file not created or already cleaned up
-                    pass
+    written = kept_files.write_back(
+        (dest_root.joinpath(*FAMILIES[str(family_name)].materialize_relative_path(str(key))), bytes(body), int(mtime_ns))
+        for family_name, key, body, mtime_ns in rows
+    )
 
     # 确保目标会话根下不留 v2 的 task_responsibility.sqlite3，让 1208 按原源重建 v1。
     for rkey in root_keys:
@@ -141,9 +106,6 @@ def export_wake_state_to_1208(
                 candidate.unlink()
             except FileNotFoundError:  # absent: legacy locator sqlite file or sidecar not present on disk
                 pass
-
-    for directory in synced_dirs:
-        _sync_parent_dir(directory)
 
     if in_place:
         with kept_files.transaction(root, scope="user", durable=True) as conn:

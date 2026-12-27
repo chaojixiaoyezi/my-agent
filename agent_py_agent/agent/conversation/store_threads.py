@@ -141,6 +141,11 @@ def _thread_path_key(path: Path) -> str:
     return os.path.abspath(os.fspath(path))
 
 
+# 函数用途: 这条会话有没有本回合里暂存、还没写进库的展示。
+def has_thread_overlay(path: Path) -> bool:
+    return _thread_path_key(path) in _THREAD_OVERLAYS
+
+
 @contextmanager
 def _owner_kept_tx(path: Path, *, durable: bool = False, blocking: bool = True):
     split = extract_user_owner_root(path.parts)
@@ -1288,6 +1293,10 @@ class ThreadStore:
 
     # LLM: store_threads 的持久化合同：扫描原线程目录并汇总读取错误，只排序投影，不修复或写盘；修改须同步本领域调用方与存储回归。
     # 函数用途: 扫描原线程，在limit前按规范目录筛选并保留全部坏账，不修复或写盘。
+    # 函数用途: 网关启动后替这个人先把会话名单建好。
+    def take_over_older(self) -> None:
+        self._get_read_index().take_over_older()
+
     def list_report(
         self, *, limit: int = 100, workspace_dir: str | None = None
     ) -> tuple[list[ConversationThread], list[dict[str, Any]]]:

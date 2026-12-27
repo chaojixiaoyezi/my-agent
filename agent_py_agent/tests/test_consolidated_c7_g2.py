@@ -201,6 +201,7 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(loops, "_GatewayOrphanReconciler", lambda current: Controller("reconcile"))
     monkeypatch.setattr(loops, "_GatewayOwnerMaintenanceController", lambda current: Controller("maintenance"))
     monkeypatch.setattr(loops, "_GatewaySchedulerDueController", lambda current: Controller("scheduler_due"))
+    monkeypatch.setattr(loops, "_start_older_data_pass", lambda _context, _stop: None)
     before_wake = dict(input_lifecycle._WAKE_LISTENERS)
     due_key = str(context.agent.scheduler_repository.due_index.path)
     before_due = dict(due_index._DUE_LISTENERS.get(due_key, {}))

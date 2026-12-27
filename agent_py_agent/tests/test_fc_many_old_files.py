@@ -14,6 +14,7 @@ import pytest
 from agent_py_agent.agent.conversation import message_scan
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
+from agent_py_agent.cli import kept_export
 from agent_py_agent.tests.kept_helpers import kept_bytes
 
 KEPT_VIEW = False
@@ -27,6 +28,7 @@ def person(tmp_path):
     kept_files.declare_writable_process()
     yield root
     kept_files.close_connections(root, scope="user")
+    kept_files._ORIGINALS_LEAVING.clear()  # 有的用例故意不让后台去收
 
 
 def _old_wakes(root, count):
@@ -162,7 +164,7 @@ def _old_dedupe(folder, number):
 
 
 def test_many_old_little_databases_are_read_side_by_side_too(person, monkeypatch, caplog):
-    """一份聊天一个旧去重小库：两万个要一起读；读不懂的那一个丢掉，别的照接，原件由后台收走。"""
+    """一份聊天一个旧去重小库：两万个要一起读；读不懂的那一个丢掉，别的照接。自己建表的存储，原件当场收完才让人用。"""
     monkeypatch.setattr(kept_files, "_OLDER_REMOVED_AT_ONCE_COUNT", 100)
     folder = person / "conversations" / "messages"
     folder.mkdir(parents=True)
@@ -177,7 +179,7 @@ def test_many_old_little_databases_are_read_side_by_side_too(person, monkeypatch
 
     monkeypatch.setattr(message_scan, "_read_older_dedupe", noted)
     with caplog.at_level(logging.WARNING, logger=message_scan.__name__):
-        assert message_scan.ensure_owner_message_dedupe(person)
+        assert message_scan.ensure_owner_message_dedupe(person, None)
     assert len(names) > 1 and all(name.startswith("older-files") for name in names)
     said = [record.getMessage().split()[0] for record in caplog.records if record.name == message_scan.__name__]
     assert said == ["TRANSCRIPT_LEGACY_DEDUPE_SKIPPED"]
@@ -187,8 +189,7 @@ def test_many_old_little_databases_are_read_side_by_side_too(person, monkeypatch
         rows = conn.execute("SELECT count(*) FROM message_dedupe").fetchone()[0]
     assert [tuple(row) for row in heads] == [
         (f"conversations/messages/thread-{n:04d}.jsonl", f"source {n}") for n in range(_MANY) if n != 7]
-    assert rows == _MANY - 1
-    _wait_until_empty(folder)
+    assert rows == _MANY - 1 and list(folder.iterdir()) == []
 
 
 def test_an_original_that_changed_meanwhile_is_not_thrown_away(person, monkeypatch):
@@ -201,6 +202,62 @@ def test_an_original_that_changed_meanwhile_is_not_thrown_away(person, monkeypat
     jobs[0]()
     assert [path for path in made if path.exists()] == [changed]
     assert kept_files.read(changed) == b'{"n": "newer"}' and not changed.exists()
+
+
+def _another_process(person):
+    kept_files.close_connections(person, scope="user")
+    kept_files._ORIGINALS_LEAVING.clear()
+
+
+@pytest.mark.parametrize("remove", [kept_files.remove, kept_files.delete_row_cas])
+def test_a_record_that_is_finished_takes_its_original_along(person, monkeypatch, remove):
+    """后台还在慢慢收原件，一条记录已经办完、从库里删掉了：停机再启动、退回旧版，都不会把它再办一次。"""
+    monkeypatch.setattr(kept_files, "_OLDER_REMOVED_AT_ONCE_COUNT", 100)
+    jobs, made = [], _old_wakes(person, _MANY)
+    monkeypatch.setattr(kept_files._OLDER_REMOVER, "later", jobs.append)
+    kept_files.switch_family(person, FAMILIES["user_ws_wake_handled"])
+    done, also_done, *rest = made
+    remove(done)
+    assert [path for path in made if not path.exists()] == [done] and not done.with_name(done.name + ".lock").exists()
+    _another_process(person)
+    assert not kept_files.exists(done) and all(kept_files.exists(path) for path in rest)
+    kept_files.remove(also_done)
+    kept_files.close_connections(person, scope="user")
+    kept_export.export_person(person)
+    assert {path: path.read_bytes() for path in made if path.exists()} == {path: made[path] for path in rest}
+
+
+def test_one_who_is_undone_keeps_his_original(person, monkeypatch):
+    """删掉那一条的一笔事务没有提交：行还在，原件也还在。"""
+    monkeypatch.setattr(kept_files, "_OLDER_REMOVED_AT_ONCE_COUNT", 100)
+    jobs, made = [], _old_wakes(person, _MANY)
+    monkeypatch.setattr(kept_files._OLDER_REMOVER, "later", jobs.append)
+    kept_files.switch_family(person, FAMILIES["user_ws_wake_handled"])
+    with pytest.raises(ZeroDivisionError), kept_files.transaction(person, scope="user"):
+        kept_files.remove(next(iter(made)))
+        raise ZeroDivisionError
+    assert all(path.exists() and kept_files.exists(path) for path in made)
+    jobs[0]()
+    assert not any(path.exists() for path in made) and kept_files._ORIGINALS_LEAVING == {}
+
+
+def test_nobody_goes_through_the_folder_again_while_its_originals_are_leaving(person, monkeypatch):
+    """后台还在收原件，盘点的人照样只看库：每条只见一次，也不为剩下的旧文件把整个文件夹再对一遍。"""
+    monkeypatch.setattr(kept_files, "_OLDER_REMOVED_AT_ONCE_COUNT", 100)
+    jobs, made = [], _old_wakes(person, _MANY)
+    monkeypatch.setattr(kept_files._OLDER_REMOVER, "later", jobs.append)
+    kept_files.switch_family(person, FAMILIES["user_ws_wake_handled"])
+    done, *rest = made
+    monkeypatch.setattr(kept_files.OlderFiles, "retire_one", lambda _older, _path: None)  # 刚提交，原件还没来得及跟着走
+    kept_files.remove(done)
+    names, cursor, eof = [], {}, False
+    while not eof:
+        page, cursor, eof = kept_files.probe_dir_page(done.parent, cursor, 50)
+        names += page
+    assert names == [path.name for path in rest]
+    assert kept_files.probe_read_bytes(done) is None and kept_files.probe_file_stamp(done) is None
+    monkeypatch.setattr(kept_files, "_merge_reappeared_rows_in_tx", lambda *_args: pytest.fail("went through the folder again"))
+    assert kept_files.read(rest[0]) == made[rest[0]]
 
 
 def test_the_gateway_removes_its_originals_before_it_opens(tmp_path, monkeypatch):

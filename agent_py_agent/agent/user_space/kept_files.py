@@ -21,10 +21,11 @@ import os
 import queue
 import sqlite3
 import stat as _stat_mod
+import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -33,11 +34,13 @@ from functools import partial
 from itertools import batched, chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from weakref import WeakValueDictionary
 
 from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from ..common.nofollow_fs import (
     NoFollowPathError,
+    _openat_directory,
     ensure_private_dir,
     open_directory_beneath,
     open_readonly_file_beneath,
@@ -1145,19 +1148,40 @@ def has_archive(root: Path) -> bool:
 class _LegacyLook:
     """一类旧文件已经在这个写事务里看过、接过。排在最外层提交之后才记到全进程，事务回滚就不算看过。"""
 
-    __slots__ = ("key", "finish")
+    __slots__ = ("key", "finish", "__weakref__")
+    all_seen = True
 
     def __init__(self, key: str, finish: Callable[[], None]) -> None:
         self.key, self.finish = key, finish
 
     def __call__(self) -> None:
         self.finish()
+        _over_and_done(self)
+
+
+# 本进程头一次接完、提交以后的收尾还没走完的那些类。收尾走完就划掉；那笔事务撤销了，对象一没，这里也就没有了。
+_JUST_TAKEN_OVER: WeakValueDictionary[str, _LegacyLook | _Adoption] = WeakValueDictionary()
+
+
+# LLM: 收尾走完不能等对象自己消失：出错的现场（日志、异常）可能还拿着它，那样这一类就一直算“别人刚接完”，再也不看剩下的旧文件。
+# 函数用途: 收尾走完，把自己从“刚接完”里划掉；同一类后来又接了一次的，不动人家的。
+def _over_and_done(finished: _LegacyLook | _Adoption) -> None:
+    if _JUST_TAKEN_OVER.get(finished.key) is finished:
+        _JUST_TAKEN_OVER.pop(finished.key, None)
+
+
+# LLM: 两条线程同时要同一类：前一条提交完，等写权的后一条马上就进来了，这时前一条还没来得及记下“都看过了”，旧文件也还在后台慢慢删。
+#   后一条要是当成“旧文件又冒出来了”，就会占着写权把几万份逐份重对一遍（12-26 真实主账号上量到 22 秒）。
+#   只在自己的写事务里、看到库里已经打了标记以后才问：先看还没走完收尾的，再看都看过了的，前一条正好相反，先记后者再离开前者。
+# 函数用途: 等写权的这会儿，本进程另一条线程是不是已经把这一类接完了。
+def _taken_over_meanwhile(key: str) -> bool:
+    return key in _JUST_TAKEN_OVER or key in _CHECKED_LEGACY_FAMILIES
 
 
 # 函数用途: 本线程正开着的写事务里是不是已经接过这一类旧文件，接过就等它提交，不再把整个旧目录读一遍。
 def _looked_in_this_transaction(root: Path, scope: KeptScope, key: str) -> bool:
     pending = _LOCAL.after_commits.get(str(db_path_for_root(root, scope)), ())
-    return any(isinstance(item, (_LegacyLook, _Adoption)) and item.key == key for item in pending)
+    return any(isinstance(item, (_LegacyLook, _Adoption)) and item.key == key and item.all_seen for item in pending)
 
 
 def _ensure_family_active(root: Path, family: KeptFileFamily) -> bool:
@@ -1222,6 +1246,36 @@ def _begin_through_fence(conn: RuntimeWriteFence) -> None:
     conn.execute("BEGIN IMMEDIATE")
 
 
+# 本进程此刻正在替谁转换旧数据：那个人的库。正转着的线程拿着这个库的写权，所以同一个库同时最多一个。
+_BEING_TAKEN_OVER: set[str] = set()
+
+
+# 函数用途: 转换旧数据的这一段里，把这个库记成“正在转”；要在交出写权以前擦掉。
+@contextmanager
+def _taking_over(root: Path, scope: KeptScope) -> Iterator[None]:
+    db_key = str(db_path_for_root(root, scope))
+    outermost = db_key not in _BEING_TAKEN_OVER  # 转一类的半路上可能先转另一类：里面那一层不能替外面擦掉
+    _BEING_TAKEN_OVER.add(db_key)
+    try:
+        yield
+    finally:
+        if outermost:
+            _BEING_TAKEN_OVER.discard(db_key)
+
+
+# LLM: 数据特别多、盘又慢的时候，转一类可能超过数据库统一的等待上限；那不是出错，是活还没干完。报“数据库忙”会让这句话白问。
+# 函数用途: 等写权。等满了一次而本进程正在替这个人转换旧数据，就接着等；别的原因照样报忙。
+def _begin_when_taken_over(begin: Callable[[Any], object], conn: sqlite3.Connection, db_path: Path) -> None:
+    while True:
+        converting = str(db_path) in _BEING_TAKEN_OVER
+        try:
+            begin(conn)
+            return
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or not (converting or str(db_path) in _BEING_TAKEN_OVER):
+                raise
+
+
 # 函数用途: 拿到写权再开始；给了 wait_ms 就最多等这么久，等不到报 BlockingIOError，由调用方留到下一次。
 def _begin_write(
     conn: sqlite3.Connection,
@@ -1235,7 +1289,7 @@ def _begin_write(
     begin = partial(begin_immediate, deadline=deadline) if isinstance(conn, sqlite3.Connection) else _begin_through_fence
     try:
         if wait_ms is None:
-            begin(conn)
+            _begin_when_taken_over(begin, conn, db_path)
             return
         with sqlite_attempt_busy_timeout(conn, wait_ms):
             try:
@@ -1695,6 +1749,28 @@ def read_with_stat(
     return body, KeptStat(st_size=size, st_mtime_ns=int(row[1]), revision=rev)
 
 
+# 函数用途: 一次取回一叠记录的内容和版本，一类一条查询。不归库管的路径不在结果里；归库管而库里没有的是 None。
+def read_together(paths: Iterable[Path]) -> dict[Path, tuple[bytes, KeptStat] | None]:
+    asked: dict[tuple[Path, str], dict[str, Path]] = {}
+    for path in paths:
+        ref = active_ref(path)
+        if ref is not None:
+            asked.setdefault((ref.root, ref.family.name), {})[ref.key] = path
+    found: dict[Path, tuple[bytes, KeptStat] | None] = {}
+    for (root, name), by_key in asked.items():
+        family = FAMILIES[name]
+        found.update(dict.fromkeys(by_key.values()))
+        with _borrow_read_connection(root, family.scope) as conn:
+            rows = conn.execute(
+                f"SELECT key, body, mtime_ns, revision FROM kept_files WHERE family=? AND key IN ({','.join('?' * len(by_key))})",
+                (name, *by_key),
+            ).fetchall()
+        for key, stored, mtime_ns, revision in rows:
+            body = family.plain(stored)
+            found[by_key[key]] = body, KeptStat(len(body), int(mtime_ns), int(revision))
+    return found
+
+
 def read_within(
     path: Path,
     max_bytes: int,
@@ -1818,6 +1894,16 @@ def update(
     return payload
 
 
+# LLM: 大批原件由后台收走的这几十秒里，网关已经在干活：一条记录办完了，库里删掉，它的旧文件却还在原处。这时停机再启动，或者退回旧版，
+#   会把办完的当成还没办的，再办一次。所以库里删掉哪一条，那一笔提交以后马上把它的原件也收走，不等后台轮到它。
+# 函数用途: 在删掉一条记录的写事务里调用：它的原件还排着等收的，提交以后一起收走。
+def _original_goes_too(ref: KeptFileRef) -> None:
+    older = _ORIGINALS_LEAVING.get(_family_cache_key(ref.root, ref.family))
+    if older is not None:
+        original = ref.root.joinpath(*ref.family.materialize_relative_path(ref.key))
+        after_commit(ref.root, partial(older.retire_one, original), scope=ref.family.scope)
+
+
 def remove(
     path: Path,
     *,
@@ -1858,6 +1944,7 @@ def remove(
             if cursor.rowcount == 0:
                 raise BlockingIOError(errno.EAGAIN, "kept_files concurrent revision conflict", str(path))
         _note_row_change_in_tx(conn, ref.family)
+        _original_goes_too(ref)
         after_commit(ref.root, lambda _r=ref.root, _f=ref.family: _mark_family_cached(_r, _f), scope=ref.family.scope)
     _advance_observed_revision(path, 0)
     return True
@@ -2369,8 +2456,10 @@ def probe_dir_page(
                 db_eof = True
 
         if len(names) < limit and not disk_eof:
-            disk_info = (None if step_looks.missing_directory(resolved.root, directory) else
-                         _verified_legacy_directory_stat(resolved.root, directory))
+            # 原件正在后台收走的类，盘上剩下的都是库里已经有的，不看它，也不为它把整个旧文件夹再对一遍。
+            nothing_older = (_family_cache_key(resolved.root, resolved.family) in _ORIGINALS_LEAVING
+                             or step_looks.missing_directory(resolved.root, directory))
+            disk_info = None if nothing_older else _verified_legacy_directory_stat(resolved.root, directory)
             if disk_info is None:
                 disk_eof = True
                 disk_cur = {}
@@ -2753,6 +2842,7 @@ def delete_row_cas(
             )
         if cursor.rowcount > 0:
             _note_row_change_in_tx(conn, ref.family)
+            _original_goes_too(ref)
             return True
         return False
 
@@ -2887,12 +2977,38 @@ def _scan_family_legacy_files(root: Path, family: KeptFileFamily) -> list[tuple[
     return found
 
 
-# 函数用途: 每类只存一行。整批相同只读行头的摘要，变化时才取连续的指纹核出哪些叶子仍没变。
-def _legacy_empty_proof(root, family, current):
+# LLM: 几万份旧文件每份先造好一个键和一个 Path，要上百 MB；这里只留名字，用到哪一份才造哪一份的。
+# 函数用途: 一类旧文件的清单，每一项是（键，路径）；按文件夹存，可以从头再走一遍。
+class _OlderNames:
+    __slots__ = ("_folders",)
+
+    def __init__(self) -> None:
+        self._folders: list[tuple[str, Path, list[str]]] = []
+
+    def add(self, prefix: str, directory: Path, names: list[str]) -> None:
+        self._folders.append((prefix, directory, names))
+
+    def __len__(self) -> int:
+        return sum(len(names) for _, _, names in self._folders)
+
+    def __iter__(self) -> Iterator[tuple[str, Path]]:
+        for prefix, directory, names in self._folders:
+            for name in names:
+                yield prefix + name, directory / name
+
+
+# 函数用途: 每类只存一行。整批相同只读行头的摘要，变化时才取连续的指纹核出哪些叶子仍没变。没存过就不用算现在的摘要。
+def _legacy_empty_proof(root, family, digest_now):
+    current = None
+
     # 函数用途: 冷户核对旧目录只借只读连接，避免为了已存的证明再安装运行库结构。
     def read_proof(conn):
+        nonlocal current
         if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='kept_legacy_empty' AND type='table'").fetchone():
             return None
+        if not conn.execute("SELECT 1 FROM kept_legacy_empty WHERE family=?", (family.name,)).fetchone():
+            return None
+        current = digest_now()
         return conn.execute("SELECT digest, CASE WHEN digest<>? THEN entries END "
                             "FROM kept_legacy_empty WHERE family=?", (current, family.name)).fetchone()
 
@@ -2945,32 +3061,42 @@ def _scan_reappeared_legacy_files(root, family):
             return hashlib.sha256(repr(identity).encode()).digest()
         return None
 
-    folders = [(wilds, directory, fingerprint(directory, info))
-               for wilds, directory, info in _iter_family_legacy_dirs(root, family.relative_dir)]
+    folders = list(_iter_family_legacy_dirs(root, family.relative_dir))
     if not folders:
         return []
-    current = hashlib.sha256(b"".join(key for _, _, key in folders if key)).digest()
-    before, known = _legacy_empty_proof(root, family, current)
-    if current == before and all(key for _, _, key in folders):
+    keys: list[bytes | None] = []
+
+    # 函数用途: 每个文件夹现在的指纹合成的摘要；只在存过证明、要拿来比的时候才算。
+    def digest_now() -> bytes:
+        keys[:] = [fingerprint(directory, info) for _, directory, info in folders]
+        return hashlib.sha256(b"".join(key for key in keys if key)).digest()
+
+    before, known = _legacy_empty_proof(root, family, digest_now)
+    current = hashlib.sha256(b"".join(key for key in keys if key)).digest() if keys else None
+    if keys and current == before and all(keys):
         return []
-    empty, found = bytearray(), []
-    for wilds, directory, key in folders:
-        if key and (before == current or key in known):
-            empty.extend(key)
-            continue
-        names = _legacy_names(directory, family)
-        if names is None:
-            continue
-        if key and not names:
-            observed = _legacy_directory_info(directory)
-            if observed is not None and fingerprint(directory, observed) == key:
-                empty.extend(key)
-        for name in names:
-            found.append(("/".join((*wilds, name)), directory / name))
+    proven = [bool(key) and (before == current or key in known) for key in keys] or [False] * len(folders)
+    empty, found = bytearray(), _OlderNames()
+    to_list = [directory for (_, directory, _), done in zip(folders, proven, strict=True) if not done]
+    # 有的类一个任务一个文件夹，几万个；一个一个列要十几秒，所以和读文件一样请几个读者同时列。
+    with closing(older_piles(to_list, lambda pile: [_legacy_names(directory, family) for directory in pile])) as piles:
+        listed = chain.from_iterable(piles)
+        for n, (wilds, directory, info) in enumerate(folders):
+            if proven[n]:
+                empty.extend(keys[n])
+                continue
+            names = next(listed)
+            if names:
+                found.add("".join(f"{wild}/" for wild in wilds), directory, names)
+            elif names is not None:
+                key = keys[n] if keys else fingerprint(directory, info)
+                observed = _legacy_directory_info(directory) if key else None
+                if observed is not None and fingerprint(directory, observed) == key:
+                    empty.extend(key)
     digest = hashlib.sha256(empty).digest()
     if empty and digest != before:
         _save_legacy_empty_proof(root, family, digest, empty)
-    return found
+    return found if len(found) else []
 
 
 #: 旧内容读不懂、前后对不上、没有权限读时会抛的错。读盘出错、空间不足不在内，那些过会儿再接就好。
@@ -3008,21 +3134,90 @@ def _stamp_of(info: os.stat_result) -> _FileStamp:
     return int(info.st_dev), int(info.st_ino), int(info.st_size), int(info.st_mtime_ns)
 
 
+# LLM: 几万份旧文件都在同几个文件夹里；读每一份都从头核对着打开它的文件夹，比读文件本身还慢，几个读者还互相等。
+#   只在连着处理一批的这段时间里留着上一个文件夹和它上一级的句柄。打开的时候已经逐级核对过，之后这个文件夹被换掉，
+#   手里的也还是原来那个。有的类一个任务一个文件夹，几万个都在同一级下面，换文件夹时只多开最后这一级。
+# 函数用途: 这个线程连着处理一批旧文件时，手里正打开着的那个文件夹。
+class _FolderInHand(threading.local):
+    def __init__(self) -> None:
+        self.keeping = False
+        self.above: str | None = None
+        self.above_descriptor: int | None = None
+        self.folder: str | None = None
+        self.descriptor: int | None = None
+
+    def _close_folder(self) -> None:
+        descriptor, self.folder, self.descriptor = self.descriptor, None, None
+        if descriptor is not None:
+            os.close(descriptor)
+
+    def put_down(self) -> None:
+        self._close_folder()
+        descriptor, self.above, self.above_descriptor = self.above_descriptor, None, None
+        if descriptor is not None:
+            os.close(descriptor)
+
+    def take(self, path: Path, folder: str) -> int | None:
+        """换到这份旧文件所在的文件夹；上一级还是手里那个，就只从那里往下开一级。"""
+        self._close_folder()
+        above, name = os.path.split(folder)
+        if above != self.above:
+            self.put_down()
+            found = extract_user_owner_root(path.parts)
+            if found is None or len(found[1]) < 3 or not _OPEN_BY_DIR_FD:
+                self.descriptor = _open_older_folder(path)
+                self.folder = folder
+                return self.descriptor
+            self.above_descriptor = open_directory_beneath(found[0], found[1][:-2], require_dir_fd=True)
+            self.above = above
+        if name in ("", ".", ".."):
+            raise NoFollowPathError(f"older file is not in a plain folder: {path}")
+        self.descriptor = _openat_directory(self.above_descriptor, name)
+        self.folder = folder
+        return self.descriptor
+
+
+_FOLDER_IN_HAND = _FolderInHand()
+
+
+# 函数用途: 这期间本线程接连处理的旧文件，同一个文件夹只打开一次；结束时关掉。
+@contextmanager
+def _one_folder_after_another() -> Iterator[None]:
+    if _FOLDER_IN_HAND.keeping:
+        yield
+        return
+    _FOLDER_IN_HAND.keeping = True
+    try:
+        yield
+    finally:
+        _FOLDER_IN_HAND.keeping = False
+        _FOLDER_IN_HAND.put_down()
+
+
 # LLM: 个人的旧文件夹归这个人管，列完以后它可能被换成通向别人文件夹的链接。看、读、删都从这个人的根起逐级不跟随链接
 #   打开所在目录，再在目录句柄下按名字做：换成链接的打不开，别人的文件读不进来，也删不掉。
-# 函数用途: 个人目录下的旧文件给出所在目录的句柄；不在个人目录下、或系统没有目录句柄时给 None，按路径做。
-@contextmanager
-def _older_place(path: Path) -> Iterator[int | None]:
+# 函数用途: 打开一份旧文件所在的目录；不在个人目录下、或系统没有目录句柄时给 None，按路径做。
+def _open_older_folder(path: Path) -> int | None:
     found = extract_user_owner_root(path.parts)
     if found is None or not found[1] or not _OPEN_BY_DIR_FD:
-        yield None
-        return
+        return None
     root, rest = found
-    descriptor = open_directory_beneath(root, rest[:-1], require_dir_fd=True)
+    return open_directory_beneath(root, rest[:-1], require_dir_fd=True)
+
+
+# 函数用途: 个人目录下的旧文件给出所在目录的句柄；连着处理一批的时候，下一份还在同一个文件夹就接着用。
+@contextmanager
+def _older_place(path: Path) -> Iterator[int | None]:
+    hand, folder = _FOLDER_IN_HAND, os.path.dirname(path)
+    if hand.keeping:
+        yield hand.descriptor if hand.folder == folder else hand.take(path, folder)
+        return
+    descriptor = _open_older_folder(path)
     try:
         yield descriptor
     finally:
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def _look_in(place: int | None, path: Path) -> os.stat_result:
@@ -3073,8 +3268,11 @@ def _database_stamp(path: Path) -> tuple[_FileStamp | None, ...]:
 # 函数用途: 一个后台线程，按先后收走大批原件，不让正在等答复的人陪着等。
 class _OlderRemover:
     def __init__(self) -> None:
-        self._jobs: queue.SimpleQueue[Callable[[], None]] = queue.SimpleQueue()
+        self._jobs: queue.Queue[Callable[[], None]] = queue.Queue()
         self._started = False
+
+    def waiting(self) -> int:
+        return self._jobs.unfinished_tasks
 
     def later(self, job: Callable[[], None]) -> None:
         self._jobs.put(job)
@@ -3086,10 +3284,18 @@ class _OlderRemover:
         for job in iter(self._jobs.get, None):
             with _held_when_bad("older-files-away"), _stays_when_stuck("older-files-away"):
                 job()
-            del job  # 等下一批时不再拿着这一批的几万个路径
+            del job  # 几十万份原件的名单跟着它；不放手，线程等下一份活时一直占着
+            self._jobs.task_done()
 
 
 _OLDER_REMOVER = _OlderRemover()
+# 原件还在后台一份一份收的那些类，和各自的名单；收完就拿掉。
+_ORIGINALS_LEAVING: dict[str, OlderFiles] = {}
+
+
+def originals_waiting() -> int:
+    """后台还有几批原件没删完。"""
+    return _OLDER_REMOVER.waiting()
 
 
 # LLM: 原件不在本来就是要的结果；删不掉多半是只读盘、坏盘。抛出去会让后面排着的收尾（叫醒别人、收走别的原件）都不做。
@@ -3127,16 +3333,54 @@ def _read_what_was_seen(place: int | None, path: Path, seen: os.stat_result) -> 
         return opened.read()
 
 
+# LLM: 一个人有几十万份原件，每份留一个 Path 和四个整数要两千字节，几个人一起来就是几个 GB。
+#   同一个文件夹的名字只存一次，身份写成一小段字节；用起来仍和“路径 → 身份”的字典一样。
+class _SeenFiles(MutableMapping[Path, _FileStamp]):
+    """读过的旧文件和它读的时候的身份，按文件夹放着，占的内存少。"""
+
+    __slots__ = ("_folders",)
+
+    def __init__(self) -> None:
+        self._folders: dict[str, dict[str, bytes]] = {}
+
+    def __setitem__(self, path: Path, stamp: _FileStamp) -> None:
+        folder, name = os.path.split(path)
+        self._folders.setdefault(folder, {})[name] = b"%d %d %d %d" % stamp
+
+    def __getitem__(self, path: Path) -> _FileStamp:
+        folder, name = os.path.split(path)
+        try:
+            return tuple(map(int, self._folders[folder][name].split()))
+        except KeyError:
+            raise KeyError(path) from None
+
+    def __delitem__(self, path: Path) -> None:
+        folder, name = os.path.split(path)
+        del self._folders[folder][name]
+
+    def __iter__(self) -> Iterator[Path]:
+        for folder, names in self._folders.items():
+            for name in names:
+                yield Path(folder, name)
+
+    def __len__(self) -> int:
+        return sum(map(len, self._folders.values()))
+
+    def __repr__(self) -> str:
+        return repr(dict(self))
+
+
 class OlderFiles:
     """搬一份旧存储时读过哪些旧文件、读的时候什么样。提交以后 retire 只收走没再变过的，变过的留到下次再接。"""
 
     def __init__(self) -> None:
-        self._files: dict[Path, _FileStamp] = {}
+        self._files = _SeenFiles()
         self._databases: dict[Path, tuple[_FileStamp | None, ...]] = {}
         self._afterwards: list[tuple[Callable[[], None], int]] = []
         self._sources: list[OlderFiles] = []
         self._undo: list[tuple[dict[Path, object], Path, object]] | None = None
         self.removed = 0
+        self.all_seen = True  # 只接了一部分的改成假：这个进程就不把这一类当成都看过
 
     def _keep(self, stamps: dict[Path, object], path: Path, stamp: object) -> None:
         if self._undo is not None:
@@ -3276,29 +3520,48 @@ class OlderFiles:
         return (len(self._files) + len(self._databases) + sum(files for _, files in self._afterwards)
                 + sum(source.file_count() for source in self._sources))
 
-    # LLM: 网关的类在开门以前收完，那时还没有人在等，别的收拾散文件的后台也还没开始；个人的类是有人等着用的时候才接手。
-    # 函数用途: 接进来的内容提交以后收走原件，返回当场收走几份。一个人的原件很多时交给后台，这一类当场就算接完；没能全部收走的，下次再看。
+    # 函数用途: 接进来的内容提交以后当场收走原件，返回收走几份；没能全部收走的，下次再看。
     def go_away(self, root: Path, scope: KeptScope, name: str, landed: bool, key: str) -> int:
-        def work() -> None:
-            if not self.retire_from(root, scope, name, landed):
-                _CHECKED_LEGACY_FAMILIES.discard(key)
+        if self.all_seen:
+            _CHECKED_LEGACY_FAMILIES.add(key)
+        if not self.retire_from(root, scope, name, landed):
+            _CHECKED_LEGACY_FAMILIES.discard(key)
+        return self.removed
 
-        _CHECKED_LEGACY_FAMILIES.add(key)
+    # LLM: 只给“一份文件一行”的类用：收着的时候库里删掉哪一行，它的原件跟着走（_original_goes_too）。自己建表的存储分不出哪一行来自
+    #   哪份文件，一律当场收完再让人用。网关的类在开门以前收完，那时还没有人在等，别的收拾散文件的后台也还没开始。
+    # 函数用途: 同上；一个人的原件很多时交给后台慢慢收，这一类当场就算接完，返回零。
+    def go_away_in_time(self, root: Path, scope: KeptScope, name: str, landed: bool, key: str) -> int:
         if scope == "gateway" or self.file_count() <= _OLDER_REMOVED_AT_ONCE_COUNT:
-            work()
-            return self.removed
+            return self.go_away(root, scope, name, landed, key)
+
+        def work() -> None:
+            try:
+                self.go_away(root, scope, name, landed, key)
+            finally:
+                del _ORIGINALS_LEAVING[key]
+
+        _ORIGINALS_LEAVING[key] = self
+        _CHECKED_LEGACY_FAMILIES.add(key)
         _OLDER_REMOVER.later(work)
         return 0
+
+    # 函数用途: 只收走这一份原件；不在名单上的是没接成的，留在原处。
+    def retire_one(self, path: Path) -> None:
+        if path in self._files:
+            with _stays_when_stuck(path):
+                _unlink_legacy_file_and_lock(path, self._files[path])
 
     def retire(self) -> bool:
         settled = True
         for source in self._sources:
             settled = source.retire() and settled
-        for path, stamp in self._files.items():
-            with _stays_when_stuck(path):
-                removed = _unlink_legacy_file_and_lock(path, stamp)
-                settled = removed is not None and settled
-                self.removed += bool(removed)
+        with _one_folder_after_another():
+            for path, stamp in self._files.items():
+                with _stays_when_stuck(path):
+                    removed = _unlink_legacy_file_and_lock(path, stamp)
+                    settled = removed is not None and settled
+                    self.removed += bool(removed)
         for path, stamps in self._databases.items():
             with _stays_when_stuck(path):
                 settled = _unlink_older_database(path, stamps) and settled
@@ -3316,14 +3579,19 @@ def _lands_on_disk(conn: sqlite3.Connection) -> bool:
 class _Adoption:
     """一份旧存储搬完以后的收尾。排在最外层提交之后，事务回滚就不发生，旧文件还在。"""
 
-    __slots__ = ("key", "place", "older", "landed")
+    __slots__ = ("key", "place", "older", "landed", "__weakref__")
 
     def __init__(self, root: Path, scope: KeptScope, name: str, older: OlderFiles, landed: bool) -> None:
         self.key, self.place, self.older, self.landed = f"{scope}:{root}:{name}", (root, scope, name), older, landed
 
+    @property
+    def all_seen(self) -> bool:
+        return self.older.all_seen
+
     def __call__(self) -> None:
         _ENABLED_FAMILIES.add(self.key)
         self.older.go_away(*self.place, self.landed, self.key)
+        _over_and_done(self)
 
 
 # LLM: 不是“一个文件一行”、而是自己建表的存储，接手旧小库和旧文件都走这里；标记和小文件的类同在 kept_families，缓存也是同一份。
@@ -3331,12 +3599,13 @@ class _Adoption:
 #   旧东西坏了也照样启用：没接成的原件留在原处，这个进程不再反复去接，下次启动再看一次。有好几份来源的，install 里用
 #   older.one_source 一份一份接，坏一份不连累别的。
 #   标记生效、收走旧文件都等最外层提交。只读的进程和只读探针不接手。没有旧东西、又只是来读的，不为它写标记。
+#   found 返回 None：眼前要用的那一份没有旧的，别的还在外面等着接，这个进程不能当成都看过了。
 # 函数用途: 确认一份自己建表的存储在这个人的库里可用；还没接手过旧存储就当场接手。返回 False 表示仍要按旧文件读。
 def adopt_tables(
     root: Path,
     name: str,
     *,
-    found: Callable[[], bool],
+    found: Callable[[], bool | None],
     install: Callable[[sqlite3.Connection, bool, OlderFiles], None],
     scope: KeptScope = "user",
     for_write: bool = True,
@@ -3361,15 +3630,17 @@ def adopt_tables(
         has_older = found()
         readable = True
     if not has_older and (marked or not for_write):
-        if marked:
+        if marked and has_older is not None:
             after_commit(root, lambda: _CHECKED_LEGACY_FAMILIES.add(key), scope=scope)
         return True
-    with transaction(root, scope=scope, durable=has_older, wait_ms=wait_ms) as conn:
+    with transaction(root, scope=scope, durable=bool(has_older), wait_ms=wait_ms) as conn:
         first = not _query_family_enabled_in_db(conn, name, scope)
+        if not first and _taken_over_meanwhile(key):
+            return True
         for statement in tables:  # 和标记同一笔：库刚被换掉时，绝不留下“已接手”而没有表的新库
             conn.execute(statement)
         if readable:
-            with older.one_source(name, conn):
+            with older.one_source(name, conn), _taking_over(root, scope):
                 install(conn, first, older)
         conn.execute(
             """INSERT INTO kept_families(family, enabled, changes, switched_ns)
@@ -3377,7 +3648,10 @@ def adopt_tables(
                ON CONFLICT(family) DO UPDATE SET enabled = 1, changes = kept_families.changes + 1""",
             (name, time.time_ns()),
         )
-        after_commit(root, _Adoption(root, scope, name, older, _lands_on_disk(conn)), scope=scope)
+        adoption = _Adoption(root, scope, name, older, _lands_on_disk(conn))
+        if first and adoption.all_seen:
+            _JUST_TAKEN_OVER[key] = adoption
+        after_commit(root, adoption, scope=scope)
     return True
 
 
@@ -3414,6 +3688,8 @@ def _unlink_older_database(path: Path, stamps: tuple[_FileStamp | None, ...]) ->
 
 # 接旧文件时一叠的份数：一叠读一次、写一次。
 _OLDER_PILE_FILES_COUNT = 16  # measured: 12-24 一叠一起写，每份从 0.12 毫秒降到 0.02 毫秒（文件已在缓存里）
+# 重看库里的记录时一叠的份数：一叠一条查询。
+_ROWS_PER_PILE_COUNT = 128  # measured: 12-26 每叠开头的准备约 0.2 毫秒，摊到 128 份就看不出来；再大，读在前面的占内存
 # 同时读旧文件的读者数。
 _OLDER_READERS_COUNT = 8  # measured: 12-24 没读过的旧文件每份：1 个读者 0.56–0.67 毫秒，4 个 0.14–0.20，8 个 0.09–0.10
 # 读在前面、还没写进库的最多这么多叠；一类旧文件连这么多叠都没有，就不另请读者。
@@ -3435,32 +3711,64 @@ class _OlderRecord(NamedTuple):
 
 def _read_older_pile(family: KeptFileFamily, pile: Iterable[tuple[str, Path]]) -> list[_OlderRecord]:
     seen, got = OlderFiles(), []
-    for key, path in pile:
-        try:
-            body = seen.read(path)
-        except OLDER_CONTENT_ERRORS as exc:  # keep: 一份读不了只影响它自己；错误跟着它交回去，接的人记日志、留原件
-            got.append(_OlderRecord(key, path, fault=exc))
-            continue
-        if body is None:
-            got.append(_OlderRecord(key, path))
-        else:
-            got.append(_OlderRecord(key, path, seen.stamp(path), body if family.looks_inside else b"", family.stored(body)))
+    with _one_folder_after_another():
+        for key, path in pile:
+            try:
+                body = seen.read(path)
+            except OLDER_CONTENT_ERRORS as exc:  # keep: 一份读不了只影响它自己；错误跟着它交回去，接的人记日志、留原件
+                got.append(_OlderRecord(key, path, fault=exc))
+                continue
+            if body is None:
+                got.append(_OlderRecord(key, path))
+            else:
+                got.append(_OlderRecord(key, path, seen.stamp(path), body if family.looks_inside else b"", family.stored(body)))
     return got
+
+
+class TakeOverStopped(Exception):
+    """网关要停了，或者这个人开口了：手上这一类先不接，写到一半的整笔撤掉，旧文件原样留着，以后再接。"""
+
+
+class _Leaving(threading.local):
+    asked: Callable[[], bool] | None = None
+
+
+_LEAVING = _Leaving()
+
+
+# 函数用途: 这个线程接旧数据的这段时间里，每写完一叠问一次要不要停；要停就抛出 TakeOverStopped。
+@contextmanager
+def leave_when(asked: Callable[[], bool]) -> Iterator[None]:
+    before, _LEAVING.asked = _LEAVING.asked, asked
+    try:
+        yield
+    finally:
+        _LEAVING.asked = before
+
+
+def _leave_if_asked() -> None:
+    if _LEAVING.asked is not None and _LEAVING.asked():
+        raise TakeOverStopped
 
 
 # LLM: 老用户一类就有几万份，旧文件多半不在系统缓存里，一份一份读要等几十秒，而这几十秒里他的库一直锁着。
 #   读者只读旧文件、旧小库，不碰正在写的数据库；顺序不变，读在前面还没写的最多 _OLDER_PILES_AHEAD_COUNT 叠，不会全堆在内存里。
 # 函数用途: 把一长串旧东西读出来，一叠一叠按原来的顺序交回；多的时候请几个读者同时读。read 收一叠、交回读好的一叠。
-def older_piles(items: Iterable[_Older], read: Callable[[tuple[_Older, ...]], _ReadPile]) -> Iterator[_ReadPile]:
-    piles = batched(items, _OLDER_PILE_FILES_COUNT)
+def older_piles(
+    items: Iterable[_Older], read: Callable[[tuple[_Older, ...]], _ReadPile], *, size: int | None = None,
+) -> Iterator[_ReadPile]:
+    piles = batched(items, size or _OLDER_PILE_FILES_COUNT)
     ahead = list(islice(piles, _OLDER_PILES_AHEAD_COUNT + 1))
     if len(ahead) <= _OLDER_PILES_AHEAD_COUNT:
-        yield from map(read, ahead)
+        for pile in ahead:
+            _leave_if_asked()
+            yield read(pile)
         return
     # 每一叠用一个空的上下文：来接手的这个请求自己的期限、它正借着的连接，都不带给读者。
     with ThreadPoolExecutor(_OLDER_READERS_COUNT, thread_name_prefix="older-files") as readers:
         waiting = collections.deque(readers.submit(contextvars.Context().run, read, pile) for pile in ahead)
         while waiting:
+            _leave_if_asked()
             yield waiting.popleft().result()
             waiting.extend(readers.submit(contextvars.Context().run, read, pile) for pile in islice(piles, 1))
 
@@ -3468,17 +3776,19 @@ def older_piles(items: Iterable[_Older], read: Callable[[tuple[_Older, ...]], _R
 # LLM: 读者各用自己的只读连接，看到的是最近一次提交，不搬旧文件、不写库，所以不会反过来等正在写库的线程。
 #   没提交的行他们看不到，这笔事务里已经改过的他们看到的是旧样子；调用方要么核对版本，要么确认这笔事务还没改过，
 #   读者说没有的、读不懂的，一律在自己的事务里再看一遍才算数，漏看才不会变成丢行。
-# 函数用途: 接手一份旧索引时，把库里的几万条记录逐条重看一遍：请几个读者同时看，按原来的顺序交回。
-def rows_side_by_side(root: Path, items: Iterable[_Older], look: Callable[[_Older], _ReadPile]) -> Iterator[tuple[_Older, _ReadPile]]:
+# 函数用途: 接手一份旧索引时，把库里的几万条记录重看一遍：请几个读者同时看，按原来的顺序交回。look 收一叠，交回同样多份看到的。
+def rows_side_by_side(
+    root: Path, items: Iterable[_Older], look: Callable[[tuple[_Older, ...]], Sequence[_ReadPile]],
+) -> Iterator[tuple[_Older, _ReadPile]]:
     here = db_path_for_root(root, "user")
 
     def look_at(pile: tuple[_Older, ...]) -> list[tuple[_Older, _ReadPile]]:
         if open_transaction(here) is not None:  # 份数少，没有另请读者：就用这个事务自己的连接看
-            return [(item, look(item)) for item in pile]
+            return list(zip(pile, look(pile), strict=True))
         with working_on(root), readonly_probe_scope(root, scope="user"):
-            return [(item, look(item)) for item in pile]
+            return list(zip(pile, look(pile), strict=True))
 
-    with closing(older_piles(items, look_at)) as piles:
+    with closing(older_piles(items, look_at, size=_ROWS_PER_PILE_COUNT)) as piles:
         yield from chain.from_iterable(piles)
 
 
@@ -3578,17 +3888,18 @@ def switch_family(
     fam_key = _family_cache_key(root, family)
     imported = 0
     removed_box = [0]
-    already_marked = False
+    already_marked = meanwhile = False
     try:
         with transaction(root, scope=family.scope, durable=True) as conn:
             if _query_family_enabled_in_db(conn, family.name, family.scope):
-                already_marked = True
+                already_marked, meanwhile = True, _taken_over_meanwhile(fam_key)
                 def _mark_already_committed() -> None:
                     _mark_family_cached(root, family)
                 after_commit(root, _mark_already_committed, scope=family.scope)
             else:
                 older = OlderFiles()
-                imported = _insert_switched_family_rows(conn, family, _scan_reappeared_legacy_files(root, family), older)
+                with _taking_over(root, family.scope):
+                    imported = _insert_switched_family_rows(conn, family, _scan_reappeared_legacy_files(root, family), older)
                 if _crash_hook is not None:
                     _crash_hook("after_import")
                 switched_ns = time.time_ns()
@@ -3610,13 +3921,14 @@ def switch_family(
                         _crash_hook("after_marker")
                     if _crash_hook is not None:
                         _crash_hook("before_unlink")
-                    removed_box[0] = older.go_away(root, family.scope, family.name, landed, fam_key)
-                after_commit(root, _LegacyLook(fam_key, _finish_switch), scope=family.scope)
+                    removed_box[0] = older.go_away_in_time(root, family.scope, family.name, landed, fam_key)
+                look = _JUST_TAKEN_OVER[fam_key] = _LegacyLook(fam_key, _finish_switch)
+                after_commit(root, look, scope=family.scope)
     except (sqlite3.OperationalError, OSError) as exc:
         _raise_clear_switch_error(family, exc)
 
     if already_marked:
-        if fam_key not in _CHECKED_LEGACY_FAMILIES:
+        if not meanwhile:
             _reconcile_reappeared_legacy_files(root, family)
         return {"imported": 0, "removed": 0}
 
@@ -3667,13 +3979,22 @@ def _reconcile_reappeared_legacy_files(root: Path, family: KeptFileFamily) -> in
         return 0
     updated = 0
     with transaction(root, scope=family.scope, durable=True) as conn:
+        if _taken_over_meanwhile(fam_key):
+            return 0
         # 在写事务里重新列、重新读：另一个线程刚切换完并删掉的记录，不会被先前读到的旧文件带回来。
         older = OlderFiles()
         updated = _merge_reappeared_rows_in_tx(conn, family, _scan_reappeared_legacy_files(root, family), older)
         landed = _lands_on_disk(conn)
         after_commit(root, _LegacyLook(fam_key, partial(
-            older.go_away, root, family.scope, family.name, landed, fam_key)), scope=family.scope)
+            older.go_away_in_time, root, family.scope, family.name, landed, fam_key)), scope=family.scope)
     return updated
+
+
+# 函数用途: 这个人的这一类还有旧文件留在原处，就现在接进他的库；找到第一份就知道有没有。
+def take_over_family(root: Path, family: KeptFileFamily) -> None:
+    folders = _iter_family_legacy_dirs(root, family.relative_dir)
+    if any(_legacy_names(directory, family) for _, directory, _ in folders):
+        _ensure_family_active(root, family)
 
 
 def has_legacy_files(
@@ -3711,19 +4032,89 @@ def _sync_parent_dir(directory: Path) -> None:
         os.close(fd)
 
 
-# LLM: 导回的位置上本来就有一份，说明当年没接成、原件一直留着。旧版要用的是库里这一份；原件改名留在旁边，不盖掉。
+# LLM: 导回的位置上本来就有一份：当年没接成、一直留着的，或者刚接好、还没来得及收走的。旧版要用的是库里这一份；
+#   原件改名留在旁边，不盖掉，也不因为它拒绝退回——一份对不上的原件不能把所有人都挡在新版里。
+# 函数用途: 把写回位置上的原件连同它旁边的附属文件改名放到旁边；folder 是另外放到哪个文件夹。
+def set_aside(dest: Path, *, beside: Sequence[str] = (), folder: Path | None = None) -> None:
+    aside = f"{(folder or dest.parent) / dest.name}.older-{uuid.uuid4().hex[:8]}"
+    for suffix in ("", *beside):
+        if os.path.lexists(f"{dest}{suffix}"):
+            os.rename(f"{dest}{suffix}", f"{aside}{suffix}")
+    _LOGGER.error("OLDER_SOURCE_DIFFERS source=%s kept_as=%s", dest, aside)
+
+
 # 函数用途: 导回以前，把同名而内容不同的原件改名放到旁边；内容相同的不动。
 def _set_aside_different(dest: Path, body: bytes) -> None:
     try:
-        if dest.read_bytes() == body:
+        if body.startswith(dest.read_bytes()):  # 一样，或者原处那份整个都在库里这一份的开头：盖过去不丢东西
             return
     except FileNotFoundError:  # absent: 原来的位置上没有旧件，直接把库里这一份写回去
         return
     except OSError as exc:  # keep: 读不了的旧件也不能盖掉，和内容不同的一样改名放在旁边
         _LOGGER.warning("OLDER_SOURCE_UNREADABLE source=%s reason=%s", dest, type(exc).__name__)
-    aside = dest.with_name(f"{dest.name}.older-{uuid.uuid4().hex[:8]}")
-    dest.rename(aside)
-    _LOGGER.error("OLDER_SOURCE_DIFFERS source=%s kept_as=%s", dest, aside.name)
+    set_aside(dest)
+
+
+# 退回旧版写回小文件时，一叠的份数：一叠一起落盘一次。
+_BACK_PILE_FILES_COUNT = 1024  # measured: 12-26 见 write_back；再大，一叠的正文占内存，也不再更快
+# 同时写回的线程数。
+_BACK_WRITERS_COUNT = 8  # measured: 12-26 见 write_back
+
+
+# 函数用途: 写好一份临时文件，内容和修改时间都放好，还没有等它落盘。
+def _back_beside(dest: Path, body: bytes, mtime_ns: int) -> Path:
+    tmp, whole = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp", False
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as handle:
+            handle.write(body)
+        os.utime(tmp, ns=(mtime_ns, mtime_ns))
+        whole = True
+        return tmp
+    finally:
+        if not whole:  # 多半是盘满了，半份也占着地方
+            tmp.unlink(missing_ok=True)
+
+
+# 函数用途: 等一份写好的文件落盘；写坏了在这里报错。
+def _settle(tmp: Path) -> None:
+    fd = os.open(tmp, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+# LLM: 用得久的人退回旧版要写回几十万份。写一份等一次磁盘，一个人就要十几分钟，几十个人就是几个钟头，这段时间谁都用不了。
+#   所以一叠一起写成临时文件，Linux 上先让系统把这一叠一次全部落盘，再逐份确认（这时已经没有要等的），确认完才换上正式的名字。
+#   每一份都是内容先落盘、再改名，和一份一份写时一样；断电留下的只会是没改名的临时文件，库里的行还在，再导一次就好。
+# 函数用途: 把一串“位置、内容、修改时间”写回成文件，交回写了哪些；调用方在这以后才能删库里的行。
+def write_back(files: Iterable[tuple[Path, bytes, int]]) -> list[Path]:
+    written: list[Path] = []
+    folders: set[Path] = set()
+    with ThreadPoolExecutor(_BACK_WRITERS_COUNT, thread_name_prefix="files-back") as writers:
+        for pile in batched(files, _BACK_PILE_FILES_COUNT):
+            for folder in {dest.parent for dest, _, _ in pile} - folders:
+                ensure_private_dir(folder)
+                folders.add(folder)
+            begun, moved = [writers.submit(_back_beside, *one) for one in pile], 0
+            try:
+                beside = [one.result() for one in begun]
+                if sys.platform == "linux":  # 只有 Linux 的 sync 会等到真的写完；别处逐份等也不慢
+                    os.sync()
+                for _ in writers.map(_settle, beside):
+                    continue
+                for tmp, (dest, body, _) in zip(beside, pile, strict=True):
+                    _set_aside_different(dest, body)
+                    tmp.replace(dest)
+                    written.append(dest)
+                    moved += 1
+            finally:
+                for one in begun[moved:]:
+                    if one.exception() is None:
+                        one.result().unlink()
+    for folder in folders:
+        _sync_parent_dir(folder)
+    return written
 
 
 def export_all(
@@ -3745,43 +4136,14 @@ def export_all(
         has_state = has_kept_state(conn)
         if not has_rows and not (in_place and has_state):
             return []
-        rows = (
-            conn.execute("SELECT family, key, body, mtime_ns FROM kept_files ORDER BY family, key").fetchall()
-            if has_rows
-            else []
-        )
+        rows = conn.execute("SELECT family, key, body, mtime_ns FROM kept_files ORDER BY family, key") if has_rows else ()
 
-    written: list[Path] = []
-    synced_dirs: set[Path] = set()
-    for family_name, key, stored, mtime_ns in rows:
-        family = families[str(family_name)]
-        body = family.plain(stored)
-        rel_parts = family.materialize_relative_path(str(key))
-        dest = dest_root.joinpath(*rel_parts)
-        ensure_private_dir(dest.parent)
-        _set_aside_different(dest, body)
-        tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
-        replaced = False
-        try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(body)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.utime(tmp, ns=(int(mtime_ns), int(mtime_ns)))
-            tmp.replace(dest)
-            replaced = True
-            synced_dirs.add(dest.parent)
-            written.append(dest)
-        finally:
-            if not replaced:
-                try:
-                    tmp.unlink()
-                except FileNotFoundError:  # absent: temp file not created or already removed
-                    pass
+        def originals() -> Iterator[tuple[Path, bytes, int]]:
+            for family_name, key, stored, mtime_ns in rows:
+                family = families[str(family_name)]
+                yield dest_root.joinpath(*family.materialize_relative_path(str(key))), family.plain(stored), int(mtime_ns)
 
-    for directory in synced_dirs:
-        _sync_parent_dir(directory)
+        written = write_back(originals())
 
     if in_place and has_state:
         with transaction(root, scope=scope, durable=True) as conn:

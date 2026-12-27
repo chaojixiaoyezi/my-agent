@@ -41,7 +41,7 @@ def open_gateway_records(root: Path) -> None:
     except sqlite3.DatabaseError as error:
         if not _says_damaged(error):
             raise
-        aside = _set_aside_if_damaged(root)
+        aside = _set_aside_if_damaged(root, check="integrity_check")  # 用的时候说坏了而快查看不出来：慢一点，连索引一起核
         if aside is None:
             raise
         kept_files.enable_gateway_on_startup(root)
@@ -66,9 +66,9 @@ def _ended_by_itself(root: Path) -> bool:
 # LLM: 只在网关单实例启动锁里调用，本进程还没有别的连接开着这个库。飞书转接进程可能正开着它：改名以后它的旧连接还指着坏件，
 #   下一次唤醒发现文件换了就自己重开。主文件最后改名，中间就不会有人在原来的路径上建出空库、把 WAL 当成没用的删掉。
 # 函数用途: 整库查一遍，坏了就把主文件和 WAL 原样改名留在旁边，返回新名字；没坏返回 None。
-def _set_aside_if_damaged(root: Path) -> Path | None:
+def _set_aside_if_damaged(root: Path, *, check: str = "quick_check") -> Path | None:
     db = kept_files.db_path_for_root(root, "gateway")
-    if not os.path.lexists(db) or _intact(db):
+    if not os.path.lexists(db) or _intact(db, check):
         return None
     kept_files.close_connections(root, scope="gateway")
     aside = db.with_name(f"{db.name}.damaged-{time.time_ns()}")
@@ -79,11 +79,13 @@ def _set_aside_if_damaged(root: Path) -> Path | None:
     return aside
 
 
-def _intact(db: Path) -> bool:
+def _intact(db: Path, check: str) -> bool:
     with closing(sqlite3.connect(db, isolation_level=None)) as conn:
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)  # 只是来看：关上时不把 WAL 并进坏库
         try:
-            return conn.execute("PRAGMA quick_check(1)").fetchone()[0] == "ok"
+            return conn.execute(f"PRAGMA {check}(1)").fetchone()[0] == "ok"
+        except UnicodeDecodeError:  # keep: SQLite 的报错里都带着坏字节，这就是目录页坏了，交给抢救
+            return False
         except sqlite3.DatabaseError as error:
             if not _says_damaged(error):
                 raise
@@ -94,6 +96,7 @@ def _readable_rows(aside: Path) -> Iterator[tuple[str, str, bytes, int]]:
     """坏一页只丢那一页：先找出还看得见的全部行号，再一行一行读，读不出来的那几行跳过。"""
     lost = 0
     with closing(sqlite3.connect(f"{aside.as_uri()}?mode=ro", uri=True, isolation_level=None)) as conn:
+        conn.text_factory = bytes.decode  # 名字里有坏字节的行按解码错误停下，只丢这一行
         numbers: set[int] = set()
         for statement in _WAYS_THROUGH:
             try:
@@ -111,9 +114,11 @@ def _readable_rows(aside: Path) -> Iterator[tuple[str, str, bytes, int]]:
 
 
 def _until_damaged(conn: sqlite3.Connection, statement: str, values: tuple[int, ...]) -> Iterator[tuple]:
-    """逐行交回，走到坏页就停；不是坏页的错照样抛出。"""
+    """逐行交回，走到坏页或文字读不出来的行就停；别的错照样抛出。"""
     try:
         yield from conn.execute(statement, values)
+    except UnicodeDecodeError as error:  # keep: 这一行的名字坏了，读的一方算它丢了，接着读下一行
+        _LOGGER.warning("GATEWAY_DATABASE_ROW_UNREADABLE reason=%s", error.reason)
     except sqlite3.DatabaseError as error:
         if not _says_damaged(error):
             raise

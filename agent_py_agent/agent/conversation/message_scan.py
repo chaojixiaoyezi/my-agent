@@ -12,10 +12,11 @@ import stat
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
-from itertools import chain
+from itertools import batched, chain, islice
 from json import dumps
 from pathlib import Path
 from types import TracebackType
@@ -106,7 +107,7 @@ def locked_transcript_path(path: Path, *, blocking: bool = True):
 def transcript_write_lock(path: Path, *, blocking: bool = True):
     """获取热正文外层写锁：索引在个人库里时用进程内路径锁（跨进程靠个人库的写事务），否则用跨进程文件锁。"""
     resolved = resolve_transcript_owner_dedupe(path)
-    if resolved is not None and ensure_owner_message_dedupe(resolved[0], for_write=True):
+    if resolved is not None and ensure_owner_message_dedupe(resolved[0], path, for_write=True):
         with locked_transcript_path(path, blocking=blocking), _transcript_changes_here(path):
             yield True
         return
@@ -120,7 +121,7 @@ def transcript_write_lock(path: Path, *, blocking: bool = True):
 def transcript_write_boundary(path: Path, *, durable: bool = False, blocking: bool = True):
     """热正文三种写（追加、封尾、换档切换）共用的写边界。"""
     resolved = resolve_transcript_owner_dedupe(path)
-    if resolved is not None and ensure_owner_message_dedupe(resolved[0], for_write=True):
+    if resolved is not None and ensure_owner_message_dedupe(resolved[0], path, for_write=True):
         from ..user_space import kept_files
 
         owner_root, _transcript_key = resolved
@@ -570,7 +571,11 @@ def is_owner_message_dedupe_marked(owner_root: Path) -> bool:
     return kept_files.is_name_marked(owner_root, _DEDUPE_TABLES)
 
 
-def _iter_owner_legacy_dedupe_dbs(owner_root: Path) -> list[tuple[str, Path]]:
+# 旧的去重小库不超过这么多个就一次接完；更多的只接眼前这份聊天的，其余由后台一批这么多个地接。
+_DEDUPE_BATCH_COUNT = 128  # measured: 12-26 打开读一个小库约 0.5 毫秒，一批占着他的库不到 0.1 秒
+
+
+def _iter_owner_legacy_dedupe_dbs(owner_root: Path) -> Iterator[tuple[str, Path]]:
     from ..user_space.kept_file_families import _valid_wildcard_value
 
     message_dirs: list[tuple[str, Path]] = []
@@ -592,24 +597,16 @@ def _iter_owner_legacy_dedupe_dbs(owner_root: Path) -> list[tuple[str, Path]]:
             candidate = ws_root / ws_name / "conversations" / "messages"
             if candidate.is_dir():
                 message_dirs.append((f"workspace/runtime/workspaces/{ws_name}/conversations/messages", candidate))
-    found: list[tuple[str, Path]] = []
     for prefix, msg_dir in message_dirs:
         try:
             with os.scandir(msg_dir) as entries:
-                names = sorted(
-                    entry.name
-                    for entry in entries
-                    if entry.name.startswith(".")
-                    and entry.name.endswith(".jsonl.dedupe.sqlite3")
-                    and len(entry.name) > len(".jsonl.dedupe.sqlite3") + 1
-                    and entry.is_file(follow_symlinks=False)
-                )
+                for entry in entries:
+                    name = entry.name
+                    if (name.startswith(".") and name.endswith(".jsonl.dedupe.sqlite3")
+                            and len(name) > len(".jsonl.dedupe.sqlite3") + 1 and entry.is_file(follow_symlinks=False)):
+                        yield f"{prefix}/{name[1:-len('.dedupe.sqlite3')]}", msg_dir / name
         except FileNotFoundError:  # absent: messages directory removed concurrently
             continue
-        for name in names:
-            hot_name = name[1 : -len(".dedupe.sqlite3")]
-            found.append((f"{prefix}/{hot_name}", msg_dir / name))
-    return found
 
 
 def _read_older_dedupe(old: sqlite3.Connection) -> dict:
@@ -681,18 +678,18 @@ def _read_older_dedupes(pile: tuple[tuple[str, Path], ...]) -> list[tuple[str, d
         try:
             with seen.database(db_file, timeout=1.0) as old:
                 snap = None if old is None else _read_older_dedupe(old)
-        except sqlite3.DatabaseError as exc:  # keep: 旧索引读不出来就不要了，下次用到时从聊天原文重建
+        except (sqlite3.DatabaseError, NoFollowPathError) as exc:  # keep: 读不出来、或刚被他本人那一句先接走，这一份就不要了，用到时从聊天原文重建
             logger.warning("TRANSCRIPT_LEGACY_DEDUPE_SKIPPED path=%s error=%s", db_file, exc)
         got.append((transcript_key, snap, seen))
     return got
 
 
 # LLM: 一份聊天一个旧小库，聊得多的人有两万多个；一个一个打开要半分钟，所以和旧文件一样几个读者同时读，写库的只管写。
-# 函数用途: 把这个人所有聊天的旧去重索引接进他的库；读过的旧小库提交以后收走，读不懂的也收走。
-def _adopt_older_dedupe(owner_root: Path, conn: sqlite3.Connection, _first: bool, older: OlderFiles) -> None:
+# 函数用途: 把几份聊天的旧去重索引接进他的库；读过的旧小库提交以后收走，读不懂的也收走。
+def _adopt_older_dedupe(databases: list[tuple[str, Path]], conn: sqlite3.Connection, _first: bool, older: OlderFiles) -> None:
     from ..user_space import kept_files
 
-    with closing(kept_files.older_piles(_iter_owner_legacy_dedupe_dbs(owner_root), _read_older_dedupes)) as piles:
+    with closing(kept_files.older_piles(databases, _read_older_dedupes)) as piles:
         for transcript_key, snap, seen in chain.from_iterable(piles):
             older.also(seen)
             if snap is not None:
@@ -701,14 +698,45 @@ def _adopt_older_dedupe(owner_root: Path, conn: sqlite3.Connection, _first: bool
                     _import_older_dedupe(conn, transcript_key, snap)
 
 
-def ensure_owner_message_dedupe(owner_root: Path, *, for_write: bool = True) -> bool:
+# LLM: 聊得多的人有一万多个旧小库，他开口这一句只用得到眼前这份聊天的那一个；别的由后台一批一批接。没轮到就用到了也不会错：
+#   轮到谁用先接谁的。份数不多的，还是一次接完。
+# 函数用途: 确认去重索引在这个人的库里。path 是眼前这份聊天的正文；为空的是全部要接完。
+def ensure_owner_message_dedupe(owner_root: Path, path: Path | None, *, for_write: bool = True) -> bool:
     from ..user_space import kept_files
 
-    return kept_files.adopt_tables(
-        owner_root, _DEDUPE_TABLES, for_write=for_write,
-        found=lambda: bool(_iter_owner_legacy_dedupe_dbs(owner_root)),
-        install=partial(_adopt_older_dedupe, owner_root),
-    )
+    databases: list[tuple[str, Path]] = []
+    complete = True
+
+    def found() -> bool | None:
+        nonlocal complete
+        listed = _iter_owner_legacy_dedupe_dbs(owner_root)
+        databases.extend(listed if path is None else islice(listed, _DEDUPE_BATCH_COUNT + 1))
+        if path is None or len(databases) <= _DEDUPE_BATCH_COUNT:
+            return bool(databases)
+        complete = False
+        own = legacy_dedupe_sqlite_paths(path)[0]
+        databases[:] = [(resolve_transcript_owner_dedupe(path)[1], own)] if os.path.lexists(own) else []
+        return True if databases else None
+
+    def install(conn: sqlite3.Connection, first: bool, older: OlderFiles) -> None:
+        older.all_seen = complete
+        _adopt_older_dedupe(databases, conn, first, older)
+
+    return kept_files.adopt_tables(owner_root, _DEDUPE_TABLES, for_write=for_write, found=found, install=install)
+
+
+# 函数用途: 后台把一个人所有聊天的旧去重索引一批一批接完，每接完一批交回来一次。
+def take_over_older_dedupes(owner_root: Path) -> Iterator[None]:
+    from ..user_space import kept_files
+
+    def install(batch, conn: sqlite3.Connection, first: bool, older: OlderFiles) -> None:
+        older.all_seen = False
+        _adopt_older_dedupe(batch, conn, first, older)
+
+    for batch in batched(list(_iter_owner_legacy_dedupe_dbs(owner_root)), _DEDUPE_BATCH_COUNT):
+        kept_files.adopt_tables(owner_root, _DEDUPE_TABLES, found=lambda: True, install=partial(install, batch))
+        yield
+    ensure_owner_message_dedupe(owner_root, None)
 
 
 @contextmanager
@@ -719,7 +747,7 @@ def owner_message_write_transaction(path: Path, *, durable: bool = False):
         yield None
         return
     owner_root, _transcript_key = resolved
-    if not ensure_owner_message_dedupe(owner_root, for_write=True):
+    if not ensure_owner_message_dedupe(owner_root, path, for_write=True):
         yield None
         return
     from ..user_space import kept_files
@@ -732,7 +760,7 @@ def _active_owner_dedupe_target(path: Path, *, for_write: bool = False) -> tuple
     resolved = resolve_transcript_owner_dedupe(path)
     if resolved is None:
         return None
-    if not ensure_owner_message_dedupe(resolved[0], for_write=for_write):
+    if not ensure_owner_message_dedupe(resolved[0], path, for_write=for_write):
         return None
     return resolved
 

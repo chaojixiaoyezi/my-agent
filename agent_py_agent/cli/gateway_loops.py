@@ -4461,12 +4461,13 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
     reconcile_thread = _start_lane(_start_orphan_reconcile_loop, context, stop_event, "orphan-reconcile")
     maintenance_thread = _start_lane(_start_owner_maintenance_loop, context, stop_event, "owner-maintenance")
     migration_thread = _start_lane(_start_storage_migration_loop, context, stop_event, "storage-migration")
-    scheduler_due_thread = None
+    scheduler_due_thread = older_data_thread = None
     try:
         # 只闸住领取和执行：启动恢复、监听、停机和提示订阅均不依赖本轮首次 tick。
         if not _ready_for_background_work(getattr(context, "cold_start_ready_event", None), stop_event):
             return
         scheduler_due_thread = _start_lane(_start_scheduler_due_loop, context, stop_event, "scheduler-due")
+        older_data_thread = _start_lane(_start_older_data_pass, context, stop_event, "older-data")
         _run_background_main_ticks(supervisor, stop_event, poll_interval)
         loop_health.mark_background_main_stopped()
     finally:
@@ -4474,7 +4475,7 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
             hints.close()
         _shutdown_background_main(
             supervisor,
-            (reconcile_thread, maintenance_thread, migration_thread, scheduler_due_thread),
+            (reconcile_thread, maintenance_thread, migration_thread, scheduler_due_thread, older_data_thread),
         )
 
 
@@ -4571,6 +4572,11 @@ def _start_storage_migration_loop(
     if controller.cpu_budget <= 0 or controller.owners_dir is None:
         return None
     return start_gateway_loop_thread("gateway-storage-migration", controller.run, (stop_event,))
+
+
+# 函数用途: 起一个线程，把开门以前没转完的旧数据接着转完；转完线程就结束。
+def _start_older_data_pass(context: GatewayRunContext, stop_event: threading.Event) -> threading.Thread:
+    return start_gateway_loop_thread("gateway-older-data", context.older_data.run, (stop_event,))
 
 
 # 存储迁移线程的错误落点：计数进 loop_health 的 "storage-migration"，打印以 storage-migration 的名义限流。
@@ -10703,6 +10709,7 @@ def _write_gateway_heartbeat(
     pid: int,
     context: GatewayRunContext | None = None,
     queue_stats=None,
+    starting_note: str = "",
 ) -> None:
     from ..agent.gateway_parts.io import GatewayQueueStats
 
@@ -10765,6 +10772,8 @@ def _write_gateway_heartbeat(
             "request_counts": counts,
             "queue_ages": ages,
             "queue_stats_sampled_at": sampled_at,
+            # 开门以前在忙什么，等着它就绪的命令会显示出来。
+            **({"starting_note": starting_note} if starting_note else {}),
             # 两层限流在飞快照(全局 total + 每用户计数):压测/排障看"谁占着坑"。
             "inflight": admission.snapshot(),
             # 派发线程存活与最近一次 tick：有 pending 却没人派发时，先看这里而不是只看 pending 数。

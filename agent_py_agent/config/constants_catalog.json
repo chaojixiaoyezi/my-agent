@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2223,
+  "count": 2238,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5916,6 +5916,14 @@
       "description": "活动会话转录中可冷转前缀达到此消息行数时触发轮转。"
     },
     {
+      "name": "_DEDUPE_BATCH_COUNT",
+      "file": "agent_py_agent/agent/conversation/message_scan.py",
+      "value": 128,
+      "unit": "个",
+      "category": "其它",
+      "description": "旧的去重小库不超过这么多个就一次接完；更多的只接眼前这份聊天的，其余由后台一批这么多个地接。"
+    },
+    {
       "name": "_DEDUPE_PAGE_BYTES",
       "file": "agent_py_agent/agent/conversation/message_scan.py",
       "value": 262144,
@@ -6700,6 +6708,14 @@
       "description": "同一未完成任务遇到有进展的技术截断后允许连续唤醒的最大次数。"
     },
     {
+      "name": "_THREAD_LIST_RECORD_BYTES",
+      "file": "agent_py_agent/agent/conversation/thread_read_index.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "其它",
+      "description": "列表读一条会话的上限；更大的交给按编号读的入口。"
+    },
+    {
       "name": "_MAX_CHANGED_FILES_COUNT",
       "file": "agent_py_agent/agent/conversation/thread_ready_index.py",
       "value": 512,
@@ -6796,6 +6812,14 @@
       "description": "measured: 2026-12-23 用量 JSONL 单行读取上限（1 MiB + 1 字节），与历史单行规范 JSONL 损坏检测边界对齐"
     },
     {
+      "name": "_USAGE_BATCH_LEDGERS_COUNT",
+      "file": "agent_py_agent/agent/conversation/usage_index.py",
+      "value": 128,
+      "unit": "个",
+      "category": "其它",
+      "description": "旧账本不超过这么多份就一次接完；更多的只接眼前这个会话的，其余由后台一批这么多份地接。"
+    },
+    {
       "name": "_USAGE_IMPORT_BATCH_ROWS",
       "file": "agent_py_agent/agent/conversation/usage_index.py",
       "value": 256,
@@ -6804,12 +6828,28 @@
       "description": "measured: 2026-12-23，多段用量账本每批导入 256 行时，Python 进程的常驻内存增量小于 4 MiB。"
     },
     {
+      "name": "_USAGE_PILE_LEDGERS_COUNT",
+      "file": "agent_py_agent/agent/conversation/usage_index.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "接旧账本时一叠的份数：一叠交给一个读者去读、核对、算累计。"
+    },
+    {
       "name": "_USAGE_QUERY_PAGE_ROWS",
       "file": "agent_py_agent/agent/conversation/usage_index.py",
       "value": 128,
       "unit": "行",
       "category": "其它",
       "description": "measured: 2026-12-23，用量查询每页取 128 行时，每页的行对象小于 128 KiB，不必一次载入整个线程的记录。"
+    },
+    {
+      "name": "_USAGE_TOTALS_ROWS_COUNT",
+      "file": "agent_py_agent/agent/conversation/usage_index.py",
+      "value": 256,
+      "unit": "个",
+      "category": "其它",
+      "description": "算累计时一次加这么多行。"
     },
     {
       "name": "WAKE_POISON_BACKOFF_BASE_SECONDS",
@@ -7666,6 +7706,54 @@
       "unit": "个",
       "category": "上限预算",
       "description": "单页策略及审计最多 100 条，防止管理请求无限扩大读取范围。"
+    },
+    {
+      "name": "_BEFORE_OPENING_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/older_data_pass.py",
+      "value": 900,
+      "unit": "秒",
+      "category": "其它",
+      "description": "开门以前最多转这么久。转不完就开门，等于让还没转的人开口时自己等；安装程序等得比这更久，见 installer 的 _UPDATE_START_READY_SECONDS。"
+    },
+    {
+      "name": "_FIRST_TURN_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/older_data_pass.py",
+      "value": 10,
+      "unit": "秒",
+      "category": "其它",
+      "description": "第一轮每个人每样最多转这么久，转不完先放下、排到后面：数据不多的人先都好，不让几个数据特别多的占满了手、别人一个都轮不到。"
+    },
+    {
+      "name": "_GIVE_WAY_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/older_data_pass.py",
+      "value": 0.15,
+      "unit": "秒",
+      "category": "其它",
+      "description": "转完一类最多歇这么久再转下一类：正等着写这个人的库的线程，SQLite 让它最多隔 0.1 秒看一次，不歇它就一直抢不到。"
+    },
+    {
+      "name": "_LAST_PIECE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/older_data_pass.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "其它",
+      "description": "到点以后，手上那一小块最多再等这么久。盘卡死、线程回不来的，不等它，照常开门。"
+    },
+    {
+      "name": "_LOOK_AGAIN_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/older_data_pass.py",
+      "value": 0.5,
+      "unit": "秒",
+      "category": "其它",
+      "description": "等上一个人的原件删完、等正在说话的人说完，都隔这么久看一次。"
+    },
+    {
+      "name": "_PEOPLE_AT_ONCE_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/older_data_pass.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "开门以前同时替几个人转：每个人八个读者、一个写手。"
     },
     {
       "name": "LLM_GATEWAY_TEST_MAX_OUTPUT_TOKENS",
@@ -15604,6 +15692,30 @@
       "description": "索引文件代次缓存的分片数量（2 的幂）。"
     },
     {
+      "name": "_FOLDERS_SEEN_COUNT",
+      "file": "agent_py_agent/agent/user_space/kept_file_families.py",
+      "value": 64,
+      "unit": "个",
+      "category": "其它",
+      "description": "一个线程最多记这么多个文件夹，满了从头再记。"
+    },
+    {
+      "name": "_BACK_PILE_FILES_COUNT",
+      "file": "agent_py_agent/agent/user_space/kept_files.py",
+      "value": 1024,
+      "unit": "个",
+      "category": "其它",
+      "description": "退回旧版写回小文件时，一叠的份数：一叠一起落盘一次。"
+    },
+    {
+      "name": "_BACK_WRITERS_COUNT",
+      "file": "agent_py_agent/agent/user_space/kept_files.py",
+      "value": 8,
+      "unit": "个",
+      "category": "其它",
+      "description": "同时写回的线程数。"
+    },
+    {
       "name": "_GATEWAY_IDLE_POOL_MAX_COUNT",
       "file": "agent_py_agent/agent/user_space/kept_files.py",
       "value": 4,
@@ -15666,6 +15778,14 @@
       "unit": "个",
       "category": "其它",
       "description": "一个人的一类旧文件超过这么多份，接进库以后就由后台线程去删，不让他等。"
+    },
+    {
+      "name": "_ROWS_PER_PILE_COUNT",
+      "file": "agent_py_agent/agent/user_space/kept_files.py",
+      "value": 128,
+      "unit": "个",
+      "category": "其它",
+      "description": "重看库里的记录时一叠的份数：一叠一条查询。"
     },
     {
       "name": "_BODY_AGE_SECONDS",

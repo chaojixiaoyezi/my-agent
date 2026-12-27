@@ -373,8 +373,8 @@ def export_runtime_fact_locators(owner_home: Path) -> list[Path]:
         if os.path.lexists(path):
             existing, errors = _read_disk_locator(facts_dir, limit=len(entries))
             if errors or existing != entries:
-                raise FileExistsError(f"run intent export retained 1 differing locator: {path}")
-        else:
+                kept_files.set_aside(path)
+        if not os.path.lexists(path):
             write_private_text_file_atomic_unlocked(
                 path, json.dumps({"schema_version": "run_intent_locator.v1", "entries": entries}, ensure_ascii=False),
                 durable=True,

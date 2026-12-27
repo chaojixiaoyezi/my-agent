@@ -28,6 +28,7 @@ from .recovery_guard import (
 from .schema import (
     RUNTIME_DB_FILENAME,
     TOOL_OPERATION_EQUIVALENT_INDEX_SQL,
+    index_replacements,
     require_runtime_schema_generation,
     runtime_db_path,
 )
@@ -111,10 +112,10 @@ def _index_stop_reason(deadline: float, is_idle: Callable[[], bool] | None) -> s
     return ""
 
 
-def _require_index_window(deadline: float, is_idle: Callable[[], bool] | None) -> None:
+def _require_index_window(deadline: float, is_idle: Callable[[], bool] | None, outcome: str = "not_started") -> None:
     reason = _index_stop_reason(deadline, is_idle)
     if reason:
-        raise RuntimeDatabaseDeferred(reason, effect_outcome="not_started")
+        raise RuntimeDatabaseDeferred(reason, effect_outcome=outcome)
 
 
 def _prepare_runtime_wal(path, identity, deadline, is_idle) -> bool:
@@ -191,7 +192,7 @@ def _install_index(db_path: Path, *, deadline: float | None, is_idle: Callable[[
                         suppress_close_checkpoint(conn)
                         _require_index_window(deadline, is_idle)
                         require_runtime_schema_generation(conn)
-                        if tool_operation_created_index_present(conn):
+                        if tool_operation_created_index_present(conn) and not index_replacements(conn):
                             return "already_present"
                         if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                             raise RuntimeDatabaseDeferred("index_requires_wal", effect_outcome="not_started")
@@ -216,6 +217,8 @@ def _install_index(db_path: Path, *, deadline: float | None, is_idle: Callable[[
                             raise RuntimeDatabaseDeferred("database_identity_changed", effect_outcome="not_started")
                         _require_index_window(deadline, is_idle)
                     conn.commit()
+                    if deadline is not None and _replace_indexes(conn, deadline, is_idle):
+                        present = False
                 except RuntimeDatabaseDeferred:
                     raise
                 except sqlite3.OperationalError as error:
@@ -245,6 +248,29 @@ def _install_created_index(conn: sqlite3.Connection, deadline: float,
     if tool_operation_created_index_present(conn):
         return True
     _require_index_window(deadline, is_idle)
+    _execute_while_idle(conn, TOOL_OPERATION_CREATED_INDEX_SQL, deadline, is_idle, "not_started")
+    return False
+
+
+# LLM: 一条一个事务：有人开口就停在两条之间，已经换好的不用重来。删一条最多几秒，这几秒里停不下来，所以每条之前都先问一遍。
+#   写日志留在这里收：不收的话，这个人下一句的提交要替它把上百兆搬回库里。
+# 函数用途: 把退役的索引换掉：先建“少见事件”那条，再逐条删旧的；返回这次有没有换过。
+def _replace_indexes(conn: sqlite3.Connection, deadline: float, is_idle: Callable[[], bool] | None) -> bool:
+    statements = index_replacements(conn)
+    for done, statement in enumerate(statements):
+        outcome = "partial" if done else "not_started"
+        _require_index_window(deadline, is_idle, outcome)
+        conn.execute("BEGIN IMMEDIATE")
+        _execute_while_idle(conn, statement, deadline, is_idle, outcome)
+        conn.commit()
+    if statements:
+        conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchall()
+    return bool(statements)
+
+
+# 函数用途: 执行一句建或删索引。有人开口或时限到了就中断，由调用方回滚；outcome 说明中断时前面有没有已经提交的。
+def _execute_while_idle(conn: sqlite3.Connection, statement: str, deadline: float,
+                        is_idle: Callable[[], bool] | None, outcome: str) -> None:
     # SQLite 无法分段提交建索引。前台进入或预算届满时取消并回滚，下个空闲窗重新扫描。
     stop_reason = ""
     callback_error = None
@@ -260,17 +286,16 @@ def _install_created_index(conn: sqlite3.Connection, deadline: float,
 
     conn.set_progress_handler(should_interrupt, 1000)
     try:
-        conn.execute(TOOL_OPERATION_CREATED_INDEX_SQL)
+        conn.execute(statement)
     except sqlite3.OperationalError as error:
         if getattr(error, "sqlite_errorcode", 0) == sqlite3.SQLITE_INTERRUPT:
             if callback_error is not None:
                 raise callback_error from error
             if stop_reason:
-                raise RuntimeDatabaseDeferred(stop_reason, effect_outcome="not_started") from error
+                raise RuntimeDatabaseDeferred(stop_reason, effect_outcome=outcome) from error
         raise
     finally:
         conn.set_progress_handler(None, 0)
-    return False
 
 
 def _read_created_page(args: argparse.Namespace) -> dict:

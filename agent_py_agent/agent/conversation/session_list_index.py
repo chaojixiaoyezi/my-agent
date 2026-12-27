@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -814,6 +814,10 @@ class SessionListIndex:
             install=self._adopt_older_list, for_write=write, wait_ms=wait_ms,
         )
 
+    # 函数用途: 名单还没建就现在建好，旧版留下的列表小库一起接进来；建过的什么也不做。
+    def take_over_older(self) -> None:
+        self._rt_active(write=True)
+
     # LLM: 会话记录自己先进库、先提交，重建名单时几个读者才看得见它们。不肯等写库的调用方不走这里：切换要拿写锁。
     # 函数用途: 有旧的列表小库要接手时，先把它列的那些记录接进库。
     def _older_list_waits(self) -> bool:
@@ -939,6 +943,22 @@ class SessionListIndex:
         version = _stamp(path)
         return (version, {}, None) if version == "missing" else (version, *self.reader(path))
 
+    # 函数用途: 一次看一叠记录，顺序不变。
+    def _rt_look_pile(self, paths: tuple[Path, ...]) -> list[tuple[str, dict, object]]:
+        return [self._rt_look(path) for path in paths]
+
+    # 函数用途: 名单刚清空时，把看好的记录逐条写进去。
+    def _rt_fill(self, conn: sqlite3.Connection, generation: int, looked: Iterable[tuple[Path, tuple]]) -> None:
+        for path, seen in looked:
+            self._rt_record(conn, path, generation, seen)
+
+    # 函数用途: 一条记录在名单里按什么时间排、归在哪一组；读不懂的排在最后。
+    def _rt_place(self, payload: dict, error: object) -> tuple[float, str]:
+        if error is not None:
+            return 0.0, ""
+        return (float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0.0),
+                str(payload.get(self._filter_field()) or ""))
+
     # 函数用途: 按一条记录现在的样子写好它在名单里的那一行；记录没有了就删掉那一行。seen 是已经看好的版本和内容。
     def _rt_record(self, conn: sqlite3.Connection, path: Path, generation: int, seen: tuple | None = None) -> None:
         t = self._rt_info
@@ -951,11 +971,7 @@ class SessionListIndex:
         if t.index_kind == "learningpending":
             self._rt_record_learning_row(conn, t.conv_scope, relative, version, payload, error, generation)
             return
-        if error is not None:
-            sort_at, filter_key = 0.0, ""
-        else:
-            sort_at = float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0.0)
-            filter_key = str(payload.get(self._filter_field()) or "")
+        sort_at, filter_key = self._rt_place(payload, error)
         if t.index_kind == "sessiontasklist" and self._rt_meta(conn, "page_epoch"):
             prior = conn.execute(
                 "SELECT sort_at, filter_key FROM sessiontasklist_entries WHERE conv_scope=? AND path=?",
@@ -1080,9 +1096,10 @@ class SessionListIndex:
         generation = max(1, int(old_meta.get("generation") or 1))
         revision = max(1, int(old_meta.get("revision") or 1))
         paths = [self.root / name for name in versions]
-        for path, seen in kept_files.rows_side_by_side(t.owner_root, paths, self._rt_look):
+        with closing(kept_files.rows_side_by_side(t.owner_root, paths, self._rt_look_pile)) as looked:
             # 读者看到的是最近一次提交；和这个事务里的版本对不上（他没看到、这里已经改过），就在这里自己再看一遍。
-            self._rt_record(conn, path, generation, seen if seen[0] == versions[path.name] else None)
+            self._rt_fill(conn, generation, ((path, seen if seen[0] == versions[path.name] else self._rt_look(path))
+                                             for path, seen in looked))
 
         current_dir = self._rt_kept_dir_stamp(conn)
         page_epoch = old_meta.get("page_epoch") or uuid.uuid4().hex

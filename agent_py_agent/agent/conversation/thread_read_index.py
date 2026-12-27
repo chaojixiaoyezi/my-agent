@@ -4,23 +4,30 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from copy import copy
+from itertools import batched
 from pathlib import Path
 
 from ..common.opaque_id import is_opaque_id
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.schema import one_read_snapshot
+from ..user_space import kept_files
 from ..user_space.kept_file_families import resolve_kept_dir_ref
 from .session_list_index import (
     _REBUILD_BATCH,
     SessionListIndex,
     _is_readonly_fallback_sqlite_error,
+    _kept_version,
     _record_probe_repair_hints,
     _resolve_root_path,
     _source_size,
     _stamp,
 )
+
+# 列表读一条会话的上限；更大的交给按编号读的入口。
+_THREAD_LIST_RECORD_BYTES = 1024 * 1024  # measured: 原来写在读口里的同一个数，第一次建名单时也用它
 
 
 def _is_busy_or_locked_error(exc: BaseException) -> bool:
@@ -97,7 +104,7 @@ class ThreadReadIndex(SessionListIndex):
             size = _source_size(path)
         except FileNotFoundError:
             return None
-        if size > 1024 * 1024:
+        if size > _THREAD_LIST_RECORD_BYTES:
             return {"error_code": "THREAD_INDEX_RECORD_TOO_LARGE", "thread_id": path.stem,
                     "context": "conversation.thread.list", "side_effects": "not_started",
                     "message": "线程元数据超过列表单条1MiB读取预算；请用准确thread_id检查记录，列表不会读取超预算正文。"}
@@ -137,18 +144,70 @@ class ThreadReadIndex(SessionListIndex):
         ready = self._rt_meta(conn, "work_ready")
         return bool(ready) and ready == self._work_source(conn)
 
+    # 函数用途: 一条会话在工作目录里算哪一类；不算在内的是空。单步配额读不完的另记一笔，交给后台完整读口，核实前不计入任何一类。
+    def _work_state(self, thread, error):
+        if error:
+            return "check" if error.get("error_code") == "THREAD_INDEX_RECORD_TOO_LARGE" else "unreadable"
+        shown = thread and public_thread(thread.get("metadata"), thread.get("owner_home"), str(self._rt_info.owner_root))
+        return "visible" if shown else ""
+
+    # LLM: 名单刚清空，一行旧的都没有；几万条会话逐条先查再写，光这一步就二十多秒。所以一叠一起写，两个总数最后写一次。
+    # 函数用途: 第一次建名单时，把看好的会话连同它在工作目录里的那一笔成批写进去；写出来的和逐条写的一样。
+    def _rt_fill(self, conn, generation, looked):
+        target, totals = self._rt_info, Counter()
+        for pile in batched(looked, _REBUILD_BATCH):
+            rows, marks = [], []
+            for path, (version, payload, error) in pile:
+                if version == "missing":
+                    continue
+                relative = str(path.relative_to(self.root))
+                rows.append((target.conv_scope, relative, *self._rt_place(payload, error), version, generation))
+                state = self._work_state(payload, error)
+                if state == "check":
+                    marks.append((target.index_kind, target.conv_scope, "check:" + path.stem, "1"))
+                elif state:
+                    marks.append((target.index_kind, target.conv_scope, "work:" + path.stem, state))
+                    totals[state] += 1
+            conn.executemany(f"INSERT INTO {target.item_table}(conv_scope, path, sort_at, filter_key, stamp, generation) "
+                             "VALUES (?,?,?,?,?,?)", rows)
+            conn.executemany("INSERT OR REPLACE INTO conv_list_meta(index_kind, conv_scope, key, value) VALUES (?,?,?,?)", marks)
+        for state, count in totals.items():
+            self._rt_put_meta(conn, "work_" + state, count)
+
+    # LLM: 名单只要活动时间、归属和内部标记；逐条读要为每条会话查三次库，再复制出一份完整的对象。
+    #   本回合里还没写进库的展示、超大的、读不懂的、库里没有的，都交回原来的读法，结果和报的错与原来一样。
+    # 函数用途: 第一次建名单时一次看一叠会话，一条查询取回这一叠。
+    def _rt_look_pile(self, paths):
+        rows = kept_files.read_together(paths)
+        return [self._place_from(path, rows.get(path)) or self._rt_look(path) for path in paths]
+
+    def _place_from(self, path, row):
+        from .models import ConversationThread
+        from .store_threads import has_thread_overlay
+
+        if row is None or len(row[0]) > _THREAD_LIST_RECORD_BYTES or has_thread_overlay(path):
+            return None
+        body, stat = row
+        try:
+            payload = json.loads(body)
+            thread = ConversationThread.from_dict(payload) if isinstance(payload, dict) else None
+        except (ValueError, KeyError, TypeError):  # keep: 读不懂的交回原来的读法，由它给出准确的错误
+            return None
+        if thread is None or thread.thread_id != path.stem or not is_opaque_id(path.stem, kind="thread_id"):
+            return None
+        return _kept_version(stat.st_size, stat.st_mtime_ns, stat.revision), {
+            "updated_at": thread.updated_at, "workspace_root": _workspace(thread.workspace_root),
+            "metadata": thread.metadata, "owner_home": thread.owner_home,
+        }, None
+
     # 函数用途: 复用名单元数据的有序主键，补工作目录独有的编号顺序和可见总数。只在成员变化时改计数。
     def _work_member(self, conn, path, thread, error):
         target = self._rt_info
         key = "work:" + path.stem
-        state = ""
-        if error and error.get("error_code") == "THREAD_INDEX_RECORD_TOO_LARGE":
-            # 这里只知道单步配额不足。交给后台完整读口，核实前不计入任何一类。
+        state = self._work_state(thread, error)
+        if state == "check":
             self._rt_put_meta(conn, "check:" + path.stem, 1)
-        elif error:
-            state = "unreadable"
-        elif thread and public_thread(thread.get("metadata"), thread.get("owner_home"), str(target.owner_root)):
-            state = "visible"
+            state = ""
         before = self._rt_meta(conn, key)
         if before == state:
             return

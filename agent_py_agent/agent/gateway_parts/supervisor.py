@@ -439,7 +439,7 @@ def _spawn_gateway_process(supervisor, cmd: list[str], creationflags: int, start
 def _wait_for_gateway_start(supervisor, process) -> int | None:
     deadline = time.monotonic() + 120.0
     attempt = 0
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline or (not supervisor._stop_requested and supervisor.gateway_is_still_starting()):
         if process.poll() is not None:
             _observe_supervisor_failure(supervisor, "gateway_start_child_exited")
             supervisor._log_error("Gateway子进程在就绪前已退出。")
@@ -899,6 +899,9 @@ def _run_health_check(supervisor, consecutive_failures: int) -> int:
         if _planned_restart_handover_active(supervisor, now):
             supervisor._log_info("检测到Gateway正在执行计划内安全重启交接，跳过本次不健康计数与干预。")
             return 0
+        if supervisor.gateway_is_still_starting():
+            supervisor._log_info("Gateway还没有开门，进程和启动心跳都正常，跳过本次不健康计数与干预。")
+            return 0
     adapter_healthy = supervisor._check_adapter_health()
     if healthy:
         _record_supervisor_fault(supervisor, "gateway_recovered", recovered=True)
@@ -1179,6 +1182,13 @@ class GatewaySupervisor:
                 or (type(updated_at) is float and not math.isfinite(updated_at))):
             return False
         return now - updated_at <= self.heartbeat_timeout
+
+    # LLM: 从旧版升上来，网关开门以前可能要转几分钟旧数据。那时只有启动线程报的“还在启动”心跳，不能当成卡死去重启它。
+    # 函数用途: 看写下这份启动心跳的进程是不是还活着、心跳是不是新鲜的。
+    def gateway_is_still_starting(self) -> bool:
+        heartbeat = self._read_gateway_heartbeat_report().payload or {}
+        return (heartbeat.get("status") == "starting" and self._heartbeat_is_fresh(heartbeat)
+                and process_identity_is_live(heartbeat.get("process_identity")) is True)
 
     # LLM: 复用原PID/state读取；活进程不被自动恢复重启，坏记录保留诊断。
     # 函数用途: 检查适配器进程是否仍在运行。

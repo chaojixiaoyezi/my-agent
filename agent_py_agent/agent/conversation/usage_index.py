@@ -13,12 +13,13 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain
+from itertools import batched, chain, islice
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -47,6 +48,12 @@ _LEGACY_THREAD_USAGE_SUFFIX = "-usage.sqlite3"
 _USAGE_IMPORT_BATCH_ROWS = 256
 # measured: 2026-12-23，用量查询每页取 128 行时，每页的行对象小于 128 KiB，不必一次载入整个线程的记录。
 _USAGE_QUERY_PAGE_ROWS = 128
+# 旧账本不超过这么多份就一次接完；更多的只接眼前这个会话的，其余由后台一批这么多份地接。
+_USAGE_BATCH_LEDGERS_COUNT = 128  # measured: 12-26 真实主账号每份平均二十行，一批占着他的库约 0.2 秒
+# 接旧账本时一叠的份数：一叠交给一个读者去读、核对、算累计。
+_USAGE_PILE_LEDGERS_COUNT = 4  # measured: 12-26 真实主账号每份约 5 毫秒，几乎全是计算；一批 128 份分成 32 叠，八个读者才都有活
+# 算累计时一次加这么多行。
+_USAGE_TOTALS_ROWS_COUNT = 256  # measured: 12-26 一行一加，每次都把整份累计重算一遍，58 万行要 200 多秒 CPU；一次加 256 行只剩零头
 # measured: 2026-12-23 用量 JSONL 单行读取上限（1 MiB + 1 字节），与历史单行规范 JSONL 损坏检测边界对齐
 _MAX_USAGE_ROW_READ_BYTES = 1048577
 # measured: 2026-12-23 合法用量 JSONL 单行最大长度（1 MiB），防止损坏文件引起无界内存分配
@@ -493,11 +500,14 @@ def switch_usage_space(
     _crash_hook: Callable[[str], None] | None = None,
     limit: int | None = None,
     deadline: float | None = None,
+    only: tuple[str, ...] | None = None,
 ) -> dict[str, int]:
-    """使用同一事务保存权威原账和标记，提交后只收走确认接手的文件。"""
+    """使用同一事务保存权威原账和标记，提交后只收走确认接手的文件。only 是只接哪几个会话的，别的先记成还没接。"""
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
     result = {"imported": 0, "removed": 0, "sources_examined": 0}
+    ready: list[_OlderLedger | None] = []
+    waited: set[str] = set()
     retry = held = False
     unsettled: list[str] = []
 
@@ -541,12 +551,54 @@ def switch_usage_space(
                 unsettled.append(stem)
         parent.afterwards(retire_observed, files=observed.file_count())
 
+    def adopt_one(conn, stem, ledger, older):
+        conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=?", (space, stem))
+        if ledger is not None:
+            adopt_ledger(conn, ledger, older)
+        else:
+            record_issue(conn, stem, "invalid_source_type", 1)
+        result["sources_examined"] += 1
+
+    # 只接几份的，还没占着他的库就先读好，真要写的时候才去拿。
+    def found():
+        if only is None:
+            return _has_legacy_usage_artifacts(directory) or _has_noted_sources(owner_root, space)
+        waited.update(_still_waiting_now(owner_root, space, only))
+        read = partial(_read_older_ledger, space, directory, {stem: _is_ledger_source(directory, stem) for stem in only},
+                       scope_fn=scope_fn, identity_fn=identity_fn)
+        ready.extend(chain.from_iterable(kept_files.older_piles(
+            only, lambda pile: [read(stem) for stem in pile], size=_USAGE_PILE_LEDGERS_COUNT,
+        )))
+        return True
+
     def install(conn, first, older):
         nonlocal retry
+        if only is not None:
+            older.all_seen = False
+            if first:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO model_usage_source_issues VALUES(?,?,'pending_adoption',1)",
+                    ((space, stem) for stem, _regular in _legacy_source_names(directory)),
+                )
+            # 还记着一笔的不算接好：别的线程没读成的那一份，换了一个原因记着，这里读好了的照样接。
+            taken = waited.difference(stem for (stem,) in conn.execute(
+                "SELECT stem FROM model_usage_source_issues WHERE space=? AND stem IN (" + ",".join("?" * len(waited)) + ")",
+                (space, *waited),
+            ))
+            for stem, ledger in zip(only, ready, strict=True):
+                if stem not in taken:  # 读完到动手写之间，另一个线程已经接好、把原件收走了的，手上读到的不算数
+                    adopt_one(conn, stem, ledger, older)
+            return
         names = {}
         for stem, regular in _legacy_source_names(directory):
             names[stem] = names.get(stem, True) and regular
         stems = sorted(names)
+        # 记着一笔、原件却已经不在的（会话进了回收站，或者别的线程正好收走了），没有东西可接了，那一笔也销掉。
+        conn.executemany("DELETE FROM model_usage_source_issues WHERE space=? AND stem=?", [
+            (space, stem) for (stem,) in conn.execute(
+                "SELECT DISTINCT stem FROM model_usage_source_issues WHERE space=? AND stem<>''", (space,)
+            ).fetchall() if stem not in names
+        ])
         if limit is not None:
             failures = {r[0] for r in conn.execute(
                 "SELECT stem FROM model_usage_source_issues WHERE space=? AND reason!='pending_adoption'", (space,)
@@ -555,23 +607,19 @@ def switch_usage_space(
         read = partial(_read_older_ledger, space, directory, names, scope_fn=scope_fn, identity_fn=identity_fn)
         # 要一次接完的才请几个读者同时读；限了份数、限了时间的一份一份读，到点就停。
         at_once = limit is None and deadline is None
-        with closing(kept_files.older_piles(stems if at_once else (), lambda pile: [read(stem) for stem in pile])) as piles:
+        with closing(kept_files.older_piles(
+            stems if at_once else (), lambda pile: [read(stem) for stem in pile], size=_USAGE_PILE_LEDGERS_COUNT,
+        )) as piles:
             ledgers = chain.from_iterable(piles) if at_once else map(read, stems)
             for pos, stem in enumerate(stems):
                 if (limit is not None and pos >= limit) or (deadline is not None and time.monotonic() >= deadline):
-                    retry = True
+                    retry, older.all_seen = True, False
                     conn.executemany(
                         "INSERT OR IGNORE INTO model_usage_source_issues VALUES(?,?,'pending_adoption',1)",
                         ((space, pending) for pending in stems[pos:]),
                     )
                     break
-                conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=?", (space, stem))
-                ledger = next(ledgers)
-                if ledger is not None:
-                    adopt_ledger(conn, ledger, older)
-                else:
-                    record_issue(conn, stem, "invalid_source_type", 1)
-                result["sources_examined"] += 1
+                adopt_one(conn, stem, next(ledgers), older)
         conn.execute("DELETE FROM model_usage_source_issues WHERE space=? AND stem=''", (space,))
         if not retry and not held:
             older.afterwards(lambda: _drop_source_projection(directory))
@@ -609,8 +657,7 @@ def switch_usage_space(
 
     try:
         kept_files.adopt_tables(
-            owner_root, family_name_for_space(space), found=lambda: _has_legacy_usage_artifacts(directory),
-            install=install, scope="user", for_write=True,
+            owner_root, family_name_for_space(space), found=found, install=install, scope="user", for_write=True,
         )
     except (sqlite3.OperationalError, OSError) as exc:
         _raise_clear_usage_switch_error(space, exc)
@@ -668,42 +715,81 @@ def _merge_legacy_rows(conn, rows, totals, batch_size, hook):
     return inserted
 
 
-def reconcile_reappeared_legacy_usage(owner_root, space, directory, *, scope_fn, identity_fn) -> int:
-    return switch_usage_space(
-        owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn,
-    )["imported"]
+# 函数用途: 这几份旧账本里，库里还记着“没接”的是哪几份。
+def _still_waiting(conn, space: str, stems: Iterable[str]) -> list[str]:
+    return [stem for stem in stems if conn.execute(
+        "SELECT 1 FROM model_usage_source_issues WHERE space=? AND stem=? AND reason='pending_adoption'", (space, stem),
+    ).fetchone() is not None]
+
+
+# 函数用途: 不在写事务里看同一件事：这个空间还没人动过的，要接的那几份都算没接。
+def _still_waiting_now(owner_root: Path, space: str, stems: Iterable[str]) -> Iterable[str]:
+    if not is_space_marked(owner_root, space):
+        return stems
+    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+        return _still_waiting(conn, space, stems)
+
+
+# 函数用途: 库里还有没有记着“没接”或者“读不懂”的账本；全接完的时候要拿文件夹对一遍，原件已经不在的就销掉。
+def _has_noted_sources(owner_root: Path, space: str) -> bool:
+    if not is_space_marked(owner_root, space):
+        return False
+    with kept_files._borrow_read_connection(owner_root, "user") as conn:
+        return conn.execute("SELECT 1 FROM model_usage_source_issues WHERE space=? LIMIT 1", (space,)).fetchone() is not None
+
+
+# 函数用途: 这个会话的旧账本是不是普通文件、它的封存段是不是真文件夹；都没有也算是，读出来就是空的。
+def _is_ledger_source(directory: Path, stem: str) -> bool:
+    hot = directory / f"{stem}.jsonl"
+    archive = archive_dir_for(hot)
+    return ((not os.path.lexists(hot) or stat.S_ISREG(hot.lstat().st_mode))
+            and (not os.path.lexists(archive) or stat.S_ISDIR(archive.lstat().st_mode)))
+
+
+# LLM: 用得久的人有几万份旧账本、几个 GB，他开口这一句只用得到眼前这个会话的那一份。别的先在库里记成“还没接”，由后台一批一批接：
+#   记着的会话，轮到谁用就先接谁的；没记着的，要么已经在库里，要么本来就没有旧账。份数不多的，还是一次接完。
+# 函数用途: 确认要用的旧账本已经进库。thread_id 为空的要看全部会话，就全部接完。
+def _take_over_ledgers(owner_root, space, directory, thread_id, *, scope_fn, identity_fn) -> None:
+    switch = partial(switch_usage_space, owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn)
+    few = _USAGE_BATCH_LEDGERS_COUNT
+    if thread_id is None or sum(1 for _ in islice(_legacy_source_names(directory), few + 1)) <= few:
+        switch()
+        return
+    stem = safe_file_stem(thread_id)
+    if _still_waiting_now(owner_root, space, (stem,)):
+        switch(only=(stem,))
+
+
+# LLM: 每一批先读好、再短短写一次，写的时候才占着他的库；两批之间停在 yield，由调用方让出一会儿。
+#   最后照常整个接一遍：收走剩下的旧索引，这时已经没有账本要接了。
+# 函数用途: 后台把一个人的旧账本一批一批接完。
+def take_over_in_batches(owner_root, space, directory, *, scope_fn, identity_fn) -> Iterator[None]:
+    switch = partial(switch_usage_space, owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn)
+    for batch in batched(sorted({stem for stem, _regular in _legacy_source_names(directory)}), _USAGE_BATCH_LEDGERS_COUNT):
+        switch(only=batch)
+        yield
+    switch()
 
 
 def ensure_space_for_read(
     owner_root: Path,
     space: str,
     directory: Path,
+    thread_id: str | None,
     *,
     scope_fn: Callable[[dict[str, Any]], tuple[str, ...]],
     identity_fn: Callable[[ThreadModelUsageEvent], dict[str, Any]],
 ) -> str:
-    """返回读模式：'db' 读 runtime.db；'empty' 已证实为空无需查库；'legacy' 只读进程未切换读磁盘旧文件。"""
+    """返回读模式：'db' 读 runtime.db；'empty' 已证实为空无需查库；'legacy' 只读进程未切换读磁盘旧文件。thread_id 为空的要看全部会话。"""
     fam_key = _family_cache_key(owner_root, space)
     if is_space_marked(owner_root, space):
         if kept_files.is_writable_process() and fam_key not in kept_files._CHECKED_LEGACY_FAMILIES:
-            reconcile_reappeared_legacy_usage(
-                owner_root,
-                space,
-                directory,
-                scope_fn=scope_fn,
-                identity_fn=identity_fn,
-            )
+            _take_over_ledgers(owner_root, space, directory, thread_id, scope_fn=scope_fn, identity_fn=identity_fn)
         return "db"
     if not kept_files.is_writable_process():
         return "legacy"
     if _has_legacy_usage_artifacts(directory):
-        switch_usage_space(
-            owner_root,
-            space,
-            directory,
-            scope_fn=scope_fn,
-            identity_fn=identity_fn,
-        )
+        _take_over_ledgers(owner_root, space, directory, thread_id, scope_fn=scope_fn, identity_fn=identity_fn)
         return "db"
     return "empty"
 
@@ -740,8 +826,8 @@ def _load_state(stored: bytes) -> dict[str, Any]:
     return json.loads(unpack(stored))
 
 
-# 函数用途: 把一行账加进一份累计。scope 为空的是整个会话的累计，不为空的是某一种范围的；state 为空表示还没有累计。
-def _with_event(scope, state, event):
+# 函数用途: 把几行账一次加进一份累计。scope 为空的是整个会话的累计，不为空的是某一种范围的；state 为空表示还没有累计。
+def _with_events(scope, state, events):
     from .store_usage import (
         _PURPOSES,
         _accumulate_usage_summary,
@@ -751,11 +837,12 @@ def _with_event(scope, state, event):
         _usage_summary_state,
     )
     if scope:
-        return _sum_model_call_summaries([event.model_calls] if state is None else [state, event.model_calls], count_unknown=False)
+        calls = [event.model_calls for event in events]
+        return _sum_model_call_summaries(calls if state is None else [state, *calls], count_unknown=False)
     if state is None:
         state = {**_usage_summary_state(), "unknown": {}}
-    _accumulate_usage_summary(state, event)
-    for purpose in _purpose_rows(event.model_calls):
+    _accumulate_usage_summary(state, events)
+    for purpose in chain.from_iterable(_purpose_rows(event.model_calls) for event in events):
         if purpose not in _PURPOSES:
             name = _display_purpose_key(purpose)
             state["unknown"][name] = state["unknown"].get(name, 0) + 1
@@ -768,7 +855,7 @@ def _project_event(conn, space, scope, event, offset):
             "SELECT state FROM model_usage_totals WHERE space=? AND thread_id=? AND scope_key=?",
             (space, event.thread_id, key),
         ).fetchone()
-        state = _with_event(key, None if row is None else _load_state(row[0]), event)
+        state = _with_events(key, None if row is None else _load_state(row[0]), [event])
         conn.execute(
             "INSERT INTO model_usage_totals VALUES(?,?,?,?,?) ON CONFLICT(space,thread_id,scope_key) "
             "DO UPDATE SET last_offset=excluded.last_offset, state=excluded.state",
@@ -805,9 +892,13 @@ def _prepare_thread_totals(conn, space, thread_id):
 # 函数用途: 按先后把一个会话的账加成累计：整个会话一份，每种范围一份，各带最后一行的位置。
 def _totals_of(events: Iterable[tuple[int, str, ThreadModelUsageEvent]]) -> list[tuple[str, int, bytes]]:
     totals: dict[str, tuple[int, dict[str, Any]]] = {}
-    for offset, scope, event in events:
-        for key in ("", scope):
-            totals[key] = offset, _with_event(key, totals[key][1] if key in totals else None, event)
+    for rows in batched(events, _USAGE_TOTALS_ROWS_COUNT):
+        added = {"": list(rows)}
+        for row in rows:
+            added.setdefault(row[1], []).append(row)
+        for key, several in added.items():
+            state = totals[key][1] if key in totals else None
+            totals[key] = several[-1][0], _with_events(key, state, [event for _offset, _scope, event in several])
     return [(key, offset, _dump_state(state)) for key, (offset, state) in totals.items()]
 
 
@@ -941,7 +1032,7 @@ def append_event_in_db(
     with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
         require_thread(snapshot.thread_id)  # 会话可能刚被清掉，在同一笔里再看，不给它留下用量
         if not checked:
-            switch_usage_space(owner_root, space, directory, scope_fn=scope_fn, identity_fn=identity_fn)
+            _take_over_ledgers(owner_root, space, directory, snapshot.thread_id, scope_fn=scope_fn, identity_fn=identity_fn)
         _require_thread_source(conn, space, snapshot.thread_id)
         corrupt = conn.execute(
             "SELECT 1 FROM model_usage_events WHERE space=? AND thread_id=? AND row_kind>0 LIMIT 1",

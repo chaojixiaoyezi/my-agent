@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 from ..common.packed_body import pack, packed_size, size_sql, unpack
 
@@ -621,51 +623,83 @@ def extract_user_owner_root(parts: tuple[str, ...]) -> tuple[Path, tuple[str, ..
     return None
 
 
+class _FolderKind(NamedTuple):
+    """一个文件夹里的一类小文件：归谁，这一类的键前面要加什么。"""
+
+    root: Path
+    family: KeptFileFamily
+    prefix: str
+
+
+# LLM: 答案只由登记表决定，不看磁盘，所以不会过期。每个线程各记各的：八个线程同时逐类比，都在改同一批类对象的引用计数，
+#   一次要一百五十微秒；几万条的老用户第一次用，光这一句就多等一两分钟。
+class _FoldersSeen(threading.local):
+    def __init__(self) -> None:
+        self.kinds: dict[str, tuple[tuple[_FolderKind, ...], tuple[_FolderKind, ...]]] = {}
+
+
+_FOLDERS_SEEN = _FoldersSeen()
+# 一个线程最多记这么多个文件夹，满了从头再记。
+_FOLDERS_SEEN_COUNT = 64  # measured: 12-26 一个人的回执、会话、任务来回看十来个文件夹；记着的 9 微秒一次，不记 150 微秒
+
+
+# 函数用途: 这个文件夹里登记了哪几类，个人的和网关的分开交回，按登记的先后。
+def _look_up_folder(
+    folder: tuple[str, ...], families: Mapping[str, KeptFileFamily],
+) -> tuple[tuple[_FolderKind, ...], tuple[_FolderKind, ...]]:
+    if len(folder) < 2 or ".." in folder:
+        return (), ()
+    personal: list[_FolderKind] = []
+    shared: list[_FolderKind] = []
+    user_split = extract_user_owner_root(folder)
+    for family in families.values():
+        depth = len(family.relative_dir)
+        if family.scope == "user":
+            if user_split is None:
+                continue
+            root, inside, found = user_split[0], user_split[1], personal
+        elif len(folder) > depth:
+            root, inside, found = Path(*folder[:-depth]), folder[-depth:], shared
+        else:
+            continue
+        wildcards = family.match_dir_parts(inside)
+        if wildcards is not None:
+            found.append(_FolderKind(root, family, "".join(f"{part}/" for part in wildcards)))
+    return tuple(personal), tuple(shared)
+
+
+def _kinds_in_folder(
+    folder: str, families: Mapping[str, KeptFileFamily],
+) -> tuple[tuple[_FolderKind, ...], tuple[_FolderKind, ...]]:
+    if families is not FAMILIES:
+        return _look_up_folder(Path(folder).parts, families)
+    seen = _FOLDERS_SEEN.kinds
+    kinds = seen.get(folder)
+    if kinds is None:
+        if len(seen) >= _FOLDERS_SEEN_COUNT:
+            seen.clear()
+        kinds = seen[folder] = _look_up_folder(Path(folder).parts, families)
+    return kinds
+
+
 def resolve_kept_path(
     path: Path | str,
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> KeptFileRef | None:
     """纯路径分量匹配，不做任何文件系统系统调用。"""
-    if not isinstance(path, Path):
-        path = Path(path)
-    parts = path.parts
-    if len(parts) < 3 or ".." in parts:
-        return None
-    name = parts[-1]
+    folder, name = os.path.split(path if isinstance(path, Path) else Path(path))
     if not name or name.startswith(".") or name.endswith(".lock") or name.endswith(".tmp"):
         return None
-
-    user_split = extract_user_owner_root(parts)
-    if user_split is not None:
-        user_root, remainder = user_split
-        if len(remainder) >= 2 and remainder[-1] == name:
-            dir_parts = remainder[:-1]
-            best_user: KeptFileRef | None = None
-            for family in families.values():
-                if family.scope != "user":
-                    continue
-                wildcards = family.match_dir_parts(dir_parts)
-                if wildcards is not None and family.matches_name(name):
-                    if best_user is None or len(family.filename_suffix) > len(best_user.family.filename_suffix):
-                        key = "/".join((*wildcards, name)) if wildcards else name
-                        best_user = KeptFileRef(root=user_root, family=family, key=key)
-            if best_user is not None:
-                return best_user
-
-    best_gw: KeptFileRef | None = None
-    for family in families.values():
-        if family.scope != "gateway":
-            continue
-        depth = len(family.relative_dir)
-        if len(parts) <= depth + 1 or not family.matches_name(name):
-            continue
-        wildcards = family.match_dir_parts(parts[-(depth + 1):-1])
-        if wildcards is not None:
-            if best_gw is None or len(family.filename_suffix) > len(best_gw.family.filename_suffix):
-                root = Path(*parts[:-(depth + 1)])
-                key = "/".join((*wildcards, name)) if wildcards else name
-                best_gw = KeptFileRef(root=root, family=family, key=key)
-    return best_gw
+    for kinds in _kinds_in_folder(folder, families):  # 先看个人的，个人的里面没有才看网关的
+        best: _FolderKind | None = None
+        for kind in kinds:
+            if kind.family.matches_name(name) and (
+                best is None or len(kind.family.filename_suffix) > len(best.family.filename_suffix)
+            ):
+                best = kind
+        if best is not None:
+            return KeptFileRef(root=best.root, family=best.family, key=best.prefix + name)
+    return None
 
 
 def resolve_kept_dirs(
@@ -673,40 +707,9 @@ def resolve_kept_dirs(
     families: Mapping[str, KeptFileFamily] = FAMILIES,
 ) -> tuple[KeptDirRef, ...] | None:
     """返回匹配同一目录的全部已登记类（如 requests/done 同时含 .json 与 .chunks.jsonl）。"""
-    if not isinstance(directory, Path):
-        directory = Path(directory)
-    parts = directory.parts
-    if len(parts) < 2 or ".." in parts:
-        return None
-
-    user_split = extract_user_owner_root(parts)
-    if user_split is not None:
-        user_root, remainder = user_split
-        if remainder:
-            matched_user: list[KeptDirRef] = []
-            for family in families.values():
-                if family.scope != "user":
-                    continue
-                wildcards = family.match_dir_parts(remainder)
-                if wildcards is not None:
-                    prefix = ("/".join(wildcards) + "/") if wildcards else ""
-                    matched_user.append(KeptDirRef(root=user_root, family=family, key_prefix=prefix))
-            if matched_user:
-                return tuple(matched_user)
-
-    matched_gw: list[KeptDirRef] = []
-    for family in families.values():
-        if family.scope != "gateway":
-            continue
-        depth = len(family.relative_dir)
-        if len(parts) <= depth:
-            continue
-        wildcards = family.match_dir_parts(parts[-depth:])
-        if wildcards is not None:
-            root = Path(*parts[:-depth])
-            prefix = ("/".join(wildcards) + "/") if wildcards else ""
-            matched_gw.append(KeptDirRef(root=root, family=family, key_prefix=prefix))
-    return tuple(matched_gw) if matched_gw else None
+    personal, shared = _kinds_in_folder(os.fspath(directory if isinstance(directory, Path) else Path(directory)), families)
+    kinds = personal or shared
+    return tuple(KeptDirRef(root=kind.root, family=kind.family, key_prefix=kind.prefix) for kind in kinds) or None
 
 
 def resolve_kept_dir_ref(

@@ -357,7 +357,8 @@ def test_standalone_service_passes_real_collector_and_start_metadata_to_signal_p
             args._gateway_memory_trace=tracing
             replacements=[('make_agent',make_agent),
                 ('gateway_paths',lambda agent:SimpleNamespace(root=Path.cwd())),
-                ('_gateway_run_context_from_args',lambda request:object()),
+                ('_gateway_run_context_from_args',lambda request:SimpleNamespace(
+                    older_data=SimpleNamespace(before_opening=lambda checkpoint:None))),
                 ('_preflight_required_local_credential',lambda agent:None),
                 ('take_restart_marker',lambda paths:None),
                 ('_cmd_gateway_run_setup',lambda *a,**k:(0,os.getpid())),
@@ -1180,6 +1181,7 @@ def test_unreadable_canonical_usage_is_not_complete_after_projection_rebuild(tmp
         index._owner_root,
         index._space,
         index.source.parent,
+        index.source.stem,
         scope_fn=lambda row: ('thread',),
         identity_fn=lambda ev: {'event_id': ev.event_id},
     )

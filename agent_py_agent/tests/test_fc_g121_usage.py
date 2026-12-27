@@ -865,14 +865,14 @@ def test_export_back_1208_byte_identical_retirements_and_frozen_1208_reader(tmp_
             ).fetchone()
             assert ret_row == (tid, f".{tid}-usage.sqlite3", "retired", 2, 1_700_001_020.5, retirement_files_json)
 
-        # 冲突保护：导出到外部目录时若目标已有异文文件，拒绝覆盖
+        # 目标位置上已有内容不同的文件：不盖掉它，改名留在旁边
         conflict_target = tmp_path / "conflict_export"
         bad_dest = conflict_target / "workspace" / "runtime" / "workspaces" / "ws-1208" / "conversations" / "model_usage" / f"{tid}.jsonl"
         bad_dest.parent.mkdir(parents=True, exist_ok=True)
         bad_dest.write_bytes(b'{"tampered": true}\n')
-        with pytest.raises(ValueError, match="MODEL_USAGE_EXPORT_CONFLICT"):
-            fr_export.export_model_usage(owner, target_root=conflict_target)
-        assert bad_dest.read_bytes() == b'{"tampered": true}\n'
+        fr_export.export_model_usage(owner, target_root=conflict_target)
+        assert bad_dest.read_bytes() == expected_combined_bytes
+        assert [one.read_bytes() for one in bad_dest.parent.glob(f"{tid}.jsonl.older-*")] == [b'{"tampered": true}\n']
 
         # 正式原位导回 1208
         kept_files.close_connections(owner, scope="user")

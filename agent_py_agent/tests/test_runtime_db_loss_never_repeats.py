@@ -80,6 +80,24 @@ def test_opening_a_damaged_runtime_db_goes_on_with_what_is_readable(tmp_path, ca
         assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == tasks
 
 
+@pytest.mark.parametrize(("was", "now"), [
+    (b"workspace_bindings (", b"workspace_bindings -"),  # 这张表的定义读不懂，目录里排在它后面的也都装不上
+    (b"delegation_id TEXT PRIMARY KEY", b"\xc4elegation_id TEXT PRIMARY KEY"),  # 列名里有不是 UTF-8 的字节
+    (b"workspace_bindings (", b"workspace_bindings \xc4"),  # SQLite 的报错里自己也带着坏字节
+])
+def test_a_damaged_directory_page_does_not_keep_the_person_out(tmp_path, was, now):
+    _worked_on(tmp_path / "healthy.db")
+    healthy = (tmp_path / "healthy.db").read_bytes()
+    assert was in healthy
+    broken = healthy.replace(was, now)[:-4096]
+    db = tmp_path / "person" / "runtime.db"  # 这个进程没有打开过的路径，目录要重新读
+    db.parent.mkdir()
+    db.write_bytes(broken)
+    repo = RuntimeRepository(db)
+    assert repo.record_run_creation(owner_id="local/main", run_id="next", role="main", conversation_task_id="task-next", thread_id="t")
+    assert broken in [kept.read_bytes() for kept in db.parent.glob("runtime.db.damaged-*")]
+
+
 def test_a_bad_page_met_while_running_costs_that_request_only(tmp_path):
     db = tmp_path / "runtime.db"
     _done, cut = _worked_on(db)

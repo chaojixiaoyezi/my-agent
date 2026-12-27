@@ -9,11 +9,12 @@ from dataclasses import replace
 import pytest
 
 from agent_py_agent.agent.common.packed_body import unpack
-from agent_py_agent.agent.conversation import ConversationStore, usage_index
+from agent_py_agent.agent.conversation import ConversationStore, thread_read_index, usage_index
 from agent_py_agent.agent.conversation import store_usage as usage
 from agent_py_agent.agent.conversation import store_wake_publication as publication
 from agent_py_agent.agent.conversation.models import ThreadModelUsageEvent
 from agent_py_agent.agent.conversation.session_list_index import SessionListIndex
+from agent_py_agent.agent.conversation.thread_read_index import ThreadReadIndex
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.tests.kept_helpers import drop_kept, put_kept
 
@@ -23,6 +24,7 @@ KEPT_VIEW = False
 @pytest.fixture
 def person(tmp_path, monkeypatch):
     monkeypatch.setattr(kept_files, "_OLDER_PILE_FILES_COUNT", 2)
+    monkeypatch.setattr(kept_files, "_ROWS_PER_PILE_COUNT", 2)
     monkeypatch.setattr(kept_files, "_OLDER_PILES_AHEAD_COUNT", 2)
     root = tmp_path / "owners" / "local" / "main"
     root.mkdir(parents=True)
@@ -53,7 +55,7 @@ def test_the_conversation_list_is_rebuilt_side_by_side(person, tmp_path, monkeyp
         project.mkdir()
     threads = [store.threads.create(title=f"talk {n}", workspace_root=str(projects[n % 3])) for n in range(14)]
     assert len(store.threads.list(limit=20)) == 14
-    index, who = store.threads._get_read_index(), _noting(monkeypatch, SessionListIndex, "_rt_look")
+    index, who = store.threads._get_read_index(), _noting(monkeypatch, ThreadReadIndex, "_rt_look_pile")
     wanted = "SELECT path, sort_at, filter_key, stamp FROM threadlist_entries ORDER BY path"
     with kept_files.transaction(person, scope="user") as conn:
         # 这一条在同一笔事务里刚改过：读者看到的还是旧样子，名单里要的是新样子。
@@ -63,6 +65,34 @@ def test_the_conversation_list_is_rebuilt_side_by_side(person, tmp_path, monkeyp
         assert _rows(conn, wanted) == kept and len(kept) == 14
     assert "older-files" in who
     assert store.threads.list(limit=20)[-1].thread_id == threads[3].thread_id
+
+
+def test_the_list_built_in_piles_is_the_one_built_record_by_record(person, monkeypatch):
+    """读不懂的、超过列表上限的、库里没有的都在里面：成批建出来的名单和逐条建的一行不差。"""
+    store = ConversationStore(person / "conversations")
+    threads = [store.threads.create(title=f"talk {n}", workspace_root=str(person)) for n in range(9)]
+    put_kept(store.storage.thread_path(threads[1].thread_id), b'{"half": ')
+    big = json.loads(kept_files.read(store.storage.thread_path(threads[4].thread_id)))
+    big["title"] = "x" * 3000
+    put_kept(store.storage.thread_path(threads[4].thread_id), json.dumps(big).encode())
+    monkeypatch.setattr(thread_read_index, "_THREAD_LIST_RECORD_BYTES", 2500)
+    index = store.threads._get_read_index()
+
+    def rebuilt():
+        with kept_files.transaction(person, scope="user") as conn:
+            index._adopt_older_list(conn, True, kept_files.OlderFiles())
+            return (_rows(conn, "SELECT path, sort_at, filter_key, stamp FROM threadlist_entries ORDER BY path"),
+                    _rows(conn, "SELECT key, value FROM conv_list_meta WHERE index_kind='threadlist' AND "
+                                "(key IN ('work_visible', 'work_unreadable', 'complete') OR key LIKE 'work:%' "
+                                "OR key LIKE 'check:%') ORDER BY key"))
+
+    together = rebuilt()
+    monkeypatch.setattr(type(index), "_place_from", lambda *_args: None)
+    monkeypatch.setattr(type(index), "_rt_fill", SessionListIndex._rt_fill)
+    assert rebuilt() == together
+    marks = dict(together[1])
+    assert marks[f"work:{threads[1].thread_id}"] == "unreadable" and marks[f"check:{threads[4].thread_id}"] == "1"
+    assert len(together[0]) == 9 and marks["work_visible"] == "7"
 
 
 def _wakes(store, thread, count):
@@ -80,7 +110,7 @@ def test_the_wake_locators_are_rebuilt_side_by_side(person, monkeypatch, caplog)
     raised = _wakes(store, thread, 18)
     put_kept(store.storage.wake_dedupe_path(thread, "key-4"), b'{"half": ')
     drop_kept(store.storage.wake_signal_path(raised[7]))
-    who = _noting(monkeypatch, publication, "_look_at_source")
+    who = _noting(monkeypatch, publication, "_look_at_sources")
 
     def rebuilt():
         caplog.clear()

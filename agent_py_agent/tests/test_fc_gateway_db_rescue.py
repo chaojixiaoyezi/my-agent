@@ -75,6 +75,30 @@ def test_a_damaged_database_never_keeps_the_gateway_down(gateway: Path, how: str
         assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
 
 
+def test_one_unreadable_name_costs_that_record_only(gateway: Path) -> None:
+    db = _sudden_end(gateway)
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE kept_files SET key=CAST(? AS TEXT) WHERE key='gwreq-0100.json'", (b"gwreq-0\xc400.json",))
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        page = conn.execute("PRAGMA page_size").fetchone()[0]
+    os.truncate(db, db.stat().st_size - page)
+    open_gateway_records(gateway)
+    assert _MANY - 20 <= len(_done(gateway)) < _MANY
+
+
+def test_a_damaged_directory_page_never_keeps_the_gateway_down(gateway: Path) -> None:
+    db = _sudden_end(gateway)
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    whole = db.read_bytes()
+    assert b"CREATE TABLE kept_files" in whole
+    db.write_bytes(whole.replace(b"CREATE TABLE kept_files", b"CREATE T\xc4BLE kept_files"))  # SQLite 的报错里也带着这个坏字节
+    open_gateway_records(gateway)
+    kept_files.write(gateway / "requests/done/gwreq-new.json", b'{"n": 999}')
+    assert 999 in _done(gateway)
+
+
 def test_a_healthy_database_is_left_alone_after_a_sudden_end(gateway: Path, caplog) -> None:
     db = _sudden_end(gateway)
     before = db.stat().st_ino

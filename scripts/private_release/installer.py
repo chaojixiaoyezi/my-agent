@@ -349,9 +349,9 @@ _UPDATE_SETTLE_POLL_SECONDS = 0.1
 _UPDATE_SETTLE_CLEANUP_TIMEOUT = 0.5
 # 离线更新停服务命令的子进程上限：gateway stop 自带3秒宽限后强杀，15秒覆盖旧CLI冷启动；启动命令另沿原上限。
 _UPDATE_STOP_COMMAND_TIMEOUT_SECONDS = 15
-# measured: 12-25 最重的一份真实数据（4.5 万段对话）从旧版升上来，第一次启动 119 秒；网关就绪、退出或报错都会马上返回，不会等满。
+# measured: 12-26 三个二十六万份旧文件的人一起转，35 到 89 秒；网关开门以前最多转 900 秒，加上自己启动约一分钟。就绪、退出或报错都会马上返回，不会等满。
 # 离线更新等新网关就绪的上限：第一次启动要先把旧文件接进数据库。
-_UPDATE_START_READY_SECONDS = 600
+_UPDATE_START_READY_SECONDS = 1200
 
 
 # LLM: 仅--update路径在安装锁内调用；出现交互(tty)进程立即返回，不等待也不发信号；清理沿原同uid、无tty、出生身份与pidfd边界，
@@ -1956,7 +1956,8 @@ def _restore_update_services(prefix, root, original):
     elif supervisor_alive:
         operations.append(('cli', ['gateway', 'supervisor-start'], 'Supervisor'))
     if completed:
-        print('从用散文件存数据的旧版升上来时，第一次启动要先把旧文件接进数据库，数据多的机器要几分钟，请等它完成', flush=True)
+        print('从用散文件存数据的旧版升上来时，第一次启动要先把大家的旧文件接进数据库：一般一两分钟，'
+              '数据多、盘又慢的机器最多十几分钟，下面会显示进度，请等它完成', flush=True)
     started = []
     for kind, value, label in operations:
         try:

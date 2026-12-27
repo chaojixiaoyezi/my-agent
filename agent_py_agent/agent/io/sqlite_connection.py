@@ -50,6 +50,15 @@ def sqlite_error_details(error: BaseException, *, include_cleanup: bool = True) 
     return details
 
 
+# LLM: 库的目录页坏了时，SQLite 的报错里会带着坏字节；sqlite3 模块转不出这段文字，抛出来的是解码错误，
+#   后面按错误码认坏库、去抢救的地方就都不认得。语句文字和参数都是我们自己写的，坏字节只会来自库里。
+# 函数用途: 把这种读不出来的报错还原成带错误码的“库坏了”。
+def damaged_beyond_words(error: UnicodeDecodeError) -> sqlite3.DatabaseError:
+    damaged = sqlite3.DatabaseError(error.object.decode("utf-8", "replace"))
+    damaged.sqlite_errorcode, damaged.sqlite_errorname = sqlite3.SQLITE_CORRUPT, "SQLITE_CORRUPT"
+    return damaged
+
+
 # LLM: 语句异常即使被业务捕获也要留到归还，作用域据此退役连接；事务与参数仍完全交标准库。
 #   S3-1：每条语句的热路径显式调用 sqlite3.Cursor 的方法，不经 super（3.14t 下 super 查找在多线程时争用全局锁）。
 #   只适用于单继承：MRO 中本类之后必须紧接 sqlite3.Cursor（test_s3_1_tracked_sqlite_mro 普查全部子类）。
@@ -59,6 +68,10 @@ class _TrackedSQLiteCursor(sqlite3.Cursor):
     def execute(self, sql, parameters=()):
         try:
             return sqlite3.Cursor.execute(self, sql, parameters)
+        except UnicodeDecodeError as exc:
+            damaged = damaged_beyond_words(exc)
+            self.connection.record_lease_error(damaged)
+            raise damaged from exc
         except BaseException as exc:
             self.connection.record_lease_error(exc)
             raise

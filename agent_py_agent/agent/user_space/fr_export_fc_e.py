@@ -10,9 +10,11 @@ memory_archive/tokens/{session_id}.json。
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import stat
+import time
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -20,7 +22,10 @@ from pathlib import Path
 from ..common.nofollow_fs import ensure_private_dir
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..memory_archive.tokens import _TOKEN_TURNS_MARK_PREFIX, _token_projection
+from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
 from . import kept_files
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _sync_parent_dir(directory: Path) -> None:
@@ -67,58 +72,35 @@ def _install_new_export(tmp: Path, dest: Path) -> None:
     tmp.unlink()
 
 
-def _existing_export(path: Path, expected) -> bool:
-    sqlite = path.suffix == ".sqlite3"
-    if sqlite and any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
-        raise TokenLedgerExportConflict(path, "sqlite_sidecar_present")
-    try:
-        info = path.lstat()
-    except FileNotFoundError:  # absent: there is no target to reuse
+# LLM: 写回的位置上本来就有一份：刚升级完就退回、原件还没收走的，或者当年读不懂、一直没接的。库里这一份才是后来一直在用的。
+#   一样的留用；原件里的轮次库里都有，让它走开；别的连同它旁边的附属文件改名留着。坏一份只影响它自己，不能挡着所有人退回。
+# 函数用途: 这个会话的旧库还要不要写；位置上有别的内容，先让它让出来。
+def _database_is_there(path: Path, summary: tuple[int, str, str], turns: list[tuple[int, str, str, str]]) -> bool:
+    if not any(os.path.lexists(f"{path}{suffix}") for suffix in ("", *SQLITE_SIDECAR_SUFFIXES)):
         return False
-    except OSError as exc:
-        raise TokenLedgerExportConflict(path, "unreadable_target") from exc
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise TokenLedgerExportConflict(path, "not_single_regular_file")
-    try:
-        if sqlite and expected is not None:
+    older = None
+    if not any(os.path.lexists(f"{path}{suffix}") for suffix in SQLITE_SIDECAR_SUFFIXES) and stat.S_ISREG(path.lstat().st_mode):
+        try:
             with closing(sqlite3.connect(path.absolute().as_uri() + "?mode=ro&immutable=1", uri=True)) as old:
-                summary, turns = expected
-                same = (
-                    old.execute("PRAGMA user_version").fetchone() == (1,)
-                    and old.execute("SELECT turn_count,cumulative_tokens,created_at FROM token_summary").fetchall() == [summary]
-                    and old.execute("SELECT ordinal,turn_id,turn_total,payload FROM token_turns ORDER BY ordinal").fetchall() == turns
-                )
-        elif sqlite:
-            same = False
-        else:
-            same = path.read_bytes() == expected
-    except (OSError, sqlite3.Error) as exc:
-        raise TokenLedgerExportConflict(path, "unreadable_target") from exc
-    if not same:
-        raise TokenLedgerExportConflict(path, "different_target")
-    return True
+                if old.execute("PRAGMA user_version").fetchone() == (1,):
+                    older = old.execute("SELECT ordinal,turn_id,turn_total,payload FROM token_turns ORDER BY ordinal").fetchall()
+                    if older == turns and old.execute(
+                            "SELECT turn_count,cumulative_tokens,created_at FROM token_summary").fetchall() == [summary]:
+                        return True
+        except sqlite3.Error as exc:  # keep: 读不懂的原件不能挡着退回，和内容不同的一样改名留在旁边
+            _LOGGER.warning("OLDER_SOURCE_UNREADABLE source=%s reason=%s", path, type(exc).__name__)
+    if older is not None and older == turns[:len(older)]:
+        path.unlink()
+    else:
+        kept_files.set_aside(path, beside=SQLITE_SIDECAR_SUFFIXES)
+    return False
 
 
-def _write_atomic_bytes(dest: Path, body: bytes, *, mtime_ns: int | None = None) -> None:
-    ensure_private_dir(dest.parent)
-    tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
-    replaced = False
+def _is_there(path: Path, body: bytes) -> bool:
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(body)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if mtime_ns is not None:
-            os.utime(tmp, ns=(int(mtime_ns), int(mtime_ns)))
-        _install_new_export(tmp, dest)
-        replaced = True
-    finally:
-        if not replaced:
-            try:
-                tmp.unlink()
-            except FileNotFoundError:  # absent: temp export file not created or already removed
-                pass
+        return path.read_bytes() == body
+    except OSError:  # absent: 没有这一份；或者读不了，写回那一步会先把它改名留在旁边
+        return False
 
 
 def _write_legacy_session_sqlite(
@@ -198,28 +180,6 @@ def _token_export_snapshot(conn, has_summary, has_turns, has_kept):
     return [tuple(row) for row in summaries], turns_by_session, kept_json_rows
 
 
-# LLM: 没接进来的旧用量文件（还没轮到它，或者读不懂）一直原样留在原处，旧版自己会读，不用写回，也不能因为它拒绝退回。
-#   升级后头几个小时，总有人的旧用量还没接完。同一个会话库里也有账、旧文件也还在，才分不清以谁为准。
-# 函数用途: 写回模型用量；两边都有账的会话拒绝，并说出是哪一份文件。
-def export_checked_model_usage(owner_root: Path) -> list[Path]:
-    from ..conversation.store_io import safe_file_stem
-    from .fr_export_state import export_model_usage
-
-    root = Path(owner_root)
-    if kept_files.db_path_for_root(root, "user").exists():
-        with kept_files._borrow_read_connection(root, "user", writable_hint=False) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='model_usage_source_issues' AND type='table'").fetchone():
-                issues = conn.execute("SELECT space, stem, reason, source_count FROM model_usage_source_issues "
-                                      "WHERE stem<>'' ORDER BY space, stem, reason").fetchall()
-                spaces = {str(row[0]) for row in issues}
-                held = {(space, safe_file_stem(str(thread_id))) for space in spaces for (thread_id,) in conn.execute(
-                    "SELECT DISTINCT thread_id FROM model_usage_events WHERE space=?", (space,))}
-                for space, stem, reason, count in issues:
-                    if (space, stem) in held:
-                        raise TokenLedgerExportConflict(root.joinpath(*space.split("/"), f"{stem}.jsonl"), str(reason), int(count))
-    return export_model_usage(root)
-
-
 def export_token_ledgers_to_1208(
     owner_root: Path,
     *,
@@ -296,29 +256,22 @@ def export_token_ledgers_to_1208(
                 indent=2,
                 sort_keys=True,
             ).encode("utf-8")
-            documents[dest_json] = (proj_bytes, None)
+            documents[dest_json] = (proj_bytes, time.time_ns())
 
     for json_key, (raw_body, mtime_ns) in kept_json_rows.items():
         if json_key in exported_json_keys:
             continue
-        dest_json = dest_root / "memory_archive" / "tokens" / json_key
-        databases[dest_json.with_suffix(".sqlite3")] = None
-        documents[dest_json] = (raw_body, mtime_ns)
+        # 库里只有汇总、没有逐轮的账：旁边要是有旧库，那就是还没接、或者没接成的原件，旧版接着用它。
+        documents[dest_root / "memory_archive" / "tokens" / json_key] = (raw_body, mtime_ns)
 
-    # 两边全部比较结束再落第一份；同一会话里 JSON 有分歧时不抢先写另一半 SQLite。
-    reused = {path for path, rows in databases.items() if _existing_export(path, rows)}
-    reused.update(path for path, (body, _) in documents.items() if _existing_export(path, body))
     for path, rows in databases.items():
-        if rows is not None:
-            if path not in reused:
-                _write_legacy_session_sqlite(path, *rows)
-                synced_dirs.add(path.parent)
-            written.append(path)
-    for path, (body, mtime_ns) in documents.items():
-        if path not in reused:
-            _write_atomic_bytes(path, body, mtime_ns=mtime_ns)
+        if not _database_is_there(path, *rows):
+            _write_legacy_session_sqlite(path, *rows)
             synced_dirs.add(path.parent)
         written.append(path)
+    # 读视图跟着库走：一样的不动，不一样的换上库里这一份。
+    kept_files.write_back((path, body, mtime_ns) for path, (body, mtime_ns) in documents.items() if not _is_there(path, body))
+    written.extend(documents)
 
     for directory in synced_dirs:
         _sync_parent_dir(directory)

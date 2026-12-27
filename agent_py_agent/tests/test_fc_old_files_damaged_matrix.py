@@ -398,7 +398,7 @@ def test_self_table_02_message_dedupe(tmp_path: Path, caplog: pytest.LogCaptureF
     bad.write_bytes(b"corrupt-sqlite-bytes")
 
     caplog.set_level(logging.WARNING)
-    assert message_scan.ensure_owner_message_dedupe(owner) is True
+    assert message_scan.ensure_owner_message_dedupe(owner, None) is True
 
     expected = {"conversations/messages/th_ok1.jsonl", "conversations/messages/th_ok2.jsonl"}
     with kept_files.read_connection(owner, scope="user") as conn:
@@ -412,7 +412,7 @@ def test_self_table_02_message_dedupe(tmp_path: Path, caplog: pytest.LogCaptureF
     assert "TRANSCRIPT_LEGACY_DEDUPE_SKIPPED" in caplog.text or "OLDER_SOURCE_HELD" in caplog.text
 
     kept_files.close_connections(owner, scope="user")
-    assert message_scan.ensure_owner_message_dedupe(owner) is True
+    assert message_scan.ensure_owner_message_dedupe(owner, None) is True
     with kept_files.read_connection(owner, scope="user") as conn:
         states_after = {
             r[0]
@@ -811,7 +811,7 @@ def test_a_dedupe_index_with_a_wrong_type_does_not_block_its_neighbours(tmp_path
     _create_legacy_dedupe_db(bad_type, "not_an_int", b"kb", b"db")
     _create_legacy_dedupe_db(ok_sibling, 1, b"ko", b"do")
 
-    message_scan.ensure_owner_message_dedupe(owner)
+    message_scan.ensure_owner_message_dedupe(owner, None)
 
     with kept_files.read_connection(owner, scope="user") as conn:
         states = {
