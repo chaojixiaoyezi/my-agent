@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import stat
 import time
 from dataclasses import dataclass, replace
@@ -24,6 +25,7 @@ from ..common.json_io import (
 from ..common.nofollow_fs import (
     BinaryFileSnapshot,
     ensure_private_dir,
+    open_directory_beneath,
     read_bytes_snapshot_beneath,
     read_tail_snapshot_beneath,
 )
@@ -123,80 +125,119 @@ def ensure_run_workspace(request: EnsureRunWorkspaceRequest) -> RunWorkspacePath
     return activate_run_workspace(run_workspace_paths(request).root, request)
 
 
-# LLM: This cleanup is deliberately narrower than retention: it removes only an exact
-# owner/tasks descendant whose persisted identity matches the superseded task and whose complete
-# tree is still the untouched scaffold produced by activate_run_workspace. Any unknown file,
-# directory, symlink, identity mismatch, or concurrent filesystem change makes it a no-op.
-# 函数用途: 续作回绑成功后安全清掉未承载用户内容的临时任务空壳；发现任何真实内容就原样保留。
+# 调用方已经确认原任务由继任者接管。这里只认本人目录和首轮原件，协作区一旦有内容就保留。
 def remove_unmodified_run_workspace(
     root: str | Path,
     *,
     owner_home: str | Path,
     task_id: str,
 ) -> bool:
-    expected_task_id = str(task_id or "").strip()
+    if not task_id or not owner_home:
+        return False
     try:
-        workspace_root = Path(root).expanduser().resolve(strict=True)
-        tasks_root = (Path(owner_home).expanduser().resolve(strict=True) / "tasks").resolve(
-            strict=False
-        )
-        relative_root = workspace_root.relative_to(tasks_root)
-    except (OSError, RuntimeError, ValueError):
-        return False
-    if not expected_task_id or not relative_root.parts or not workspace_root.is_dir():
-        return False
-    paths = _run_workspace_paths_for_root(workspace_root)
-    identity = _workspace_identity(workspace_root)
-    if str(identity.get("task_id") or "").strip() != expected_task_id:
-        return False
-    scaffold_files = {
-        paths.collab_blackboard_md,
-        paths.collab_messages_jsonl,
-        paths.collab_findings_jsonl,
-        paths.artifact_manifest_json,
-        paths.task_yaml,
-        paths.workspace_json,
-        paths.state_json,
-        paths.timeline_jsonl,
-    }
-    allowed_files = scaffold_files | {
-        path.with_name(path.name + ".lock") for path in scaffold_files
-    }
-    allowed_dirs = {
-        paths.work_dir,
-        paths.output_dir,
-        paths.runtime_dir,
-        paths.agents_dir,
-        paths.logs_dir,
-        paths.collab_dir,
-        paths.collab_evidence_packets_dir,
-        paths.artifacts_dir,
-        paths.summaries_dir,
-        paths.artifacts_dir.parent,
-    }
-    try:
-        entries = list(workspace_root.rglob("*"))
-    except OSError:
-        return False
-    for entry in entries:
-        if entry.is_symlink():
+        owner = Path(owner_home).expanduser().resolve(strict=True)
+        root = Path(root).expanduser().absolute()
+        relative = root.relative_to(owner)
+        if (len(relative.parts) != 3 or relative.parts[0] not in ("tasks", "runs")
+                or root.resolve(strict=True) != root):
             return False
-        if entry.is_file() and entry not in allowed_files:
+        paths = _run_workspace_paths_for_root(root)
+        files = {paths.task_yaml, paths.workspace_json, paths.state_json, paths.timeline_jsonl,
+                 paths.collab_blackboard_md, paths.collab_messages_jsonl, paths.collab_findings_jsonl,
+                 paths.artifact_manifest_json}
+        locks = {path.with_name(path.name + ".lock") for path in files}
+        dirs = {paths.work_dir, paths.output_dir, paths.runtime_dir, paths.agents_dir, paths.logs_dir,
+                paths.collab_dir, paths.collab_evidence_packets_dir, paths.artifacts_dir,
+                paths.summaries_dir, paths.artifacts_dir.parent}
+        # 不递归枚举用户目录。遇到第一项未知材料立即退出，最多只看已知骨架。
+        entries = {}
+        pending = [root]
+        while pending:
+            with os.scandir(pending.pop()) as children:
+                for child in children:
+                    path = Path(child.path)
+                    info = child.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode) and path in dirs:
+                        pending.append(path)
+                    elif (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                          or not (path in files or (path in locks and not info.st_size))):
+                        return False
+                    entries[path] = info
+        if not _untouched_files(paths, owner, task_id, files.intersection(entries)):
             return False
-        if entry.is_dir() and entry not in allowed_dirs:
-            return False
-        if not entry.is_file() and not entry.is_dir():
-            return False
-    try:
-        for entry in sorted(entries, key=lambda path: len(path.parts), reverse=True):
-            if entry.is_file():
-                entry.unlink()
-            else:
-                entry.rmdir()
-        workspace_root.rmdir()
-    except OSError:
+        for path, info in entries.items():
+            current = path.lstat()
+            if (not os.path.samestat(current, info) or current.st_ctime_ns != info.st_ctime_ns
+                    or current.st_size != info.st_size):
+                return False
+        # 以本人目录为锚逐项复核，父目录换成链接时绝不沿链接删除。
+        entries = {root: root.lstat(), **entries}
+        for path, info in reversed(entries.items()):
+            parent = open_directory_beneath(owner, path.parent.relative_to(owner).parts, require_dir_fd=True)
+            try:
+                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                if not os.path.samestat(current, info):
+                    return False
+                if stat.S_ISDIR(info.st_mode):
+                    os.rmdir(path.name, dir_fd=parent)
+                elif current.st_ctime_ns == info.st_ctime_ns and current.st_size == info.st_size:
+                    os.unlink(path.name, dir_fd=parent)
+                else:
+                    return False
+            finally:
+                os.close(parent)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):  # keep: 路径或正文变化时不再删除其余内容
         return False
-    return not workspace_root.exists()
+    return True
+
+
+def _untouched_files(paths, owner, task_id, files):
+    from .run_workspace_locks import _STATE_MAX_BYTES
+
+    def read(path):
+        data = read_bytes_snapshot_beneath(owner, path.relative_to(owner).parts, max_bytes=_STATE_MAX_BYTES)
+        if data is None:
+            raise FileNotFoundError(path)
+        return data.content
+
+    identity = json.loads(read(paths.workspace_json))
+    if (not isinstance(identity, dict) or identity.get("schema_version") != "run_workspace.v1"
+            or identity.get("task_root") != str(paths.root) or identity.get("task_id") != task_id
+            or identity.get("owner_home") not in ("", str(owner))):
+        return False
+    state = json.loads(read(paths.state_json))
+    if not isinstance(state, dict) or state.get("status") not in ("RUNNING", "ABANDONED"):
+        return False
+    expected = _initial_state(identity)
+    if state.get("status") == "ABANDONED" or state.get("current_step"):
+        expected.update(status=state["status"], current_step=state["status"])
+    if identity.get(RUN_TASK_LINK_STORE_KEY) and state.get("status") != "ABANDONED":
+        return False
+    expected["updated_at"] = state.get("updated_at")
+    if state != expected:
+        return False
+    for path in files - {paths.workspace_json, paths.state_json}:
+        raw = read(path)
+        if path == paths.task_yaml:
+            if raw != _task_card_text(identity).encode():
+                return False
+        elif path in (paths.timeline_jsonl, paths.artifact_manifest_json):
+            record = json.loads(raw)
+            if not isinstance(record, dict) or any(
+                record.get(key) != identity.get(key) for key in ("task_id", "request_id", "run_id")
+            ):
+                return False
+            if path == paths.timeline_jsonl and (record.get("event_type") != "run_workspace_saved"
+                    or set(record) - {"event_type", "request_id", "run_id", "task_id", "owner_id", "owner_home",
+                                      "source", "created_at"}):
+                return False
+            if path == paths.artifact_manifest_json and (record.get("artifacts") != []
+                    or set(record) - {"version", "request_id", "run_id", "task_id", "owner_id", "owner_home",
+                                      "artifacts", "updated_at"}):
+                return False
+        elif raw != (b"# Blackboard\n\n" if path == paths.collab_blackboard_md else b""):
+            return False
+    return True
 
 
 # LLM: 这是 standalone 主运行工作区的唯一终态写入口；只接受结构化运行结果和精确
@@ -398,19 +439,18 @@ def _run_workspace_paths_for_root(root: Path) -> RunWorkspacePaths:
 def _write_task_yaml(path: Path, request: EnsureRunWorkspaceRequest) -> None:
     # task_id 是机器身份，task_title 才是人类标题；两者不能再互相兜底。
     # 身份文件含 owner/来源等运行数据，走私有原子写（0600/0700）；文本逐字节不变。
-    task_id = str(request.task_id or request.run_id or request.request_id or "").strip()
-    text = (
-        f'task_id: "{_yaml_escape(task_id)}"\n'
-        f'task_title: "{_yaml_escape(_workspace_task_name(request))}"\n'
-        f'request_id: "{_yaml_escape(request.request_id)}"\n'
-        f'run_id: "{_yaml_escape(request.run_id)}"\n'
-        f'owner_id: "{_yaml_escape(request.owner_id)}"\n'
-        f'owner_home: "{_yaml_escape(request.owner_home)}"\n'
-        f'source: "{_yaml_escape(request.source)}"\n'
-    )
+    text = _task_card_text(dict(_identity_values(request), task_title=_workspace_task_name(request),
+                                owner_id=request.owner_id, owner_home=request.owner_home, source=request.source))
     with locked_json_path(path):
         if not private_text_file_matches(path, text):
             write_private_text_file_atomic_unlocked(path, text, durable=False)
+
+
+def _task_card_text(identity: dict) -> str:
+    fields = ("task_id", "task_title", "request_id", "run_id", "owner_id", "owner_home", "source")
+    key = str(identity.get("task_id") or identity.get("run_id") or identity.get("request_id") or "").strip()
+    return "".join(f'{field}: "{_yaml_escape(key if field == "task_id" else identity[field])}"\n'
+                   for field in fields)
 
 
 def _workspace_identity_payload(request: EnsureRunWorkspaceRequest, paths: RunWorkspacePaths) -> dict[str, object]:
