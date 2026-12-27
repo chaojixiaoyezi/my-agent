@@ -700,11 +700,23 @@ def _kernel_path(text: str) -> str:
 
 
 # LLM: 一句话里要问六七十次规范位置，逐级查看每次十来眼，所以先直接问内核：它报出的真实路径与要的路径一字不差，路上就
-#   没有链接。末尾几级还不存在时往上找到存在的那一级，并确认紧接着的那一级不是断掉的链接。不是 Linux、带 .. 或答不上来都算 False。
+#   没有链接。末尾几级还不存在时往上找到存在的那一级，并确认紧接着的那一级不是断掉的链接。macOS 由内核拒绝任一级链接，带 .. 或答不上来都算 False。
 # 函数用途: 问一个路径是不是已经是规范位置，通常只要一次打开；strict 时最后一级也必须存在。
 def is_real_path(target: Path, *, strict: bool = False) -> bool:
-    if not NAME_ONLY or not target.is_absolute() or ".." in target.parts:
+    if target.anchor != "/" or ".." in target.parts:
         return False
+    if not NAME_ONLY:
+        # absent: 无整条路径拒绝链接的内核标志时，由完整解析逐级判断。
+        if not hasattr(os, "O_NOFOLLOW_ANY"):
+            return False
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW_ANY)
+        except FileNotFoundError:  # absent: 内核在无链接前缀下确认缺失，严格解析仍须报告具体位置。
+            return not strict
+        except OSError:  # absent: 非目录、链接或权限不足时不能据此判断原路径。
+            return False
+        os.close(fd)
+        return True
     try:
         return _kernel_path(str(target)) == str(target)
     except FileNotFoundError:  # absent: the name itself is not there yet; its folder decides

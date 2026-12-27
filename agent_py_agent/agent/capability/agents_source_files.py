@@ -43,30 +43,22 @@ def _try_open_verified_nofollow_dir(target: Path) -> int:
     return -1
 
 
-# 函数用途: 核对路径上每一级当前的目录身份，不能只认最近的父目录。
-def _path_ancestor_identities(path: Path) -> list[tuple[int, int]] | None:
-    current = Path(path.anchor)
-    chain: list[tuple[int, int]] = []
+def _directory_identities(directory: Path, *, fresh: bool = False) -> list[tuple[int, int]] | None:
+    chain = []
     try:
-        info = os.lstat(current)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-            return None
-        chain.append((info.st_dev, info.st_ino))
-        for part in path.parts[1:-1]:
-            current = current / part
-            info = os.lstat(current)
-            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        for _, info in step_looks.path_chain(directory, fresh=fresh):
+            if info is None or not stat.S_ISDIR(info.st_mode):
                 return None
             chain.append((info.st_dev, info.st_ino))
-    except OSError:
+    except OSError:  # absent: 不能形成完整身份链，调用方仍从根句柄逐段核验。
         return None
     return chain
 
 
 # 函数用途: 对照用于打开叶子的目录句柄，确保身份链终点仍是这一目录。
-def _ancestor_chain_identities(path: Path, parent_fd: int) -> list[tuple[int, int]] | None:
+def _ancestor_chain_identities(path: Path, parent_fd: int, *, fresh: bool) -> list[tuple[int, int]] | None:
     expected = os.fsencode(str(path.parent))
-    chain = _path_ancestor_identities(path)
+    chain = _directory_identities(path.parent, fresh=fresh)
     if chain is None:
         return None
     try:
@@ -117,7 +109,7 @@ def checked_default_source(path: Path) -> tuple[str, str] | None:
     identity, digest, stamp = previous
     if stamp is None or _stable_source_stamp(path) != stamp:
         return None
-    chain = _path_ancestor_identities(path)
+    chain = _directory_identities(path.parent)
     if chain is None or _identity_digest([*chain, stamp[:2]]) != identity:
         return None
     if (os.geteuid() == os.getuid() and os.getegid() == os.getgid()
@@ -142,7 +134,7 @@ def source_descriptor(path: Path, *, writable: bool = False, create: bool = Fals
                 # 存在时仍由同一父句柄打开，并与这次预检的文件身份比对。
                 observed = None if writable else os.stat(path.name, dir_fd=parent, follow_symlinks=False)
                 descriptor = _openat_file(parent, path.name, _source_open_flags(writable, False), 0o600, observed=observed)
-                chain = _ancestor_chain_identities(path, parent)
+                chain = _ancestor_chain_identities(path, parent, fresh=writable or expected_parent is not None)
                 if chain is not None:
                     value = os.fstat(descriptor)
                     chain.append((value.st_dev, value.st_ino))
@@ -150,7 +142,7 @@ def source_descriptor(path: Path, *, writable: bool = False, create: bool = Fals
                     _close_source_descriptors(descriptor, parent)
                     parent = descriptor = None
             else:
-                chain = _ancestor_chain_identities(path, parent)
+                chain = _ancestor_chain_identities(path, parent, fresh=True)
                 if chain is not None:
                     descriptor = _openat_file(parent, path.name, _source_open_flags(writable, True), 0o600)
                     value = os.fstat(descriptor)

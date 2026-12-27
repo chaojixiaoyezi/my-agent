@@ -12,12 +12,12 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TypeVar
 
-from ..path_access_policy import is_real_path, real_path, resolve_access_path
+from ..path_access_policy import is_real_path, real_path
 from .settled_files import (
     kind_now,
     settled_bytes,
@@ -214,7 +214,7 @@ def kind(path: str | os.PathLike[str]) -> int | None:
         return None
     if not stat.S_ISDIR(info.st_mode):
         return kind_now(name)
-    return settled_kind(folder, leaf, (info, time.time_ns() - looked_ago_ns()))
+    return settled_kind(folder, leaf, (info, time.time_ns() - looked_ago_ns()), _kind_by_entry)
 
 
 # 函数用途: 文件夹那一眼；上一级这一步里已经看过、它底下没有这个文件夹，就不用再看。
@@ -282,15 +282,17 @@ def private_file(root: str | os.PathLike[str], parts: tuple[str, ...], *, max_by
 # 函数用途: 本线程刚改了这个文件，这一步里再读要读新的；它自己和所在文件夹的元数据也跟着变了。
 def forget_file(path: str | os.PathLike[str]) -> None:
     name = os.fspath(path)
-    forget(name)
-    for look in ("private", "entry", "missing"):
-        forget((look, name))
-    looks = _STEP.looks
-    while looks:
-        folder = os.path.dirname(name)
-        if folder == name or looks.pop(("entry", folder), None) is not None:
-            return
-        name = folder
+    for looks in (*_STEP.suspended, _STEP.looks):
+        if not looks:
+            continue
+        looks.pop(name, None)
+        for look in ("private", "entry", "missing"):
+            looks.pop((look, name), None)
+        current = name
+        while (folder := os.path.dirname(current)) != current:
+            if looks.pop(("entry", folder), None) is not None:
+                break
+            current = folder
 
 
 class StepFile:
@@ -308,88 +310,40 @@ class StepFile:
         return self.path
 
 
-# LLM: 给"这个文件夹的规范位置是哪里"用：一句话里同一个人的主文件夹要问几十次。只用来拼路径、认身份；马上要按路径打开、改、
-#   删东西的地方，照旧自己带着防链接的打开方式，不能拿这里的回答当证明。
-# 函数用途: 同一步里反复问一个路径的规范位置，只问系统一次；结果和报错都与 Path.resolve 相同。
+def path_chain(target: Path, *, fresh: bool = False) -> Iterator[tuple[Path, os.stat_result | None]]:
+    """从根到首个缺失或非目录项，逐级交出名字和不跟链接的身份、类型。提交前逐级现查。"""
+    for level in (*reversed(target.parents), target):
+        info = os.lstat(level) if fresh else entry(level)
+        yield level, info
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            return
+
+
+def step_is_real(target: Path, *, strict: bool = False) -> bool:
+    """只供步内只读定位。链接、非规范拼写或无法核实的路径交回系统解析。"""
+    if not in_step() or target.anchor != "/" or ".." in target.parts:
+        return is_real_path(target, strict=strict)
+    try:
+        for level, info in path_chain(target):
+            if info is None:
+                return not strict
+            if not stat.S_ISDIR(info.st_mode):
+                return level == target and not stat.S_ISLNK(info.st_mode)
+    except OSError:  # absent: 无法证明原路径已规范，完整解析负责给出准确原因。
+        return False
+    return True
+
+
 def step_real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
     target = Path(path)
-    return once(("real", os.fspath(target), strict), lambda: _look_up_real_path(target, strict))
+    return target if in_step() and step_is_real(target, strict=strict) else real_path(target, strict=strict)
 
 
 def directory_without_links(target: Path) -> bool:
-    """只用来确认本步的目录位置。操作文件时仍须自行验证。"""
-    # absent: 无 O_NOFOLLOW_ANY 的平台没有整条路径无链接的单次证明。
-    if target.anchor != "/" or ".." in target.parts or not hasattr(os, "O_NOFOLLOW_ANY"):
-        return False
-    try:
-        fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW_ANY)
-    except OSError:  # absent: 链接、缺失或打不开，均拿不到整条路径的证明，由调用方逐级检查。
-        return False
-    try:
-        _note_real(target)
-        return True
-    finally:
-        os.close(fd)
+    # absent: 只有内核能一次校验目录全链时，才跳过调用方的目录检查。
+    return hasattr(os, "O_NOFOLLOW_ANY") and is_real_path(target, strict=True)
 
 
 def step_real_directory(path: str | os.PathLike[str]) -> Path:
-    """分页时核对根地址。只有内核能拒绝整条路径上的链接时，才省去逐层解析。"""
     target = Path(path)
-
-    def look():
-        return target if directory_without_links(target) else _look_up_real_path(target, False)
-
-    return once(("real", os.fspath(target), False), look)
-
-
-def _look_up_real_path(target: Path, strict: bool) -> Path:
-    if _no_link_below_a_real_folder(target, strict):
-        return target
-    # 步内遇到新分支先现场核父目录和末级。严格解析仍须由系统报告缺失的那一级。
-    found = resolve_access_path(target) if in_step() and not strict else real_path(target, strict=strict)
-    if os.fspath(found) == os.fspath(target):
-        _note_real(target)
-    return found
-
-
-# 函数用途: 整条路上没有链接，它上面的每一级也就都在规范位置；记下来给这一步里后面的路径用。
-def _note_real(target: Path) -> None:
-    if _STEP.looks is not None:
-        for folder in target.parents:
-            _STEP.looks.setdefault(("real", os.fspath(folder), False), folder)
-
-
-# 函数用途: 这个路径本身是不是就在规范位置（整条路上没有链接）；先靠各级文件夹那一眼，答不了才打开它证明。
-def step_is_real(target: Path) -> bool:
-    if _no_link_below_a_real_folder(target, False):
-        return True
-    if not is_real_path(target):
-        return False
-    _note_real(target)
-    return True
-
-
-# LLM: 上面某一级在这一步里已经证明就在规范位置，从它往下每一级都不是链接，整条路就是规范的；某一级还没有，底下也就不可能有链接。
-#   Windows 会把已有的名字改成磁盘上的大小写，那里只认“还没有”。
-# 函数用途: 靠各级文件夹那一眼判断一个路径是不是已经规范；答不了是 False，由完整的查法给答案或报错。
-def _no_link_below_a_real_folder(target: Path, strict: bool) -> bool:
-    looks = _STEP.looks
-    if not looks or not target.is_absolute() or ".." in target.parts:
-        return False
-    below = [target]
-    for folder in target.parents:
-        if looks.get(("real", os.fspath(folder), False)) == folder:
-            break
-        below.append(folder)
-    else:
-        return False
-    for level in reversed(below):
-        try:
-            found = kind(level)
-        except OSError:  # absent: 看不了的那一级由完整的查法给出准确的报错
-            return False
-        if found is None:
-            return not strict
-        if stat.S_ISLNK(found) or os.name == "nt":
-            return False
-    return True
+    return target if directory_without_links(target) else step_real_path(target)

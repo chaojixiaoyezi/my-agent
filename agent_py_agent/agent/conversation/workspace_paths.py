@@ -7,13 +7,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..common.home_paths import canonical_task_root
+from ..common.home_paths import canonical_task_root, resolved_work_paths
+from ..path_access_policy import TASK_ROOT_LAYOUT, real_path
 
 
 # LLM: 此根只供宿主运行身份与恢复使用，不能作为普通文件操作的权限白名单。
 # 函数用途: 返回内部运行或 Audit 的默认归档根。
 def durable_work_root(owner_home: str | Path, work_kind: str) -> Path:
-    owner = Path(owner_home).expanduser().resolve(strict=False)
+    owner = real_path(Path(owner_home).expanduser())
     return owner / ("audits" if str(work_kind or "").strip().lower() == "audit" else "runs")
 
 
@@ -26,17 +27,9 @@ def validated_durable_work_path(
     *,
     require_directory: bool = False,
 ) -> Path:
-    # 存量 task link 仍指向 tasks；保留其读取/恢复，不创建新的用户业务目录。
-    owner = Path(owner_home).expanduser().resolve(strict=False)
-    normalized_kind = str(work_kind or "").strip().lower()
-    roots = (
-        (durable_work_root(owner, "audit"),)
-        if normalized_kind == "audit"
-        else (durable_work_root(owner, "task"), owner / "tasks")
-        if normalized_kind
-        else (durable_work_root(owner, "task"), owner / "tasks", durable_work_root(owner, "audit"))
-    )
-    path = Path(task_path).expanduser().resolve(strict=False)
+    owner, path = resolved_work_paths(owner_home, task_path)
+    kind = str(work_kind or "").strip().lower()
+    roots = (owner / name for name, _ in TASK_ROOT_LAYOUT if not kind or (kind == "audit") == (name == "audits"))
     root = next((candidate for candidate in roots if path.is_relative_to(candidate)), None)
     if root is None:
         raise ValueError("durable work path is outside its owner run and audit roots")
