@@ -1,10 +1,8 @@
 """主人 12-18 01:1x：新监控运行结算后，任务记录（TaskLink 与它的 JSON 锁）和历史成员成对打包进本户月段，每轮不留散件。
 
 两种渠道（local/main 与合成飞书户）走同一真实调度入队/领取/建链、后台领取、状态收口和 owner 维护入口；不读宿主 home。
-旧存量（没有本版归属标记的记录）不打包，只保证能读。读者原件缺失才读打包件；迟到写放回散件再改，新散件为准。
-回退用真实 1208（本地 Git 归档 155d6e71a）与真实 1117（MY_AGENT_B2_LEGACY_EXPORT 的 3db9d1300 导出），各在独立
-子进程里跑自己的读者、heal、owner 维护、调度入队和迟到停止：旧记录全可见；已打包的新记录旧版看不到，不抛错、不剔除
-成员、不重跑；之后重新升级，新版逐字节读回。
+旧调度根记录也打包，普通提问留散件。读者原件缺失才读打包件；迟到写放回散件再改，新散件为准。
+回退用本地 Git 归档的 1208 和 20261226.3，另可指定 1117。旧读者按各自的成员可见性列页。
 红（基线 628096103）：启用后 10 个已结算的新监控运行经维护后，30 个记录/锁/成员原件仍在原处。
 """
 from __future__ import annotations
@@ -17,6 +15,7 @@ import statistics
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -30,7 +29,7 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_generation
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
 from agent_py_agent.agent.scheduler.service import SchedulerService
-from agent_py_agent.agent.user_space import owner_maintenance
+from agent_py_agent.agent.user_space import kept_files, owner_maintenance
 from agent_py_agent.agent.user_space import owner_state as state
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -94,9 +93,9 @@ def _home(tmp_path, channel, where="owner"):
     return _attach(SimpleNamespace(channel=channel, main=main), paths, owner, ident, where)
 
 
-def _activate(env):
+def _activate(env, *, main_active=False):
     """这一版在本户启用：升代，并由首个域导入发布 K0 见证（同 SA-1/SA-5 的夹具）。"""
-    for root in {env.main, env.root}:
+    for root in ({env.root} if main_active else {env.main, env.root}):
         assert raise_storage_generation(root / "runtime.db")
 
     def decode(key, raw):
@@ -230,6 +229,61 @@ def _strip_mark(env, task):
     path.write_text(json.dumps(payload))
 
 
+def _old_pairs(env, count):
+    from agent_py_agent.agent.conversation.models import ThreadTaskLink
+
+    ids = ["srun_" + uuid.uuid4().hex for _ in range(count)]
+    task_history.initialize(env.store.storage.thread_path(env.thread), SimpleNamespace(task_ids=ids, active_task_ids=()))
+    for task in ids:
+        link = ThreadTaskLink(env.thread, task, "监控", "completed", time.time() - 86400)
+        env.store.storage.task_path(task).write_text(json.dumps(link.to_dict()))
+    env.store.tasks.update_thread_index(env.thread, ids[-1], "completed", time.time())
+    return ids
+
+
+def test_upgrade_three_people(tmp_path):
+    from agent_py_agent.agent.gateway_parts.older_data_pass import OlderDataPass
+
+    main = _home(tmp_path, "local_main", "workspace")
+    people, orphans = [main], []
+    for i in range(2):
+        ident = OwnerIdentity.provider_user("feishu", FEISHU + str(i))
+        owner = ensure_owner_home(main.home.root, ident)
+        _seed(owner.home_dir)
+        people.append(_attach(SimpleNamespace(channel="feishu", main=main.root),
+                              home_paths_with_owner(main.home, owner), owner, ident, WHERE[i]))
+    for env in people:
+        env.ids = _old_pairs(env, 1000 if env is main else 500)
+        env.files = _files(env, env.ids)
+        for lock in env.files[1::3]:
+            lock.touch()
+        for pattern in ("threads/.channel-{}", "threads/.thread-{}.json.agent-thread", "threads/{}.admission",
+                        "tasks/.{}.transition", "agent_transcript_events/{}.jsonl", "subagent_tool_approvals/run/{}.json",
+                        "memory_archive/snapshots/{}.json", "data/context/{}", "data/channel-delivery/sent/{}.json",
+                        "workspace/runtime/services/gateway/input_receipts/{}.json"):
+            root = env.root if pattern.startswith(("memory_archive/", "data/", "workspace/")) else env.store.storage.root
+            for i in range(100):
+                lock = root / (pattern.format(hashlib.sha256(str(i).encode()).hexdigest()) + ".lock")
+                lock.parent.mkdir(parents=True, exist_ok=True)
+                lock.touch()
+                orphans.append(lock)
+        _activate(env, main_active=env is not main)
+    files = [path for env in people for path in env.files]
+    assert len(orphans) == 3000 and len(files) == 6000 and all(p.exists() for p in files + orphans)
+    OlderDataPass(main.root / "workspace/runtime/services/gateway", main.home.owners_dir, main.root, print).before_opening(print)
+    assert not any(p.exists() for p in orphans) and all(p.exists() for p in files)
+    for env in people:
+        started, step = time.perf_counter(), {}
+        for index in range(len(env.ids) * 2):
+            with kept_files.working_on(env.root):
+                step = importlib.import_module(PACK).pack_task_records_slice(env.home, step, now=time.time() + GRACE + 60)
+            if not step["pending"]:
+                break
+        print(env.channel, len(env.ids), index + 1, time.perf_counter() - started)
+        assert not any(p.exists() for p in env.files) and len(_rows(env)) == 2 * len(env.ids)
+        assert list(env.store.tasks.iter_task_ids(env.thread)) == env.ids
+
+
 @pytest.mark.parametrize("where", WHERE)
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_settled_new_monitor_runs_leave_no_loose_task_files(tmp_path, channel, where):
@@ -260,7 +314,7 @@ def test_settled_new_monitor_runs_leave_no_loose_task_files(tmp_path, channel, w
 
 @pytest.mark.parametrize("where", WHERE)
 @pytest.mark.parametrize("channel", CHANNELS)
-def test_old_young_open_and_busy_runs_stay_loose(tmp_path, channel, where):
+def test_only_settled_rounds_pack_with_or_without_mark(tmp_path, channel, where):
     env = _home(tmp_path, channel, where)
     old = [_run(env, n) for n in range(3)]  # 启用前的旧存量
     for task in old:
@@ -274,17 +328,22 @@ def test_old_young_open_and_busy_runs_stay_loose(tmp_path, channel, where):
     busy = _run(env, 14, scheduler_done=False)  # 链接已完成，调度库还没收尾这次运行
     young = _run(env, 13)
     running = _run(env, 11, settle=False)  # 调度在跑、链接 active（占着线程的后台领取，放最后）
-    keep = [*old, unmarked, running, interrupted, busy]
+    for task in (running, interrupted, busy):
+        _strip_mark(env, task)
+    keep = [running, interrupted, busy]
+    for task in ("question", old[0] + "-continue-12345678", "srun_manual", "srun_" + "a" * 32):
+        env.store.tasks.bind(dict(thread_id=env.thread, task_id=task, goal="和监控同一个问题", status="completed"))
+        keep.append(task)
     files = _files(env, keep)
     before = _stat(files)
-    young_files = _files(env, [young])
+    young_files = _files(env, [*old, unmarked, young])
     young_before = _stat(young_files)
     _maintain(env, time.time() + 60)  # 宽限内：已结算的也不动
     assert _stat(young_files) == young_before and _stat(files) == before
     _maintain(env, time.time() + GRACE + 180)
     assert _stat(files) == before
     assert [p for p in young_files if p.exists()] == []
-    # 再过一天也不碰旧存量和未结算的运行。
+    # 再过一天也不碰手动提问、派生号和未结算的运行。
     _maintain(env, time.time() + 2 * 86400)
     assert _stat(files) == before
     # 带归属、已关闭、静置满宽限却证不了的那一条按原因计数留着（调度还持有这次运行）。
@@ -367,25 +426,31 @@ class _Killed(BaseException):
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
-@pytest.mark.parametrize("stage", ["after_append", "member_retired", "record_retired"])
+@pytest.mark.parametrize("stage", ["member_append", "member_published", "member_read", "record_append", "record_published",
+                                   "record_read", "member_retired", "record_retired", "lock_retired"])
 def test_a_crash_at_each_step_then_a_rerun_packs_each_pair_once(tmp_path, monkeypatch, channel, stage):
     env = _home(tmp_path, channel)
-    _activate(env)
-    time.sleep(0.01)
     ids = [_run(env, n) for n in range(3)]
+    for task in ids:
+        _strip_mark(env, task)
+    _activate(env)
     files = _files(env, ids)
     originals = {p: p.read_bytes() for p in files if not p.name.endswith(".lock")}
     before = _readers(env, ids)
     pack = importlib.import_module(PACK)
-    target = (pack.SegmentStore, "_publish") if stage == "after_append" else (pack, "unlink_verified_leaf")
+    target = (pack.SegmentStore, "_publish")
+    if stage.endswith("_read"):
+        target = (pack.SegmentStore, "read")
+    if stage.endswith("_retired"):
+        target = (pack, "_retire_record" if stage == "lock_retired" else "unlink_verified_leaf")
     real = getattr(*target)
     calls = []
 
     def killed(*args, **kwargs):
         calls.append(True)
-        if stage == "record_retired" and len(calls) < 2:
-            return real(*args, **kwargs)  # 成员已删，第二次（记录）删完后、删锁前被杀
-        if stage != "after_append":
+        if stage.startswith("record_") and len(calls) < 2:
+            return real(*args, **kwargs)
+        if not stage.endswith("_append"):
             real(*args, **kwargs)
         raise _Killed(stage)
 
@@ -413,20 +478,21 @@ def test_old_stock_pass_is_bounded_and_idle_ticks_cost_under_a_millisecond(tmp_p
     old = [_run(env, n) for n in range(24)]
     for task in old:
         _strip_mark(env, task)
-    before = _stat(_files(env, old))
+    before = _readers(env, old)
     time.sleep(0.01)
     _activate(env)
     now = time.time() + GRACE + 60
-    prior, costs = {}, []
+    prior, costs, total = {}, [], 0
     while True:
         start = time.perf_counter()
         prior = pack_task_records_slice(env.home, prior, now=now)
+        total += prior["packed"]
         costs.append(time.perf_counter() - start)
         if not prior.get("pending"):
             break
-        assert len(costs) < 20
-    assert prior.get("packed", 0) == 0 and prior.get("activated_ns", 0) > 0
-    assert _stat(_files(env, old)) == before
+        assert len(costs) < 2 * len(old)
+    assert total == len(old) and prior.get("activated_ns", 0) > 0
+    assert not any(path.exists() for path in _files(env, old)) and _readers(env, old) == before
     idle = []
     for index in range(100):
         start = time.perf_counter()
@@ -448,6 +514,9 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
 buf = json.load(sys.stdin)
+if buf['kept']:
+    from agent_py_agent.agent.user_space import kept_files
+    kept_files.declare_writable_process()
 home = Path(buf['home'])
 ident = OwnerIdentity.local_main() if buf['channel'] == 'local_main' else OwnerIdentity.provider_user('feishu', buf['owner'])
 owner = resolve_owner_home(home, ident)
@@ -494,6 +563,14 @@ elif buf['action'] == 'schedule':
     wakes = service.enqueue_ready_runs(now=buf['now'])
     runs = [store.wakes.pending_one(wake).root_task_id for wake in wakes]
     out = {'wakes': len(wakes), 'reruns': sorted(set(runs) & set(buf['ids']))}
+    if buf.get('advance'):
+        signal = store.wakes.pending_one(wakes[0])
+        claim = service.claim_wake(signal, now=buf['now'] + 1).claim
+        repo.mark_run_running(claim.run_id, claim.claim_id, now=buf['now'] + 2)
+        tasks.update_status(dict(task_id=claim.run_id, status='completed', now=buf['now'] + 3))
+        done = service.finish(claim, status="done", delivery_status="not_applicable", now=buf['now'] + 4)
+        assert done['status'] == 'done' and store.wakes.mark_handled(wakes[0], now=buf['now'] + 5)
+        out['next'] = claim.run_id
 elif buf['action'] == 'stop':
     late = tasks.update_status({'task_id': buf['ids'][0], 'status': 'cancelled', 'now': buf['now']})
     out = {'late': getattr(late, 'status', None)}
@@ -508,19 +585,19 @@ def releases():
     if not (Path(__file__).resolve().parents[2] / ".git").exists():
         pytest.skip("1208 源码要从本地 Git 对象库归档；没有源码不算已验证。")
     legacy = os.getenv("MY_AGENT_B2_LEGACY_EXPORT")
-    if not legacy:
-        pytest.skip("set MY_AGENT_B2_LEGACY_EXPORT to an exact 1117 Git export")
     with FrozenReaders() as readers:
         tree, env = readers._tree(R1208)
-        old = Path(legacy).resolve(strict=True)
-        assert (old / "agent_py_agent/agent/conversation/task_history.py").is_file()
-        yield {"1208": (tree, env), "1117": (old, {**env, "PYTHONPATH": str(old)})}
+        sources = {"1208": (tree, env), "20261226.3": readers._tree("1626f8f7b1a8c9c43f34fed8631aae9dfa36d4f8")}
+        if legacy:
+            old = Path(legacy).resolve(strict=True)
+            sources["1117"] = (old, {**env, "PYTHONPATH": str(old)})
+        yield sources
 
 
 def _old(release, env, action, **data):
     tree, base_env = release
     payload = dict(home=str(env.home.root), channel=env.channel, owner=env.owner_id, root=str(env.root),
-                   thread=env.thread, store=env.store_rel, action=action, **data)
+                   thread=env.thread, store=env.store_rel, action=action, kept=env.kept, **data)
     proc = subprocess.run([sys.executable, "-B", "-X", "gil=0", "-c", _OLD], cwd=tree, env=base_env,
                           input=json.dumps(payload), capture_output=True, text=True, timeout=180)
     assert proc.returncode == 0, proc.stderr[-3000:]
@@ -562,32 +639,43 @@ def _convert_for_1117(env):
 
 @pytest.mark.parametrize("where", WHERE)
 @pytest.mark.parametrize("channel", CHANNELS)
-@pytest.mark.parametrize("name", ["1208", "1117"])
+@pytest.mark.parametrize("name", ["1208", "1117", "20261226.3"])
 def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_all(
         tmp_path, monkeypatch, channel, name, releases, where):
+    if name not in releases:
+        pytest.skip("set MY_AGENT_B2_LEGACY_EXPORT to an exact 1117 Git export")
     release = releases[name]
     ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel, where)
-    # 更新前的旧存量（没有归属标记）。
-    old = [_run(env, n) for n in range(2)]
-    for task in old:
-        _strip_mark(env, task)
+    env.kept = name == "20261226.3"
+    old = ["question"]
+    env.store.tasks.bind(dict(thread_id=env.thread, task_id=old[0], goal="普通提问", status="completed"))
+    prior = _run(env, 1)
+    _strip_mark(env, prior)
     old_files = _files(env, old)
     old_before = _stat(old_files)
     time.sleep(0.01)
     wiring.finish(ctx)  # 更新：真实启用流程升代、发布见证
     time.sleep(0.01)
-    new = [_run(env, 10 + n) for n in range(3)]
+    new = [prior, *(_run(env, 10 + n) for n in range(2))]
     new_files = _files(env, new)
     originals = {p: p.read_bytes() for p in new_files if not p.name.endswith(".lock")}
     before = _readers(env, [*old, *new])
     _maintain(env, time.time() + GRACE + 60)
     assert [p for p in new_files if p.exists()] == [] and _stat(old_files) == old_before
     # 回退：真实 export-back --all 交接回旧代（替身只代安装与停服），1117 另做离线转换。
-    assert wiring.main(["storage", "export-back", "--all"]) == 0
+    if not env.kept:
+        assert wiring.main(["storage", "export-back", "--all"]) == 0
     if name == "1117":
         _convert_for_1117(env)
     ids = [*old, *new]
     seen = _old(release, env, "read", ids=ids)
+    assert set(seen["page"]) == set(ids if env.kept else old) and not seen["list_errors"], seen
+    if env.kept:
+        assert set(seen["list"]) == set(ids) and all(row["contains"] for row in seen["rows"].values())
+        assert _old(release, env, "heal", ids=ids) == {"pruned": 0, "members": old}
+        next_run = _old(release, env, "schedule", ids=ids, now=time.time() + 86460, advance=True)
+        assert not next_run["reruns"] and env.store.tasks.load(next_run["next"]).status == "completed"
+        return
     # 旧记录：旧版照常全读；已打包的新记录：看不到（None），不报坏账、不抛错。
     assert all(seen["rows"][t] == {"status": "completed", "error": False, "contains": True} for t in old), seen
     assert all(seen["rows"][t]["status"] is None and not seen["rows"][t]["error"] for t in new), seen
@@ -598,7 +686,7 @@ def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_
     assert healed == {"pruned": 0, "members": sorted(old)}, healed
     # 旧版 owner 维护与调度入队：不崩、不重跑已打包的运行（下一期的新运行不算重跑）。
     assert _old(release, env, "maintain", now=time.time() + GRACE)["ran"]
-    scheduled = _old(release, env, "schedule", ids=ids, now=time.time() + 120)
+    scheduled = _old(release, env, "schedule", ids=ids, now=time.time() + 86460, advance=True)
     assert scheduled["reruns"] == [], scheduled
     # 旧版迟到停止一条已打包的运行：找不到记录，返回空，不建新记录、不抛错。
     assert _old(release, env, "stop", ids=new, now=time.time())["late"] is None
@@ -609,9 +697,9 @@ def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_
     pack = importlib.import_module(PACK)
     found = pack.read_packed_task_files(tuple(originals))
     assert {p: f.data for p, f in found.items()} == originals
-    assert _readers(env, ids) == before
+    assert _readers(env, ids)["list"][:len(ids)] == before["list"]
     assert _heal(env) == 0
-    assert _readers(env, ids) == before
+    assert list(env.store.tasks.iter_task_ids(env.thread)) == [*ids, scheduled["next"]]
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
@@ -828,6 +916,7 @@ def test_real_monitor_runs_pack_their_workspace_store_files_three_to_zero(tmp_pa
     _activate(env)
     time.sleep(0.01)
     store, thread, runs = _real_runs(env, tmp_path / "base", 3)
+    assert not list(store.storage.wake_attempts_dir.glob("*.json.lock"))
     ws = SimpleNamespace(store=store, thread=thread)
     prefix = store.storage.task_path("probe").parent.relative_to(env.root).parts[:4]
     assert prefix[:3] == ("workspace", "runtime", "workspaces") and len(runs) == 3
