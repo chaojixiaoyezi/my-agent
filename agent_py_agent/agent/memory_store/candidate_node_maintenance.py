@@ -18,6 +18,7 @@ import struct
 from pathlib import Path
 
 from ..common import nofollow_fs
+from ..common.settled_files import settled_answer
 from ..local_storage.owner_read_index import _ResumableSha256
 
 _WORKSPACE = ("retention", "candidate_nodes")
@@ -266,9 +267,20 @@ def _checkpoint_key(name: str) -> str | None:
 
 def retire_marks(home, keep, budget) -> bool:
     """删除不再被已提交或待提交游标引用的分片日志与索引；返回预算用尽时是否仍有待删项。"""
+    names = None
+
+    def all_kept():
+        nonlocal names
+        names = nofollow_fs.list_names_beneath(root, _WORKSPACE)
+        return all(key is None or key in keep for key in map(_checkpoint_key, names))
+
     try:
         root = _root(home, create=False)
-        names = nofollow_fs.list_names_beneath(root, _WORKSPACE)
+        directory = root.joinpath(*_WORKSPACE)
+        if keep and settled_answer(f"候选分片:{directory}:{sorted(keep)}", [directory], all_kept):
+            return False
+        if names is None:
+            names = nofollow_fs.list_names_beneath(root, _WORKSPACE)
     except FileNotFoundError:
         return False
     for name in names:
