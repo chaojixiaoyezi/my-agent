@@ -3336,7 +3336,7 @@ class _SchedulerStoreSupport:
             if source is None:
                 return False
             source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{source}"
-            old_size = clock.path.stat().st_size if clock.exists() else 0
+            old_size = clock.file_size() or 0
             raw = None
             if not old_size:
                 raw = self._load_store_unlocked(recover=False, include_clock=False)
@@ -3478,7 +3478,7 @@ class _SchedulerStoreSupport:
         if round_checks is None:
             round_checks = watchdog.due_entries(store, compute_next_run)
         self._round_check_hint = (generation, round_checks[0][0] if round_checks else 0.)
-        exists = clock.exists()
+        old_size = clock.file_size()
         runs = store["runs"]
         # 拍内派发要为下一笔领取保留连续的时钟代次。拍外独立排队仍按原合同省去短连接。
         in_tick = _SCHEDULER_TICK_DEADLINE.get() is not None
@@ -3487,14 +3487,13 @@ class _SchedulerStoreSupport:
             if (sole is not None and sole["status"] == "queued" and sole.get("claim_epoch") == 0
                     and _round_checks_local_to_job(store, sole.get("job_id"))):
                 return
-        if not exists and not (in_tick and runs):
+        if old_size is None and not (in_tick and runs):
             has_claims = bool(components[1]) if components is not None else any(
                 isinstance(row, Mapping) and row.get("status") in {"claimed", "running"} for row in runs.values()
             )
             if not has_claims:
                 return
         source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{generation}"
-        old_size = clock.path.stat().st_size if exists else 0
         if not old_size:
             if admission is None:
                 return  # 批量恢复不隐式新建时钟账本，旧 claim 由下一写入拍播种。
@@ -3511,10 +3510,12 @@ class _SchedulerStoreSupport:
                     components=components,
                     round_checks=round_checks,
                     clock_delta=clock_delta,
+                    # 同一 BEGIN IMMEDIATE 内已取过时钟来源，提交前没有第二个写者。
+                    previous_source=previous_source,
                 )
                 if admission is not None:
                     size = clock.logical_bytes(conn)
-                    if previous_source is None or size > old_size:
+                    if previous_source is None or size > (old_size or 0):
                         admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
             conn.commit()
 

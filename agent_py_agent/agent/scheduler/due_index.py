@@ -916,6 +916,10 @@ class SchedulerClaimClock:
     def exists(self) -> bool:
         return self._file_info() is not None
 
+    def file_size(self) -> int | None:
+        info = self._file_info()
+        return info.st_size if info is not None else None
+
     # 函数用途: 沿用开库前的检查，留下报错时要核对的文件身份。
     def _file_info(self):
         try:
@@ -1104,14 +1108,15 @@ class SchedulerClaimClock:
             if not conn.execute("PRAGMA user_version").fetchone()[0]:
                 check_io_deadline(deadline)
                 return runs
-            for key, identity in keys.items():
-                set_remaining_timeout(conn)
-                renewed = conn.execute(
-                    "SELECT expires_at, updated_at FROM claim_clock WHERE run_id=? AND claim_id=? AND renewed=1",
-                    (key, identity),
-                ).fetchone()
-                if renewed is not None:
-                    expiry, updated = renewed
+            # 只按本页编号点查，整页共享一份读快照。换过领取编号的行绝不续到新租约上。
+            set_remaining_timeout(conn)
+            for key, identity, expiry, updated in conn.execute(
+                "SELECT c.run_id, c.claim_id, c.expires_at, c.updated_at "
+                "FROM json_each(?) AS ids CROSS JOIN claim_clock AS c "
+                "WHERE c.run_id=ids.value AND c.renewed=1", (json.dumps(list(keys)),),
+            ):
+                check_io_deadline(deadline)
+                if identity == keys[key]:
                     # 叠合后外层变成普通字典，解析器不再能从外层识别冻结的嵌套字段。
                     row = _thaw_store_payload(runs[key])
                     updates[key] = {
@@ -1162,7 +1167,7 @@ class SchedulerClaimClock:
             return rows, False
 
     def sync(self, conn: sqlite3.Connection, source: str, store: dict[str, Any], *, now: float, components=None,
-             round_checks=None, clock_delta: _ClaimClockDelta | None = None) -> None:
+             round_checks=None, clock_delta: _ClaimClockDelta | None = None, previous_source=None) -> None:
         if round_checks is None:
             from .schedule import compute_next_run
             from .watchdog import due_entries
@@ -1171,7 +1176,7 @@ class SchedulerClaimClock:
         if (
             clock_delta is not None
             and clock_delta.previous_source
-            and self.current_source(conn) == clock_delta.previous_source
+            and previous_source == clock_delta.previous_source
             and conn.execute("SELECT 1 FROM sqlite_master WHERE name='round_checks'").fetchone() is not None
         ):
             if clock_delta.removed_checks:
