@@ -13,6 +13,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from operator import methodcaller
 from typing import Any
@@ -39,6 +40,7 @@ from .repository import (
     SchedulerRunFinish,
     SchedulerStateError,
     round_not_started,
+    scheduler_job_thread_ids,
 )
 
 _SCHEDULER_WAKE_REASON = "scheduled_job_due"
@@ -354,13 +356,23 @@ class SchedulerService:
                 or repo._round_check_hint != (summary.generation, 0.)
                 or not self._supervision_clean(summary.generation)):
             return False
-        # 刚写入的文件不能光凭时间戳判空。每拍仍核原子替换身份和这次提交的正文见证。
+        # 供应退避存在内存里，上一轮欠发的答复在唤醒队列里。单看最后结清的任务无法排除它们。
         try:
             committed = repo._active_committed_generation()
-            return (committed is not None and committed.generation == summary.generation
-                    and not progress._has_pending_asset_batch(repo) and not progress._has_pending_recovery_intent(repo)
-                    and progress._history_idle_token(repo) is not None and repo._last_tick_idle_summary is summary)
-        except OSError:  # keep: 判空读失败时仍派原调度阶段，沿原错误码和退避报告具体故障。
+            if (committed is None or committed.generation != summary.generation
+                    or progress._has_pending_asset_batch(repo) or progress._has_pending_recovery_intent(repo)
+                    or progress._history_idle_token(repo) is None):
+                return False
+            supervisor = self.__dict__.get("round_supervision")
+            if supervisor is not None and supervisor.provider_ready_at is not None:
+                if any(supervisor.provider_ready_at(thread) > now for job in committed.frozen_store["jobs"].values()
+                       for thread in scheduler_job_thread_ids(job)):
+                    return False
+            with closing(self.conversation_store.wakes.planning_pending_cursor()) as cursor:
+                if cursor.page(limit=1, deadline=progress._attention_scan_after) or not cursor.done or cursor.had_read_error:
+                    return False
+            return repo._last_tick_idle_summary is summary
+        except (OSError, sqlite3.Error):  # keep: 判空读失败时仍派原调度阶段，沿原错误码和退避报告具体故障。
             return False
 
     def _verify_service_idle_state(self, progress, *, now: float) -> bool:

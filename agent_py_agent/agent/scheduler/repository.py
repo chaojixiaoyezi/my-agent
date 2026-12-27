@@ -3077,13 +3077,16 @@ class _SchedulerStoreSupport:
     def _active_committed_generation(self) -> _CommittedStoreGeneration | None:
         with self._store_payload_cache_lock:
             published = self._committed_generation
+            summary = self._last_tick_idle_summary
         committed = published() if isinstance(published, weakref.ReferenceType) else published
         if committed is None:
             return None
         valid = not committed.expired() and committed.owner == self.owner
-        # 正常提交会原子替换并更新 updated_at。同一时钟刻度内的外部等长原地写若恢复 mtime
-        # 且保留 updated_at，文件签名与尾部见证都无法立即识别。
-        if valid and not cache_entry_trustworthy(max(committed.stamp[3:])):
+        # 结清后可能直接判空。同一时钟刻度内的等长原地写可以连 updated_at 都不动，
+        # 所以对这批小账本逐字核对。核完仍查路径代次，防止打开以后又被换走。
+        if valid and summary is not None and summary.closed and summary.generation == committed.generation:
+            valid = _verify_committed_witness(self.root, self.store_path.name, committed.generation, (0, committed.content))
+        elif valid and not cache_entry_trustworthy(max(committed.stamp[3:])):
             valid = (
                 self._fast_store_stat_signature() == committed.stamp
                 and _verify_committed_witness(self.root, self.store_path.name, committed.generation, committed.write_witness)
@@ -3854,7 +3857,8 @@ class _SchedulerStoreSupport:
             runs_map.mark_committed(frozen["runs"], committed, committed.due_state.runs_by_job)
         self._carry_recovery_absence(bundle, committed)
         # 只把本次确实写过终态、且一页可以查清的结果交给下一拍，大账继续按原游标推进。
-        summary = _summarize_store_idle_eligibility(generation, frozen, closed=True) if closed else None
+        summary = (_summarize_store_idle_eligibility(generation, frozen, closed=True)
+                   if closed and stamp[2] <= _STORE_PAYLOAD_CACHE_MAX_BYTES else None)
         tick_source = committed.tick_source() if _SCHEDULER_TICK_DEADLINE.get() is not None else None
         with self._store_payload_cache_lock:
             discarded = self._cached_store_entry, self._committed_generation, self._bounded_store_source
@@ -3957,7 +3961,9 @@ class _SchedulerStoreSupport:
             capture_store_preimage(self.root)
         self._store_preimage_ready = True
         write_text_file_atomic_unlocked(self.store_path, store_blob)
-        generation = self._install_committed_generation_unlocked(store, prepared, closed=bool(history_rows))
+        closed = (len(history_rows) == 1 and history_rows[0]["status"] == "done"
+                  and history_rows[0].get("delivery_status") != "pending")
+        generation = self._install_committed_generation_unlocked(store, prepared, closed=closed)
         clock_delta = prepared.commit_bundle.clock_delta if prepared.commit_bundle is not None else None
         # 拍内派发可省全局投影，不能让本地续租时钟和监督提示落后一代。
         if refresh_clock or not publish_due:
