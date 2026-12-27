@@ -235,3 +235,23 @@ def test_monthly_readers_end_with_step_and_see_changes(tmp_path, history, monkey
     path.write_bytes(b"broken" * 1024)
     with step_looks.one_step(), pytest.raises(sqlite3.DatabaseError):
         read("missing-1")
+
+
+def test_first_token_turn_writes_summary_once(owner, history, monkeypatch):
+    from agent_py_agent.agent.memory_archive import tokens
+
+    with kept_files.transaction(owner, scope="user") as db:
+        history(db, "INSERT INTO tok_summary SELECT 'memory_archive/tokens',i,0,'0',''")
+    updates = []
+    save = tokens._upsert_runtime_token_summary
+
+    def count(db, root, session, summary):
+        updates.append(summary["turn_count"])
+        save(db, root, session, summary)
+
+    monkeypatch.setattr(tokens, "_upsert_runtime_token_summary", count)
+    for turn, total in (("a", 15), ("a", 15), ("b", 30)):
+        usage = tokens.TurnTokenUsage("new", turn, 10, 2, 3, "2026-12-27")
+        result = tokens.append_session_token_usage(owner, usage=usage)
+        assert result["cumulative_tokens"] == total
+    assert updates == [1, 2]
