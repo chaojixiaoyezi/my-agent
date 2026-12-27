@@ -207,7 +207,7 @@ LLM_RECORDS_PRUNE_BATCH_ROWS = 500
 
 @contextmanager
 def _record_database(owner_home):
-    """活跃用户沿运行库事务记账。独立调用仍只补记账表及运行库的三个索引。"""
+    """活跃用户沿运行库事务记账。独立调用只补记账表和按户查询的时间索引。"""
     from ...io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
     from ...io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
     from ...runtime_db.recovery_guard import sqlite_attempt_busy_timeout

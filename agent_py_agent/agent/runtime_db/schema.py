@@ -269,8 +269,6 @@ _MODEL_RECORD_SCHEMA_SQL = (
     "error_code TEXT NOT NULL DEFAULT '', metadata_json TEXT NOT NULL DEFAULT '{}', "
     "started_at REAL NOT NULL, finished_at REAL, created_at REAL NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_created ON llm_call_records(owner_id, created_at DESC, record_id DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_task ON llm_call_records(owner_id, task_id, created_at DESC)",
-    "CREATE INDEX IF NOT EXISTS idx_llm_records_owner_model ON llm_call_records(owner_id, model, created_at DESC)",
 )
 
 _BASE_RUNTIME_SQL = (
@@ -1215,6 +1213,8 @@ _RUNTIME_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
 #   （用量表那些只服务后台列表的筛选，沿时间索引过滤就够），查得到同样的行。1208 打开时会照自己的定义补建。
 #   删一条要把它占的页全走一遍，三 GB 的库二十几条连提交要二十多秒，所以打开时不删，由空闲车道一条一条删。
 _RETIRED_INDEX_NAMES = (
+    # 任务和模型筛选已随业务空间退役。当前保留、清理及水位只查户和时间。
+    "idx_llm_records_owner_task", "idx_llm_records_owner_model",
     "idx_llm_records_task_keyset", "idx_llm_records_model_keyset",
     "idx_llm_records_filter_role", "idx_llm_records_filter_status",
     "idx_llm_records_filter_task_id_role", "idx_llm_records_filter_task_id_model",
@@ -1235,7 +1235,7 @@ _RARE_EVENT_OLD_INDEX = "idx_runtime_events_type_identity"
 # 函数用途: 独立记账没有运行库宿主，首次创建或旧版回写时才在本事务里改变账本结构。
 def ensure_model_record_schema(conn):
     names = {row[1] for row in conn.execute("PRAGMA index_list(llm_call_records)")}
-    if not {"idx_llm_records_owner_created", "idx_llm_records_owner_task", "idx_llm_records_owner_model"} <= names:
+    if "idx_llm_records_owner_created" not in names:
         for statement in _MODEL_RECORD_SCHEMA_SQL:
             conn.execute(statement)
 
