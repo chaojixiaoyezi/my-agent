@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from functools import partial
 from pathlib import Path
 
 from ..common.packed_body import pack, unpack
@@ -31,13 +32,36 @@ def hold(home: Path, task_id: str, round_data: dict, options: dict) -> bool:
     owner_root = _place(home)
     if owner_root is None:
         return False
-    body = pack(json.dumps({"options": options, "round": round_data}, ensure_ascii=False).encode("utf-8"))
+    body = round_body(round_data, options)
     with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
-        held = conn.execute("INSERT INTO telemetry_rounds_waiting(task_id, body) VALUES (?, ?)",
-                            (task_id, body)).lastrowid
-    if held % _GROUP_ROUNDS_COUNT == 0:
-        take(home)
+        hold_in_tx(conn, owner_root, task_id, body)
     return True
+
+
+def round_body(round_data: dict, options: dict) -> bytes:
+    return pack(json.dumps({"options": options, "round": round_data}, ensure_ascii=False).encode("utf-8"))
+
+
+def hold_in_tx(conn, owner_root: Path, task_id: str, body: bytes) -> None:
+    held = conn.execute("INSERT INTO telemetry_rounds_waiting(task_id, body) VALUES (?, ?)",
+                        (task_id, body)).lastrowid
+    if held % _GROUP_ROUNDS_COUNT == 0:
+        # 收整组要等段文件锁，只能在归还本人的写连接以后做。
+        kept_files.after_commit(owner_root, partial(take, owner_root), scope="user")
+
+
+def hold_with_record(conn, owner_root: Path, task_id: str, body: bytes) -> None:
+    from ..runtime_db.schema import joined_runtime_transaction
+
+    path = kept_files.db_path_for_root(owner_root, "user")
+    try:
+        with joined_runtime_transaction(conn, path) as part:
+            hold_in_tx(part, owner_root, task_id, body)
+            part.commit()
+    except sqlite3.Error as exc:  # keep: 整笔还在时只撤可选明细，保留原调用记录。
+        if not conn.in_transaction:
+            raise
+        _LOG.warning("TASK_ROUND_NOT_QUEUED task=%s 已撤回明细，请检查运行库 %s：%s", task_id, path, exc)
 
 
 # 函数用途: 读出排着的明细，按任务和写法归拢，先后顺序不变；读不懂的一条丢掉并留日志。
