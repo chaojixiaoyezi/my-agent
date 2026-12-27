@@ -21,8 +21,8 @@ from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
 _NOW = 2_000_000_000.0
 _MAX = maintenance._STORAGE_LANE_PASS_MAX_SECONDS
-_OWN = storage_lanes.LANE_OWN_STORE_PROOF_KINDS
 _STUCK = "thread_index"
+_OWN = storage_lanes.LANE_BINDINGS.keys() - maintenance._PIN_READING_LANES - {_STUCK}
 _GATES = pytest.mark.parametrize("scan_partial", [True, False], ids=["global_gate_refused", "global_gate_safe"])
 
 

@@ -403,16 +403,14 @@ class _ScanReport:
         return getattr(self.report, name)
 
 
-# 函数用途: 保留不安全时不进入lane，原配额动作仍按既有合同处理。
-#   S2-2：本库自证通道（runtime_history、local_events）不看全局闸门，策略文件本身可读、无 hold 时照常带删除运行，
-#   所以和投影通道一起出现在 fallback 里；其余通道仍不进入。
+# 引用扫描不安全时不进入依赖引用的通道，其余只靠本库证明的通道仍可解析。
 @pytest.mark.parametrize('report', [_policy(applied=False), _policy(load_errors=['unavailable'])])
 def test_unsafe_retention_never_enters_lane(lane_home, monkeypatch, report):
-    _bind_lane(monkeypatch, lambda request: pytest.fail('unsafe retention entered lane'))
+    _bind_lane(monkeypatch, lambda request: pytest.fail('unsafe retention entered lane'), kind='tool_outputs')
     state = _run(lane_home, retention=report, state_locked=True, include_global_indexes=True)
     assert state['preservation_lanes']['ran'] == []
     assert set(state['preservation_lanes']['fallback_kinds']) == (
-        set(storage_lanes.LANE_PROJECTION_BINDINGS) | storage_lanes.LANE_OWN_STORE_PROOF_KINDS)
+        storage_lanes.LANE_BINDINGS.keys() - maintenance._PIN_READING_LANES)
     assert not state['preservation_lanes']['errors']
 
 
