@@ -21,6 +21,7 @@ from ..common.json_io import (
     ensure_durable_private_dir,
     locked_json_path,
     private_text_file_matches,
+    read_private_text,
     terminal_json_path,
     workspace_pin_owner,
     workspace_pin_publication,
@@ -340,10 +341,16 @@ def first_run_root(owner: Path, task_id: str, created_at: float) -> Path:
     return owner / "runs" / datetime.fromtimestamp(created_at).date().isoformat() / owner_run_storage_key(task_id)
 
 
-def _private_first_directory(path: Path) -> bool:
-    info = path.lstat()
-    return (stat.S_ISDIR(info.st_mode) and (os.name == "nt" or stat.S_IMODE(info.st_mode) == 0o700)
-            and (step_looks.directory_without_links(path) or resolve_access_path(path) == path))
+def _private_first_directory(stack: ExitStack, owner: Path, path: Path):
+    if os.name == "nt":
+        if resolve_access_path(path) != path or not stat.S_ISDIR(path.lstat().st_mode):
+            raise ValueError(f"首绑目录类型已变化，请核对原目录 {path}")
+        return path
+    descriptor = open_directory_beneath(owner, path.relative_to(owner).parts, require_dir_fd=True)
+    stack.callback(os.close, descriptor)
+    if stat.S_IMODE(os.fstat(descriptor).st_mode) != 0o700:
+        raise ValueError(f"首绑目录权限已变化，请核对原目录 {path}")
+    return descriptor
 
 
 def recover_first_directory(owner: Path, task_id: str, created_at: float) -> Path:
@@ -352,18 +359,17 @@ def recover_first_directory(owner: Path, task_id: str, created_at: float) -> Pat
     if not os.path.lexists(root):
         create_run_directory(root, owner=owner, task_id=task_id, run_id=task_id)
         return root
-    if not _private_first_directory(root):
-        raise ValueError(f"首绑目录类型或权限已变化，请核对原目录 {root}")
-    with os.scandir(root) as entries:
-        entry = next(entries, None)
-        if entry is not None:
-            work = root / "work"
-            if (entry.name != "work" or next(entries, None) is not None or not entry.is_dir(follow_symlinks=False)
-                    or not _private_first_directory(work)):
-                raise FileExistsError(f"首绑目录已有内容，未覆盖，请核对任务来源 {root}")
-            with os.scandir(work) as contents:
-                if next(contents, None) is not None:
-                    raise FileExistsError(f"首绑工作目录已有内容，未覆盖，请核对任务来源 {work}")
+    with ExitStack() as stack:
+        current = _private_first_directory(stack, owner, root)
+        with os.scandir(current) as entries:
+            entry = next(entries, None)
+            if entry is not None:
+                if entry.name != "work" or next(entries, None) is not None or not entry.is_dir(follow_symlinks=False):
+                    raise FileExistsError(f"首绑目录已有内容，未覆盖，请核对任务来源 {root}")
+                work = root / "work"
+                with os.scandir(_private_first_directory(stack, owner, work)) as contents:
+                    if next(contents, None) is not None:
+                        raise FileExistsError(f"首绑工作目录已有内容，未覆盖，请核对任务来源 {work}")
     _sync_parent_directory(root)
     return root
 
@@ -432,12 +438,14 @@ def activate_run_workspace(
                 or resolve_access_path(root) != root):
             raise ValueError(f"刚登记的目录已经变化，请核对运行目录 {root}")
     else:
-        root = resolve_access_path(root)
+        # 不把经过别名的旧根解析成另一个户的路径；目录恢复和后续读写都使用原来的名称。
+        root = Path(os.path.abspath(root))
         restore_packed_run(root)
     paths = _run_workspace_paths_for_root(root)
     if not new_link:
         _activation_identity(paths.workspace_json)
-    ensure_private_dir(paths.work_dir)
+    # 首次独立运行可能连个人目录也没有。由卷根逐段建立，不把既有别名当作创建锚点。
+    ensure_private_dir(paths.work_dir, canonical_root=Path(root.anchor))
     # work/ 下的运行投影走私有写（0600/0700），存量宽权限文件下次写入即收紧；内容逐字节不变。
     # 同一任务的交付合同首写冻结；重试不得因配置或日期变化改交付落点。
     with terminal_json_path(paths.workspace_json, retire_empty_lock=True) as retire:
@@ -891,7 +899,7 @@ def _activation_identity(path: Path) -> dict[str, object]:
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{message}，期望普通文件")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"{message}，{exc}") from exc
     if not isinstance(payload, dict) or not payload:
@@ -907,7 +915,7 @@ def _workspace_identity(root: Path) -> dict[str, object]:
 #   之内；元数据缺失、版本不符、字段为空或指向别处都返回 None，调用方不得据此扩大查找范围。不写文件。
 # 函数用途: 从任务工作区的身份元数据里找出它所属 owner 的家目录，供后台续跑查 owner 级工具索引。
 def run_workspace_owner_home(task_root: str | Path) -> Path | None:
-    root = Path(task_root).expanduser().resolve(strict=False)
+    root = Path(os.path.abspath(Path(task_root).expanduser()))
     identity = _workspace_identity(root)
     owner_home = str(identity.get("owner_home") or "").strip()
     if identity.get("schema_version") != "run_workspace.v1" or not owner_home:
@@ -920,7 +928,7 @@ def _read_json_object(path: Path) -> dict[str, object]:
     if not path.exists():
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     # absent: 不完整的投影不提供任何状态或身份，保留原件供排查
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
         return {}

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
+
+from ..common.nofollow_fs import open_private_regular
 
 # 尾部行反向分块读取时单次读取的块字节数。
 _BLOCK_BYTES = 8192
@@ -14,7 +17,7 @@ _BLOCK_BYTES = 8192
 # 函数用途: 从给定文件末尾按8KiB读取最后一条非空白物理行。
 def read_last_nonblank_line(path: Path) -> str | None:
     fragments: list[bytes] = []
-    with path.open("rb", buffering=0) as stream:
+    with os.fdopen(open_private_regular(path), "rb", buffering=0) as stream:
         position = stream.seek(0, 2)
         while position > 0:
             size = min(_BLOCK_BYTES, position)

@@ -32,6 +32,7 @@ from ..common.json_io import (
 from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
+    open_private_regular,
 )
 from .home_layout import MyAgentHomePaths, home_paths
 from .owner_resolver import OwnerHomeResult
@@ -288,7 +289,7 @@ def _sync_task_ref_source(scope: TaskRefLookupScope, conn: sqlite3.Connection, m
         reset = old[:2] != (info.st_dev, info.st_ino) or info.st_size < old[2]
         reset |= info.st_size == old[2] and stamp != previous
     scanned = errors = 0
-    with scope.source.open("rb") as stream:
+    with os.fdopen(open_private_regular(scope.source), "rb") as stream:
         if _task_ref_source_stamp(os.fstat(stream.fileno())) != stamp:
             raise OSError("task reference source changed before open")
         if not reset and offset:
@@ -943,7 +944,7 @@ def publish_workspace_refs(home, *, task_id: str, run_id: str, root: Path, title
         return {"status": "unknown", "code": "FileNotFoundError"}
     with terminal_json_path(state_path, retire_empty_lock=True) as retire:
         try:
-            with state_path.open("rb") as source:
+            with os.fdopen(open_private_regular(state_path), "rb") as source:
                 if max_bytes is not None:
                     if os.fstat(source.fileno()).st_size > max_bytes:
                         return {"status": "unknown", "code": "CANONICAL_STATE_EXCEEDS_BUDGET"}

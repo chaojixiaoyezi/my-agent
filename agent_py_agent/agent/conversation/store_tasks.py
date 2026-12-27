@@ -26,6 +26,7 @@ from ..common.json_io import (
     jsonl_lines,
     locked_json_path,
     observe_json_commit,
+    read_private_text,
     terminal_json_path,
     verified_json_commit,
     workspace_pin_owner,
@@ -368,7 +369,7 @@ def _read_task_link(
             if committed is not None:
                 text = committed[1]
             else:
-                text = _packed_link_text(resolved_path, packed) if gone else resolved_path.read_text(encoding="utf-8")
+                text = _packed_link_text(resolved_path, packed) if gone else read_private_text(resolved_path)
         except FileNotFoundError:
             if gone:
                 raise
@@ -581,7 +582,7 @@ def _sync_task_workspace_summary_status(
     status = str(state.get("status") or "UNKNOWN").strip().upper() or "UNKNOWN"
     # 这个函数会按行重写文件，所以边界必须与写回时用的 "\n" 一致：用 splitlines() 会把
     # 摘要正文里的 NEL/U+2028 等字符当成换行切开，重写时又被落成 LF——静默改写任务产物。
-    current_text = summary_path.read_text(encoding="utf-8")
+    current_text = read_private_text(summary_path)
     lines = jsonl_lines(current_text)
     next_lines: list[str] = []
     status_found = False

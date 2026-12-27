@@ -9,6 +9,7 @@ import errno
 import hashlib
 import json
 import logging
+import os
 import sqlite3
 import stat
 import time
@@ -391,7 +392,7 @@ def _materialize_promoted_workspace(
         _set_current_task_workspace(
             agent,
             attrs,
-            resolve_access_path(Path(workspace).expanduser()),
+            Path(os.path.abspath(Path(workspace).expanduser())),
         )
     store = getattr(agent, "conversation_store", None)
     if store is None:
@@ -1365,7 +1366,9 @@ def _selected_task_workspace(value: object) -> Path | None:
     if not text:
         return None
     try:
-        path = resolve_access_path(Path(text).expanduser())
+        path = Path(os.path.abspath(Path(text).expanduser()))
+        if resolve_access_path(path) != path:
+            return None
     except OSError:
         return None
     return path if path.exists() else None
