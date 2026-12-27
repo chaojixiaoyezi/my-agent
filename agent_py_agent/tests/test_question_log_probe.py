@@ -41,7 +41,7 @@ def test_no_file_probe_for_small_commits_and_larger_peer_seen(tmp_path, monkeypa
                 with kept_files.transaction(root, scope=scope, durable=False) as db:
                     db.execute("UPDATE history SET body=? WHERE id=1", (bytes([i]),))
             assert not notified
-            if sqlite3.sqlite_version_info >= (3, 51, 0):
+            if sqlite3.sqlite_version_info >= (3, 53, 1):
                 assert not stats
             else:
                 assert len(stats) == 3
@@ -52,3 +52,25 @@ def test_no_file_probe_for_small_commits_and_larger_peer_seen(tmp_path, monkeypa
             assert peer.execute("SELECT body FROM history WHERE id=2").fetchone() == (b"\x11",)
     finally:
         kept_files.close_connections(root, scope=scope)
+
+
+@pytest.mark.parametrize("n", (4500, 45000))
+def test_read_frames_does_not_copy_and_old_driver_does_not_issue_pragma(tmp_path, monkeypatch, n):
+    path = tmp_path / "history.db"
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("CREATE TABLE history(id INTEGER PRIMARY KEY)")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+        before = path.stat().st_size
+        db.execute("WITH RECURSIVE h(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM h WHERE i<?) "
+                   "INSERT INTO history SELECT i FROM h", (n,))
+        if sqlite3.sqlite_version_info >= (3, 53, 1):
+            assert sqlite_pool.committed_wal_frames(db) > 0
+            assert path.stat().st_size == before
+        sql = []
+        db.set_trace_callback(sql.append)
+        monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 51, 0))
+        assert sqlite_pool.committed_wal_frames(db) is None
+        assert sql == []
+        assert path.stat().st_size == before

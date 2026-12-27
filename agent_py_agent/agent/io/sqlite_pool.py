@@ -1770,8 +1770,8 @@ def wal_checkpoint_due(path: Path) -> bool:
 
 
 def committed_wal_frames(conn) -> int | None:
-    # 旧版会将不认识的 NOOP 当成 PASSIVE，在提交者线程里回填，不能试探。
-    if sqlite3.sqlite_version_info < (3, 51, 0) or conn.in_transaction:
+    # 本机 3.51.0 会把 NOOP 当成 PASSIVE 并回填全部页。只对验证过的 3.53.1 及以上走只查帧数的入口。
+    if sqlite3.sqlite_version_info < (3, 53, 1) or conn.in_transaction:
         return None
     with closing(conn.execute("PRAGMA main.wal_checkpoint(NOOP)")) as cursor:
         cursor.row_factory = None
