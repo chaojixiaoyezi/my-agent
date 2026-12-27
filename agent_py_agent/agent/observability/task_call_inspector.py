@@ -502,6 +502,7 @@ def bind_model_call_telemetry(ledger: object, call_id: str, agent: object, param
 # 函数用途: 将完成、失败或超时的调用及组装/轮间耗时写入任务详情，IO失败只丢可选遥测。
 def record_model_call_telemetry(
     ledger: object, record: object, *, join_owner: tuple[Path, str] | None = None,
+    insert_call: Callable[[sqlite3.Connection], bool] | None = None,
 ) -> Callable[[sqlite3.Connection], None] | None:
     """独立入口直接记轮次。同户调用记录要合并提交时，只准备好排队动作，暂不消费绑定。"""
     try:
@@ -510,11 +511,14 @@ def record_model_call_telemetry(
         with _MODEL_SCOPE_LOCK:
             # absent: 未绑定任务的探测调用没有轮次。
             scopes = getattr(ledger, "_telemetry_call_scopes", {})
-            scope = scopes.get(record.call_id) if join_owner is not None else scopes.pop(record.call_id, None)
+            scope = scopes.get(record.call_id)
+            pending_call = scope.get("pending_call") if scope is not None else None
+            if scope is not None and join_owner is None and pending_call is None:
+                del scopes[record.call_id]
         if scope is None or record.run_id != scope["run_id"]:
             return
+        root = Path(scope["home_dir"])
         if join_owner is not None:
-            root = Path(scope["home_dir"])
             if (root, scope["owner_id"]) != join_owner or waiting_rounds._place(root) != root:
                 return
         prompt_tokens = max(0, int(record.accounted_input_tokens if record.status == "finished" else record.input_tokens))
@@ -550,22 +554,32 @@ def record_model_call_telemetry(
         inspector = TaskCallInspector(scope["home_dir"], owner_id=scope["owner_id"], cold_segment_period=scope["cold_period"],
                                       cold_segment_max_bytes=scope["cold_bytes"])
         task_id = scope["task_id"]
-        if join_owner is None:
+        if join_owner is None and pending_call is None:
             inspector.note_round(task_id, data)
             return
         row, options = inspector._checked_round(task_id, data)
         body = waiting_rounds.round_body(redact_sensitive_value(row), options)
+
+        def committed():
+            with _MODEL_SCOPE_LOCK:
+                if scopes.get(record.call_id) is scope:
+                    del scopes[record.call_id]
+
+        if join_owner is None:
+            # 首终态和明细曾经一起入库。整笔撤回后，照常到来的遥测通知负责同时落下这两份。
+            waiting_rounds.hold_with_call(root, task_id, body, pending_call, committed)
+            return
     # keep: TASK_ROUND_NOT_RECORDED 只跳过这一轮可选明细，保留原调用记录及用量。
     except (AttributeError, KeyError, ValueError, TypeError, RecursionError, OverflowError, OSError, sqlite3.Error) as exc:
         _LOG.warning("TASK_ROUND_NOT_RECORDED 请核对任务绑定和明细格式：%s", type(exc).__name__)
         return
 
-    # 第一份写成才取走绑定。并发迟到通知若已先取走，不得排第二份。
+    # 释放保存点还不算提交。先保留同户的写入动作，外层确认后才取走这一次绑定。
     def append(conn):
         with _MODEL_SCOPE_LOCK:
             if scopes.get(record.call_id) is not scope:
                 return
-            del scopes[record.call_id]
-        waiting_rounds.hold_in_tx(conn, root, task_id, body)
+            scope["pending_call"] = insert_call
+        waiting_rounds.hold_in_tx(conn, root, task_id, body, committed=committed)
 
     return append

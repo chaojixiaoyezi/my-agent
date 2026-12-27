@@ -328,6 +328,21 @@ def make_record_sink(agent):
             'started_at': max(0, clock_offset + record.started_at),
             'finished_at': max(0, clock_offset + terminal_at), 'created_at': time.time(),
         }
+        # absent: 沿用未声明保留行数的宿主配置默认值。
+        max_rows = max(0, int(getattr(config, 'llm_call_records_max_rows', 50000)))
+        columns = ','.join(payload)
+        statement = f'INSERT OR IGNORE INTO llm_call_records ({columns}) VALUES ({",".join("?" for _ in payload)})'
+        values = tuple(payload.values())
+
+        def insert_call(db) -> bool:
+            inserted = db.execute(statement, values)
+            # 忽略重复回执时 lastrowid 仍可能指向上次写入。
+            if not inserted.rowcount:
+                return False
+            if inserted.lastrowid % (max_rows // 100 + 1) == 0:
+                _prune(db, owner_id, max_rows)
+            return True
+
         with _record_database(paths.owner_home_dir) as conn:
             from ...contracts.model_call_ledger import ModelCallLedger
             from ...runtime_db.schema import RuntimeWriteFence
@@ -341,16 +356,9 @@ def make_record_sink(agent):
                     from ...observability.task_call_inspector import record_model_call_telemetry
 
                     append_round = record_model_call_telemetry(
-                        ledger, record, join_owner=(Path(paths.owner_home_dir).absolute(), owner_id))
-            columns = ','.join(payload)
-            inserted = conn.execute(f'INSERT OR IGNORE INTO llm_call_records ({columns}) VALUES '
-                                    f'({",".join("?" for _ in payload)})', tuple(payload.values()))
-            # 忽略重复回执时 lastrowid 仍可能指向上次写入。
-            if inserted.rowcount:
-                # absent: 沿用未声明保留行数的宿主配置默认值。
-                max_rows = max(0, int(getattr(config, 'llm_call_records_max_rows', 50000)))
-                if inserted.lastrowid % (max_rows // 100 + 1) == 0:
-                    _prune(conn, owner_id, max_rows)
+                        ledger, record, join_owner=(Path(paths.owner_home_dir).absolute(), owner_id),
+                        insert_call=insert_call)
+            insert_call(conn)
             if append_round is not None:
                 _queue_round(conn, paths.owner_home_dir, record.call_id, append_round)
 

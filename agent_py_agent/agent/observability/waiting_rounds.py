@@ -42,7 +42,18 @@ def round_body(round_data: dict, options: dict) -> bytes:
     return pack(json.dumps({"options": options, "round": round_data}, ensure_ascii=False).encode("utf-8"))
 
 
-def hold_in_tx(conn, owner_root: Path, task_id: str, body: bytes) -> None:
+def hold_with_call(owner_root: Path, task_id: str, body: bytes, insert_call, committed) -> None:
+    if _place(owner_root) != owner_root:
+        return
+    with kept_files.transaction(owner_root, scope="user", durable=False) as conn:
+        # 并发或迟到的通知只在本笔确实补进调用时排队。调用号在个人库内唯一。
+        if insert_call(conn):
+            hold_in_tx(conn, owner_root, task_id, body, committed=committed)
+
+
+def hold_in_tx(conn, owner_root: Path, task_id: str, body: bytes, *, committed=None) -> None:
+    if committed is not None:
+        kept_files.after_commit(owner_root, committed, scope="user")
     held = conn.execute("INSERT INTO telemetry_rounds_waiting(task_id, body) VALUES (?, ?)",
                         (task_id, body)).lastrowid
     if held % _GROUP_ROUNDS_COUNT == 0:
