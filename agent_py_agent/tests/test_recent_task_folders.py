@@ -5,7 +5,9 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.common import step_looks
-from agent_py_agent.agent.gateway_parts.request_context import _existing_gateway_workspace_path as locate
+from agent_py_agent.agent.gateway_parts.request_context import (
+    _existing_gateway_workspace_path as locate,
+)
 
 
 @pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/member"])
