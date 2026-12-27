@@ -49,7 +49,6 @@ def _project_binding(current, params):
 
 
 def _promote_and_project(agent, params):
-    from ..agent_core.runtime.loop_models import RunParams
     from ..runtime_context import current_subagent_run_id
 
     link = promote_current_conversation_task(agent)
@@ -57,7 +56,8 @@ def _promote_and_project(agent, params):
         return None
     current = agent._current_run_params
     _project_binding(current, params)
-    if (isinstance(current, RunParams) and not current_subagent_run_id(agent) and link.task_path
+    # absent: 只有声明了宿主回执槽的运行参数才接收回执，独立能力入口只需同步任务投影。
+    if (hasattr(current, "work_tool_binding") and not current_subagent_run_id(agent) and link.task_path
             and current.task_attributes.get(CONVERSATION_TASK_TURN_ACTIVE_ATTR) is True):
         store = agent.conversation_store
         versions = _work_versions(store, link.task_id, link.task_path)
@@ -143,9 +143,9 @@ def promote_work_tool(agent, params):
     """每个工具仍过原活动回合门。回执只证明本轮已经发表身份，不授予访问权。"""
     # absent: 独立工具可能没有会话运行参数，第一次晋升也没有回执。
     current = getattr(agent, "_current_run_params", None)
-    from ..agent_core.runtime.loop_models import RunParams
 
-    if not isinstance(current, RunParams) or not isinstance(current.work_tool_binding, _WorkToolBinding):
+    # absent: 独立工具和首次工作工具都尚未取得本次宿主晋升回执。
+    if not isinstance(getattr(current, "work_tool_binding", None), _WorkToolBinding):
         return promote_conversation_task_for_run(agent, params)
 
     def verify():
