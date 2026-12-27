@@ -399,3 +399,56 @@ def test_own_close_advances_existing_history_proof(tmp_path, kind, monkeypatch):
             assert len(probes) == counts[-1] + 1
             assert index.membership(frozenset([key, row["run_id"]])) == (frozenset([key, row["run_id"]]), True)
     assert counts == [0, 0], counts
+
+
+@pytest.mark.parametrize("kind", ("main", "user"))
+def test_recovery_follows_own_claim_and_not_foreign_changes(tmp_path, kind, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.scheduler import repository
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage, SchedulerTickProgress
+    from agent_py_agent.tests.test_hist_index import _calls
+
+    counts = []
+    for n in (300, 3000):
+        root = tmp_path / str(n)
+        _, repo, _, job = _history_case(root, kind, n)
+        run = repo.reserve_manual_run(job["job_id"], now=940)
+        key = run["run_id"]
+        assert repo._advance_history_index_slice(deadline=time.monotonic() + 2)["complete"]
+        sources, lookups = [], []
+        active_source, locate = repo._tick_store_source, repo._history_terminal_runs
+
+        def source(*, asset_lock=True):
+            sources.append(1)
+            return active_source(asset_lock=asset_lock)
+
+        def lookup(store, **options):
+            lookups.append(1)
+            return locate(store, **options)
+
+        def recover(now):
+            deadline = time.monotonic() + 2
+            with repository.scheduler_tick_deadline(deadline):
+                page = SchedulerTickPage(deadline, 16)
+                page.discovery = active_source(asset_lock=False)
+                return repo.recover_interrupted_executions(now=now, page=page)
+
+        assert not recover(941)
+        assert key in repo._recovery_history_absent[1]
+        claim = repo.claim_run(key, now=run["dispatch_after"], lease_seconds=120)
+        repo.mark_run_running(key, claim["claim_id"], now=990)
+        with monkeypatch.context() as patch:
+            patch.setattr(repo, "_tick_store_source", source)
+            patch.setattr(repo, "_history_terminal_runs", lookup)
+            assert not recover(991)
+            progress = SchedulerTickProgress()
+            with _calls(root) as files:
+                assert not progress._has_pending_asset_batch(repo)
+            counts.append((len(sources), len(lookups), sum(files.values())))
+            other = _other_writer(repo)
+            terminal = repository._terminal_run_payload(claim, repository.SchedulerRunFinish(status="done", now=992), now=992)
+            other._history_index.append([terminal])
+            assert recover(993) == [key]
+            assert repo.get_active_run(key) is None
+    assert counts == [(0, 0, 1), (0, 0, 1)], counts

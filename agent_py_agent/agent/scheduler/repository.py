@@ -1526,7 +1526,7 @@ class _SchedulerReservationOperations:
             if page.expired():
                 return []
             if sweep.inputs is None:
-                source = self._tick_store_source(asset_lock=False)
+                source = self._tick_discovery_source(page)
                 sweep.inputs = (
                     source, source.editable_rows(),
                     self._tick_active_runs(source, {candidate_job(key) for key in candidates}),
@@ -2995,10 +2995,12 @@ class _SchedulerStoreSupport:
 
     def _tick_store_source(self, *, asset_lock=True):
         """调度拍内复用一代原账本。选中记录修改前由原事务校验文件指纹。"""
-        cached = self._tick_source_candidate()
-        if (cached is not None and cached.committed_generation is None
-                and self._claim_store_generation() == cached.generation and self._bounded_store_source is cached):
-            return cached
+        cached = self._bounded_store_source
+        if cached is not None and cached.committed_generation is None:
+            cached = self._tick_source_candidate()
+            if (cached is not None and cached.committed_generation is None
+                    and self._claim_store_generation() == cached.generation and self._bounded_store_source is cached):
+                return cached
         committed = self._active_committed_generation()
         if committed is not None and not self._foreign_asset_batch_visible():
             if cached is not None and cached.committed_generation is committed:
@@ -3027,12 +3029,12 @@ class _SchedulerStoreSupport:
         self._last_tick_idle_summary = _summarize_store_idle_eligibility(generation, store)
         return source
 
-    def _tick_discovery_source(self, page):
+    def _tick_discovery_source(self, page, *, asset_lock=False):
         """仅供候选发现；消费、执行和变更不接收页内提示。"""
         source = getattr(page, "discovery", None)
         if source is not None and source is self._bounded_store_source and source.store["owner"] == self.owner:
             return source
-        return self._tick_store_source(asset_lock=False)
+        return self._tick_store_source(asset_lock=asset_lock)
 
     def _tick_store_view(self, page=None):
         if _SCHEDULER_TICK_DEADLINE.get() is None:
@@ -3827,6 +3829,25 @@ class _SchedulerStoreSupport:
             commit_bundle=bundle,
         )
 
+    def _carry_recovery_absence(self, bundle, committed):
+        """只沿本次提交未改变的历史匹配条件移交阴性结果。历史、索引与期限仍由恢复页现查。"""
+        previous = self._recovery_history_absent
+        base = bundle.base_generation
+        if (not previous or base is None or previous[0][0] != base.generation
+                or len(bundle.changed_runs) > STORAGE_LANE_SLICE_ENTRIES):
+            return
+        (_, stamp, proof), known = previous
+        for key in bundle.changed_runs:
+            if key not in known:
+                continue
+            old = base.due_state.run_parsed.get(key)
+            new = committed.due_state.run_parsed.get(key)
+            # 只有两边都是已校验的活跃记录才不涉及旧版 unknown 的代次匹配。
+            if (old is None or new is None or old["run_id"] != key
+                    or any(old.get(k) != new.get(k) for k in ("run_id", "job_id", "thread_id", "origin_thread_id"))):
+                return
+        self._recovery_history_absent = (committed.generation, stamp, proof), known
+
     def _install_committed_generation_unlocked(
         self, store: dict[str, Any], prepared: _SchedulerStoreEncoding
     ) -> str | None:
@@ -3876,6 +3897,7 @@ class _SchedulerStoreSupport:
             jobs_map.mark_committed(frozen["jobs"], committed)
         if isinstance(runs_map, _TrackedTable):
             runs_map.mark_committed(frozen["runs"], committed, committed.due_state.runs_by_job)
+        self._carry_recovery_absence(bundle, committed)
         tick_source = committed.tick_source() if _SCHEDULER_TICK_DEADLINE.get() is not None else None
         with self._store_payload_cache_lock:
             discarded = self._cached_store_entry, self._committed_generation, self._bounded_store_source

@@ -250,7 +250,8 @@ def _prepare_recovery_batch(repository, page, candidates):
     if batch is not None and batch.history is not None and batch.history[0] == stamp:
         return True
     if batch is None or batch.history is not None:
-        source = repository._tick_store_source()
+        # 这一页已读过的原账只供观察。提交前仍由 _recover_key 在原写锁下核代次、历史和续租。
+        source = repository._tick_discovery_source(page, asset_lock=True)
         selected = {key: source.store["runs"].get(key) for key in candidates}
         claims = {
             key: str(row.get("claim_id") or "") for key, row in selected.items()
