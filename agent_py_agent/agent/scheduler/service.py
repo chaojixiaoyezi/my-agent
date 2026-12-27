@@ -26,6 +26,7 @@ from ..io.sqlite_scope import sqlite_owner_lane
 from ..runtime_errors import DataCorruptionError
 from ..settings.defaults import default_config_int
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
+from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 from . import watchdog
 from .active_run_closeout import settle_stale_waiting, waiting_completion_pending
 from .due_index import SchedulerDueIndexError
@@ -348,7 +349,7 @@ class SchedulerService:
     def has_schedule_book(self) -> bool:
         return self.repository._fast_store_stat_signature() is not None
 
-    def _closed_schedule_idle(self, progress, repo, now):
+    def _closed_schedule_idle(self, progress, repo, now, deadline):
         summary = repo._last_tick_idle_summary
         if (summary is None or not summary.closed or now >= summary.min_due
                 or progress.pending() or progress.cancel_retries or progress.settle_retries
@@ -369,20 +370,20 @@ class SchedulerService:
                        for thread in scheduler_job_thread_ids(job)):
                     return False
             with closing(self.conversation_store.wakes.planning_pending_cursor()) as cursor:
-                if cursor.page(limit=1, deadline=progress._attention_scan_after) or not cursor.done or cursor.had_read_error:
+                if cursor.page(limit=1, deadline=deadline) or not cursor.done or cursor.had_read_error:
                     return False
             return repo._last_tick_idle_summary is summary
         except (OSError, sqlite3.Error):  # keep: 判空读失败时仍派原调度阶段，沿原错误码和退避报告具体故障。
             return False
 
-    def _verify_service_idle_state(self, progress, *, now: float) -> bool:
+    def _verify_service_idle_state(self, progress, *, now: float, deadline: float) -> bool:
         state = self.__dict__.get("_service_idle_state")
         repo = self.repository
         if not isinstance(repo, SchedulerRepository):
             return False
         if state is None or repo._inproc_mutation_seq != state[1]:
             self._service_idle_state = None
-            return self._closed_schedule_idle(progress, repo, now)
+            return self._closed_schedule_idle(progress, repo, now, deadline)
         store_stat, _, history_token, min_due, attention_seen, has_jobs, generation = state
         if (progress.pending()
                 or progress.cancel_retries
@@ -405,7 +406,6 @@ class SchedulerService:
         return True
 
     def prepare_tick_slice(self, *, now, deadline, limit, notify=None, direct_history=False) -> list[str]:
-        from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
         from .dispatch import SchedulerTickProgress
 
         deadline = min(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0)
@@ -413,7 +413,7 @@ class SchedulerService:
         if progress is None:
             progress = self._tick_progress = SchedulerTickProgress()
         if notify is None and (progress._try_idle_fast_path(self, self.repository, now=now)
-                               or self._verify_service_idle_state(progress, now=now)):
+                               or self._verify_service_idle_state(progress, now=now, deadline=deadline)):
             check = self._begin_due_check()
             if check is not None:
                 check.empty = True
@@ -432,11 +432,12 @@ class SchedulerService:
 
     # 函数用途: 规划线程只读同一空闲证明；已证明空闲的 owner 不必提交调度车道。
     def tick_slice_idle(self, *, now) -> bool:
+        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
         progress = self.__dict__.get("_tick_progress")
         check = self._begin_due_check()
         idle = progress is not None and (
             progress._try_idle_fast_path(self, self.repository, now=now)
-            or self._verify_service_idle_state(progress, now=now)
+            or self._verify_service_idle_state(progress, now=now, deadline=deadline)
         )
         if check is not None:
             check.empty = idle
