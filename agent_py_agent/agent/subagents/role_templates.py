@@ -19,7 +19,7 @@ from typing import Any
 
 from ..common.nofollow_fs import read_bytes_beneath
 from ..common.owner_memory import MEMORY_WRITE_TOOLS
-from ..common.step_looks import require_unlinked_directory
+from ..common.step_looks import require_owner_directory
 from ..common.value_parsing import StringListOptions, string_list
 from ..tooling.write_boundary import WRITE_TOOL_ORDER
 
@@ -253,7 +253,7 @@ def _template_sources_fingerprint(directories: list[Path], excluded: set[Path]) 
     entries, issues = [], []
     for directory in directories:
         try:
-            require_unlinked_directory(directory)
+            require_owner_directory(directory)
         except OSError as exc:
             issues.append(RoleTemplateIssue("", str(directory), str(exc)))
             continue

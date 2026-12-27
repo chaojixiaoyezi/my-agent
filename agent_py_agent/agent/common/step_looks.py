@@ -17,7 +17,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TypeVar
 
-from ..path_access_policy import is_real_path
+from ..path_access_policy import is_real_path, owner_home_containing
 from .nofollow_fs import NoFollowPathError
 from .settled_files import (
     kind_now,
@@ -336,17 +336,23 @@ def path_chain(target: Path, *, fresh: bool = False, root: Path | None = None) -
             return
 
 
-def require_unlinked_directory(directory: Path) -> None:
-    """文件身份没变也可能是父目录被换成了指向原目录的链接。"""
+def require_owner_directory(directory: Path) -> Path | None:
+    """部署根可以经链接到达。只在个人目录内拒绝换链，即使链接仍指向原件。"""
     target = directory.absolute()
+    for index, part in enumerate(target.parts):
+        if part.casefold() == "owners" and (home := owner_home_containing(target, Path(*target.parts[:index]))):
+            break
+    else:
+        return None
     if is_real_path(target):
-        return
+        return home
     try:
-        for level, info in path_chain(target, fresh=True):
+        for level, info in path_chain(target, root=home, fresh=True):
             if stat.S_ISLNK(info.st_mode):
                 raise NoFollowPathError(f"目录经过符号链接，未读取文件，请恢复原目录 {level}")
     except FileNotFoundError:  # absent: 确认到首个缺失位置即可，文件是否存在仍由读口判定。
-        return
+        return home
+    return home
 
 
 def step_is_real(target: Path, *, strict: bool = False, directory: bool = False) -> bool:

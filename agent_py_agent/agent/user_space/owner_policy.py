@@ -658,7 +658,7 @@ def _checked_policy_bytes(path, anchor, parts) -> bytes | None:
         return read_bytes_beneath(anchor, parts, max_bytes=1_048_576)
 
     try:
-        step_looks.require_unlinked_directory(path.parent)
+        step_looks.require_owner_directory(path.parent)
         return settled_bytes(path, read, checked=True)
     except FileNotFoundError:
         return read(path)
