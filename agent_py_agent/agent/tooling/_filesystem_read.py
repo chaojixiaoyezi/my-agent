@@ -288,10 +288,9 @@ class FileSystemTool(BaseTool):
         if frozen is not None and frozen.includes_replaced_root(candidate):
             raise PathAccessError("本轮受理的附加工作目录已变化，请重新确认目录。", "PATH_OUTSIDE_WORKSPACE")
         try:
-            candidate = candidate.resolve(strict=False)
+            candidate, decision = self.path_access_policy.resolve_for_read(candidate, self.granted_external_roots)
         except (OSError, RuntimeError, ValueError) as exc:
             raise ValueError("路径解析失败，请检查路径是否有效。") from exc
-        decision = self.check_path_access(candidate)
         if decision.allowed:
             return candidate
         hint = self._verified_typo_hint(raw_text, candidate)

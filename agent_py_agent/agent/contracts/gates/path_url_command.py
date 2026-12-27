@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from ...common.value_parsing import text_value as _text
-from ...path_access_policy import PathAccessPolicy
+from ...path_access_policy import PathAccessPolicy, resolve_access_paths
 from ..file_write_policy import WRITE_TOOL_NAMES
 from .command_policy import evaluate_command_policy
 from .models import GateDecision, GateFinding
@@ -58,7 +58,7 @@ class PathFindingRequest:
 # 函数用途: 合并客观路径、URL 和命令拒绝，保证已开启私网的调用不会被旧默认误挡。
 def evaluate_path_url_command_gate(facts: PathUrlCommandFacts) -> GateDecision:
     data = facts.payload if isinstance(facts.payload, Mapping) else {}
-    roots = _normalized_roots(facts.workspace_root, facts.workspace_roots)
+    roots = list(resolve_access_paths(Path(raw) for raw in (facts.workspace_root, *(facts.workspace_roots or ()))))
     path_policy = PathAccessPolicy.from_values(
         mode=facts.path_access_mode,
         dangerous_roots=facts.path_dangerous_roots,
@@ -147,10 +147,11 @@ def _path_finding(request: PathFindingRequest) -> GateFinding | None:
         return None
     target = Path(text)
     candidate = target if target.is_absolute() else request.roots[0] / target
-    resolved = _resolve_path(candidate)
-    if resolved is None:
+    try:
+        resolved, decision = request.path_policy.resolve_for_read(candidate)
+    except (OSError, RuntimeError, ValueError):
         return GateFinding("PATH_RESOLUTION_FAILED", evidence={"field": request.field})
-    decision = request.path_policy.check(resolved)
+    inside = any(resolved.is_relative_to(root) for root in request.roots)
     if not decision.allowed:
         # An owner-scoped agent may receive a workspace outside its managed owner home
         # through the trusted runtime boundary (for example an explicit CLI project).
@@ -159,7 +160,7 @@ def _path_finding(request: PathFindingRequest) -> GateFinding | None:
         # decisions retain their dedicated hard denials.
         if (
             decision.code == "PATH_OWNER_SCOPE_BLOCKED"
-            and _under_any_root(resolved, request.roots)
+            and inside
         ):
             workspace_policy = PathAccessPolicy.from_values(
                 mode=request.path_policy.mode,
@@ -175,8 +176,8 @@ def _path_finding(request: PathFindingRequest) -> GateFinding | None:
             })
     if (
         request.tool_name not in WRITE_TOOL_NAMES
-        and not _under_any_root(resolved, request.roots)
-        and _lexically_under_any_root(candidate, request.roots)
+        and not inside
+        and any(candidate.absolute().is_relative_to(root) for root in request.roots)
     ):
         return GateFinding("PATH_SYMLINK_ESCAPE_BLOCKED", evidence={"field": request.field, "resolved_path": str(resolved)})
     return None
@@ -233,50 +234,12 @@ def _command_findings(field: str, value: object, allow_shell_operators: bool, al
     ]
 
 
-def _normalized_roots(workspace_root: Path, workspace_roots: list[Path] | None) -> list[Path]:
-    raw = [workspace_root, *(workspace_roots or [])]
-    roots: list[Path] = []
-    for root in raw:
-        resolved = Path(root).resolve(strict=False)
-        if resolved not in roots:
-            roots.append(resolved)
-    return roots or [Path.cwd().resolve(strict=False)]
-
-
 def _matching_fields(data: Mapping[object, object], names: Collection[str]) -> list[tuple[object, object]]:
     return [(key, value) for key, value in data.items() if str(key) in names]
 
 
 def _matching_values(data: Mapping[object, object], names: Collection[str]) -> list[tuple[str, object]]:
     return [(str(key), item) for key, value in _matching_fields(data, names) for item in _iter_values(value)]
-
-
-def _resolve_path(path: Path) -> Path | None:
-    try:
-        return path.resolve(strict=False)
-    except (OSError, RuntimeError):
-        return None
-
-
-def _under_any_root(path: Path, roots: list[Path]) -> bool:
-    candidate = path.resolve(strict=False)
-    for root in roots:
-        try:
-            candidate.relative_to(root)
-            return True
-        except ValueError:
-            continue
-    return False
-
-
-def _lexically_under_any_root(path: Path, roots: list[Path]) -> bool:
-    for root in roots:
-        try:
-            path.absolute().relative_to(root)
-            return True
-        except ValueError:
-            continue
-    return False
 
 
 def _checked_field_names(data: Mapping[object, object]) -> list[str]:

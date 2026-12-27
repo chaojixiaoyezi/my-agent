@@ -355,14 +355,14 @@ class PathAccessPolicy:
     def check(self, path: str | Path) -> PathAccessDecision:
         return self._check_target(path)[1]
 
-    def _resolve_target(self, path: str | Path) -> Path:
+    def _resolve_target(self, path: str | Path) -> tuple[Path, Path]:
         resolved, verified_parent = _resolve_access_leaf(Path(path).expanduser(), self.agent_home_root)
-        return resolved if verified_parent else _canonical_host_path(resolved, self.agent_home_root)
+        return resolved, resolved if verified_parent else _canonical_host_path(resolved, self.agent_home_root)
 
     def _check_target(self, path: str | Path) -> tuple[Path | None, PathAccessDecision]:
         """保留读门核验的同一目标，写门和墙外授权不再用原拼写重新解析。"""
         try:
-            resolved = self._resolve_target(path)
+            _, resolved = self._resolve_target(path)
         except (OSError, RuntimeError, ValueError):
             return None, PathAccessDecision(False, "PATH_RESOLUTION_FAILED", "路径解析失败，请检查路径是否有效。")
         return resolved, self._read_decision(resolved)
@@ -402,7 +402,7 @@ class PathAccessPolicy:
     # 函数用途: 目标是宿主配置时返回 PATH_HOST_CONFIG_WRITE_BLOCKED，是宿主运行状态时返回 PATH_HOST_STATE_WRITE_BLOCKED。
     def host_write_decision(self, path: str | Path) -> PathAccessDecision:
         try:
-            resolved = self._resolve_target(path)
+            _, resolved = self._resolve_target(path)
         except (OSError, RuntimeError, ValueError):
             return PathAccessDecision(False, "PATH_RESOLUTION_FAILED", "路径解析失败，请检查路径是否有效。")
         return self._host_write_decision(resolved)
@@ -502,7 +502,7 @@ class PathAccessPolicy:
     # 函数用途: 返回路径所在的宿主托管存储根；不在其中返回 None。
     def host_managed_store(self, path: str | Path) -> Path | None:
         try:
-            resolved = self._resolve_target(path)
+            _, resolved = self._resolve_target(path)
         except (OSError, RuntimeError, ValueError):
             return None
         return self._business_aggregate_store_of(resolved) or self._host_managed_store_of(resolved)
@@ -559,17 +559,26 @@ class PathAccessPolicy:
         self, resolved: Path, granted_external_roots: tuple[Path, ...],
         *, external_policy: PathAccessPolicy | None = None,
     ) -> PathAccessDecision:
-        target, decision = self._check_target(resolved)
-        if target is None or decision.code != "PATH_OWNER_SCOPE_BLOCKED":
-            return decision
-        if not any(_is_relative_to(target, root) for root in granted_external_roots):
-            return decision
+        try:
+            return self.resolve_for_read(resolved, granted_external_roots, external_policy=external_policy)[1]
+        except (OSError, RuntimeError, ValueError):
+            return PathAccessDecision(False, "PATH_RESOLUTION_FAILED", "路径解析失败，请检查路径是否有效。")
+
+    def resolve_for_read(self, path: Path, granted_external_roots: tuple[Path, ...] = (),
+                         *, external_policy: PathAccessPolicy | None = None) -> tuple[Path, PathAccessDecision]:
+        """同一次现场解析交出实际访问位置与裁决。宿主别名仅用于裁决，保留调用方的路径拼写。"""
+        resolved, target = self._resolve_target(path)
+        decision = self._read_decision(target)
+        if decision.code != "PATH_OWNER_SCOPE_BLOCKED" or not any(
+                target.is_relative_to(root) for root in granted_external_roots):
+            return resolved, decision
         policy = external_policy or PathAccessPolicy.from_values(
             mode=self.mode, dangerous_roots=self.dangerous_roots, agent_home_root=self.agent_home_root,
             host_exclusive_roots=self.host_exclusive_roots, workspace_roots=self.workspace_roots,
             business_aggregate_roots=self.business_aggregate_roots,
         )
-        return policy._read_decision(target) if policy.agent_home_root == self.agent_home_root else policy.check(target)
+        decision = policy._read_decision(target) if policy.agent_home_root == self.agent_home_root else policy.check(target)
+        return resolved, decision
 
     # LLM: 在my-agent数据根内执行多租户owner级隔离裁决，仅放行当前owner私有子树与只读共享资源目录。
     # 函数用途: 判断目标路径在多用户owner隔离围栏内是否允许访问。
@@ -930,8 +939,7 @@ def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) ->
     links: set[str] = set()
     settled = sys.modules.get(f"{__package__}.common.settled_files")
     if settled is not None and "kinds_now" in vars(settled) and os.name == "posix":
-        if NAME_ONLY:
-            memo.setdefault("/", Path("/"))
+        memo.setdefault("/", Path("/"))
         groups: dict[Path, list[Path]] = {}
         for raw in paths.values():
             if raw.anchor == "/" and raw.name and ".." not in raw.parts:

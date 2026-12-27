@@ -7,14 +7,18 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent import path_access_policy as policy
 from agent_py_agent.agent.agent_core._tool_loop_service import _conversation_visible_write_roots
 from agent_py_agent.agent.capability.agents_source_files import AgentsContractError, read_source_bytes, source_descriptor
 from agent_py_agent.agent.common import step_looks as looks
 from agent_py_agent.agent.common.home_paths import canonical_task_root
+from agent_py_agent.agent.contracts.gates.path_url_command import PathUrlCommandFacts, evaluate_path_url_command_gate
 from agent_py_agent.agent.conversation.workspace_paths import validated_durable_work_path
 from agent_py_agent.agent.io.sqlite_scope import release_idle_scope_connections
 from agent_py_agent.agent.runtime_db.recovery_guard import sqlite_wakeup
+from agent_py_agent.agent.tooling._filesystem_read import FileSystemAccessOptions, PathAccessError, ReadFileTool
 from agent_py_agent.agent.tooling.workspace_scopes import authoritative_workspace_scopes
+from agent_py_agent.agent.tooling.write_boundary import resolved_write_roots
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="需要真实目录句柄和符号链接")
 
@@ -57,7 +61,13 @@ def test_repointed_parent(owner, boundary):
     other.mkdir()
     (task / "file").write_bytes(b"mine")
     (other / "file").write_bytes(b"other")
+    tool = ReadFileTool(owner, 1024, access_options=FileSystemAccessOptions(owner_scope_root=str(owner)))
+    gate = PathUrlCommandFacts({"path": str(task / "file")}, owner, owner_scope_root=str(owner))
+    roots = {"allowed_write_roots": [str(task)]}
     with sqlite_wakeup():
+        assert tool.resolve_path(task / "file") == task / "file"
+        assert evaluate_path_url_command_gate(gate).allowed
+        assert resolved_write_roots(roots, owner) == [task]
         assert _views(owner, task) == ((f"workspace:{task}",), [str(task)])
         assert read_source_bytes(task / "file")[0] == b"mine"
         assert canonical_task_root(owner, task) == (owner / "runs", task)
@@ -66,6 +76,10 @@ def test_repointed_parent(owner, boundary):
             release_idle_scope_connections()
         subprocess.run([sys.executable, "-I", "-c",
                         "import os,sys; p,t=sys.argv[1:]; os.rename(p,p+'.old'); os.symlink(t,p)", task, other], check=True)
+        with pytest.raises(PathAccessError):
+            tool.resolve_path(task / "file")
+        assert not evaluate_path_url_command_gate(gate).allowed
+        assert resolved_write_roots(roots, owner) == [other]
         with pytest.raises(AgentsContractError):
             with source_descriptor(task / "file", writable=True):
                 pytest.fail("不能写入换链后的文件")
@@ -77,7 +91,28 @@ def test_repointed_parent(owner, boundary):
         if boundary != "step":
             assert _views(owner, task) == ((f"workspace:{other}",), [str(other)])
     with sqlite_wakeup():
+        with pytest.raises(PathAccessError):
+            tool.resolve_path(task / "file")
+        assert not evaluate_path_url_command_gate(gate).allowed
         assert _views(owner, task) == ((f"workspace:{other}",), [str(other)])
         with pytest.raises(AgentsContractError):
             read_source_bytes(task / "file")
         assert (other / "file").read_bytes() == b"other"
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_check_and_use_share_one_resolution(owner, monkeypatch, n):
+    path = owner / "runs/day/key/record"
+    path.touch()
+    tool = ReadFileTool(owner, 1024, access_options=FileSystemAccessOptions(owner_scope_root=str(owner)))
+    calls, resolve = Counter(), policy._resolve_access_leaf
+
+    def count(target, home):
+        calls[target] += 1
+        return resolve(target, home)
+
+    monkeypatch.setattr(policy, "_resolve_access_leaf", count)
+    with sqlite_wakeup():
+        for _ in range(n):
+            assert tool.resolve_path(path) == path
+    assert calls == {path: n}

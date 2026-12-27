@@ -8,6 +8,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..path_access_policy import resolve_access_path
+
 _OWNER_HOME_ALIAS_TOOL_NAMES = frozenset({
     "apply_patch",
     "edit_file",
@@ -210,7 +212,7 @@ def _resolved_path(raw: object, workspace_root: Path) -> Path | None:
         path = Path(text).expanduser()
         if not path.is_absolute():
             path = workspace_root / path
-        return path.resolve(strict=False)
+        return resolve_access_path(path)
     except (OSError, RuntimeError):
         return None
 
