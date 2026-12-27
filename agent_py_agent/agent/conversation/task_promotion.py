@@ -5,14 +5,18 @@ from __future__ import annotations
 模块用途: 建立可恢复运行身份并有界解析持久继任链；切走目录先中断旧代，真正换代才发表替代边，目录权限独立。
 """
 
+import errno
 import hashlib
 import json
+import logging
+import sqlite3
 import stat
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..path_access_policy import resolve_access_path
+from ..runtime_errors import DataCorruptionError
 from .authority import (
     CONVERSATION_BACKGROUND_WAKE_SIGNAL_IDS_ATTR,
     CONVERSATION_CANCELLATION_SCOPE_ATTR,
@@ -23,6 +27,20 @@ from .authority import (
     CONVERSATION_WORK_NAME_ATTR,
     CONVERSATION_WORKSPACE_TASK_ID_ATTR,
 )
+
+
+_LOGGER = logging.getLogger(__name__)
+_BIND_ERRORS = (ValueError, OSError, sqlite3.Error, DataCorruptionError)
+
+
+class WorkspacePreparationError(OSError):
+    """工具尚未执行，已提交的链接和身份由下一次激活继续使用。"""
+
+
+def _preparation_failed(task_id, exc):
+    _LOGGER.warning("工作区登记未完成 task=%s，保留已提交记录，工具未启动 %s: %s", task_id, type(exc).__name__, exc)
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EMFILE, errno.ENFILE):
+        raise WorkspacePreparationError(exc.errno, str(exc)) from exc
 
 
 # LLM: 原活动回合锁先于任务锁，覆盖晋升与本轮参数同步；不持锁调用模型，停止时沿原 InterruptedError 退出。
@@ -163,13 +181,13 @@ def promote_work_tool(agent, params):
             if (not _active_binding(store, task_id, attrs["conversation_thread_id"], binding.task_path)
                     or not _current_workspace(agent, current, task_id, binding.task_path)):
                 return None
-            return _promote_and_project(agent, params)
-        if (params.delivery_contract != current.delivery_contract
-                or _work_contract(agent, current) != binding.contract):
             # 子代理只追加进展时，链接和冻结身份没有变化，不再重新激活并抹掉已有进度。
             if versions[:2] != binding.versions[:2]:
                 return _promote_and_project(agent, params)
             current.work_tool_binding = replace(binding, versions=versions)
+        if (params.delivery_contract != current.delivery_contract
+                or _work_contract(agent, current) != binding.contract):
+            return _promote_and_project(agent, params)
         _project_binding(current, params)
         return True
 
@@ -278,7 +296,8 @@ def promote_current_conversation_task(
             host_message_context=bind_options.get("host_message_context"),
             new_workspace=reserve if plan else None,
         )
-    except (ValueError, OSError):  # keep: 绑定被拒时不得进入工作工具，原任务可能已提交，交给恢复入口核对。
+    except _BIND_ERRORS as exc:  # keep: 绑定被拒时不得进入工作工具，原任务可能已提交，交给恢复入口核对。
+        _preparation_failed(task_id, exc)
         return None
     # task_attributes 是本轮结构化状态；后续派工、wait、workspace writer 都从这里继承，
     # 不再从用户自然语言猜“是不是任务”。
@@ -354,7 +373,8 @@ def _materialize_promoted_workspace(
         from ..agent_core.run_task_workspace_writer import materialize_promoted_task_workspace
 
         workspace = materialize_promoted_task_workspace(agent, current, task_goal, birth=birth)
-    except OSError:
+    except OSError as exc:  # keep: 保留已写的身份和原链接，下一问在原位置补状态。
+        _preparation_failed(link.task_id, exc)
         return None
     if workspace is None:
         return None
@@ -393,7 +413,8 @@ def _materialize_promoted_workspace(
                 ),
             }
         )
-    except OSError:  # keep: 原任务已经存在，路径未确认时不得放行工具
+    except _BIND_ERRORS as exc:  # keep: 原任务已经存在，路径未确认时不得放行工具
+        _preparation_failed(link.task_id, exc)
         return None
 
 
