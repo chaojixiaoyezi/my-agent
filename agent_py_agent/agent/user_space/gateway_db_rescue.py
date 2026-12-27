@@ -11,6 +11,8 @@ import os
 import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 
 from ..common.json_io import _sync_parent_directory
@@ -51,8 +53,17 @@ def open_gateway_records(root: Path) -> None:
     # 同目录保留着原件时文件号不会复用。归档只在提交后开始，搬到一半重启也能接上余下的文件。
     aside = db.with_name(f"{db.name}.damaged-{pending.stat().st_ino}")
     if not _has_sidecar(aside):
-        with closing(_readable_rows(pending)) as rows:
-            back = kept_files.put_back_rows(root, rows)
+        from .gateway_rescue_facts import restore_facts
+
+        back = 0
+        # 正文先入库，随后才能用本次恢复出的 processing 身份核对收尾记录。所有表一道耐久提交。
+        with kept_files.transaction(root, durable=True) as target, closing(_readable_rows(pending)) as rows:
+            for table, group in groupby(rows, key=itemgetter(0)):
+                records = (row for _, row in group)
+                if table == "kept_files":
+                    back += kept_files.put_back_rows(root, records)
+                else:
+                    back += restore_facts(root, target, table, records)
         _LOGGER.error("GATEWAY_DATABASE_RESCUED kept_as=%s records_back=%d", aside, back)
     _move_together(pending, aside)
 
@@ -120,9 +131,10 @@ def _intact(db: Path) -> bool:
             raise
 
 
-def _readable_rows(aside: Path) -> Iterator[tuple[str, str, bytes, int]]:
-    """只按存储顺序取前四列，目录页里写坏的列名不影响记录。"""
+def _readable_rows(aside: Path) -> Iterator[tuple[str, tuple]]:
+    """先取业务正文，再取不能从正文重建的各表记录。"""
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
+    from .gateway_rescue_facts import fact_rows
 
     seen = lost = 0
     reason = ""
@@ -138,7 +150,8 @@ def _readable_rows(aside: Path) -> Iterator[tuple[str, str, bytes, int]]:
                             or not isinstance(row[3], bytes) or type(row[4]) is not int):
                         lost += 1
                         continue
-                    yield row[1:5]
+                    yield "kept_files", row[1:5]
+            yield from fact_rows(conn, RETENTION_SCAN_SLICE_ENTRIES)
     except (sqlite3.Error, UnicodeDecodeError) as error:
         require_damage(error)
         reason = str(error)

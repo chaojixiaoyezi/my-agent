@@ -256,6 +256,26 @@ def closeout_on_disk(paths, request) -> bool:
     return _path(paths, request_id, attempt_id) not in _UNWRITTEN
 
 
+def validate_closeout_record(record, request_id, attempt_id, request):
+    """先核持久键和原答复，再与仍在的执行租约核对。抢救时若执行行缺失，不能据此直接交付。"""
+    if (not isinstance(record, dict) or record.get("schema_version") != _SCHEMA
+            or (record.get("request_id"), record.get("execution_attempt_id")) != (request_id, attempt_id)
+            or type(record.get("lease_epoch")) is not int or record["lease_epoch"] <= 0
+            or not isinstance(record.get("lease_owner"), str) or not record["lease_owner"]
+            or not isinstance(record.get("request_fingerprint"), str) or not record["request_fingerprint"]
+            or not isinstance(record.get("response"), dict) or record["response"].get("id") != request_id
+            or record.get("response_sha256") != _digest(record["response"])):
+        raise DataCorruptionError("terminal closeout intent does not match the exact processing lease or response")
+    if request is not None and (
+            _identity(request) != (request_id, attempt_id, record["lease_epoch"], record["lease_owner"])
+            or record["request_fingerprint"] != validated_gateway_request_fingerprint(request, request_id)):
+        raise DataCorruptionError("terminal closeout intent does not match the exact processing lease or response")
+    owner_epoch = record.get("owner_epoch")
+    if "owner_epoch" in record and (type(owner_epoch) is not int or owner_epoch <= 0):
+        raise DataCorruptionError("terminal closeout intent owner epoch is invalid")
+    return owner_epoch
+
+
 def read_terminal_closeout(paths, request, *, include_owner_epoch=False):
     request_id, attempt_id, epoch, owner = _identity(request)
     if not request_id or not attempt_id or type(epoch) is not int or epoch <= 0 or not owner:
@@ -271,16 +291,7 @@ def read_terminal_closeout(paths, request, *, include_owner_epoch=False):
             record = _read_snapshot(paths, path)
     if record is None:
         return None
-    if (record.get("schema_version") != _SCHEMA
-            or (record.get("request_id"), record.get("execution_attempt_id"), record.get("lease_epoch"),
-                record.get("lease_owner")) != (request_id, attempt_id, epoch, owner)
-            or record.get("request_fingerprint") != validated_gateway_request_fingerprint(request, request_id)
-            or not isinstance(record.get("response"), dict) or record["response"].get("id") != request_id
-            or record.get("response_sha256") != _digest(record["response"])):
-        raise DataCorruptionError("terminal closeout intent does not match the exact processing lease or response")
-    owner_epoch = record.get("owner_epoch")
-    if "owner_epoch" in record and (type(owner_epoch) is not int or owner_epoch <= 0):
-        raise DataCorruptionError("terminal closeout intent owner epoch is invalid")
+    owner_epoch = validate_closeout_record(record, request_id, attempt_id, request)
     if include_owner_epoch:
         return path, dict(record["response"]), owner_epoch
     return path, dict(record["response"])
