@@ -41,6 +41,7 @@ from ..user_space.run_workspace import (
     create_run_directory,
     ensure_run_workspace,
     finish_run_workspace,
+    first_run_root,
     run_workspace_paths,
 )
 from ..user_space.task_title import concise_task_title
@@ -650,7 +651,6 @@ def _delivery_output_dir(params, contract) -> Path | None:
     return None
 
 
-def _business_task_output_dir(agent, context, params):
 def prepare_process_output(agent, params) -> None:
     """进程可在第一条指令直接打开交付文件。只接收宿主运行目录和已冻结合同，不解析命令。"""
     from ..conversation.workspace_context import validate_workspace_directory
@@ -673,6 +673,7 @@ def prepare_process_output(agent, params) -> None:
         ensure_private_dir(output, canonical_root=owner)
 
 
+def _business_task_output_dir(agent, context, params):
     from ..user_space.home_layout import task_workspace_path
 
     attrs = getattr(params, "task_attributes", None) or {}
@@ -895,8 +896,9 @@ class _NewWorkspace:
     root: Path
     directory: os.stat_result | None = None
 
-    def create(self) -> _NewWorkspace:
-        return replace(self, directory=create_run_directory(self.root))
+    def create(self, created_at: float) -> _NewWorkspace:
+        root = first_run_root(Path(self.request.owner_home), self.request.task_id, created_at)
+        return replace(self, root=root, directory=create_run_directory(root))
 
 
 def plan_new_workspace(agent, params, goal: str, task_id: str) -> _NewWorkspace | None:
@@ -910,7 +912,7 @@ def plan_new_workspace(agent, params, goal: str, task_id: str) -> _NewWorkspace 
     request = _run_workspace_location(agent, params, goal)
     root = run_workspace_paths(request).root
     if (not request.task_link_store or root.parent.parent != Path(request.owner_home) / "runs"
-            or os.path.lexists(root)):
+            or root.name != owner_run_storage_key(task_id) or os.path.lexists(root)):
         return None
     return _NewWorkspace(request, root)
 

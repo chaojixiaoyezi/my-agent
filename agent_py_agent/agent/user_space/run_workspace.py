@@ -11,6 +11,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..common import step_looks
 from ..common.json_io import (
     _sync_parent_directory,
     ensure_durable_private_dir,
@@ -327,6 +328,28 @@ def _finished_state_payload(
 
 
 # 运行归档只创建身份所需目录，正文由各自的私有写入口建立父目录。
+def first_run_root(owner: Path, task_id: str, created_at: float) -> Path:
+    from ..common.home_paths import owner_run_storage_key
+
+    return owner / "runs" / datetime.fromtimestamp(created_at).date().isoformat() / owner_run_storage_key(task_id)
+
+
+def recover_first_directory(owner: Path, task_id: str, created_at: float) -> Path:
+    """只补空路径首绑。目录已建时必须还是规范的私有空目录，不能接管任何已有内容。"""
+    root = first_run_root(owner, task_id, created_at)
+    if not os.path.lexists(root):
+        create_run_directory(root)
+        return root
+    if (root != resolve_access_path(root) or not step_looks.directory_without_links(root)
+            or stat.S_IMODE(root.lstat().st_mode) != 0o700):
+        raise ValueError(f"首绑目录类型或权限已变化，请核对原目录 {root}")
+    with os.scandir(root) as entries:
+        if next(entries, None) is not None:
+            raise FileExistsError(f"首绑目录已有内容，未覆盖，请核对任务来源 {root}")
+    _sync_parent_directory(root)
+    return root
+
+
 def create_run_directory(root: Path) -> os.stat_result:
     """只在首绑锁内的身份核验之后占位。链接可见前，父目录和运行目录必须都能在重启后找到。"""
     ensure_durable_private_dir(root.parent)

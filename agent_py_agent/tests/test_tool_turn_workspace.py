@@ -116,7 +116,7 @@ def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
             assert transitions == ["task_promotion"] * 5
             assert bindings == [env.task] and restores == []
             assert not later
-            assert writes == {task_path.name: 1, "run_workspace.json": 1, "state.json": 1}
+            assert writes == {task_path.name: 2, "run_workspace.json": 1, "state.json": 1}
             assert env.store.tasks.load(env.task).task_path == str(root)
             with _count_owner_fs_calls(env.home.root) as close:
                 assert _complete(env)
@@ -132,7 +132,7 @@ def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
             env.store.tasks.update_status({"task_id": env.task, "status": "completed"})
             assert stamps == [p.stat().st_mtime_ns for p in paths]
             assert len(published) == 4
-            assert writes == {task_path.name: 2, "run_workspace.json": 1, "state.json": 2}
+            assert writes == {task_path.name: 3, "run_workspace.json": 1, "state.json": 2}
             # 已完成的同状态重放仍修复丢失的投影，只补缺的那一份。
             env.home.global_index_active_runs_jsonl.unlink()
             env.store.tasks.update_status({"task_id": env.task, "status": "completed"})

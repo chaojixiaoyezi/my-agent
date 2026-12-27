@@ -271,9 +271,9 @@ def promote_current_conversation_task(
     plan = None if child_run_id or explicit_task_id else plan_new_workspace(agent, current, task_goal, task_id)
     birth = None
 
-    def reserve() -> Path:
+    def reserve(created_at: float) -> Path:
         nonlocal birth
-        birth = plan.create()
+        birth = plan.create(created_at)
         return birth.root
 
     try:

@@ -994,6 +994,35 @@ class TaskStore:
             )
         )
 
+    def recover_first_binding(self, thread: ConversationThread, task_id: str) -> ConversationThread:
+        """原请求已写入新链接，尚未发表会话成员时，按精确身份补齐这一处。"""
+        from .models import TASK_LINK_PACK_ORIGIN
+
+        link, error = self.load_report(task_id)
+        if (error or link is None or link.pack_origin != TASK_LINK_PACK_ORIGIN
+                or link.task_id != task_id or link.thread_id != thread.thread_id
+                or link.status != "active" or link.superseded_by_task_id
+                or link.cancellation_scope == "detached" or link.work_kind):
+            return thread
+        if not link.task_path:
+            from ..user_space.run_workspace import recover_first_directory
+
+            def publish(data):
+                if ThreadTaskLink.from_dict(data) != link:
+                    return data
+                directory = recover_first_directory(Path(thread.owner_home), task_id, link.created_at)
+                return replace(link, task_path=str(directory)).to_dict()
+
+            updated = ThreadTaskLink.from_dict(update_task_link_file(self.storage.task_path(task_id), publish))
+            if not updated.task_path or replace(updated, task_path="") != link:
+                return thread
+            link = updated
+        root = validated_durable_work_path(thread.owner_home, link.task_path, link.work_kind)
+        if root.parent.parent != Path(thread.owner_home) / "runs" or str(root) != link.task_path:
+            return thread
+        return self.update_thread_index(thread.thread_id, task_id, link.status, now(None),
+                                        select_workspace=True, expected_link=link)
+
     # LLM: 在原线程文件锁内合并索引；成员未变时保留原payload和时间戳，避免重复状态写入驱动索引投影。
     #   已中断标记随锁内重读的本线程链接同次维护；只改标记时不推进 updated_at/历史版本，停放不改变会话近期顺序与保留期。
     # 函数用途: 修复任务历史/活动成员关系及已中断标记，关系已满足时不重写线程。
@@ -1006,6 +1035,7 @@ class TaskStore:
         *,
         durable: bool = False,
         select_workspace: bool = False,
+        expected_link: ThreadTaskLink | None = None,
     ) -> ConversationThread:
         # LLM: 身份验证先于去重；只有历史及活动成员都相同时返回原字典，实际变化仍沿原时间戳规则。
         # 函数用途: 持锁合并索引并跳过无变化写入，保留并发字段。
@@ -1017,6 +1047,8 @@ class TaskStore:
                 raise DataCorruptionError(f"conversation thread identity is invalid: {thread_id}")
             # 线程锁内重读精确TaskLink，晚到的bind/status投影不能把终态重新放回活动集。
             canonical, error = _read_task_link(self.storage.task_path(task_id), task_id)
+            if expected_link is not None and (canonical != expected_link or task_id in latest.active_task_ids):
+                return data
             owned = canonical is not None and canonical.thread_id == thread_id
             actual_status = canonical.status if owned else status
             if error is not None and error.get('error_type') != 'FileNotFoundError':
@@ -1314,7 +1346,7 @@ class TaskStore:
     def bind(self, request: dict, *, capability_selection: TaskCapabilitySelection | None = None,
              host_channel_actor: HostChannelActor | None = None,
              host_message_context: HostMessageContextBinding | None = None,
-             pack_origin: str = "", new_workspace: Callable[[], Path] | None = None) -> ThreadTaskLink:
+             pack_origin: str = "", new_workspace: Callable[[float], Path] | None = None) -> ThreadTaskLink:
         if capability_selection is not None and (
             not isinstance(capability_selection, TaskCapabilitySelection) or capability_selection.status != "pending"
         ):
@@ -1365,7 +1397,12 @@ class TaskStore:
                     pack_origin=pack_origin,
                 ), host_channel_actor, thread), host_message_context)
                 if created and new_workspace:
-                    candidate = replace(candidate, task_path=str(new_workspace()))
+                    # mkdir 和任务文件不能原子提交。先保全空路径与生日，重启可按同一编号接回空目录。
+                    reservation = replace(candidate, task_path="").to_dict()
+                    require_schema_generation(reservation)
+                    _mark_gateway_request_started()
+                    write_private_json_file_atomic_no_newline_unlocked(path, reservation, sort_keys=True, durable=True)
+                    candidate = replace(candidate, task_path=str(new_workspace(current)))
                 return candidate.to_dict()
 
             payload = update_json_file_atomic(path, write, durable=lambda: created and not pack_origin,

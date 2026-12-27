@@ -1469,6 +1469,13 @@ def gateway_conversation_context(
         return GatewayConversationContext(
             load_errors=(thread_error or {"error_code": "thread_unavailable"},)
         )
+    # 首绑的链接和会话索引分开提交。仅重启接管原请求时核对这一个编号，不在普通请求查历史。
+    if (request_binding.gateway_request_is_active_turn_recovery(inputs.request, inputs.request_id)
+            and not gateway_request_delegated_read_only(inputs.request)
+            and inputs.request_id not in thread.active_task_ids):
+        authority = request_binding.gateway_runtime_authority(inputs.request, inputs.request_id)
+        if authority.get("task_id") == inputs.request_id:
+            thread = store.tasks.recover_first_binding(thread, inputs.request_id)
     _bind_gateway_stream_identity(inputs, thread, include_model=True)
     steps: dict[str, float] = {}
     with _measure_context_prep_step(steps, "repair"):
