@@ -1,6 +1,7 @@
 """在两档历史上按真实读写入口数调用，下一步重新判断库和观测。"""
 import sqlite3
-from contextlib import closing
+import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -137,3 +138,64 @@ def test_node_read_looks_once_then_reopens(owner, history, monkeypatch):
     store.path.write_bytes(b"damaged" * 256)
     with sqlite_connection_scope(True), pytest.raises(sqlite3.DatabaseError):
         store.read("1")
+
+
+@contextmanager
+def one_reader(monkeypatch):
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.io import sqlite_pool
+
+    opened = []
+    connect = sqlite_pool.open_budgeted_sqlite
+
+    def track(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        opened.append(db)
+        return db
+
+    with monkeypatch.context() as patch, step_looks.one_step():
+        patch.setattr(sqlite_pool, "open_budgeted_sqlite", track)
+        yield
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        opened[0].execute("SELECT 1")
+
+
+def test_owner_checks_sidefiles_again_after_directory_change(owner, history, monkeypatch):
+    from agent_py_agent.agent.common import cache_freshness, step_looks
+    from agent_py_agent.agent.local_storage import owner_read_index as index
+
+    reader = index.OwnerReadIndex(owner)
+    shard = reader._source_id("telemetry", ("calls",))
+    with reader._database(create=True, write=True, shard=shard) as db, db:
+        db.execute("BEGIN")
+        history(db, "INSERT INTO ori_spans SELECT 's','g',i,i+1,'digest'")
+    file = owner.joinpath(*reader._target(shard)[1])
+    calls = []
+    original = index.stat_regular_leaf
+
+    def count(fd, name):
+        calls.append(name)
+        return original(fd, name)
+
+    monkeypatch.setattr(index, "stat_regular_leaf", count)
+    # 让目录跨过原来的粗时钟窗口，新增旁件时仍使用真实目录身份和时间。
+    later = time.time() + cache_freshness.CACHE_TRUST_AGE_SECONDS + 1
+    monkeypatch.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: later))
+    with step_looks.one_step(), reader._database(write=True, shard=shard) as db:
+        assert db.execute("SELECT stop FROM ori_spans WHERE sid='s' AND generation='g' AND start=5").fetchone()[0] == 6
+    assert calls.count(file.name) == 4
+    assert len(calls) <= 7
+    with one_reader(monkeypatch):
+        for i in range(1, 7):
+            with reader._database(shard=shard) as db:
+                db.execute("BEGIN")
+                sql = "SELECT stop FROM ori_spans WHERE sid='s' AND generation='g' AND start=?"
+                assert db.execute(sql, (i,)).fetchone()[0] == i + 1
+    with closing(sqlite3.connect(file)) as writer:
+        writer.execute("BEGIN EXCLUSIVE")
+        with step_looks.one_step(), pytest.raises(sqlite3.OperationalError, match="locked"), reader._database(shard=shard):
+            pytest.fail("独占锁期间不能拿到读者")
+    with step_looks.one_step(), pytest.raises(index._Issue, match="sqlite_sidefile_present"):
+        with reader._database(shard=shard) as db:
+            Path(str(file) + "-wal").touch(mode=0o600)
