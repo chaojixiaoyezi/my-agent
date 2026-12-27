@@ -649,15 +649,15 @@ def test_a_transient_task_link_read_failure_in_the_redo_stays_pending(env, monke
     _commit_terminal(hot)
 
     link_path = hot.agent.conversation_store.tasks.storage.task_path("task")
-    real_read_text, redo = Path.read_text, control_service._redo_stop_authority_close
+    real_read_text, redo = store_tasks.read_private_text, control_service._redo_stop_authority_close
     armed, faults = [], []
 
-    def read_text(self, *args, **kwargs):
-        if armed and self == link_path:
+    def read_text(path):
+        if armed and path == link_path:
             armed.clear()
-            faults.append(self)
+            faults.append(path)
             raise OSError(errno.EMFILE, "Too many open files")
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(path)
 
     def redo_with_cold_link(owner, entry, attempts):
         if not faults:
@@ -669,7 +669,7 @@ def test_a_transient_task_link_read_failure_in_the_redo_stays_pending(env, monke
         finally:
             armed.clear()
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(store_tasks, "read_private_text", read_text)
     monkeypatch.setattr(control_service, "_redo_stop_authority_close", redo_with_cold_link)
     final = _drive(hot, first.operation_id, until=lambda receipt: receipt.state == "completed")
     assert faults == [link_path]

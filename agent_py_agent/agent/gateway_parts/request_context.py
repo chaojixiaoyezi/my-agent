@@ -2286,11 +2286,14 @@ def _existing_gateway_workspace_path(value: object) -> str:
     try:
         target = Path(text).expanduser()
         info = entry(target)
-        if info is None or not stat.S_ISDIR(info.st_mode):
+        if info is None or not (stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
             return ""
         path = step_real_path(target, strict=True)
         if path != target:
+            # 项目搬走后在原处留一个链接是正常用法，照旧认它指到的目录。个人目录里面的链接由这一句拒绝。
             require_owner_directory(target)
+            if not path.is_dir():
+                return ""
     except OSError:  # absent: 缺失、不可达或换链的目录均不再作为可用工作区。
         return ""
     return str(path)
