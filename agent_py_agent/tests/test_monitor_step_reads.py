@@ -137,3 +137,124 @@ def test_one_path_batch_per_launch(tmp_path, kind, monkeypatch, n):
     assert _script_runtime_options(agent, boundary=boundary)["public_read_roots"][0] == owner.parent / "other" / "0"
     assert probes == [work, work], len(probes)
     assert previous == [60] and calls == [60, 60], calls
+
+
+@BOTH
+@pytest.mark.parametrize("n", (300, 3000))
+def test_step_connections_and_claim_witness(tmp_path, kind, monkeypatch, n):
+    import sqlite3
+
+    from agent_py_agent.agent.common.step_looks import one_step
+    from agent_py_agent.agent.scheduler import repository
+    from agent_py_agent.tests.test_scheduler_round_cost import _other_writer
+
+    _, repo, service, job = _history_case(tmp_path, kind, n)
+    key, cid = _running(repo, service, job)
+    due, clock = repo.due_index, repo._claim_clock
+    calls = []
+    connect = sqlite3.connect
+    read = clock.connect
+    overlay = clock.apply_renewals
+    verify = repository._verify_committed_witness
+
+    def opened(path, *args, **kwargs):
+        if due.path.name in str(path):
+            calls.append("due")
+        return connect(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch, one_step():
+        patch.setattr(sqlite3, "connect", opened)
+        patch.setattr(clock, "connect", lambda **kw: calls.append("clock") or read(**kw))
+        patch.setattr(clock, "apply_renewals", lambda store: calls.append("row") or overlay(store))
+        patch.setattr(repository, "_verify_committed_witness", lambda *a: calls.append("store") or verify(*a))
+        for _ in range(4):
+            assert repo.get_active_run(key)["claim_id"] == cid
+            assert repo.get_job(job["job_id"])["name"] == job["name"]
+            projected = due.owner_due_projection(repo.due_owner, deadline=time.monotonic() + 1)
+            assert projected is not None
+        counts = [calls.count(label) for label in ("clock", "due", "store", "row")]
+        other = _other_writer(repo)
+        assert other.heartbeat_run(key, cid, lease_seconds=200, now=953)
+        assert repo.get_active_run(key)["claim_expires_at"] == 1153
+        due.publish_due(repo.due_owner, 1500, now=projected[1] + 1)
+        assert due.owner_due_projection(repo.due_owner, deadline=time.monotonic() + 1)[0] == 1500
+    assert counts == [1, 1, 1, 1], counts
+
+
+@BOTH
+@pytest.mark.parametrize("n", (300, 3000))
+def test_step_read_loses_to_other_process(tmp_path, kind, n):
+    import json
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.common.step_looks import one_step
+
+    _, repo, _, job = _history_case(tmp_path, kind, n)
+    row = repo.reserve_manual_run(job["job_id"], now=940)
+    key, now = row["run_id"], row["dispatch_after"]
+    script = """
+import json, sys
+from pathlib import Path
+from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+owner, key, now = json.loads(sys.argv[2])
+repo = SchedulerRepository(Path(sys.argv[1]), owner_provider=owner["provider"],
+                           owner_kind=owner["kind"], owner_id=owner["id"])
+print(repo.claim_run(key, now=now, lease_seconds=120)["claim_id"], flush=True)
+sys.stdin.readline()
+"""
+    with one_step():
+        source = repo._tick_store_source()
+        assert source.store["runs"][key]["status"] == "queued"
+        with subprocess.Popen([sys.executable, "-c", script, str(repo.root), json.dumps([repo.owner, key, now])],
+                              text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as peer:
+            winner = peer.stdout.readline().strip()
+            assert winner and repo.claim_run(key, now=now, lease_seconds=120) is None
+            peer.communicate("\n", timeout=60)
+            assert peer.returncode == 0
+    with one_step():
+        current = repo.get_active_run(key)
+        assert (current["claim_id"], current["claim_epoch"]) == (winner, 1)
+        assert repo.claim_run(key, now=now + 1, lease_seconds=120)["claim_epoch"] == 2
+
+
+@BOTH
+@pytest.mark.parametrize("n", (300, 3000))
+def test_cold_planning_and_live_local_recovery(tmp_path, kind, monkeypatch, n):
+    from agent_py_agent.agent.common.step_looks import one_step
+    from agent_py_agent.agent.scheduler import repository
+    from agent_py_agent.tests.test_scheduler_closed_tick import _tick
+    from agent_py_agent.tests.test_scheduler_round_cost import _other_writer
+
+    _, repo, service, job = _history_case(tmp_path, kind, n)
+    key, cid = _running(repo, service, job)
+    cold, calls = _other_writer(repo), []
+    read = repository._read_store_bytes
+    apply = repo._claim_clock.apply_selected_renewals
+    with monkeypatch.context() as patch, one_step():
+        patch.setattr(repository, "_read_store_bytes", lambda path: calls.append("cold") or read(path))
+        for _ in range(4):
+            assert cold._tick_store_source().store["runs"][key]["claim_id"] == cid
+            cold._release_tick_store_source()
+    with monkeypatch.context() as patch:
+        def renew(*args, **kw):
+            calls.append("clock")
+            return apply(*args, **kw)
+
+        patch.setattr(repo._claim_clock, "apply_selected_renewals", renew)
+        # 初次回填完成后要先确认本页没有终态，随后四拍才有可复用的证明。
+        assert not _tick(service, 953)
+        assert key in repo._recovery_history_absent[1]
+        before = calls.count("clock")
+        for _ in range(4):
+            assert not _tick(service, 953)
+        counts = [calls.count("cold"), calls.count("clock") - before]
+        claim = repo.get_active_run(key)
+        terminal = repository._terminal_run_payload(claim, SchedulerRunFinish(status="done", now=954), now=954)
+        cold._history_index.append([terminal])
+        for _ in range(16):
+            assert not _tick(service, 955)
+            if repo.get_active_run(key) is None:
+                break
+        assert repo.get_active_run(key) is None
+    assert counts == [1, 0], counts

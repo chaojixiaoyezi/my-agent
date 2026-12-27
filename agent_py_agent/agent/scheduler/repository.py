@@ -42,7 +42,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from ..common import cache_capacity
+from ..common import cache_capacity, step_looks
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.cancellation import ToolCancelled
 from ..common.heartbeat import process_start_time, start_time_relation
@@ -1812,8 +1812,13 @@ class _SchedulerRunOperations:
             raw = self._tick_store_view()["runs"].get(key)
         # 续租时钟只对持有 claim 的运行生效；不为查询一条排队记录而合并其它运行的续租。
         if include_clock and isinstance(raw, Mapping) and raw.get("status") in {"claimed", "running"}:
-            # 合并会产生浅层 dict；仍需标为只读，让解析器解冻内嵌 owner、策略等字段。
-            raw = self._with_claim_clock({"runs": {key: raw}}, readonly=True)["runs"][key]
+            # 只复用同一份不可变原行，跨拍、换账或写时钟后重新叠合。写事务始终现读。
+            family = SchedulerClaimClock.apply_renewals
+            observed = step_looks.known_record(family, key)
+            if observed is None or observed[0] is not raw:
+                observed = raw, self._with_claim_clock({"runs": {key: raw}}, readonly=True)["runs"][key]
+                step_looks.remember_record(family, key, observed)
+            raw = observed[1]
         run, _error = self._parse_run(raw)
         return deepcopy(run) if run is not None else None
 
@@ -2956,7 +2961,7 @@ class _SchedulerStoreSupport:
             if (cached is not None and cached.committed_generation is None
                     and self._claim_store_generation() == cached.generation and self._bounded_store_source is cached):
                 return cached
-        committed = self._active_committed_generation()
+        committed = self._observed_commit(self._fast_store_stat_signature())
         if committed is not None and not self._foreign_asset_batch_visible():
             if cached is not None and cached.committed_generation is committed:
                 return cached
@@ -2971,7 +2976,7 @@ class _SchedulerStoreSupport:
             # 可信窗口冻结在读取之前；耗时读解码不能把刚写入的来源变成可跨拍的判空证明。
             trusted = generation is not None and cache_entry_trustworthy(max(json.loads(generation)[3:]))
             # 原子读取自己会核验读前后身份。解析之后仍须核对完整代次和资产门。
-            content = _read_store_bytes(self.store_path)
+            content = self._planning_bytes(generation)
         # 账本解码只消费已读出的字节，原资产读锁无须覆盖耗时解析。
         store = (self._load_store_from_bytes_unlocked(content) if content is not None
                  else self._validate_store_unlocked({}, None))
@@ -2983,6 +2988,25 @@ class _SchedulerStoreSupport:
         self._bounded_store_source = source
         self._last_tick_idle_summary = _summarize_store_idle_eligibility(generation, store)
         return source
+
+    def _planning_bytes(self, generation):
+        if generation is None or not step_looks.in_step():
+            return _read_store_bytes(self.store_path)
+        path = self.store_path
+        info = step_looks.entry(path)
+        if info is None or json.dumps(cache_stat_signature(info)) != generation:
+            step_looks.forget_file(path)
+
+        def read(name):
+            data = _read_store_bytes(Path(name))
+            if data is None:
+                raise _scheduler_store_changed()
+            return data
+
+        try:
+            return step_looks.StepFile(path, read).read_bytes()
+        except FileNotFoundError as exc:
+            raise _scheduler_store_changed() from exc
 
     def _tick_discovery_source(self, page, *, asset_lock=False):
         """仅供候选发现；消费、执行和变更不接收页内提示。"""
@@ -3074,6 +3098,11 @@ class _SchedulerStoreSupport:
                         and published.stamp[2] > _STORE_PAYLOAD_CACHE_MAX_BYTES):
                     self._committed_generation = weakref.ref(published)
 
+    def _observed_commit(self, stamp):
+        # 只供只读查询和候选发现。认领、写回和结清判空仍须在原位置现核。
+        return step_looks.file_look(self.store_path, (self, self._store_payload_cache_version(), stamp),
+                                    self._active_committed_generation)
+
     def _active_committed_generation(self) -> _CommittedStoreGeneration | None:
         with self._store_payload_cache_lock:
             published = self._committed_generation
@@ -3113,7 +3142,7 @@ class _SchedulerStoreSupport:
             return None
         with lock:
             epoch = self._store_payload_cache_epoch
-        committed = self._active_committed_generation()
+        committed = self._observed_commit(stamp) if readonly else self._active_committed_generation()
         if committed is not None:
             copied = committed.frozen_store if readonly else _thaw_store_payload(committed.frozen_store)
             # 只读返回的就是刚才核过的不可变引用。只有深复制才需要在复制后再查文件。
@@ -3303,6 +3332,8 @@ class _SchedulerStoreSupport:
                 ) from exc
             if not asset_lock and self._foreign_asset_batch_visible():
                 raise _asset_batch_pending_error()
+            # 锁前读到的覆盖提示不能用来决定是否发布这次认领。
+            step_looks.forget_records(SchedulerDueIndex.owner_due_projection)
             self.__dict__["_inproc_mutation_seq"] = self.__dict__.get("_inproc_mutation_seq", 0) + 1
             try:
                 yield admission
@@ -4243,10 +4274,8 @@ class _SchedulerStoreSupport:
             store["runs"].pop(run_id, None)
         return cancelled
 
-    # 函数用途: 只省掉本进程未过期运行的原账重读，续租独立读取，缺终态证明必须仍覆盖本页每一条。
-    def _local_runs_current(self, generation, runs, now, page):
-        from .recovery import _read_recovery_claims
-
+    # 已开工的本进程仍活着时，即使租约过期也不能恢复。无终态的证明必须仍覆盖本页每一条。
+    def _local_runs_current(self, generation, runs, page):
         if len(runs) > page.limit:
             return False
         info = self._tick_history_info()
@@ -4258,11 +4287,8 @@ class _SchedulerStoreSupport:
                     or not absent[1].issuperset(runs)
                     or self._history_index.planning_stamp(info) != proof[0]):
                 return False
-        renewed = _read_recovery_claims(
-            self, runs, {key: row["claim_id"] for key, row in runs.items()}, deadline=page.deadline,
-        )
-        return all(type(expiry := row["claim_expires_at"]) in (int, float) and expiry > now
-                   for row in renewed.values())
+        return all(not page.expired() and row["runner_pid"] == os.getpid() and row["runner_start_time"]
+                   and _runner_liveness(row) == "alive" for row in runs.values())
 
     def _tick_history_is_new(self):
         return self._tick_history_info() is None
