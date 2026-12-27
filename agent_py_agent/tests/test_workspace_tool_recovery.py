@@ -17,11 +17,19 @@ import pytest
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.agent_core.runtime_mixin import _foreground_recovery_params
 from agent_py_agent.agent.common.fast_dataclass import fast_replace
-from agent_py_agent.agent.gateway_parts import queue_service, read_json_file, recovery, request_worker
+from agent_py_agent.agent.gateway_parts import (
+    queue_service,
+    read_json_file,
+    recovery,
+    request_worker,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
-from agent_py_agent.agent.gateway_parts.request_execution import _BotGatewayRunParams, _GatewayRunParams
+from agent_py_agent.agent.gateway_parts.request_execution import (
+    _BotGatewayRunParams,
+    _GatewayRunParams,
+)
 from agent_py_agent.agent.tooling._filesystem_list import ListFilesTool
 from agent_py_agent.agent.tooling.shell import ShellTool
 from agent_py_agent.agent.user_space import kept_files

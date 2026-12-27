@@ -13,7 +13,6 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..common import step_looks
 from ..common.cache_freshness import cache_stat_signature
 from ..common.json_io import (
     _sync_parent_directory,

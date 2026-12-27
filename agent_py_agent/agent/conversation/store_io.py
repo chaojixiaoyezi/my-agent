@@ -27,7 +27,12 @@ from pathlib import Path
 from typing import Any
 
 from ..common import nofollow_fs as fs
-from ..common.json_io import _flock_descriptor, jsonl_lines, read_jsonl_text_lines, read_private_text
+from ..common.json_io import (
+    _flock_descriptor,
+    jsonl_lines,
+    read_jsonl_text_lines,
+    read_private_text,
+)
 from ..common.settled_files import settled_answer
 from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import _regular_identity, _verify_sidefiles
