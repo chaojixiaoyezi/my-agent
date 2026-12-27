@@ -1457,7 +1457,8 @@ class _SharedMCPServer(MCPStdioClient):
                 self.attempts += 1
                 self.retry_at = time.monotonic() + delay
                 self.failure = code, message
-                logging.getLogger(__name__).warning("MCP_DISCOVERY_BACKOFF server=%s code=%s retry_seconds=%s", self.config.name, code, delay)
+                logging.getLogger(__name__).warning(
+                    "MCP_DISCOVERY_BACKOFF server=%s code=%s retry_seconds=%s reason=%s", self.config.name, code, delay, message)
                 raise MCPError(message, code=code, effect_outcome="not_started") from exc
             self.attempts, self.retry_at, self.failure = 0, 0.0, None
             require_mcp_wait(deadline, self._closed)
