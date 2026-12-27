@@ -139,6 +139,23 @@ def test_check_and_use_share_one_resolution(owner, monkeypatch, n):
 
 
 @pytest.mark.parametrize("n", [1000, 10000])
+def test_system_roots_shared_but_owner_link_live(owner, monkeypatch, n):
+    calls, resolve = [], policy.real_path
+    monkeypatch.setattr(policy, "real_path", lambda path: calls.append(path) or resolve(path))
+    link, before, after = owner / "danger", owner / "runs", owner / "runs/day"
+    link.symlink_to(before)
+    expected = resolve("/usr")
+    with sqlite_wakeup():
+        for _ in range(n):
+            assert policy._resolve_dangerous_roots(("/usr", "/usr"), {}) == (expected,)
+        assert calls == ["/usr"]
+        assert policy._resolve_dangerous_roots((link,), {}) == (before,)
+        link.unlink()
+        link.symlink_to(after)
+        assert policy._resolve_dangerous_roots((link,), {}) == (after,)
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
 def test_index_rechecks_generation_after_lock(owner, monkeypatch, n):
     from agent_py_agent.agent.user_space import home_indexes as index
 

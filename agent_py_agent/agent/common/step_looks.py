@@ -337,22 +337,18 @@ def path_chain(target: Path, *, fresh: bool = False, root: Path | None = None) -
 
 def step_is_real(target: Path, *, strict: bool = False) -> bool:
     """只供步内只读定位。链接、非规范拼写或无法核实的路径交回系统解析。"""
-    looks = _STEP.looks
-    if looks is None or target.anchor != "/" or ".." in target.parts:
-        return is_real_path(target, strict=strict)
-    # 只需要位置且尚未收集身份时，内核可一次证明现存路径。这个结论不冒充各级身份。
-    positions = once(step_is_real, set)
-    if (target, strict) in positions or (target, True) in positions:
-        return True
+    if target.anchor != "/" or ".." in target.parts:
+        return False
     root = None
-    if ("entry", "/") not in looks:
-        if is_real_path(target, strict=strict):
-            positions.add((target, strict))
-            return True
-        # 系统只能整条核验目录时，普通文件只差末级，父目录已证明便不用再从根逐级看。
-        if (target.parent, True) in positions or is_real_path(target.parent, strict=True):
-            positions.add((target.parent, True))
+    # 不打开类型未知的末级，避免触及同进程已连的数据库。先证明父目录，再只查末级。
+    if not _STEP.looks or ("entry", "/") not in _STEP.looks:
+        positions = once(step_is_real, set)
+        parent = target.parent
+        if (parent, strict) in positions or (parent, True) in positions or is_real_path(parent, strict=strict):
+            positions.add((parent, strict))
             root = target
+        elif not in_step():
+            return False
     try:
         for level, info in path_chain(target, root=root):
             if info is None:

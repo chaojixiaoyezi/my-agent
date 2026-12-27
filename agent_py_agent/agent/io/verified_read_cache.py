@@ -163,6 +163,10 @@ def read_verified_projection_keys(
     return results
 
 
+def _directory_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
+    return _verified_dir_location(path, _directory_real_path)
+
+
 # 步内走共享路径核对；步外只有输入、规范目录和内核路径三者仍吻合，才复用上次结果。
 def resolve_directory_cached(path: Path | str) -> Path:
     raw = Path(path).expanduser()
@@ -170,8 +174,6 @@ def resolve_directory_cached(path: Path | str) -> Path:
 
 
 def _resolve_directory(raw: Path) -> Path:
-    if step_looks.step_is_real(raw):
-        return raw
     key = str(raw)
     with _LOCK:
         entry = _RESOLVED.get(key)
@@ -182,13 +184,13 @@ def _resolve_directory(raw: Path) -> Path:
         except OSError:
             target = None
         if (target is not None and (target.st_dev, target.st_ino) == identity
-                and _verified_dir_location(resolved, _directory_real_path) == (identity, real)):
+                and _directory_location(resolved) == (identity, real)):
             with _LOCK:
                 if key in _RESOLVED:
                     _RESOLVED.move_to_end(key)
             return resolved
     resolved = raw.resolve(strict=False)
-    location = _verified_dir_location(resolved, _directory_real_path)
+    location = _directory_location(resolved)
     if location is not None:
         with _LOCK:
             _RESOLVED[key] = (resolved, *location)

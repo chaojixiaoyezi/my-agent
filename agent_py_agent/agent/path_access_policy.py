@@ -320,13 +320,7 @@ class PathAccessPolicy:
     ) -> PathAccessPolicy:
         memo: dict[str, Path] = {}
         normalized_mode = normalize_path_access_mode(mode)
-        if _current_user_home is _default_current_user_home:
-            try:
-                home = _resolve_root_path(Path.home(), memo)
-            except (OSError, RuntimeError, ValueError):
-                home = None
-        else:
-            home = _current_user_home()
+        home = _current_user_home()
         roots = _resolve_dangerous_roots(dangerous_roots or DEFAULT_DANGEROUS_PATH_ROOTS, memo)
         scope = _resolve_normalized_root(owner_scope_root, memo) if owner_scope_root else None
         # 当前用户 home 的整根放行只属于无 owner scope 的本地管理员：root 部署时否则会误伤
@@ -687,6 +681,8 @@ def directory_real_path(descriptor: int) -> bytes | None:
     return None
 
 
+_directory_real_path = directory_real_path
+
 
 # LLM: Linux 报出的是这个句柄现在的名字：被删掉、被别的文件顶替的带 (deleted)，被改名的是新名字，所以一次就能答"现在这个路径就是它"。
 #   macOS 报的可能是旧名字，答不了，一律 False，由调用方按路径再看一次。
@@ -809,7 +805,7 @@ def resolve_access_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(resolved.values()))
 
 
-def _verified_dir_location(path: Path, read_name: Callable[[int], bytes | None] = directory_real_path) -> tuple[tuple[int, int], bytes] | None:
+def _verified_dir_location(path: Path, read_name: Callable[[int], bytes | None] = _directory_real_path) -> tuple[tuple[int, int], bytes] | None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         descriptor = os.open(path, flags)
@@ -876,20 +872,6 @@ def _resolve_root_path(raw: Path, _memo: dict[str, Path] | None = None) -> Path:
     key = str(raw)
     if _memo is not None and key in _memo:
         return _memo[key]
-    if _memo is not None and raw.is_absolute() and raw.name not in ("", ".") and ".." not in raw.parts:
-        parent_resolved = _memo.get(str(raw.parent))
-        if parent_resolved is not None:
-            candidate = parent_resolved / raw.name
-            try:
-                leaf = os.lstat(candidate)
-            except FileNotFoundError:
-                _memo[key] = candidate
-                return candidate
-            except OSError:
-                leaf = None
-            if leaf is not None and not stat.S_ISLNK(leaf.st_mode):
-                _memo[key] = candidate
-                return candidate
     if is_real_path(raw):
         if _memo is not None:
             _memo[key] = raw
@@ -933,37 +915,33 @@ def _resolve_dangerous_roots(values: Iterable[object], memo: dict[str, Path]) ->
                 continue
             paths[str(raw)] = raw
 
-    # 独立插件 SDK 只携带本文件；宿主已加载目录核验模块时才可借用它的可信目录戳。
-    links: set[str] = set()
+    # 固定的系统根与禁止继承的根共用本步结论。可编辑的配置、家目录及其下的链接每次现查。
     settled = sys.modules.get(f"{__package__}.common.settled_files")
     if settled is not None and "kinds_now" in vars(settled) and os.name == "posix":
-        memo.setdefault("/", Path("/"))
         groups: dict[Path, list[Path]] = {}
-        for raw in paths.values():
+        for key, raw in paths.items():
+            if key in UNINHERITABLE_ROOT_DIRS or key in memo:
+                continue
             if raw.anchor == "/" and raw.name and ".." not in raw.parts:
                 groups.setdefault(raw.parent, []).append(raw)
         for parent, members in groups.items():
             try:
-                folder = _resolve_root_path(parent, memo) if parent.name else parent
-                kind, modes = settled.kinds_now(str(folder), tuple(p.name for p in members))
-            # keep: 整组无法核对时保留每个声明，下面逐个解析。
-            except (OSError, RuntimeError, ValueError):
+                folder = (_system_root_path(str(parent)) if str(parent) in UNINHERITABLE_ROOT_DIRS
+                          else _resolve_root_path(parent, memo))
+                kind, modes = settled.kinds_now(folder, tuple(p.name for p in members))
+            except (OSError, RuntimeError, ValueError):  # keep: 整组无法核对时保留每个声明，下面逐个解析。
                 continue
             if kind == stat.S_IFDIR:
                 for raw, mode in zip(members, modes, strict=True):
                     if mode != stat.S_IFLNK:
                         memo[str(raw)] = folder / raw.name
-                    else:
-                        # 已经确认是链接，直接逐级解析；不再先打开一次来判断是否没有链接。
-                        links.add(str(raw))
     result = []
     for key, raw in paths.items():
         try:
-            if key in links and key not in memo:
-                memo[key] = _system_root_path(key) if key in UNINHERITABLE_ROOT_DIRS else raw.resolve(strict=False)
-            result.append(memo[key] if key in memo else _resolve_root_path(raw, memo))
-        # absent: 当前声明没有可解析的位置，其他声明继续有效。
-        except (OSError, RuntimeError, ValueError):
+            if key not in memo:
+                memo[key] = _system_root_path(key) if key in UNINHERITABLE_ROOT_DIRS else _resolve_root_path(raw)
+            result.append(memo[key])
+        except (OSError, RuntimeError, ValueError):  # absent: 当前声明没有可解析的位置，其他声明继续有效。
             continue
     return tuple(result)
 
@@ -994,9 +972,6 @@ def _current_user_home() -> Path | None:
         return _resolve_root_path(Path.home())
     except (OSError, RuntimeError, ValueError):
         return None
-
-
-_default_current_user_home = _current_user_home
 
 
 # LLM: 解析MY_AGENT_HOME环境变量或默认~/.my-agent根目录，用于豁免危险根下的自身数据目录。
@@ -1710,10 +1685,9 @@ def granted_external_work_roots(write_boundary: object, owner_scope: object) -> 
 # 函数用途: 不可继承的系统目录同时出现在危险根时，同一步共用它的真实位置。独立 SDK 仍直接解析。
 def _system_root_path(item: str) -> Path:
     step = sys.modules.get(f"{__package__}.common.step_looks")
-    resolve = Path(item).resolve
     if step is not None and "once" in vars(step) and os.name == "posix":
-        return step.once(("system work root", item), resolve)
-    return resolve()
+        return step.once(("system work root", item), lambda: real_path(item))
+    return real_path(item)
 
 
 # LLM: 唯一权威常量仍是 UNINHERITABLE_ROOT_DIRS；这里只补每个常量当前宿主上的解析形态，供归一化后的路径比对。
