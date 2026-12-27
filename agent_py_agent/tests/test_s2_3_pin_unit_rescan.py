@@ -1377,3 +1377,33 @@ def test_candidate_pin_index_reads_each_branch_once_and_reopens_only_changes(tmp
     with pytest.raises(ValueError):
         refresh(broken, wrong, count)
         broken.lookup(5)
+
+
+def test_maintenance_returns_at_first_slice_boundary_after_stop(tmp_path, clock, monkeypatch):
+    from threading import Event
+
+    home, service = _owner(tmp_path)
+    _threads_dir(home).mkdir(parents=True, exist_ok=True)
+    for index in range(1_000):
+        _thread(home, f"row{index}", refs=(f"ref-{index}",), atomic=False)
+    stop = Event()
+    current = scan._PinProjection.current
+    calls = []
+
+    def stopping(projection, errors, *, target=None):
+        result = current(projection, errors, target=target)
+        calls.append(projection.pacing(False)["progress"])
+        if len(calls) == 2:
+            stop.set()
+        return result
+
+    def plan(cursor):
+        return service.plan(now=NOW, scan_budget=budgets.RetentionScanBudget.default(), scan_cursor=cursor)
+
+    monkeypatch.setattr(scan._PinProjection, "current", stopping)
+    with scan._PIN_MAINTENANCE_STOP.set(stop):
+        partial = plan({})
+    assert not partial.errors and partial.scan_partial and len(calls) == 2 and calls[0] < calls[1]
+    resumed = plan(partial.scan_cursor)
+    assert not resumed.errors and len(calls) == 3 and calls[2] > calls[1]
+    assert partial.scan_cursor[scan._PIN_CURSOR_KEY]["token"] == resumed.scan_cursor[scan._PIN_CURSOR_KEY]["token"]

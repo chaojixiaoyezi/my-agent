@@ -23,6 +23,7 @@ from bisect import bisect_left
 from collections import Counter, OrderedDict, UserDict
 from collections.abc import MutableSet, Set
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
@@ -139,6 +140,7 @@ _PIN_UNIT_HOT_QUIET_SECONDS = 300
 _PIN_DIRECTORY_SYNC_LIST_MEMBERS = 4096
 # 构建器占住槽位连续用满这么多个维护片后，别的owner被拒时才可被停放让出槽位（时间片）。
 _PIN_SLOT_QUANTUM_SLICE_COUNT = 16
+_PIN_MAINTENANCE_STOP = ContextVar("pin_maintenance_stop", default=None)
 
 
 # LLM: 单元只缓存自己来源的贡献；代次变化只让本单元失效重读，绝不据旧贡献断言无新引用。
@@ -3343,11 +3345,24 @@ def _budgeted_pin_projection(context):
                 context.scan_partial = True
                 return None, False
             continuation = snapshot.phase == "discovery"
-            snapshot.slices += 1
             snapshot.budget = context.scan_budget
             snapshot.context = context
+            stop, remaining = _PIN_MAINTENANCE_STOP.get(), _PIN_SLOT_QUANTUM_SLICE_COUNT
             try:
-                protection = snapshot.current(context.errors)
+                # 仅维护拍可用满既有轮转时间片，条目或字节先到界则原期限不动。
+                while True:
+                    snapshot.slices += 1
+                    before = snapshot.pacing(False)["progress"]
+                    protection = snapshot.current(context.errors)
+                    if (stop is None or stop.is_set() or protection is not None or snapshot.pacing_invalidations
+                            or snapshot._change_unreported or snapshot.pacing(False)["progress"] <= before):
+                        break
+                    if time.monotonic() < snapshot.budget.deadline:
+                        snapshot.budget = replace(snapshot.budget, entries=0, size=0)
+                    elif (remaining := remaining - 1):
+                        snapshot.budget = RetentionScanBudget.default(context.config)
+                    else:
+                        break
             finally:
                 # S2-3h：已发布投影同时登记给执行端；发现只随规划切片推进，本片结束即解除对本规划上下文的绑定，
                 #   执行端借用同一投影完成复核时不会在已返回的规划上下文上续发现、改写其游标。

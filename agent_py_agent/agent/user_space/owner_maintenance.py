@@ -54,6 +54,7 @@ from ..memory_store.candidate_index_repair import (
     register_waker as register_candidate_repair_waker,  # noqa: F401
 )
 from ..memory_store.retention import _POLICY_LEVEL_ERROR_CODES, _call_retention_callback
+from ..memory_store.retention_scan import _PIN_MAINTENANCE_STOP
 from ..workflows.models import redact_bearer_values
 from . import CoreStateIO
 from .directory_paging import directory_page
@@ -77,6 +78,7 @@ if TYPE_CHECKING:
     from .storage_lanes import StorageLaneRequest
 
 _logger = logging.getLogger(__name__)
+pin_maintenance_scope = _PIN_MAINTENANCE_STOP.set  # 只由维护控制器授予连续片，账号准入锁内撤回。
 
 # 维护任务默认每天跑一次：过期内容清理按天为粒度足够，又不会频繁打扰 owner 目录。
 _DEFAULT_INTERVAL_SECONDS = 86_400
@@ -561,7 +563,7 @@ def owner_maintenance_target(owner_home: str | Path, *, writing: bool = True):
         # 历史普通本地 owner 可能从未登记，不能给只读发现创建账号锁或跳过其存量维护。
         yield store.deletion_receipt(uid) is None and home.is_dir()
         return
-    with store.locked(("local_users", f"{uid}.json")) if writing else nullcontext():
+    with pin_maintenance_scope(None), store.locked(("local_users", f"{uid}.json")) if writing else nullcontext():
         if writing:
             record = store.read_record(uid)
         if record is None or record["user"]["status"] not in {"enabled", "disabled"}:
@@ -1115,6 +1117,13 @@ def _record_pin_pacing(retention, payload, previous, config):
     pacing = _pin_pacing(cursor) if payload.get('retention_scan_partial') is True else None
     if pacing is None:
         payload.pop('retention_pin_pacing', None)
+        pin = cursor.get(_PIN_CURSOR_KEY) if isinstance(cursor, dict) else None
+        if (payload.get('retention_scan_partial') is True and isinstance(pin, dict)
+                and pin.get('phase') in ('build', 'verify') and isinstance(fact := pin.get('pacing'), dict)
+                and fact.get('stale_source') == fact.get('stale_code') == ''
+                and fact.get('generation') == pin.get('token') and pin.get('token')
+                and type(fact.get('progress')) is int and fact['progress'] > 0):
+            payload['retention_pin_pacing'] = {'generation': pin['token'], 'validated': fact['progress']}
         return
 
     source = pacing['stale_source']

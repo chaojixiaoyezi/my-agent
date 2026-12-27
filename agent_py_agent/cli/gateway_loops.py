@@ -159,6 +159,7 @@ from ..agent.user_space.owner_maintenance import (
     owner_maintenance_due,
     owner_maintenance_target,
     owner_retention_maintenance_at,
+    pin_maintenance_scope,
     run_owner_retention_if_due,
 )
 from ..agent.user_space.owner_resolver import (
@@ -4272,10 +4273,17 @@ class _OwnerWakeHints:
             if backlog and seen is not None and seen[0] == epoch:
                 return seen[2]
             pause = self._continuation_pause
-            advanced = marker.get("maintenance_partial_stalled") is not True and any(
-                kind in cursors and (seen is None or seen[1].get(kind) != cursors[kind]) for kind in backlog)
+            pin = cursors.get("pins:projection")
+            last = seen[1].get("pins:projection") if seen else None
+            moved = pin and (not last or pin[0] == last[0] and pin[1] > last[1])
+            advanced = marker.get("maintenance_partial_stalled") is not True and (moved or any(
+                kind in cursors and (seen is None or seen[1].get(kind) != cursors[kind])
+                for kind in backlog - {"pins:projection"}))
             due = current + pause if pause is not None and advanced else None
             self._continuation_seen[owner] = (epoch, cursors, due)
+            if due is not None and moved:
+                # 退役等工作已到期时，过去的 owner 期限不再响铃；本拍有推进才另约一次共用唤醒。
+                self.timer.schedule(("pins:projection", "maintenance"), due)
             return due
 
 
@@ -4313,7 +4321,7 @@ def _lane_has_backlog(report):
 def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
     storage = marker.get("storage_maintenance")
     if not isinstance(storage, dict):
-        return {}, frozenset()
+        storage = {}
     reports, cursors = storage.get("lane_reports"), storage.get("cursors")
     if not isinstance(reports, dict) or not isinstance(cursors, dict):
         reports, cursors = {}, {}  # 首片可能只发布了独立打包续点
@@ -4330,6 +4338,12 @@ def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
         backlog |= {"task_record_pack"}
     observed = {kind: json.dumps(_settled_progress(cursor), sort_keys=True, default=str)
                 for kind, cursor in cursors.items()}
+    pin = marker.get("retention_pin_pacing")
+    if (marker.get("retention_scan_partial") is True and isinstance(pin, dict) and "source" not in pin
+            and isinstance(pin.get("generation"), str) and pin["generation"]
+            and type(pin.get("validated")) is int and pin["validated"] > 0):
+        observed["pins:projection"] = (pin["generation"], pin["validated"])
+        backlog |= {"pins:projection"}
     return observed, backlog
 
 
@@ -4365,20 +4379,25 @@ def _run_hinted_controller(controller, stop_event, site):
             _run_loop_with_backoff(stop_event, controller.tick, site, success_wait=wait)
         return
     event = controller._wake_event
+    cpu_started, paid_at = _thread_time(), 0.0
 
     def tick():
+        nonlocal cpu_started, paid_at
         if stop_event.is_set() or hints._closed_event.is_set():
             return None
         # 先清事件再读权威源：扫描期间到达的通知保留到下一轮。
         event.clear()
         before = hints._scheduler_changes
-        cpu_started, wall_started = _thread_time(), time.monotonic()
-        result = controller.tick()
+        wall_started = max(time.monotonic(), paid_at)  # 被别的通知提前唤醒时，上一拍少等的时间仍计入本拍。
+        maintaining = controller._hint_kind == "maintenance" and hints._continuation_share > 0
+        with pin_maintenance_scope(stop_event if maintaining else None):
+            result = controller.tick()
         try:
             if controller._hint_kind == "scheduler_due":
                 hints.refresh_scheduler(made_progress=hints._scheduler_changes > before)
             else:
                 hints.note_maintenance_tick(_thread_time() - cpu_started, time.monotonic() - wall_started)
+                cpu_started, paid_at = _thread_time(), time.monotonic() + (hints._continuation_pause or 0)
                 startup_not_before = None
                 if _startup_grace_active(controller):
                     startup_not_before = time.time() + max(
