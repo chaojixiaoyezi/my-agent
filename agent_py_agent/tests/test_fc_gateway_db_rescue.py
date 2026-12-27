@@ -272,8 +272,9 @@ def test_one_bad_page_needs_no_per_row_queries(tmp_path, monkeypatch, count):
         seen.clear()
         open_gateway_records(root)
         kept_files.close_connections()
-        assert len(seen) == baseline + (status == "running")
+        assert len(seen) == baseline + 2 * (status == "running")
         assert sum(sql == "PRAGMA quick_check(1)" for sql in seen) == (status == "running")
+        assert sum("WITH first_keys AS" in sql for sql in seen) == (status == "running")
         assert "PRAGMA integrity_check(1)" not in seen
         seen.clear()
     _wipe_a_middle_leaf(db, "kept_files")
@@ -283,7 +284,8 @@ def test_one_bad_page_needs_no_per_row_queries(tmp_path, monkeypatch, count):
     assert len(seen) < 2 * 64 + 10  # 最宽的 64 位行号空洞也只倍增、二分各一趟
 
 
-def test_an_index_key_can_be_wrong_even_when_quick_check_says_ok(gateway, monkeypatch):
+@pytest.mark.parametrize("stopped", [False, True])
+def test_an_index_key_can_be_wrong_even_when_quick_check_says_ok(gateway, monkeypatch, stopped):
     db = _sudden_end(gateway)
     with closing(sqlite3.connect(db)) as conn:
         page = conn.execute("PRAGMA page_size").fetchone()[0]
@@ -299,7 +301,12 @@ def test_an_index_key_can_be_wrong_even_when_quick_check_says_ok(gateway, monkey
     db.write_bytes(data)
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
-    assert gateway_db_rescue._intact(db) and not gateway_db_rescue._intact(db, full=True)
+    assert not gateway_db_rescue._intact(db, full=True)
+    if not stopped:
+        open_gateway_records(gateway)
+        assert _done(gateway) == list(range(_MANY))
+        return
+    (gateway / "gateway_state.json").write_text('{"status":"stopped"}')
     enable = kept_files.enable_gateway_on_startup
     errors = []
 

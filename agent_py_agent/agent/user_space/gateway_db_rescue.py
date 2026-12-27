@@ -139,6 +139,22 @@ def _ended_by_itself(root: Path) -> bool:
     return isinstance(state, dict) and state.get("status") == "stopped"
 
 
+def _index_ends_match(conn):
+    """异常退出后核对按键翻页的两个入口。先截取各一页索引项，再按行号查表，不能扫完整个索引。"""
+    size = kept_files._LISTING_DEFAULT_PAGE_ROWS
+    return conn.execute("""
+        WITH first_keys AS (
+            SELECT rowid AS id, family, key FROM kept_files INDEXED BY sqlite_autoindex_kept_files_1
+            ORDER BY family, key LIMIT ?
+        ), last_keys AS (
+            SELECT rowid AS id, family, key FROM kept_files INDEXED BY sqlite_autoindex_kept_files_1
+            ORDER BY family DESC, key DESC LIMIT ?
+        ), ends AS (SELECT * FROM first_keys UNION ALL SELECT * FROM last_keys)
+        SELECT 1 FROM ends LEFT JOIN kept_files AS original NOT INDEXED ON original.rowid=ends.id
+        WHERE original.family IS NOT ends.family OR original.key IS NOT ends.key LIMIT 1
+    """, (size, size)).fetchone() is None
+
+
 def _intact(db: Path, *, full: bool = False) -> bool:
     with closing(sqlite3.connect(db, isolation_level=None)) as conn:
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)  # 只是来看：关上时不把 WAL 并进坏库
@@ -146,8 +162,10 @@ def _intact(db: Path, *, full: bool = False) -> bool:
             probe = "PRAGMA integrity_check(1)" if full else "PRAGMA quick_check(1)"
             if conn.execute(probe).fetchone()[0] != "ok":
                 return False
-            # 表内自洽仍可能有未建索引的列改了名。异常停机复查时只让 SQLite 编译列引用，不执行读表语句。
+            # 表内自洽仍可能有未建索引的列改了名。编译列引用即可发现，无需把正文读出来。
             conn("SELECT family, key, body, mtime_ns, revision, pending FROM kept_files")
+            if not full and not _index_ends_match(conn):
+                return conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
             return True
         except UnicodeDecodeError:  # keep: SQLite 的报错里都带着坏字节，这就是目录页坏了，交给抢救
             return False
