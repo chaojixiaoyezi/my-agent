@@ -6,7 +6,7 @@ import logging
 import os
 import stat
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -29,6 +29,7 @@ from ..common.json_io import (
 )
 from ..common.nofollow_fs import (
     BinaryFileSnapshot,
+    _openat_directory,
     ensure_private_dir,
     open_directory_beneath,
     open_readonly_file_beneath,
@@ -140,6 +141,7 @@ class _DirectoryBirth:
     run_id: str
     pid: int
     directory: os.stat_result
+    work: os.stat_result | None = None
     pending: bool = True
 
     def publish(self) -> os.stat_result:
@@ -172,125 +174,50 @@ def remove_unmodified_run_workspace(
             or birth.root != Path(root) or birth.owner != Path(owner_home)):
         return kept
     birth.pending = False
-    files_removed = dirs_removed = 0
-    kind = "directory"
-    path = birth.root
+    removed = 0
+    target = birth.root
     try:
         owner = birth.owner.resolve(strict=True)
-        root = birth.root
-        if not os.path.samestat(root.lstat(), birth.directory):
+        parts = target.relative_to(owner).parts
+        if len(parts) != 3 or parts[0] not in ("tasks", "runs") or target.resolve(strict=True) != target:
             return kept
-        relative = root.relative_to(owner)
-        if (len(relative.parts) != 3 or relative.parts[0] not in ("tasks", "runs")
-                or root.resolve(strict=True) != root):
-            return kept
-        paths = _run_workspace_paths_for_root(root)
-        files = {paths.task_yaml, paths.workspace_json, paths.state_json, paths.timeline_jsonl,
-                 paths.collab_blackboard_md, paths.collab_messages_jsonl, paths.collab_findings_jsonl,
-                 paths.artifact_manifest_json}
-        locks = {path.with_name(path.name + ".lock") for path in files}
-        dirs = {paths.work_dir, paths.output_dir, paths.runtime_dir, paths.agents_dir, paths.logs_dir,
-                paths.collab_dir, paths.collab_evidence_packets_dir, paths.artifacts_dir,
-                paths.summaries_dir, paths.artifacts_dir.parent}
-        # 不递归枚举用户目录。遇到第一项未知材料立即退出，最多只看已知骨架。
-        entries = {}
-        pending = [root]
-        while pending:
-            with os.scandir(pending.pop()) as children:
-                for child in children:
-                    path = Path(child.path)
-                    info = child.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode) and path in dirs:
-                        pending.append(path)
-                    elif (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                          or not (path in files or (path in locks and not info.st_size))):
-                        return kept
-                    entries[path] = info
-        if entries and not _untouched_files(paths, owner, task_id, run_id, files.intersection(entries)):
-            return kept
-        for path, info in entries.items():
-            current = path.lstat()
-            if (not os.path.samestat(current, info) or current.st_ctime_ns != info.st_ctime_ns
-                    or current.st_size != info.st_size):
+        parent = open_directory_beneath(owner, parts[:-1], require_dir_fd=True)
+        try:
+            if not os.path.samestat(os.stat(target.name, dir_fd=parent, follow_symlinks=False), birth.directory):
                 return kept
-        # 以本人目录为锚逐项复核，父目录换成链接时绝不沿链接删除。
-        entries = {root: birth.directory, **entries}
-        for path, info in reversed(entries.items()):
-            kind = "directory" if stat.S_ISDIR(info.st_mode) else "file"
-            parent = open_directory_beneath(owner, path.parent.relative_to(owner).parts, require_dir_fd=True)
-            try:
-                current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-                if not os.path.samestat(current, info):
-                    raise FileExistsError(f"清理时原件被替换 {path}")
-                if kind == "directory":
-                    os.rmdir(path.name, dir_fd=parent)
-                    dirs_removed += 1
-                elif current.st_ctime_ns == info.st_ctime_ns and current.st_size == info.st_size:
-                    os.unlink(path.name, dir_fd=parent)
-                    files_removed += 1
-                else:
-                    raise FileExistsError(f"清理时文件内容发生变化 {path}")
-            finally:
-                os.close(parent)
-    # keep: 路径或原件变化即保留剩余内容，不掩盖已经发生的删除。
-    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
-        if not (files_removed or dirs_removed):
+            # 唯一可撤销的是本次独占 mkdir 的两层空目录。即便文件内容与初值完全相同，也没有删除凭据。
+            if birth.work is not None:
+                current = open_directory_beneath(owner, parts, require_dir_fd=True)
+                try:
+                    if not os.path.samestat(os.fstat(current), birth.directory):
+                        return kept
+                    with os.scandir(current) as entries:
+                        first = next(entries, None)
+                        if first is None or first.name != "work" or next(entries, None) is not None:
+                            return kept
+                    info = os.stat("work", dir_fd=current, follow_symlinks=False)
+                    if cache_stat_signature(info) != cache_stat_signature(birth.work):
+                        return kept
+                    os.rmdir("work", dir_fd=current)
+                    removed += 1
+                finally:
+                    os.close(current)
+            if not os.path.samestat(os.stat(target.name, dir_fd=parent, follow_symlinks=False), birth.directory):
+                raise FileExistsError(f"清理时原目录被替换 {target}")
+            os.rmdir(target.name, dir_fd=parent)
+            removed += 1
+        finally:
+            os.close(parent)
+    # keep: 删除过子目录之后的失败须与未动原件区分。交付过的目录只走原留存流程。
+    except (OSError, RuntimeError, ValueError) as exc:
+        if not removed:
             return kept
         logging.getLogger(__name__).warning(
-            "RUN_WORKSPACE_PARTIAL_CLEANUP task=%s run=%s files=%d directories=%d failed_kind=%s path=%s: %s",
-            task_id, run_id, files_removed, dirs_removed, kind, path, exc,
+            "RUN_WORKSPACE_PARTIAL_CLEANUP task=%s run=%s files=0 directories=%d failed_kind=directory path=%s: %s",
+            task_id, run_id, removed, target, exc,
         )
-        return WorkspaceCleanup("partial", files_removed, dirs_removed, kind)
-    return WorkspaceCleanup("removed", files_removed, dirs_removed)
-
-
-def _untouched_files(paths, owner, task_id, run_id, files):
-    from .run_workspace_locks import _STATE_MAX_BYTES
-
-    def read(path):
-        data = read_bytes_snapshot_beneath(owner, path.relative_to(owner).parts, max_bytes=_STATE_MAX_BYTES)
-        if data is None:
-            raise FileNotFoundError(path)
-        return data.content
-
-    identity = json.loads(read(paths.workspace_json))
-    if (not isinstance(identity, dict) or identity.get("schema_version") != "run_workspace.v1"
-            or identity.get("task_root") != str(paths.root) or identity.get("task_id") != task_id
-            or identity.get("run_id") != run_id or identity.get("owner_home") not in ("", str(owner))):
-        return False
-    state = json.loads(read(paths.state_json))
-    if not isinstance(state, dict) or state.get("status") not in ("RUNNING", "ABANDONED"):
-        return False
-    expected = _initial_state(identity)
-    if state.get("status") == "ABANDONED" or state.get("current_step"):
-        expected.update(status=state["status"], current_step=state["status"])
-    if identity.get(RUN_TASK_LINK_STORE_KEY) and state.get("status") != "ABANDONED":
-        return False
-    expected["updated_at"] = state.get("updated_at")
-    if state != expected:
-        return False
-    for path in files - {paths.workspace_json, paths.state_json}:
-        raw = read(path)
-        if path == paths.task_yaml:
-            if raw != _task_card_text(identity).encode():
-                return False
-        elif path in (paths.timeline_jsonl, paths.artifact_manifest_json):
-            record = json.loads(raw)
-            if not isinstance(record, dict) or any(
-                record.get(key) != identity.get(key) for key in ("task_id", "request_id", "run_id")
-            ):
-                return False
-            if path == paths.timeline_jsonl and (record.get("event_type") != "run_workspace_saved"
-                    or set(record) - {"event_type", "request_id", "run_id", "task_id", "owner_id", "owner_home",
-                                      "source", "created_at"}):
-                return False
-            if path == paths.artifact_manifest_json and (record.get("artifacts") != []
-                    or set(record) - {"version", "request_id", "run_id", "task_id", "owner_id", "owner_home",
-                                      "artifacts", "updated_at"}):
-                return False
-        elif raw != (b"# Blackboard\n\n" if path == paths.collab_blackboard_md else b""):
-            return False
-    return True
+        return WorkspaceCleanup("partial", directories=removed, failed_kind="directory")
+    return WorkspaceCleanup("removed", directories=removed)
 
 
 # LLM: 这是 standalone 主运行工作区的唯一终态写入口；只接受结构化运行结果和精确
@@ -384,18 +311,30 @@ def first_run_root(owner: Path, task_id: str, created_at: float) -> Path:
     return owner / "runs" / datetime.fromtimestamp(created_at).date().isoformat() / owner_run_storage_key(task_id)
 
 
+def _private_first_directory(path: Path) -> bool:
+    info = path.lstat()
+    return (stat.S_ISDIR(info.st_mode) and (os.name == "nt" or stat.S_IMODE(info.st_mode) == 0o700)
+            and (step_looks.directory_without_links(path) or resolve_access_path(path) == path))
+
+
 def recover_first_directory(owner: Path, task_id: str, created_at: float) -> Path:
     """只补空路径首绑。目录已建时必须还是规范的私有空目录，不能接管任何已有内容。"""
     root = first_run_root(owner, task_id, created_at)
     if not os.path.lexists(root):
         create_run_directory(root, owner=owner, task_id=task_id, run_id=task_id)
         return root
-    if (root != resolve_access_path(root) or not step_looks.directory_without_links(root)
-            or stat.S_IMODE(root.lstat().st_mode) != 0o700):
+    if not _private_first_directory(root):
         raise ValueError(f"首绑目录类型或权限已变化，请核对原目录 {root}")
     with os.scandir(root) as entries:
-        if next(entries, None) is not None:
-            raise FileExistsError(f"首绑目录已有内容，未覆盖，请核对任务来源 {root}")
+        entry = next(entries, None)
+        if entry is not None:
+            work = root / "work"
+            if (entry.name != "work" or next(entries, None) is not None or not entry.is_dir(follow_symlinks=False)
+                    or not _private_first_directory(work)):
+                raise FileExistsError(f"首绑目录已有内容，未覆盖，请核对任务来源 {root}")
+            with os.scandir(work) as contents:
+                if next(contents, None) is not None:
+                    raise FileExistsError(f"首绑工作目录已有内容，未覆盖，请核对任务来源 {work}")
     _sync_parent_directory(root)
     return root
 
@@ -405,16 +344,34 @@ def pending_run_directory(root: Path, *, owner: Path, task_id: str, run_id: str)
     """凭据不跨创建作用域，交出目录、异常退出或跨进程后不能再用。"""
     if not task_id or not run_id or root.parent.parent not in (owner / "runs", owner / "tasks"):
         raise ValueError(f"缺少准确运行编号或本人任务根，未创建 {root}")
-    ensure_durable_private_dir(root.parent)
-    if resolve_access_path(root) != root:
+    if ".." in root.parts or root.name in ("", ".") or resolve_access_path(root) != root:
         raise ValueError(f"新运行路径含别名，未创建目录，请核对宿主目录 {root}")
-    root.mkdir(mode=0o700)
-    birth = _DirectoryBirth(root, owner, task_id, run_id, os.getpid(), root.lstat())
+    ensure_durable_private_dir(root.parent)
+    birth = None
     try:
-        _sync_parent_directory(root)
+        with ExitStack() as stack:
+            work = root / "work"
+            if os.name == "nt":
+                root.mkdir(mode=0o700)
+                birth = _DirectoryBirth(root, owner, task_id, run_id, os.getpid(), root.lstat())
+                work.mkdir(mode=0o700)
+                birth.work = work.lstat()
+            else:
+                # 目录创建与落盘使用同一个父句柄，不沿后来换入的链接建立子目录。
+                parent = open_directory_beneath(owner, root.parent.relative_to(owner).parts, require_dir_fd=True)
+                stack.callback(os.close, parent)
+                os.mkdir(root.name, mode=0o700, dir_fd=parent)
+                directory = _openat_directory(parent, root.name)
+                stack.callback(os.close, directory)
+                birth = _DirectoryBirth(root, owner, task_id, run_id, os.getpid(), os.fstat(directory))
+                os.mkdir("work", mode=0o700, dir_fd=directory)
+                birth.work = os.stat("work", dir_fd=directory, follow_symlinks=False)
+                os.fsync(parent)
+            if not stat.S_ISDIR(birth.work.st_mode):
+                raise ValueError(f"刚建的工作目录已被替换 {work}")
         yield birth
     finally:
-        if birth.pending:
+        if birth is not None and birth.pending:
             remove_unmodified_run_workspace(root, owner_home=owner, task_id=task_id, run_id=run_id, birth=birth)
 
 

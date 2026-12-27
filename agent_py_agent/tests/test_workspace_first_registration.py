@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.common.home_paths import owner_run_storage_key
 from agent_py_agent.agent.conversation.store_tasks import TaskStore
 from agent_py_agent.agent.gateway_parts import queue_service, read_json_file, recovery, request_worker
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
@@ -70,9 +71,9 @@ def _interrupt(root, owner, cut):
         def made(path, *args, **options):
             mkdir(path, *args, **options)
             path = Path(path)
-            if path.parent.parent == runs:
+            if path.name == owner_run_storage_key(rid) and "reservation" in marks:
                 after("mkdir")
-            elif "thread" in marks and path.name == "work":
+            elif "mkdir" in marks and path.name == "work":
                 after("work")
 
         def appended(path, records, **options):
@@ -103,7 +104,7 @@ def _interrupt(root, owner, cut):
 
 @pytest.mark.parametrize("owner", ["tui", "feishu"])
 @pytest.mark.parametrize("cut", [
-    "reservation", "mkdir", "link", "thread", "work", "run_workspace.json", "state.json",
+    "reservation", "mkdir", "work", "link", "thread", "run_workspace.json", "state.json",
     "active_tasks.jsonl", "active_runs.jsonl", "gateway",
 ])
 def test_restart_registration(tmp_path, monkeypatch, owner, cut):
