@@ -199,3 +199,39 @@ def test_owner_checks_sidefiles_again_after_directory_change(owner, history, mon
     with step_looks.one_step(), pytest.raises(index._Issue, match="sqlite_sidefile_present"):
         with reader._database(shard=shard) as db:
             Path(str(file) + "-wal").touch(mode=0o600)
+
+
+def test_monthly_readers_end_with_step_and_see_changes(tmp_path, history, monkeypatch):
+    from agent_py_agent.agent.common import step_looks
+    from agent_py_agent.agent.gateway_parts import runtime_file_retention as archive
+
+    paths = SimpleNamespace(root=tmp_path)
+    (tmp_path / "archive").mkdir(mode=0o700)
+    path = tmp_path / "archive" / archive._RUNTIME_LOCATOR
+
+    def read(name):
+        return archive._lookup_monthly_file(paths, "input_receipts", name)
+
+    def build():
+        with closing(archive._index(paths, writable=True)) as db, db:
+            history(db, "INSERT INTO files SELECT 'input_receipts',i,'202612','digest'")
+
+    build()
+    with one_reader(monkeypatch):
+        for i in range(6):
+            assert read(f"missing-{i}") is None
+    path.rename(path.with_suffix(".old"))
+    build()
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+        writer.execute("INSERT INTO files VALUES('input_receipts','missing-0','bad','digest')")
+        with step_looks.one_step(), pytest.raises(archive.DataCorruptionError, match="month_invalid"):
+            read("missing-0")
+        writer.execute("BEGIN EXCLUSIVE")
+        with step_looks.one_step(), pytest.raises(sqlite3.OperationalError, match="locked"):
+            read("missing-1")
+        writer.execute("ROLLBACK")
+        with step_looks.one_step():
+            assert read("missing-1") is None
+    path.write_bytes(b"broken" * 1024)
+    with step_looks.one_step(), pytest.raises(sqlite3.DatabaseError):
+        read("missing-1")
