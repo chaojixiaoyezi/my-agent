@@ -107,7 +107,7 @@ def test_everybody_is_ready_after_the_first_start_and_the_next_start_only_looks_
     made = {path: body for home in (main, *others) for path, body in _old_home(home).items()}
     said = _run(gateway, owners, main)
     assert [line.split()[0] for line in said] == ["status=started", "status=everybody_answers_at_once", "status=done"]
-    assert said[0].endswith("left=8") and said[2].endswith("left_for_first_use=0")
+    assert said[0].endswith("left=12") and said[2].endswith("left_for_first_use=0")
     assert {path: kept_files.read(path) for path in made} == made
     for home in (main, *others):
         assert not any((home / _WAKES).iterdir())
@@ -145,16 +145,15 @@ def test_one_listing_and_fixed_cost_per_old_lock(homes, monkeypatch, count):
     with monkeypatch.context() as patch:
         for key in ("scandir", "stat", "open", "fstat", "unlink", "close"):
             patch.setattr(os, key, watch(key, getattr(os, key)))
-        assert older_data_pass._clear_folder(main, ("conversations", "tasks")) == count
+        assert sum(older_data_pass._clear_folder(main, ("conversations", "tasks"))) == count
     assert calls["scandir"] == 1 and calls["unlink"] == count and calls["open"] == calls["close"]
     print(count, calls)
     assert calls.total() <= (5 if sys.platform == "darwin" else 6) * count + 9
-    _open(gateway, owners, main)
+    assert _open(gateway, owners, main) == [] and len(os.listdir(folders[1])) == count  # 开门不等空锁
+    assert _run(gateway, owners, main)[-1].startswith("status=done")
     assert not any(any(folder.iterdir()) for folder in folders)
-    assert all(kept_files.is_name_marked(home, older_data_pass._LOCKS_DONE) for home in (main, *others))
     monkeypatch.setattr(older_data_pass, "_clear_folder", lambda *_a, **_k: pytest.fail("重复清锁"))
-    older_data_pass._clear_old_locks(others[0], gateway)
-    assert _open(gateway, owners, main) == []
+    assert _run(gateway, owners, main) == _open(gateway, owners, main) == []
 
 
 def test_only_empty_single_unbacked_record_locks_go(homes, monkeypatch):
@@ -163,19 +162,22 @@ def test_only_empty_single_unbacked_record_locks_go(homes, monkeypatch):
     keep = [main / part / "x.lock" for part in ("workspace", "tasks/run/work", "runs/d/run/work", "memory",
             "data/plugins", "workspace/runtime/workspaces/no", "memory_archive/tool_outputs", _TALKS + "/tasks/id")]
     keep += [directory.parent / "guidance_dedupe/.one.transition.lock", directory / "live.lock",
-             directory / "multi.lock", directory / "link.lock", directory / "replaced.lock"]
+             directory / "live.sqlite3.generation.lock", directory / "multi.lock", directory / "link.lock",
+             directory / "replaced.lock"]
     for path in keep[:-2]:
         path.parent.mkdir(exist_ok=True, parents=True)
         path.touch()
     (directory / "live").touch()
-    keep[-5].write_bytes(b"held")
+    (directory / "live.sqlite3").touch()
+    keep[-6].write_bytes(b"held")
     (directory / "other").hardlink_to(keep[-3])
     keep[-2].symlink_to(keep[0])
     keep[-1].touch()
     (directory.parent / "threads").symlink_to(keep[0].parent)
-    victim = others[0] / "data/context/calibration.json.lock"
-    victim.parent.mkdir(parents=True)
-    victim.touch()
+    victims = [others[0] / "data/context" / name for name in ("calibration.json.lock", "gone.sqlite3.generation.lock")]
+    victims[0].parent.mkdir(parents=True)
+    for victim in victims:
+        victim.touch()
     opened = os.open
     def swap(name, *args, **kwargs):
         fd = opened(name, *args, **kwargs)
@@ -186,7 +188,7 @@ def test_only_empty_single_unbacked_record_locks_go(homes, monkeypatch):
 
     monkeypatch.setattr(os, "open", swap)
     _run(gateway, owners, main)
-    assert not victim.exists() and all(p.exists() for p in keep)
+    assert not any(victim.exists() for victim in victims) and all(p.exists() for p in keep)
 
 
 @pytest.mark.parametrize("when", ["opening", "locked", "checked", "unlinked", "marked"])
@@ -209,8 +211,8 @@ def test_interrupted_lock_removal_resumes(homes, monkeypatch, when):
 
     with monkeypatch.context() as patch, pytest.raises(SystemExit):
         patch.setattr(target, name, interrupt)
-        older_data_pass._clear_old_locks(main, gateway)
-    assert kept_files.is_name_marked(main, older_data_pass._LOCKS_DONE) == (when == "marked")
+        _run(gateway, owners, main)
+    assert kept_files.is_name_marked(gateway, older_data_pass._LOCKS_DONE, scope="gateway") == (when == "marked")
     _run(gateway, owners, main)
     assert not lock.exists()
 
@@ -242,7 +244,7 @@ with io._locked_file_path(path) as fd:
     with subprocess.Popen([sys.executable, "-B", "-c", script, str(path), str(int(held))],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as writer:
         assert writer.stdout.readline().strip() == ("locked" if held else "opened")
-        older_data_pass._clear_old_locks(main, gateway)
+        assert [None for _ in older_data_pass._clear_old_locks(main, gateway)]
         assert lock.exists() == held
         writer.communicate("\n", timeout=30)
         assert writer.returncode == 0
@@ -323,7 +325,7 @@ def test_the_door_opens_in_time_and_the_rest_is_converted_afterwards(homes, monk
     assert len(taken) == 2 and said[1].endswith("left_for_later=6")
     monkeypatch.undo()
     older.run(threading.Event())
-    assert said[2].endswith("left=6") and said[-1].endswith("left_for_first_use=0")
+    assert said[2].endswith("left=10") and said[-1].endswith("left_for_first_use=0")
     assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
 
 
@@ -415,7 +417,7 @@ def test_a_list_that_cannot_be_read_does_not_keep_the_door_shut(homes, monkeypat
         older.before_opening(lambda _progress: None)
     assert "OLDER_DATA_PASS_NOT_LISTED" in caplog.text
     older.run(threading.Event())  # 开门以后后台再列一次
-    assert not any((main / _WAKES).iterdir()) and older._is_done()
+    assert not any((main / _WAKES).iterdir()) and older._is_done(older_data_pass._EVERYBODY_DONE)
 
 
 def test_a_list_with_gaps_is_never_the_whole_list(homes, monkeypatch):
@@ -424,9 +426,10 @@ def test_a_list_with_gaps_is_never_the_whole_list(homes, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(older_data_pass, "discover_owner_home_page", lambda *args, **kwargs: replace(whole(*args, **kwargs), incomplete=True))
         assert _open(gateway, owners, main)[-1].endswith("left_for_later=0")
-    assert not OlderDataPass(gateway, owners, main, print)._is_done()  # 没列全的，下次启动再看一遍
+    # 没列全的，下次启动再看一遍
+    assert not OlderDataPass(gateway, owners, main, print)._is_done(older_data_pass._EVERYBODY_DONE)
     _open(gateway, owners, main)
-    assert OlderDataPass(gateway, owners, main, print)._is_done()
+    assert OlderDataPass(gateway, owners, main, print)._is_done(older_data_pass._EVERYBODY_DONE)
 
 
 def test_a_disk_that_does_not_answer_does_not_keep_the_door_shut(homes, monkeypatch, caplog):
@@ -450,7 +453,7 @@ def test_a_disk_that_does_not_answer_does_not_keep_the_door_shut(homes, monkeypa
         older.before_opening(lambda _progress: None)
         assert said[-1].startswith("status=opening") and not said[-1].endswith("left_for_later=0")
         assert time.monotonic() - began < 10 and "OLDER_DATA_PASS_STUCK" in caplog.text
-        assert not older._is_done()
+        assert not older._is_done(older_data_pass._EVERYBODY_DONE)
         older.run(threading.Event())  # 它手上的那个人没有漏掉，后台接着转
         assert said[-1].endswith("left_for_first_use=0") and not any(path.exists() for path in made)
     finally:
@@ -471,7 +474,7 @@ def test_a_mark_that_cannot_be_written_does_not_keep_the_door_shut(homes, monkey
         assert _open(gateway, owners, main)[-1].endswith("left_for_later=0")
     assert "OLDER_DATA_PASS_NOT_NOTED" in caplog.text and not any(path.exists() for path in made)
     assert _open(gateway, owners, main)[-1].endswith("left_for_later=0")  # 下次启动再看一遍，这次记上了
-    assert OlderDataPass(gateway, owners, main, print)._is_done()
+    assert OlderDataPass(gateway, owners, main, print)._is_done(older_data_pass._EVERYBODY_DONE)
 
 
 def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_be_written(tmp_path, monkeypatch, capsys):
@@ -652,14 +655,14 @@ def test_one_who_begins_to_speak_gets_his_database_at_once_and_is_finished_after
             with kept_files.transaction(main, scope="user", wait_ms=0) as conn:  # 他这句话马上就能写
                 assert conn.execute("SELECT count(*) FROM kept_files").fetchone()[0] == 0
         finished.extend([home] if result else [])
-        if len(finished) == 2 * len(others):  # 别人两样都转好了，他这句话才说完
+        if len(finished) == 3 * len(others):  # 别人都转好、空锁也收了，他这句话才说完
             speaking.close()
         return result
 
     monkeypatch.setattr(kept_files.OlderFiles, "read", noted)
     monkeypatch.setattr(older_data_pass.OlderDataPass, "_take_over", looked)
     assert _run(gateway, owners, main)[-1].endswith("left_for_first_use=0")
-    assert finished == [*finished[:6], main, main] and main not in finished[:6]
+    assert finished == [*finished[:9], main, main, main] and main not in finished[:9]
     assert {path: kept_files.read(path) for path in made} == made and not any(path.exists() for path in made)
 
 

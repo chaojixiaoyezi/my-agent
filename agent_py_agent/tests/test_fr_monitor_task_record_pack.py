@@ -14,6 +14,7 @@ import os
 import statistics
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from contextlib import redirect_stdout
@@ -270,7 +271,10 @@ def test_upgrade_three_people(tmp_path):
         _activate(env, main_active=env is not main)
     files = [path for env in people for path in env.files]
     assert len(orphans) == 3000 and len(files) == 6000 and all(p.exists() for p in files + orphans)
-    OlderDataPass(main.root / "workspace/runtime/services/gateway", main.home.owners_dir, main.root, print).before_opening(print)
+    older = OlderDataPass(main.root / "workspace/runtime/services/gateway", main.home.owners_dir, main.root, print)
+    older.before_opening(print)
+    assert all(p.exists() for p in orphans + files)
+    older.run(threading.Event())
     assert not any(p.exists() for p in orphans) and all(p.exists() for p in files)
     for env in people:
         started, step = time.perf_counter(), {}

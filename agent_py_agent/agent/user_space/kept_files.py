@@ -3740,8 +3740,8 @@ def retire_empty_lock_at(place: int | None, name: str, inode: int | None = None)
         try:
             if not exclusive:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            try:
-                os.stat(name[:-5], dir_fd=place, follow_symlinks=False)
+            try:  # 数据库的代次锁叫 <库名>.generation.lock，它的原件就是那个库
+                os.stat(name[:-5].removesuffix(".generation"), dir_fd=place, follow_symlinks=False)
             except FileNotFoundError:  # absent: 原件已经移走，接着核对锁文件的身份
                 pass
             else:
