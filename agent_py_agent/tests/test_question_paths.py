@@ -116,3 +116,25 @@ def test_check_and_use_share_one_resolution(owner, monkeypatch, n):
         for _ in range(n):
             assert tool.resolve_path(path) == path
     assert calls == {path: n}
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_index_rechecks_generation_after_lock(owner, monkeypatch, n):
+    from agent_py_agent.agent.user_space import home_indexes as index
+
+    path, row = owner / "index.jsonl", {"id": "item"}
+    calls, stamp = [], index._index_file_stamp
+    monkeypatch.setattr(index, "_index_file_stamp", lambda key: calls.append(key) or stamp(key))
+    append = index._append_changed_index_record
+    assert append(path, row, key_fields=("id",))
+    calls.clear()
+    for _ in range(n):
+        assert not append(path, row, key_fields=("id",))
+    assert len(calls) == n
+    path.rename(owner / "old")
+    path.touch()
+    assert append(path, row, key_fields=("id",))
+    assert len(calls) == n + 3
+    path.unlink()
+    path.symlink_to(owner / "old")
+    assert index._index_cache_key(path, row, ("id",)) == index._index_cache_key(owner / "old", row, ("id",))
