@@ -1036,7 +1036,7 @@ def scheduled_target_outcome(agent, request):
     if not run_id or not isinstance(wake, dict) or wake.get('root_task_id') != run_id:
         return None
     repository = getattr(agent, 'scheduler_repository', None)
-    run = repository.get_active_run(run_id) if repository is not None else None
+    run = repository.get_active_run(run_id, include_clock=False) if repository is not None else None
     if run is None and repository is not None:
         # P1-1：投递失败不再占住本轮——run 已按执行结果收口、投递记为 pending；同一唤醒重投时仍凭原终态行核对。
         run = repository.pending_delivery_terminal(run_id)
@@ -1319,7 +1319,8 @@ def execution_run(agent, request) -> dict | None:
     if repository is None or not task_id:
         return None
     for run_id in dict.fromkeys((task_id, _canonical_scheduled_root(task_id))):
-        run = repository.get_active_run(run_id)
+        # 模型、通知与来源只取运行身份和已冻结字段，心跳只更新租约时间。
+        run = repository.get_active_run(run_id, include_clock=False)
         if run is None and run_id.startswith('srun_'):
             candidate = repository.effect_run(run_id)
             wake = getattr(request, 'wake_signal', None) or {}

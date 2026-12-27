@@ -42,3 +42,70 @@ def test_recent_window_reads_only_changed_member(tmp_path, monkeypatch, owner):
         assert ids[-2] not in recent and recent[-3:] == ("now", "interrupted", "last")
         assert task_history.selected_members(path, current, (ids[-2], "last")) == ("last",)
     assert counts == [(2, 8), (2, 8)]
+
+
+def _history_case(root, kind, count):
+    from agent_py_agent.tests.test_hist_index import _append_history
+    from agent_py_agent.tests.test_m1_post_storm_quiet import _owner
+    from agent_py_agent.tests.test_scheduler_service import _create
+
+    agent, repo, service, tid = _owner(root, kind)
+    job = _create(repo, tid, name="巡检")
+    _append_history(repo, job, count)
+    for _ in range(64):
+        if repo.maintain_history_index()["complete"]:
+            break
+    else:
+        pytest.fail("未完成历史回填")
+    return agent, repo, service, job
+
+
+def _other_writer(repo):
+    from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+
+    return SchedulerRepository(repo.root, owner_provider=repo.owner["provider"],
+                               owner_kind=repo.owner["kind"], owner_id=repo.owner["id"])
+
+
+@pytest.mark.parametrize("kind", ("main", "user"))
+def test_current_ledger_and_execution_identity(tmp_path, kind, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.common.step_looks import one_step
+    from agent_py_agent.agent.scheduler.execution import execution_run
+    from agent_py_agent.tests.test_hist_index import _calls
+
+    counts = []
+    for n in (300, 3000):
+        root = tmp_path / str(n)
+        agent, repo, _, job = _history_case(root, kind, n)
+        other = _other_writer(repo)
+        run = repo.reserve_manual_run(job["job_id"], now=940)
+        rid = run["run_id"]
+        claim = repo.claim_run(rid, now=run["dispatch_after"], lease_seconds=120)
+        cid = claim["claim_id"]
+        repo.mark_run_running(rid, cid, now=990)
+        request = SimpleNamespace(thread_id=job["thread_id"], task_id=rid)
+        clock_reads = []
+        lookup = repo._claim_clock.apply_renewals
+
+        def observe(rows):
+            clock_reads.append(1)
+            return lookup(rows)
+
+        with monkeypatch.context() as patch, one_step():
+            patch.setattr(repo._claim_clock, "apply_renewals", observe)
+            with _calls(root) as files:
+                assert execution_run(agent, request)["claim_id"] == cid
+                assert repo.get_job(job["job_id"])["name"] == job["name"]
+            counts.append((len(clock_reads), sum(files.values())))
+            assert other.heartbeat_run(rid, cid, lease_seconds=180, now=995)
+            assert repo.get_active_run(rid)["claim_expires_at"] == 1175
+            other.cancel_job_runs(job["job_id"], expected_version=other.get_job(job["job_id"])["version"])
+            assert execution_run(agent, request)["cancel_requested_at"]
+        assert repo._claim_store_generation() == other._claim_store_generation()
+        moved = repo.store_path.with_suffix(".saved")
+        repo.store_path.rename(moved)
+        repo.store_path.symlink_to(moved)
+        assert repo._claim_store_generation() is None
+    assert counts[0] == counts[1] and counts[0][0] == 0 and counts[0][1] <= 35, counts

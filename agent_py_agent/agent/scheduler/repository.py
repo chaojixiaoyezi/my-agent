@@ -56,6 +56,7 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     open_readonly_file_beneath,
     regular_file_exists_beneath,
+    stat_regular_file_beneath,
 )
 from ..common.process_identity import linux_process_exited
 from ..io.projection_read_error import ProjectionReadUnavailableError
@@ -2638,9 +2639,9 @@ class _SchedulerRunOperations:
         """在未观察到在途批量且文件代次稳定时复用不可变快照。"""
         if self._foreign_asset_batch_visible():
             return None
-        stamp = _store_payload_stamp(self.store_path)
+        stamp = self._fast_store_stat_signature()
         hit = self._store_payload_cache_hit(stamp, readonly=True)
-        if hit is None or self._foreign_asset_batch_visible() or _store_payload_stamp(self.store_path) != stamp:
+        if hit is None or self._foreign_asset_batch_visible() or self._fast_store_stat_signature() != stamp:
             return None
         return self._with_claim_clock(hit, readonly=True) if include_clock else hit
 
@@ -3034,11 +3035,6 @@ class _SchedulerStoreSupport:
         with lock:
             return self._store_payload_cache_epoch
 
-    def _current_committed_file_generation(self) -> str | None:
-        if _store_stat_key(self.store_path) is None:
-            return None
-        return self._claim_store_generation()
-
     @contextmanager
     def store_consumer_scope(self):
         """复用一次后台消费内的提交。最后一个消费者离开时撤掉大账本的强引用。"""
@@ -3060,17 +3056,16 @@ class _SchedulerStoreSupport:
         committed = published() if isinstance(published, weakref.ReferenceType) else published
         if committed is None:
             return None
-        valid = (
-            not committed.expired() and committed.owner == self.owner
-            and self._current_committed_file_generation() == committed.generation
-        )
+        valid = not committed.expired() and committed.owner == self.owner
         # 正常提交会原子替换并更新 updated_at。同一时钟刻度内的外部等长原地写若恢复 mtime
         # 且保留 updated_at，文件签名与尾部见证都无法立即识别。
         if valid and not cache_entry_trustworthy(max(committed.stamp[3:])):
             valid = (
-                _verify_committed_witness(self.root, self.store_path.name, committed.generation, committed.write_witness)
-                and self._current_committed_file_generation() == committed.generation
+                self._fast_store_stat_signature() == committed.stamp
+                and _verify_committed_witness(self.root, self.store_path.name, committed.generation, committed.write_witness)
             )
+        if valid:
+            valid = self._claim_store_generation() == committed.generation
         with self._store_payload_cache_lock:
             if self._committed_generation is not published:
                 return None
@@ -3094,7 +3089,8 @@ class _SchedulerStoreSupport:
         committed = self._active_committed_generation()
         if committed is not None:
             copied = committed.frozen_store if readonly else _thaw_store_payload(committed.frozen_store)
-            if copied["owner"] != self.owner or self._current_committed_file_generation() != committed.generation:
+            # 只读返回的就是刚才核过的不可变引用。只有深复制才需要在复制后再查文件。
+            if copied["owner"] != self.owner or (not readonly and self._claim_store_generation() != committed.generation):
                 return None
             with lock:
                 valid = self._store_payload_cache_epoch == epoch
@@ -3458,9 +3454,12 @@ class _SchedulerStoreSupport:
         return cache_stat_signature(st)
 
     def _claim_store_generation(self) -> str | None:
+        # 从已核实的父目录下取单链接普通文件的完整身份，避免另查路径时把两代拼在一起。
         try:
+            if os.name == "posix":
+                return json.dumps(cache_stat_signature(stat_regular_file_beneath(self.root, (self.store_path.name,))))
             stamp = cache_stat_signature(self.store_path.stat(follow_symlinks=False))
-        except FileNotFoundError:
+        except (FileNotFoundError, NoFollowPathError):  # absent: 缺失或链接均不能提供可用的调度账本代次。
             return None
         if not regular_file_exists_beneath(self.root, (self.store_path.name,)):
             return None
@@ -3763,7 +3762,7 @@ class _SchedulerStoreSupport:
     def _install_committed_generation_unlocked(
         self, store: dict[str, Any], prepared: _SchedulerStoreEncoding
     ) -> str | None:
-        generation = self._current_committed_file_generation()
+        generation = self._claim_store_generation()
         bundle = prepared.commit_bundle
         if (
             generation is None
