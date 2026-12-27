@@ -1219,7 +1219,7 @@ def _only_source_recheck(marker: dict[str, Any]) -> bool:
             and not storage.get('capacity_maintenance_deferred') and not storage.get('capacity_source_cursor')
             and not (storage.get('candidate_read_index') or {}).get('pending')
             and not any(isinstance(storage.get(step), dict) and storage[step].get('pending') is True
-                        for step in ('turn_file_pack', 'wake_ledger_pack', 'task_record_pack'))
+                        for step in ('turn_file_pack', 'wake_ledger_pack', 'task_record_pack', 'staging_cleanup'))
             and not any((marker.get(key) or {}).get('partial') for key in
                         ('derived_records_pruned', 'local_store_events_maintenance', 'daily_archive_locks',
                          'run_workspace_locks')))
@@ -1489,7 +1489,7 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
             local_events_ran = True
         effects['storage_maintenance'] = run_owner_storage_maintenance_slice(
             home, previous, retention, now=current, quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries,
-            state_locked=True, config=config, include_global_indexes=include_global_indexes,
+            state_locked=True, config=config, include_global_indexes=include_global_indexes, daily_due=daily_due,
             local_events_already_ran=local_events_ran,
             local_events_store_absent=_local_events_store_absent(effects.get('local_store_events_maintenance')))
         if projection is not None:
@@ -3323,7 +3323,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     if (storage.get('capacity_maintenance_deferred') or storage.get('capacity_source_cursor')
             or isinstance(candidate_index, dict) and candidate_index.get('pending') is True
             or any(isinstance(storage.get(step), dict) and storage[step].get('pending') is True
-                   for step in ('turn_file_pack', 'wake_ledger_pack', 'task_record_pack'))):
+                   for step in ('turn_file_pack', 'wake_ledger_pack', 'task_record_pack', 'staging_cleanup'))):
         quota_only = False
     if (storage.get('retention_deletion_safe') is False
             and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
@@ -3546,7 +3546,7 @@ def _lane_fence_reader(stack, path):
 def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                                         quota_max_ms=None, quota_max_entries=None, state_locked=False,
                                         config=None, include_global_indexes=False, local_events_already_ran: bool = False,
-                                        local_events_store_absent: bool = False):
+                                        local_events_store_absent: bool = False, daily_due: bool = False):
     from ..gateway_parts.owner_retention import seal_gateway_receipts_slice
     from ..gateway_parts.paths import gateway_paths_from_root
     from ..memory_store.retention_scan_budget import RetentionScanBudget
@@ -3914,6 +3914,18 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     # S2-2：全局闸门不放行时，"本库自证"通道按自己声明的依赖放行；legal hold 两边都拦。
     own_store_safe = not retention_safe and _own_store_deletion_safe(retention, home)
 
+    staging = original.get('staging_cleanup', {})
+    if state_locked and os.name == 'posix' and (staging.get('pending') or daily_due):
+        from .staging_cleanup import advance_staging_cleanup
+
+        if own_store_safe or (retention_safe and _own_store_deletion_safe(retention, home)):
+            started = time.monotonic()
+            staging = advance_staging_cleanup(home, staging, now, scan_limits)
+            lane_budget_seconds -= time.monotonic() - started
+        else:
+            staging = {'pending': False, 'deferred_reason': 'policy_unverified'}
+    lane_entries = max(1, len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES - scan_limits.entries)
+
     def deletion_allowed(name):
         return retention_safe or (own_store_safe and name in LANE_OWN_STORE_PROOF_KINDS)
 
@@ -3929,6 +3941,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
 
     # 函数用途: 同轮续页只排仍欠账的附属步骤。跨日、换策略或资格改变会重新核验。
     def advance_pending(state):
+        if staging:
+            state['staging_cleanup'] = staging
+            state['continuation_pending'] |= staging['pending']
         creation = original.get('creation_root_retirement')
         if (not same_pass or not isinstance(creation, dict) or original.get('capacity_maintenance_deferred')
                 or original.get('capacity_source_cursor')
@@ -3976,8 +3991,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             state['pass_started_at'] = pass_started_at
             state['retention_deletion_safe'] = retention_safe
             lane_state = run_storage_maintenance_slice(state, lane_adapters,
-                max_items=len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
-                max_seconds=lane_budget_seconds, order=order)
+                max_items=lane_entries,
+                max_seconds=max(lane_ms / 1000, lane_budget_seconds), order=order)
             for key in ('cursors', 'pending_kinds', 'next_kind', 'completed', 'errors', 'items', 'bytes', 'unbound_kinds'):
                 state[key] = lane_state[key]
             state.pop('coordinator_lanes', None)
@@ -3995,7 +4010,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         with CoreStateIO.maintenance.writer(_maintenance_state_path(home.owner_home_dir), lock=locked_json_path):
             return run_owner_storage_maintenance_slice(home, previous, retention, now=now,
                 quota_max_ms=raw_ms, quota_max_entries=raw_entries, state_locked=True,
-                config=config, include_global_indexes=include_global_indexes,
+                config=config, include_global_indexes=include_global_indexes, daily_due=daily_due,
                 local_events_already_ran=local_events_already_ran,
                 local_events_store_absent=local_events_store_absent)
 
@@ -4223,8 +4238,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     with ExitStack() as readers:
         read_fence = _lane_fence_reader(readers, marker_path)
         state = run_storage_maintenance_slice(original, adapters,
-            max_items=quota_max_entries + len(adapters) + len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
-            max_seconds=max(0.1, quota_max_ms / 1000 + 0.05) + lane_budget_seconds,
+            max_items=quota_max_entries + len(adapters) + lane_entries,
+            max_seconds=max(0.1, quota_max_ms / 1000 + 0.05) + max(0, lane_budget_seconds),
             read_fence=read_fence, order=order)
     state['retention_deletion_safe'] = retention_safe
     state['projection_source_revisions'] = source_revisions

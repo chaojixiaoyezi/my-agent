@@ -6,7 +6,6 @@ import hashlib
 import os
 import shutil
 import stat
-import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -19,6 +18,7 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
 )
 from ..user_space.owner_quota import OwnerQuotaChange, OwnerQuotaExceeded, OwnerQuotaUnavailable
+from ..user_space.staging_cleanup import staging_name
 from .models import safe_path
 
 _RUN_OUT_TARGET = ContextVar('workflow_run_out_target', default=None)
@@ -169,7 +169,7 @@ class RunArtifactBatch:
     def __init__(self, target, quota):
         self.target, self.quota = target, quota
         self.parent_parts = ('data', 'workflow_runs', target.workflow_run_id, 'artifacts', target.step_id)
-        self.staging_name = '.staging-' + uuid.uuid4().hex
+        self.staging_name = staging_name()
         self.identity, self.artifacts, self.published = None, (), False
 
     # LLM: 所有目录打开都锚定Owner并strict nofollow；调用方负责关闭返回FD。

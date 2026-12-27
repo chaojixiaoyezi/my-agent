@@ -44,6 +44,7 @@ from ..user_space.owner_quota import (
     OwnerQuotaUnavailable,
     owner_quota_enforcer_from_policy,
 )
+from ..user_space.staging_cleanup import staging_name
 from . import skill_proposal_cache, skill_proposal_index
 from .skill_snapshot import skill_content_sha256
 from .skills import parse_skill_file
@@ -82,7 +83,6 @@ _PROPOSAL_ID_RE = re.compile(r"[0-9a-f]{24}")
 _SKILL_NAME_RE = re.compile(r"lesson-[0-9a-f]{12}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _LOCK_NAME = skill_proposal_cache.PROPOSAL_WRITE_LOCK
-_STAGING_PREFIX = ".staging-"
 _DESCRIPTION_PREFIX = "子代理经验："
 # 提案描述摘录字符数。
 _DESCRIPTION_EXCERPT_CHARS = 160
@@ -638,7 +638,8 @@ class SkillProposalService:
             with skill_proposal_cache.publishing_proposal(
                 path, limit=_S1_PRUNE_MAX_INSPECT_COUNT, admission=_PROPOSAL_WRITE.held[2],
             ):
-                stage = Path(tempfile.mkdtemp(prefix=_STAGING_PREFIX, dir=self.directory))
+                stage = self.directory / staging_name()
+                stage.mkdir(mode=0o700)
             publish(proposal)
         try:
             _PROPOSAL_WRITE.held[2].check([OwnerQuotaChange(stage/proposal.target.skill_name/'SKILL.md',len(render_skill_markdown(proposal.target.skill_name,proposal.draft).encode()))])
