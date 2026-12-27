@@ -444,3 +444,14 @@ def test_lane_checks_deadline_between_rows(tmp_path, clock, monkeypatch):
     report = validate_lane_receipt(history.maintain_gateway_history_lane(replace(request, commit=commit)))
     assert report["items"] == 1 and not report["complete"] and len(commits) == 1
     assert len(index.page(after="")) == 2
+
+
+def test_a_lane_that_still_copies_old_history_reports_its_work(tmp_path, clock):
+    request = replace(_request(tmp_path, clock, days=30), cursor={"retention_cursor": 7})
+    index = _lane_index(request)
+    index.append(_payload("kept", clock))
+    lines = [json.dumps(_payload(f"old-{number}", clock)) + "\n" for number in range(600)]
+    index.paths.history.write_text("".join(lines), encoding="utf-8")
+    report = validate_lane_receipt(history.maintain_gateway_history_lane(request))
+    assert report["items"] and not report["complete"]
+    assert report["cursor"] == {"retention_cursor": 7}, "清理的位置没动，不许丢也不许报错"
