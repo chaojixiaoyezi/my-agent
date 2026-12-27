@@ -531,9 +531,20 @@ def _old(release, env, action, **data):
 
 def _toy_env(tmp_path, monkeypatch, channel):
     """与 test_fr_pack_new_turns_only 同一替身安装：真实启用流程升代并发布 K0 见证，真实 export-back --all 回旧代。"""
+    from agent_py_agent.agent.common import process_spawn
     from agent_py_agent.tests import test_storage_wiring as wiring
 
+    spawn = process_spawn.spawn_run
     ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
+    stop = process_spawn.spawn_run
+
+    # 安装夹具只接管所在前缀的停服指令。监控读取目录代次时仍需正常执行系统命令。
+    def control(command, **options):
+        if command[0] == str(ctx.prefix / "bin/my-agent"):
+            return stop(command, **options)
+        return spawn(command, **options)
+
+    monkeypatch.setattr(process_spawn, "spawn_run", control)
     key = wiring.LOCAL if channel == "local" else wiring.USER
     ctx.before = {wiring.LOCAL: wiring.seed(ctx.home, wiring.LOCAL, None)}
     if channel == "feishu":

@@ -684,7 +684,7 @@ def _step_with_history(root, owner, size, calls):
 def test_history_step_cost(tmp_path, monkeypatch, owner):
     calls = _sync_count(monkeypatch)
     with kept_files.writable_process_scope(True):
-        small, large = (_step_with_history(tmp_path / str(size), owner, size, calls) for size in (200, 2000))
+        small, large = (_step_with_history(tmp_path / str(size), owner, size, calls) for size in (1024, 10240))
     print(owner, "文件事件和文件同步", small, large)
     assert large[0] <= small[0] + 2
     assert large[1] == small[1] <= 10
