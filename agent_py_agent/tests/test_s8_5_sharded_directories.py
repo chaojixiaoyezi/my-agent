@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import uuid
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -12,7 +13,6 @@ import pytest
 
 from agent_py_agent.agent.common import sharded_dir_routing as routing
 from agent_py_agent.agent.conversation import display_archive as archive
-from agent_py_agent.agent.conversation import display_archive_maintenance as maintenance
 from agent_py_agent.agent.local_storage.records import confirm_local_store_files_legacy_empty
 from agent_py_agent.agent.local_storage.store import LocalStore
 
@@ -26,13 +26,20 @@ def display_store(tmp_path):
     return store, tmp_path / "display_archives"
 
 
-# 函数用途: 通过真实发布入口生成归档及其预期磁盘路径。
-def _publish(store, root, text):
-    reference = archive.archive_display_rows(
-        SimpleNamespace(conversation_store=store), thread_id="thread", rows=[{"text": text}],
-    )
-    archive_id = reference["archive_id"]
-    return reference, root / archive_id[:2] / archive_id
+def legacy_archive(root, text="旧原文", form="page", *, flat=False):
+    key = uuid.uuid4().hex
+    folder = root / key if flat else archive.display_archive_dir(root, key)
+    folder.mkdir(parents=True)
+    ref = dict(schema=archive.DISPLAY_ARCHIVE_SCHEMA, archive_id=key, thread_id="thread",
+               page_count=1, row_count=1, char_count=len(text))
+    rows = [dict(text=text, kind="text", row_index=0, part_index=0, part_count=1)]
+    if form == "page":
+        (folder / "0.json").write_text(json.dumps({"rows": rows}))
+    elif form == "bundle":
+        bundle = dict(schema=archive.DISPLAY_BUNDLE_SCHEMA, archive_id=key, thread_id="thread", pages=[rows])
+        (folder / "pages_bundle.json").write_text(json.dumps(bundle))
+    (folder / "manifest.json").write_text(json.dumps(dict(ref, expired=True, expired_at=1) if form == "stub" else ref))
+    return ref, folder
 
 
 # LLM: 原子换版保持同样的 mtime 和文件大小，只有 inode 变化仍须使缓存失效。
@@ -85,11 +92,9 @@ def test_oversized_manifest_retains_legacy_routing(tmp_path):
 
 
 
-# LLM: 清单标记仅在根无平铺归档时发表，之后缺失路径不能触发任何平铺目录探测。
-# 函数用途: 检查退役标记和跳过旧路径的实际文件系统调用。
-def test_mark_requires_no_flat_archive_and_skips_legacy_stat(display_store, monkeypatch):
+def test_stale_routing_mark_does_not_hide_restored_flat_archive(display_store):
     store, root = display_store
-    reference, sharded = _publish(store, root, "body")
+    reference, sharded = legacy_archive(root)
     archive_id = reference["archive_id"]
     flat = root / archive_id
     sharded.rename(flat)
@@ -103,27 +108,14 @@ def test_mark_requires_no_flat_archive_and_skips_legacy_stat(display_store, monk
     flat.rename(sharded)
     assert routing.confirm_and_mark_legacy_flat_empty(root, strategy="hash_prefix_2", is_legacy_entry=is_flat)
     assert routing.read_routing_state(root)["marked_empty_at"] > 0
-    sharded.rename(root.parent / "removed")
-    original = os.stat
-
-    # 函数用途: 拒绝标记后对旧归档名的路径或相对 FD 探测。
-    def guarded_stat(path, *args, **kwargs):
-        if not isinstance(path, int):
-            assert os.fspath(path) != str(flat)
-        if path == archive_id:
-            assert os.fstat(kwargs["dir_fd"]).st_ino != root.lstat().st_ino
-        return original(path, *args, **kwargs)
-
-    monkeypatch.setattr(os, "stat", guarded_stat)
-    with pytest.raises(archive.DisplayArchiveError) as failure:
-        archive.read_display_archive_page(store, reference, 0)
-    assert failure.value.code == "DISPLAY_ARCHIVE_UNAVAILABLE"
+    sharded.rename(flat)
+    assert archive.read_display_archive_page(store, reference, 0)["rows"][0]["text"] == "旧原文"
+    assert not routing.legacy_fallback_enabled(root)
 
 
-# 函数用途: 确保不跟随软链接桶、也不经同编号旧目录绕开危险桶。
-def test_bucket_symlink_is_not_read_or_compacted(display_store):
+def test_bucket_symlink_is_not_read(display_store):
     store, root = display_store
-    reference, directory = _publish(store, root, "do not follow")
+    reference, directory = legacy_archive(root)
     bucket = directory.parent
     moved = root.parent / "outside"
     bucket.rename(moved)
@@ -132,78 +124,6 @@ def test_bucket_symlink_is_not_read_or_compacted(display_store):
     with pytest.raises(archive.DisplayArchiveError) as failure:
         archive.resolve_display_archive_dir(root, reference["archive_id"])
     assert failure.value.code == "DISPLAY_ARCHIVE_UNAVAILABLE"
-    assert maintenance.compact_display_archives(store, min_age_days=0)["errors"] >= 1
-    assert not (moved / directory.name / "pages_bundle.json").exists()
-
-
-# LLM: 混合布局经真实合页、墓碑、移除三阶段，无平铺项后才关闭兼容。
-# 函数用途: 验证维护处理实际桶父目录，并标记已清空的旧布局。
-def test_maintenance_compacts_and_expires_both_layouts(display_store):
-    store, root = display_store
-    newer, new_dir = _publish(store, root, "bucketed")
-    older, old_dir = _publish(store, root, "legacy")
-    flat = root / older["archive_id"]
-    old_dir.rename(flat)
-    now = 2_000_000_000.0
-    day = 86400
-    for directory in (new_dir, flat):
-        os.utime(directory / "manifest.json", (now - 2 * day,) * 2)
-    assert maintenance.compact_display_archives(store, now=now)["compacted"] == 2
-    assert routing.legacy_fallback_enabled(root)
-    assert archive.read_display_archive_page(store, newer, 0)["rows"][0]["text"] == "bucketed"
-    assert archive.read_display_archive_page(store, older, 0)["rows"][0]["text"] == "legacy"
-    assert maintenance.prune_expired_display_archives(store, now=now + 20 * day)["expired"] == 2
-    for reference in (newer, older):
-        with pytest.raises(archive.DisplayArchiveError) as failure:
-            archive.read_display_archive_page(store, reference, 0)
-        assert failure.value.code == "DISPLAY_ARCHIVE_EXPIRED"
-    assert maintenance.prune_expired_display_archives(store, now=now + 55 * day)["removed"] == 2
-    assert not new_dir.exists() and not flat.exists()
-    assert not routing.legacy_fallback_enabled(root)
-    assert not maintenance._display_archive_lane_nonempty(root.parent)
-
-
-# 函数用途: 全部有效桶为空时归档维护通道不再反复提交空批次。
-def test_lane_preflight_recognizes_all_buckets_empty(display_store):
-    _, root = display_store
-    root.mkdir()
-    for bucket in range(256):
-        (root / f"{bucket:02x}").mkdir()
-    assert maintenance.compact_display_archives(root)["errors"] == 0
-    assert not routing.legacy_fallback_enabled(root)
-    assert not maintenance._display_archive_lane_nonempty(root.parent)
-
-
-# LLM: 桶中占位条目和根一样消耗预算；观测到的迭代量包含首次扫描和断点续扫。
-# 函数用途: 验证桶扫描跨片继续，不在最后一片重新遍历根。
-def test_nested_maintenance_scan_keeps_entry_budget(display_store, monkeypatch):
-    store, root = display_store
-    root.mkdir()
-    bucket = root / "aa"
-    bucket.mkdir()
-    for index in range(300):
-        (bucket / f"unrelated-{index:03}").touch()
-    expected = (bucket.stat().st_dev, bucket.stat().st_ino)
-    walked = []
-    original = maintenance._archive_scan_entries
-
-    # 函数用途: 统计根与真实桶的所有逻辑条目，不替代生产迭代。
-    def observed(*args):
-        for name, parent, invalid in original(*args):
-            walked[-1].append(name)
-            yield name, parent, invalid
-
-    monkeypatch.setattr(maintenance, "_archive_scan_entries", observed)
-    for _ in range(8):
-        walked.append([])
-        result = maintenance.compact_display_archives(store, max_archives=1)
-        assert not result["errors"]
-        assert len(walked[-1]) <= 64
-        if not routing.legacy_fallback_enabled(root):
-            break
-    assert not routing.legacy_fallback_enabled(root)
-    assert len({name for window in walked for name in window if name.startswith("unrelated-")}) == 300
-    assert (bucket.stat().st_dev, bucket.stat().st_ino) == expected
 
 
 from agent_py_agent.agent.local_storage import PREVIEW_CHARS

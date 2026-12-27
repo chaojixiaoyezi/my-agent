@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.conversation import display_archive as archive
 from agent_py_agent.agent.conversation.display_archive import (
     DISPLAY_PAGE_CHARS,
     DISPLAY_PAGE_ROWS_COUNT,
@@ -104,10 +106,10 @@ def test_scope_accepts_own_root_and_descendants_not_other_sessions_or_owners(tmp
     # A stolen valid id cannot select another owner's directory even when the attacker changes thread_id.
     with pytest.raises(DisplayArchiveError) as error:
         read_gateway_display_page(object(), scope=scope, reference={**foreign_ref, "thread_id": thread.thread_id}, page_index=0)
-    assert error.value.code == "DISPLAY_ARCHIVE_UNAVAILABLE"
+    assert error.value.code == "DISPLAY_ARCHIVE_INVALID"
 
 
-def test_manifest_counts_are_authoritative_and_missing_archive_is_explicit(tmp_path):
+def test_disk_counts_are_authoritative_and_missing_archive_is_explicit(tmp_path):
     agent, thread = _owner(tmp_path)
     ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[])
     page = read_display_archive_page(agent.conversation_store, {**ref, "page_count": 10**8}, 0)
@@ -119,12 +121,11 @@ def test_manifest_counts_are_authoritative_and_missing_archive_is_explicit(tmp_p
 
 @pytest.mark.parametrize("level", ["root", "directory", "file"])
 def test_symlink_archive_paths_are_rejected(tmp_path, level):
-    agent, thread = _owner(tmp_path / "store")
+    agent, thread = _owner(tmp_path / "owners/local/main/conversations")
     ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "x"}])
-    root = agent.conversation_store.storage.root / "display_archives"
-    path = root if level == "root" else root / ref["archive_id"][:2] / ref["archive_id"]
-    if level == "file":
-        path = path / "0.json"
+    root = agent.conversation_store.storage.root
+    directory = root / "display_days"
+    path = {"root": root, "directory": directory, "file": next(directory.iterdir())}[level]
     moved = tmp_path / f"moved-{level}"
     path.rename(moved)
     path.symlink_to(moved, target_is_directory=level != "file")
@@ -135,7 +136,7 @@ def test_symlink_archive_paths_are_rejected(tmp_path, level):
 def test_corrupt_oversized_or_invalid_page_is_rejected(tmp_path):
     agent, thread = _owner(tmp_path)
     ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[])
-    path = agent.conversation_store.storage.root / "display_archives" / ref["archive_id"][:2] / ref["archive_id"] / "0.json"
+    path, = (tmp_path / "display_days").iterdir()
     for value in ("x" * 300000, json.dumps({"rows": [{"text": "x"}]})):
         path.write_text(value)
         with pytest.raises(DisplayArchiveError):
@@ -182,3 +183,148 @@ def test_http_route_reads_page_without_model_or_prompt_submission(tmp_path, monk
         assert result["ok"] and result["rows"][0]["text"] == "真实显示页"
     finally:
         server.stop()
+
+
+def _file_calls(action):
+    import sys
+    calls = []
+    previous = sys.getprofile()
+
+    def record(frame, event, fn):
+        if event == "c_call" and (fn.__module__ in ("posix", "nt", "fcntl") and fn.__name__ in {"open", "close", "read", "write", "pread", "lseek", "fcntl",
+                "readlink", "mkdir", "stat", "lstat", "fstat", "scandir", "listdir", "fsync", "unlink", "rmdir"}
+                or fn.__name__ in ("write", "read", "__exit__") and type(fn.__self__).__name__ in ("TextIOWrapper", "BufferedReader")):
+            calls.append(fn.__name__)
+
+    sys.setprofile(record)
+    try:
+        return action(), calls
+    finally:
+        sys.setprofile(previous)
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
+def test_short_output_file_calls(tmp_path, owner):
+    root = tmp_path / "owners" / owner / "conversations"
+    root.mkdir(parents=True)
+    # 单独计归档开销，会话身份查验不计入展示副本的文件调用。
+    store = SimpleNamespace(storage=SimpleNamespace(root=root), threads=SimpleNamespace(load=lambda _: True))
+    agent = SimpleNamespace(conversation_store=store)
+
+    def write():
+        return archive_display_rows(agent, thread_id="thread", rows=[{"text": "短输出"}])
+
+    counts = []
+    for index in range(10001):
+        if index in (10, 100, 10000):
+            ref, calls = _file_calls(write)
+            print(owner, index, len(calls), calls)
+            counts.append(len(calls))
+            assert read_display_archive_page(store, ref, 0)["rows"][0]["text"] == "短输出"
+        else:
+            write()
+    assert len(set(counts)) == 1 and counts[0] <= 9
+
+
+def _append_batch(root, gate, worker, output=None):
+    store = SimpleNamespace(storage=SimpleNamespace(root=root), threads=SimpleNamespace(load=lambda _: True))
+    agent = SimpleNamespace(conversation_store=store)
+    gate.wait(timeout=60)
+    refs = [archive_display_rows(agent, thread_id="shared", rows=[{"text": f"{worker}-{i}界" * 3000}])
+            for i in range(32)]
+    if output is not None:
+        output.send(refs)
+    return refs
+
+
+def test_append_offsets_across_threads_and_processes(tmp_path):
+    import multiprocessing
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = tmp_path / "owners/providers/feishu/users/test/conversations"
+    root.mkdir(parents=True)
+    ctx = multiprocessing.get_context("spawn")
+    gate = ctx.Barrier(10)
+    receiver, sender = ctx.Pipe(False)
+    process = ctx.Process(target=_append_batch, args=(root, gate, 9, sender))
+    process.start()
+    sender.close()
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            jobs = [pool.submit(_append_batch, root, gate, i) for i in range(8)]
+            local = _append_batch(root, gate, 8)
+            batches = [job.result() for job in jobs] + [local, receiver.recv()]
+    finally:
+        receiver.close()
+        process.join(60)
+    assert process.exitcode == 0
+    store = SimpleNamespace(storage=SimpleNamespace(root=root))
+    for worker, refs in enumerate(batches):
+        for i, ref in enumerate(refs):
+            pages = [read_display_archive_page(store, ref, p) for p in range(ref["page_count"])]
+            assert all(page["reference"] == ref for page in pages)
+            assert "".join(row["text"] for page in pages for row in page["rows"]) == f"{worker}-{i}界" * 3000
+
+
+def test_day_boundaries_and_long_read(tmp_path, monkeypatch):
+    agent, thread = _owner(tmp_path)
+    now = 20000 * 86400 - 0.01
+    monkeypatch.setattr(archive, "time", lambda: now)
+    first = archive_display_rows(agent, thread_id=thread.thread_id, rows=[])
+    now += 0.01
+    large = archive_display_rows(agent, thread_id=thread.thread_id, rows=({"text": str(i).zfill(12000)} for i in range(3000)))
+    root = tmp_path / "display_days"
+    assert {p.name for p in root.iterdir()} == {"2024-10-03.pages", "2024-10-04.pages"}
+    assert root.stat().st_mode & 0o777 == 0o700
+    assert all(p.stat().st_mode & 0o777 == 0o600 for p in root.iterdir())
+    assert large["page_count"] == 3000 and large["archive_id"][:4] == "4e20"
+    page, calls = _file_calls(lambda: read_display_archive_page(agent.conversation_store, large, 2999))
+    assert calls.count("pread") == 2 and page["rows"][-1]["text"].endswith("2999")
+    path = root / "2024-10-03.pages"
+    path.unlink()
+    for delta, code in ((13, "DISPLAY_ARCHIVE_UNAVAILABLE"), (1, "DISPLAY_ARCHIVE_EXPIRED")):
+        now += delta * 86400
+        with pytest.raises(DisplayArchiveError) as caught:
+            read_display_archive_page(agent.conversation_store, first, 0)
+        assert caught.value.code == code
+
+
+def test_short_write_truncation_and_invalid_location(tmp_path, monkeypatch):
+    agent, thread = _owner(tmp_path)
+    write = os.write
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", lambda fd, data: write(fd, data[:10]))
+        with pytest.raises(OSError, match="不完整"):
+            archive_display_rows(agent, thread_id=thread.thread_id, rows=[])
+    ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "甲" * 50000}])
+    store, key = agent.conversation_store, ref["archive_id"]
+    assert int(key[13:24], 16) == 10 and read_display_archive_page(store, ref, 0)["reference"] == ref
+    wrong = key[:-1] + ("1" if key[-1] == "0" else "0")
+    for patch in ({"thread_id": "other"}, {"archive_id": wrong}, {"archive_id": key[:13] + "f" * 11 + key[24:]},
+                  {"archive_id": key[:4] + "ffffffff" + key[12:]}):
+        with pytest.raises(DisplayArchiveError, match="损坏"):
+            read_display_archive_page(store, {**ref, **patch}, 0)
+    path, = (tmp_path / "display_days").iterdir()
+    os.truncate(path, path.stat().st_size // 2)
+    with pytest.raises(DisplayArchiveError, match="损坏"):
+        read_display_archive_page(store, ref, 0)
+
+
+def test_header_read_limit_and_page_validation(tmp_path):
+    agent, thread = _owner(tmp_path)
+    store = agent.conversation_store
+    ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "行"}])
+    path, = (tmp_path / "display_days").iterdir()
+    header, page = path.read_bytes().splitlines(keepends=True)
+    for count, damage in ((25000, False), (25000, True), (360000, False)):
+        head = dict(json.loads(header), page_count=count, page_bytes=[len(page)] * count)
+        line = page.replace(b'"part_count":1', b'"part_count":0') if damage else page
+        raw = archive._line(head) + line * count
+        path.write_bytes(raw)
+        key = ref["archive_id"]
+        expanded = dict(ref, page_count=count, archive_id=key[:4] + f"{len(raw):08x}" + key[12:])
+        if damage or count == 360000:
+            with pytest.raises(DisplayArchiveError, match="损坏"):
+                read_display_archive_page(store, expanded, count - 1)
+        else:
+            assert read_display_archive_page(store, expanded, count - 1)["reference"] == expanded

@@ -331,10 +331,10 @@ def test_restart_after_cut(tmp_path, monkeypatch, owner, gw_cut, user_cut):
     _cut_wal(Path(runtime), cuts[user_cut][1])
     if user_cut == "settled":
         # 只损坏本进程刚生成的公开副本，恢复不能依赖其存在，也不能补跑工具。
-        page, = Path(runtime).parent.glob("workspace/runtime/workspaces/*/conversations/display_archives/*/*/0.json")
+        page, = Path(runtime).parent.glob("workspace/runtime/workspaces/*/conversations/display_days/*.pages")
         page.unlink()
         if owner == "feishu":
-            page.with_name("manifest.json").write_bytes(b'{"schema":')
+            page.write_bytes(b'{"schema":')
     model = _Append(["A"], offset=100) if append else _Model(None)
     monkeypatch.setattr(http, "post_json", model)
     successor = _owner_agent(tmp_path, owner)
@@ -692,7 +692,7 @@ def test_history_step_cost(tmp_path, monkeypatch, owner):
     assert large[3] == 7  # 原来根内 26 项，独立运行只建 work 和三份记录及锁。
 
 
-# 函数用途: 独立展示只看有界原页，缺页与截断的清单都返回明确的预览提示，并保留其它归档。
+# 函数用途: 独立展示只看有界原页，截断的记录和索引都返回明确的预览提示，并保留其它归档。
 def test_missing_public_copy_is_not_a_replay_request(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation import display_archive
     from agent_py_agent.tests.test_display_archive import _owner
@@ -703,15 +703,13 @@ def test_missing_public_copy_is_not_a_replay_request(tmp_path, monkeypatch):
     calls = _sync_count(monkeypatch)
     ref = display_archive.archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "新页"}])
     assert not calls
-    root = display_archive.display_archive_dir(store.storage.root / "display_archives", ref["archive_id"])
-    for path, data in (("0.json", b""), ("0.json", None), ("manifest.json", b'{"schema":')):
-        if data is None:
-            (root / path).unlink()
-        else:
-            (root / path).write_bytes(data)
+    path, = (store.storage.root / "display_days").iterdir()
+    offset = int(ref["archive_id"][13:24], 16)
+    for end in (path.stat().st_size - 1, offset + 8, offset):
+        os.truncate(path, end)
         with pytest.raises(display_archive.DisplayArchiveError) as error:
             display_archive.read_display_archive_page(store, ref, 0)
-        assert error.value.code == "DISPLAY_ARCHIVE_UNAVAILABLE"
+        assert error.value.code == "DISPLAY_ARCHIVE_INVALID"
         assert display_archive.read_display_archive_page(store, prior, 0)["rows"][0]["text"] == "旧页"
 
 

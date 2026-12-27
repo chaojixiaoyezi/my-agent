@@ -25,7 +25,6 @@ from agent_py_agent.agent.conversation.display_archive import (
     DISPLAY_PAGE_ROWS_COUNT,
     DISPLAY_ROW_CHARS,
     archive_display_rows,
-    display_archive_dir,
     read_display_archive_page,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
@@ -35,7 +34,7 @@ from agent_py_agent.tests.test_tool_round_execution import _canonical_calls, _ro
 
 
 def _make_store_and_thread(root: Path) -> tuple[SimpleNamespace, ConversationStore, str]:
-    store = ConversationStore(root)
+    store = ConversationStore(root / "owners/local/main/conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "synthetic-owner"})
     agent = SimpleNamespace(conversation_store=store)
     return agent, store, thread.thread_id
@@ -203,8 +202,7 @@ class _ArchiveSyscallRecorder:
                     self._live_dir_fds[fd] = logical
                 else:
                     rel_parts = logical.relative_to(self.archive_root).parts
-                    # 只记录归档 UUID 目录内的页面与 manifest 文件，排除根级路由清单文件。
-                    if len(rel_parts) >= 2 and not logical.name.startswith("."):
+                    if len(rel_parts) == 1 and logical.suffix == ".pages":
                         self._live_leaf_fds[fd] = logical.name
                         self.leaf_events.append(("open", logical.name))
             return fd
@@ -246,7 +244,7 @@ def test_display_archive_dir_chain_open_count_is_constant(
         event = _build_finished_write_event(
             agent, thread_id, _synthetic_write_display_for_pages(pages)
         )
-        recorder = _ArchiveSyscallRecorder(store.storage.root / "display_archives")
+        recorder = _ArchiveSyscallRecorder(store.storage.root / "display_days")
         with monkeypatch.context() as patch_ctx:
             recorder.install(patch_ctx)
             payload = _structured_tool_progress(event, "write_file", "synthetic/module.py")
@@ -257,7 +255,7 @@ def test_display_archive_dir_chain_open_count_is_constant(
     # 刚看过、确实没变的目录可以少开一次，机器慢时会这样；只不许随页数变多。
     assert max(cold_counts.values()) <= 4, cold_counts
 
-    # 2. 已初始化路由清单并读热清单签名的归档根：20 页与 40 页均只打开归档目录链一次（root -> bucket -> archive_id 共 3 次），
+    # 2. 已有按日文件的归档根，20 页与 40 页均只打开归档目录一次，
     #    同时不重复对已投影展示行做二次脱敏投影或待决队列逐行 JSON 序列化。
     agent, store, thread_id = _make_store_and_thread(tmp_path / "warm")
     archive_display_rows(agent, thread_id=thread_id, rows=[{"kind": "text", "text": "warmup-create"}])
@@ -269,7 +267,7 @@ def test_display_archive_dir_chain_open_count_is_constant(
         event = _build_finished_write_event(
             agent, thread_id, _synthetic_write_display_for_pages(pages)
         )
-        recorder = _ArchiveSyscallRecorder(store.storage.root / "display_archives")
+        recorder = _ArchiveSyscallRecorder(store.storage.root / "display_days")
         redaction_calls = 0
         original_redact = log_redaction.redact_sensitive_output_text
 
@@ -317,7 +315,7 @@ def test_display_archive_dir_chain_open_count_is_constant(
     assert dumps_calls == 0
 
     sink.write_progress(pending_payload)
-    pending_recorder = _ArchiveSyscallRecorder(store.storage.root / "display_archives")
+    pending_recorder = _ArchiveSyscallRecorder(store.storage.root / "display_days")
     with monkeypatch.context() as patch_ctx:
         pending_recorder.install(patch_ctx)
         sink.resolve_publication("verified")
@@ -325,7 +323,7 @@ def test_display_archive_dir_chain_open_count_is_constant(
 
 
 @pytest.mark.parametrize("use_dir_fd", [True, False], ids=["dir_fd", "no_dir_fd"])
-def test_display_archive_files_order_manifest_and_portable_consistency(
+def test_display_archive_day_header_and_portable_consistency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, use_dir_fd: bool
 ) -> None:
     if not use_dir_fd:
@@ -334,7 +332,7 @@ def test_display_archive_files_order_manifest_and_portable_consistency(
     agent, store, thread_id = _make_store_and_thread(tmp_path / f"mode-{use_dir_fd}")
     display, expected_public_rows = _synthetic_rich_20_page_display()
     event = _build_finished_write_event(agent, thread_id, display)
-    archive_root = store.storage.root / "display_archives"
+    archive_root = store.storage.root / "display_days"
     recorder = _ArchiveSyscallRecorder(archive_root)
     recorder.install(monkeypatch)
 
@@ -345,42 +343,22 @@ def test_display_archive_files_order_manifest_and_portable_consistency(
     assert len(payload["display"]["lines"]) == 180
     assert payload["display"]["hidden_lines"] == len(display["lines"]) - 180
 
-    archive_dir = display_archive_dir(archive_root, str(ref["archive_id"]))
     expected_files = _reference_expected_archive_bytes(
         archive_id=str(ref["archive_id"]),
         thread_id=thread_id,
         public_rows=expected_public_rows,
     )
-    assert {entry.name for entry in archive_dir.iterdir()} == set(expected_files)
-
-    # 展示副本不承担回执和终答恢复，不单独等落盘；断电后的坏页由有界读口报错并保留预览。
-    expected_order = [("open", f"{name}.json") for name in (*range(20), "manifest")]
-    assert recorder.leaf_events == expected_order
-
-    for filename, expected_raw in expected_files.items():
-        actual_raw = (archive_dir / filename).read_bytes()
-        assert actual_raw == expected_raw
-        parsed = json.loads(actual_raw.decode("utf-8"))
-        if filename == "manifest.json":
-            assert list(parsed.keys()) == [
-                "schema",
-                "archive_id",
-                "thread_id",
-                "page_count",
-                "row_count",
-                "char_count",
-            ]
-            assert parsed == ref
-        else:
-            assert list(parsed.keys()) == ["rows"]
-            for item in parsed["rows"]:
-                assert list(item.keys()) == [
-                    "kind",
-                    "text",
-                    "row_index",
-                    "part_index",
-                    "part_count",
-                ]
+    path, = archive_root.iterdir()
+    assert recorder.leaf_events == [("open", path.name)]
+    header, *pages = path.read_bytes().splitlines(keepends=True)
+    key = ref["archive_id"]
+    assert len(key) == 32 and key[12:24] == "0" * 12 and int(key[4:12], 16) == path.stat().st_size
+    assert json.loads(expected_files["manifest.json"]) == ref
+    expected = dict(ref, key=key[-8:], schema="display_day.v1", page_bytes=list(map(len, pages)))
+    del expected["archive_id"]
+    assert json.loads(header) == expected and len(pages) == 20
+    for i, raw in enumerate(pages):
+        assert raw.endswith(b"\n") and json.loads(raw) == json.loads(expected_files[f"{i}.json"])["rows"]
 
     restored = ["" for _ in expected_public_rows]
     restored_kinds = ["" for _ in expected_public_rows]
@@ -412,10 +390,6 @@ def test_display_archive_dirfd_and_portable_outputs_match_each_other_and_pending
         "synthetic/module.py",
     )
     ref_fd = payload_fd["display_archive_ref"]
-    dir_with_fd = display_archive_dir(
-        store_fd.storage.root / "display_archives", str(ref_fd["archive_id"])
-    )
-
     # 待决发布门路径（20 页在 pending 暂存后再 verified 落盘）
     gate = PublicationGate("synthetic-20p-consistency")
     sink = BackgroundTranscriptSink(
@@ -430,10 +404,6 @@ def test_display_archive_dirfd_and_portable_outputs_match_each_other_and_pending
     sink.resolve_publication("verified")
     conv_ref = sink._tool_archive_refs[pending_payload["display_archive_ref"]["publication_token"]]
     assert conv_ref["page_count"] == 20
-    dir_pending = display_archive_dir(
-        store_fd.storage.root / "display_archives", str(conv_ref["archive_id"])
-    )
-
     # 模拟不支持 dir_fd 的平台
     with monkeypatch.context() as patch_ctx:
         _disable_dir_fd(patch_ctx)
@@ -444,29 +414,22 @@ def test_display_archive_dirfd_and_portable_outputs_match_each_other_and_pending
             "synthetic/module.py",
         )
         ref_no = payload_no["display_archive_ref"]
-        dir_without_fd = display_archive_dir(
-            store_no.storage.root / "display_archives", str(ref_no["archive_id"])
-        )
         pages_no = [read_display_archive_page(store_no, ref_no, idx)["rows"] for idx in range(20)]
 
     assert payload_fd["display"] == payload_no["display"]
-    for page_idx in range(20):
-        name = f"{page_idx}.json"
-        raw_fd = (dir_with_fd / name).read_bytes()
-        raw_no = (dir_without_fd / name).read_bytes()
-        raw_pending = (dir_pending / name).read_bytes()
-        assert raw_fd == raw_no == raw_pending
-        assert json.loads(raw_fd.decode("utf-8"))["rows"] == pages_no[page_idx]
+    for ref in (ref_fd, conv_ref):
+        assert ref["row_count"] == len(expected_public_rows)
+        assert [read_display_archive_page(store_fd, ref, i)["rows"] for i in range(20)] == pages_no
 
-    for manifest_dir, expected_ref in (
-        (dir_with_fd, ref_fd),
-        (dir_without_fd, ref_no),
-        (dir_pending, conv_ref),
-    ):
-        manifest = json.loads((manifest_dir / "manifest.json").read_text(encoding="utf-8"))
-        assert manifest == expected_ref
-        assert manifest["page_count"] == 20
-        assert manifest["row_count"] == len(expected_public_rows)
+
+def test_short_append_keeps_tool_success(tmp_path, monkeypatch):
+    agent, _, thread_id = _make_store_and_thread(tmp_path)
+    event = _build_finished_write_event(agent, thread_id, _synthetic_write_display_for_pages(2))
+    write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: write(fd, data[:5]))
+    payload = _structured_tool_progress(event, "write_file", "synthetic/module.py")
+    assert payload["display_archive_ref"] == {"schema": "display_archive_error.v1", "error_code": "DISPLAY_ARCHIVE_WRITE_FAILED"}
+    assert event.result.ok
 
 
 def _baseline_e137abcac_public_text(

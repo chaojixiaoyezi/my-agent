@@ -1,32 +1,32 @@
-# LLM: 归档只含公开展示副本；脱链FD废弃并有限重读，合页保持无损、TTL读取权威墓碑，不接受多硬链接。
-# 模块用途: 把完整工具展示保存为有界原文页；不重新读取业务文件，不参与模型输入或 Compact。
+"""公开展示副本按 UTC 日追加。旧目录只读，两种布局均不参与模型输入或终答恢复。"""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import secrets
 import stat
-import uuid
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
+from datetime import date, timedelta
+from io import BytesIO
 from pathlib import Path
+from time import time
 
 from ..common import hot_json
 from ..common.bounded_read import read_at_most
-from ..common.nofollow_fs import _openat_directory, _supports_dir_fd, open_directory_beneath
-from ..common.sharded_dir_routing import (
-    ensure_routing_manifest,
-    hex_prefix_bucket,
-    legacy_fallback_enabled,
-)
+from ..common.nofollow_fs import _supports_dir_fd, ensure_private_dir, open_directory_beneath, open_private_regular
+from ..common.sharded_dir_routing import hex_prefix_bucket
+from ..path_access_policy import owner_home_by_layout
 
+_EPOCH = date(1970, 1, 1)
 DISPLAY_ARCHIVE_SCHEMA = "display_archive_ref.v1"
 # 展示归档：单页最多 256 行，控制分页行数。
 DISPLAY_PAGE_ROWS_COUNT = 256
 # 展示归档：单页最多 12000 字符，控制分页大小。
 DISPLAY_PAGE_CHARS = 12_000
-# 展示归档：单行最多 2000 字符，超长行截断显示。
+# 展示归档：每段最多 2000 字符，超长行拆段。
 DISPLAY_ROW_CHARS = 2_000
 # 展示归档单页最大 256000 字节：控制分页存储体积。
 _MAX_PAGE_BYTES = 256_000
@@ -47,20 +47,22 @@ class DisplayArchiveError(ValueError):
         self.code = code
 
 
-# LLM: 可信producer靠独立UUID目录与manifest最后发表同维护根锁隔离，不获取维护锁；已发布页不可覆写，引用不含路径。
-# 函数用途: 逐页保存本次真实显示快照，最后发布引用；返回后业务文件变化不影响历史原文。
+def _day_path(root, day):
+    return Path(root) / "display_days" / f"{_EPOCH + timedelta(days=day)}.pages"
+
+
+def _line(value):
+    return (hot_json.dumps(value, ensure_ascii=False, compact=True) + "\n").encode()
+
+
 def archive_display_rows(agent: object, *, thread_id: str, rows: Iterable[Mapping]) -> dict[str, object]:
     store = agent.conversation_store
     if not _ID.fullmatch(thread_id) or store.threads.load(thread_id) is None:
         raise DisplayArchiveError("DISPLAY_THREAD_INVALID", "原文没有有效的会话身份。")
-    archive_id = uuid.uuid4().hex
-    root = _archive_root(store)
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    directory = display_archive_dir(root, archive_id)
-    ensure_routing_manifest(root, strategy="hash_prefix_2")
-    with _create_archive_directory(root, directory) as archive_fd:
+    sizes = []
+    with BytesIO() as body:
         page: list[dict[str, object]] = []
-        page_chars = page_index = row_count = char_count = 0
+        page_chars = row_count = char_count = 0
         for row_index, raw in enumerate(rows):
             if not isinstance(raw, Mapping) or not isinstance(raw.get("text"), str):
                 raise DisplayArchiveError("DISPLAY_ROW_INVALID", "原文行格式错误。")
@@ -70,37 +72,111 @@ def archive_display_rows(agent: object, *, thread_id: str, rows: Iterable[Mappin
             for part_index in range(count):
                 chunk = text[part_index * DISPLAY_ROW_CHARS:(part_index + 1) * DISPLAY_ROW_CHARS]
                 if page and (len(page) >= DISPLAY_PAGE_ROWS_COUNT or page_chars + len(chunk) > DISPLAY_PAGE_CHARS):
-                    _write_json_new(directory, f"{page_index}.json", {"rows": page}, dir_fd=archive_fd)
-                    page_index += 1
+                    sizes.append(body.write(_line(page)))
                     page, page_chars = [], 0
                 page.append({"kind": kind, "text": chunk, "row_index": row_index,
                              "part_index": part_index, "part_count": count})
                 page_chars += len(chunk)
             row_count += 1
             char_count += len(text)
-        if page or not page_index:
-            _write_json_new(directory, f"{page_index}.json", {"rows": page}, dir_fd=archive_fd)
-            page_index += 1
-        reference = {"schema": DISPLAY_ARCHIVE_SCHEMA, "archive_id": archive_id,
-                     "thread_id": thread_id, "page_count": page_index,
-                     "row_count": row_count, "char_count": char_count}
-        _write_json_new(directory, "manifest.json", reference, dir_fd=archive_fd)
-    return reference
+        if page or not sizes:
+            sizes.append(body.write(_line(page)))
+        counts = dict(thread_id=thread_id, page_count=len(sizes), row_count=row_count, char_count=char_count)
+        key = secrets.token_hex(4)
+        header = _line({"schema": "display_day.v1", "key": key, **counts, "page_bytes": sizes})
+        record = header + body.getvalue()
+    day = int(time() // 86400)
+    if len(header) > 1 << 20 or len(record) >= 1 << 32 or not 0 <= day < 1 << 16:
+        raise OSError("展示归档日期、索引或记录长度超出引用范围")
+    path = _day_path(store.storage.root, day)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    try:
+        fd = open_private_regular(path, flags)
+    except FileNotFoundError:
+        ensure_private_dir(path.parent, canonical_root=owner_home_by_layout(path))
+        fd = open_private_regular(path, flags)
+    try:
+        if os.write(fd, record) != len(record):
+            raise OSError("展示归档写入不完整")
+        # 只取本描述符追加后的偏移，不能取可能已经被别的写者推进的文件尾。
+        offset = os.lseek(fd, 0, os.SEEK_CUR) - len(record)
+    finally:
+        os.close(fd)
+    if not 0 <= offset < 1 << 44:
+        raise OSError("展示归档偏移超出引用范围")
+    archive_id = f"{day:04x}{len(record):08x}0{offset:011x}{key}"
+    return {"schema": DISPLAY_ARCHIVE_SCHEMA, "archive_id": archive_id, **counts}
 
 
-# LLM: 调用方先认证owner/thread；只信有界重读的磁盘索引，脱链页按缺失重取墓碑和bundle，不吞危险叶错误。
-# 函数用途: 只读取引用指向的一页原文，拒绝路径、负页码、软链接或不完整归档。
 def read_display_archive_page(store: object, reference: object, page_index: object) -> dict[str, object]:
     archive_id, thread_id = validate_display_archive_reference(reference)
     if isinstance(page_index, bool) or not isinstance(page_index, int) or page_index < 0:
         raise DisplayArchiveError("DISPLAY_PAGE_INVALID", "原文页码无效。")
+    if archive_id[12] == "0":
+        manifest, rows = _read_day(store.storage.root, archive_id, thread_id, page_index)
+    else:
+        manifest, rows = _read_legacy(store, archive_id, thread_id, page_index)
+    count = manifest["page_count"]
+    _validate_page_rows(rows)
+    return {"ok": True, "reference": manifest, "rows": rows, "page_index": page_index,
+            "page_count": count, "has_previous": page_index > 0, "has_next": page_index + 1 < count}
+
+
+def _read_day(root, archive_id, thread_id, index):
+    day = int(archive_id[:4], 16)
+    size = int(archive_id[4:12], 16)
+    offset = int(archive_id[13:24], 16)
+    try:
+        fd = open_private_regular(_day_path(root, day))
+        try:
+            info = os.fstat(fd)
+            if info.st_nlink != 1 or offset + size > info.st_size:
+                raise ValueError("记录已截断")
+            data = os.pread(fd, min(size, 65536), offset)
+            if b"\n" not in data and size > 65536:
+                data += os.pread(fd, min(size, 1 << 20) - len(data), offset + len(data))
+            start = data.index(b"\n") + 1
+            header = json.loads(data[:start])
+            sizes = header["page_bytes"]
+            count = header["page_count"]
+            if (header["schema"] != "display_day.v1" or header["key"] != archive_id[24:]
+                    or header["thread_id"] != thread_id or type(count) is not int or count < 1
+                    or not isinstance(sizes, list) or count != len(sizes)
+                    or any(type(n) is not int or not 0 < n <= _MAX_PAGE_BYTES for n in sizes)
+                    or start + sum(sizes) != size
+                    or any(type(header[k]) is not int or header[k] < 0 for k in ("row_count", "char_count"))):
+                raise ValueError("索引与记录不符")
+            if index >= count:
+                raise DisplayArchiveError("DISPLAY_PAGE_INVALID", "原文页码超出范围。")
+            start += sum(sizes[:index])
+            length = sizes[index]
+            raw = (data[start:start + length] if start + length <= len(data)
+                   else os.pread(fd, length, offset + start))
+            if len(raw) != length or raw.find(b"\n") != length - 1:
+                raise ValueError("页已截断")
+            return {"schema": DISPLAY_ARCHIVE_SCHEMA, "archive_id": archive_id, "thread_id": thread_id,
+                    "page_count": count, "row_count": header["row_count"], "char_count": header["char_count"]}, json.loads(raw)
+        finally:
+            os.close(fd)
+    except FileNotFoundError as exc:
+        if day + 15 <= int(time() // 86400):
+            raise DisplayArchiveError("DISPLAY_ARCHIVE_EXPIRED", "展示原文已按保留策略过期，请保留现有预览。") from exc
+        raise DisplayArchiveError("DISPLAY_ARCHIVE_UNAVAILABLE", "原文归档不可读取。") from exc
+    except DisplayArchiveError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise DisplayArchiveError("DISPLAY_ARCHIVE_INVALID", "原文归档身份或索引损坏。") from exc
+
+
+def _read_legacy(store, archive_id, thread_id, page_index):
     directory = resolve_display_archive_dir(_archive_root(store), archive_id)
-    manifest = _read_manifest(directory)
+    manifest = _read_json_bounded(directory / "manifest.json", 4096)
     count = manifest.get("page_count")
     if (manifest.get("schema") != DISPLAY_ARCHIVE_SCHEMA or manifest.get("archive_id") != archive_id
             or manifest.get("thread_id") != thread_id or type(count) is not int or count < 1):
         raise DisplayArchiveError("DISPLAY_ARCHIVE_INVALID", "原文归档身份或索引损坏。")
-    _raise_if_expired(manifest)
+    if manifest.get("expired") is True:
+        raise DisplayArchiveError("DISPLAY_ARCHIVE_EXPIRED", "展示原文已按保留策略过期，请保留现有预览。")
     if page_index >= count:
         raise DisplayArchiveError("DISPLAY_PAGE_INVALID", "原文页码超出范围。")
     try:
@@ -109,36 +185,9 @@ def read_display_archive_page(store: object, reference: object, page_index: obje
     except DisplayArchiveError as exc:
         if not isinstance(exc.__cause__, FileNotFoundError):
             raise
-        try:
-            _raise_if_expired(_read_manifest(directory))
-            bundle = _read_json_bounded(directory / "pages_bundle.json", _bundle_limit(count))
-            pages = _validate_bundle(bundle, manifest)
-            rows = pages[page_index]
-        except DisplayArchiveError:
-            # 过期提交先发表墓碑再删页；跨越这个窗口的读者也必须得到明确过期。
-            _raise_if_expired(_read_manifest(directory))
-            raise
-    _validate_page_rows(rows)
-    return {"ok": True, "reference": manifest, "rows": rows, "page_index": page_index,
-            "page_count": count, "has_previous": page_index > 0, "has_next": page_index + 1 < count}
-
-
-# LLM: 只对缺失/已脱链manifest最多尝试三次；类型、链接、权限和损坏错误不被重试洗掉。
-# 函数用途: 跨TTL原子替换窗口重新读取当前权威墓碑。
-def _read_manifest(directory):
-    for attempt in range(3):
-        try:
-            return _read_json_bounded(directory / "manifest.json", 4096)
-        except DisplayArchiveError as exc:
-            if not isinstance(exc.__cause__, FileNotFoundError) or attempt == 2:
-                raise
-
-
-# LLM: 此状态来自磁盘manifest，不接受客户端引用中的元数据来触发过期。
-# 函数用途: 让TTL缺页与损坏、暂时不可读保持不同错误码。
-def _raise_if_expired(manifest: dict) -> None:
-    if manifest.get("expired") is True:
-        raise DisplayArchiveError("DISPLAY_ARCHIVE_EXPIRED", "展示原文已按保留策略过期，请保留现有预览。")
+        bundle = _read_json_bounded(directory / "pages_bundle.json", _bundle_limit(count))
+        rows = _validate_bundle(bundle, manifest)[page_index]
+    return manifest, rows
 
 
 # LLM: 只用已校验的磁盘page_count估算读取上限，总大小始终受16MiB硬界限制。
@@ -147,7 +196,7 @@ def _bundle_limit(count: int) -> int:
     return min(_MAX_DISPLAY_ARCHIVE_BUNDLE_BYTES, max(_MAX_PAGE_BYTES, _MAX_PAGE_BYTES * count))
 
 
-# LLM: bundle必须绑定同一归档与线程且逐页满足原行合同；维护验证与读页共用此校验。
+# LLM: bundle必须绑定同一归档与线程且逐页满足原行合同。
 # 函数用途: 校验合页内容并返回原样行列表。
 def _validate_bundle(bundle: dict, manifest: dict) -> list:
     pages = bundle.get("pages")
@@ -184,24 +233,12 @@ def _archive_root(store: object) -> Path:
     return root
 
 
-# LLM: UUID目录及排他新建防覆写，逐页关闭后才发表清单。展示副本不承担操作回执或终答恢复。
-# 函数用途: 保存一个不可覆写 JSON 页，断电后的缺页或坏页由有界读口明确提示保留预览。
-def _write_json_new(directory: Path, name: str, payload: dict, *, dir_fd: int | None) -> None:
-    if dir_fd is not None:
-        descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
-    else:
-        descriptor = _open_archive_file(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-    with _fdopen_owned(descriptor, "w", encoding="utf-8") as stream:
-        # json.dump 每次都留下一组互相引用的编码闭包，只能等全停顿的循环回收；一页有界，直接一次编码，字节相同。
-        stream.write(hot_json.dumps(payload, ensure_ascii=False, compact=True))
-
-
-# LLM: nofollow拒绝危险叶；脱链FD不接受正文而按缺失交调用方有限重读，前后fstat仍拒绝多链接。
+# LLM: nofollow拒绝危险叶；脱链FD不接受正文，前后fstat仍拒绝多链接。
 # 函数用途: 安全读取小型原文页；缺失、损坏或过大的文件明确报错，不透露服务器路径。
 def _read_json_bounded(path: Path, maximum: int) -> dict:
     try:
         descriptor = _open_archive_file(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-        with _fdopen_owned(descriptor, "rb") as stream:
+        with _fdopen_owned(descriptor) as stream:
             metadata = os.fstat(stream.fileno())
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink > 1:
                 raise ValueError("not regular")
@@ -219,21 +256,21 @@ def _read_json_bounded(path: Path, maximum: int) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("not object")
         return payload
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise DisplayArchiveError("DISPLAY_ARCHIVE_UNAVAILABLE", "完整原文缺失或损坏，请保留现有预览。") from exc
 
 
 # LLM: 成功返回后所有权仅归文件对象；构造抛错时本层关闭裸FD，不二次关闭成功封装的资源。
-# 函数用途: 为归档读写建立没有空档的FD交接。
-def _fdopen_owned(descriptor: int, mode: str, *, encoding: str | None = None):
+# 函数用途: 读取旧归档时交接文件描述符。
+def _fdopen_owned(descriptor: int):
     try:
-        return os.fdopen(descriptor, mode, encoding=encoding)
+        return os.fdopen(descriptor, "rb")
     except BaseException:
         os.close(descriptor)
         raise
 
 
-# 函数用途: 按已验证的归档编号计算唯一的新布局路径。
+# 函数用途: 按已验证的归档编号计算旧分桶路径。
 def display_archive_dir(root: Path, archive_id: str) -> Path:
     if not _ARCHIVE_ID.fullmatch(archive_id):
         raise DisplayArchiveError("DISPLAY_REF_INVALID", "原文引用格式无效。")
@@ -241,7 +278,7 @@ def display_archive_dir(root: Path, archive_id: str) -> Path:
 
 
 # LLM: 只有真正的缺失可以触发旧路径查询；坏目录或链接不能被当作缺失。
-# 函数用途: 优先定位分桶归档，在退役标记发表前兼容旧的平铺归档。
+# 函数用途: 优先定位分桶归档，旧标记可能早于一次恢复，缺桶时仍检查平铺目录。
 def resolve_display_archive_dir(root: Path, archive_id: str) -> Path:
     sharded = display_archive_dir(root, archive_id)
     try:
@@ -249,10 +286,8 @@ def resolve_display_archive_dir(root: Path, archive_id: str) -> Path:
             with _archive_directory(root, sharded.relative_to(root).parts):
                 return sharded
         except FileNotFoundError:
-            if legacy_fallback_enabled(root):
-                with _archive_directory(root, (archive_id,)):
-                    return root / archive_id
-            raise
+            with _archive_directory(root, (archive_id,)):
+                return root / archive_id
     except OSError as exc:
         raise DisplayArchiveError("DISPLAY_ARCHIVE_UNAVAILABLE", "原文归档不可读取。") from exc
 
@@ -260,9 +295,9 @@ def resolve_display_archive_dir(root: Path, archive_id: str) -> Path:
 # LLM: POSIX使用原逐段目录合同；便携分支逐段lstat拒绝链接，与原便携文件打开合同一致。
 # 函数用途: 固定归档的桶或UUID目录，退出关闭描述符。
 @contextmanager
-def _archive_directory(root: Path, parts: tuple[str, ...], *, create: bool = False):
+def _archive_directory(root: Path, parts: tuple[str, ...]):
     if _supports_dir_fd():
-        descriptor = open_directory_beneath(root, parts, create=create, require_dir_fd=True)
+        descriptor = open_directory_beneath(root, parts, require_dir_fd=True)
         try:
             yield descriptor
         finally:
@@ -271,35 +306,13 @@ def _archive_directory(root: Path, parts: tuple[str, ...], *, create: bool = Fal
     directory = root
     for part in ("", *parts):
         directory = directory / part
-        if create and part:
-            directory.mkdir(mode=0o700, exist_ok=True)
         if not stat.S_ISDIR(directory.lstat().st_mode):
             raise NotADirectoryError("unsafe archive directory")
     yield None
 
 
-@contextmanager
-def _create_archive_directory(root: Path, directory: Path):
-    with _archive_directory(root, (directory.parent.name,), create=True) as bucket_fd:
-        if bucket_fd is None:
-            directory.mkdir(mode=0o700)
-            if not stat.S_ISDIR(directory.lstat().st_mode) or not directory.resolve().is_relative_to(root.resolve()):
-                raise NotADirectoryError("unsafe archive directory")
-            archive_fd = None
-        else:
-            os.mkdir(directory.name, mode=0o700, dir_fd=bucket_fd)
-            archive_fd = _openat_directory(bucket_fd, directory.name)
-    if archive_fd is None:
-        yield None
-        return
-    try:
-        yield archive_fd
-    finally:
-        os.close(archive_fd)
-
-
 # LLM: 两种布局都从归档根逐段nofollow打开；不从路径形状推导其他受管根。
-# 函数用途: 通过已打开的UUID目录读写原文页。
+# 函数用途: 通过已打开的UUID目录读取原文页。
 def _open_archive_file(path: Path, flags: int) -> int:
     directory = path.parent
     root = directory.parent
