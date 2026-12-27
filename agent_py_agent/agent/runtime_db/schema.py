@@ -58,6 +58,7 @@ from .current_obligations import (
     RARE_EVENT_INDEX_SQL,
     foreground_obligation_schema,
     pending_foreground_event,
+    project_foreground_targets,
     rare_event,
 )
 from .identity import runtime_db_identity
@@ -1265,7 +1266,8 @@ _RUNTIME_MIGRATION_SQL = (
 def _runtime_schema_current(conn, fingerprint):
     if not schema_is_current(conn, fingerprint):
         return False
-    return conn.execute("PRAGMA table_info(pending_foreground_recoveries)").fetchone() is not None
+    return (conn.execute("PRAGMA table_info(pending_foreground_recoveries)").fetchone() is not None
+            and conn.execute("PRAGMA table_info(pending_foreground_targets)").fetchone() is not None)
 
 
 # LLM: RuntimeDB 迁移仅对内部固定表名查询 PRAGMA 元数据，操作失败返回 False；不接受外部表名，不在此执行 DDL 或提交。
@@ -1975,15 +1977,21 @@ class RuntimeSchemaMixin:
         installed = conn.execute(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pending_foreground_recoveries'"
         ).fetchone()
+        targets = conn.execute("PRAGMA table_info(pending_foreground_targets)").fetchone()
         RuntimeSchemaMixin._execute_runtime_schema(conn, _RUNTIME_MIGRATION_SQL)
         if _RARE_EVENT_OLD_INDEX not in {row[1] for row in conn.execute("PRAGMA index_list(runtime_events)")}:
             conn.execute(RARE_EVENT_INDEX_SQL)
         if not installed:
+            if targets:
+                conn.execute("DELETE FROM pending_foreground_targets")
             conn.execute(
                 "INSERT OR IGNORE INTO pending_foreground_recoveries(attempt_id) "
                 "SELECT e.attempt_id FROM runtime_events e "
                 f"WHERE {rare_event('e.')} AND {pending_foreground_event()}"
             )
+        elif not targets:
+            # 前一版已有待办时只按尝试号逐个补定位，不遍历已结的事件和会话。
+            conn.execute(project_foreground_targets(inserted=False))
 
     # LLM: RuntimeDB 在调用方同一 schema 事务逐条执行固定 SQL，不使用会隐式提交的 executescript；失败必须由原事务回滚。
     # 函数用途: 执行建表及迁移语句，保持 schema 初始化的原子提交边界。

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import math
-from contextlib import closing
 from dataclasses import dataclass
 
 from .operations import (
@@ -51,29 +50,37 @@ def pending_foreground_event():
     )
 
 
-def foreground_event_candidates(conn, agent_run_id: str, thread_id: str) -> list[int] | None:
-    """同一快照下从较短的一侧找。待办先耗尽时返回 None，由调用方直接按待办反查。"""
-    with closing(conn.execute("SELECT 1 FROM pending_foreground_recoveries")) as pending:
-        if pending.fetchone() is None:
-            return []
-        # 左连让没有恢复事件的任务也占一次探查。长线程至多走到待办数，不会为凑够命中翻遍历史。
-        # 主轮可能也在同一线程，按事件序号去重，保留同一尝试的不同事件。
-        candidates = set()
-        with closing(conn.execute(
-            "SELECT e.seq,p.attempt_id FROM (SELECT ? AS id WHERE ?<>'' UNION ALL "
-            "SELECT ar.agent_run_id FROM tasks t LEFT JOIN task_runs tr ON tr.task_id=t.task_id "
-            "LEFT JOIN agent_runs ar ON ar.task_run_id=tr.task_run_id WHERE t.thread_id=? AND ?<>'') r "
-            "LEFT JOIN runtime_events e INDEXED BY idx_runtime_events_rare_type "
-            f"ON e.agent_run_id=r.id AND e.event_type='attempt_recovered' AND {rare_event('e.')} "
-            "LEFT JOIN pending_foreground_recoveries p ON p.attempt_id=e.attempt_id",
-            (agent_run_id, agent_run_id, thread_id, thread_id),
-        )) as runs:
-            for seq, attempt_id in runs:
-                if attempt_id is not None:
-                    candidates.add(seq)
-                if pending.fetchone() is None:
-                    return None
-        return list(candidates)
+def foreground_event_candidates(conn, agent_run_id: str, thread_id: str) -> tuple[str, ...]:
+    # 待办只供定位。按事件序号合并两条命中路径，再从同一快照核对原文、送达和任务树。
+    rows = conn.execute(
+        "SELECT e.attempt_id FROM ("
+        "SELECT seq FROM pending_foreground_targets WHERE agent_run_id=:run AND :run<>'' UNION "
+        "SELECT seq FROM pending_foreground_targets WHERE thread_id=:thread AND :thread<>'') p "
+        "CROSS JOIN runtime_events e ON e.seq=p.seq "
+        f"WHERE {pending_foreground_event()} AND ((e.agent_run_id=:run AND :run<>'') OR ("
+        "CASE WHEN json_valid(e.payload_json) THEN "
+        "json_extract(e.payload_json,'$.recovery_target')='child_agent_run' "
+        "AND json_extract(e.payload_json,'$.thread_id')=:thread AND :thread<>'' END "
+        "AND EXISTS (SELECT 1 FROM agent_runs ar CROSS JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+        "CROSS JOIN tasks t ON t.task_id=tr.task_id WHERE ar.agent_run_id=e.agent_run_id AND t.thread_id=:thread))) "
+        "ORDER BY +e.rowid",
+        {"run": agent_run_id, "thread": thread_id},
+    ).fetchall()
+    return tuple(str(item[0]) for item in rows)
+
+
+def project_foreground_targets(*, inserted: bool) -> str:
+    # 一次尝试可以留下多条恢复。子轮的会话取自事件，任务改绑时仍由读端实时核实。
+    where = "p.attempt_id=NEW.attempt_id AND " if inserted else ""
+    return (
+        "INSERT INTO pending_foreground_targets(attempt_id,seq,agent_run_id,thread_id) "
+        "SELECT e.attempt_id,e.seq,e.agent_run_id,CASE WHEN json_valid(e.payload_json) THEN "
+        "CASE WHEN json_extract(e.payload_json,'$.recovery_target')='child_agent_run' "
+        "THEN json_extract(e.payload_json,'$.thread_id') END END "
+        "FROM pending_foreground_recoveries p CROSS JOIN runtime_events e "
+        "INDEXED BY idx_runtime_events_attempt ON e.attempt_id=p.attempt_id "
+        f"WHERE {where}{pending_foreground_event()}"
+    )
 
 
 # 函数用途: 只在恢复或送达事件改变时按尝试号复核，旧版写入和保留清理也在原事务里同步。
@@ -86,16 +93,26 @@ def _refresh_pending_attempt(source):
     )
 
 
-# 函数用途: 仅持久化待办的键，修改尝试号时同时复核新旧两侧。
+# 只给未交接的事件加定位键。旧写者仍走原表的触发器，删除送达记录时会重新出现。
 def foreground_obligation_schema():
     events = "('attempt_recovered','foreground_recovery_notice_delivered')"
     return (
         "CREATE TABLE IF NOT EXISTS pending_foreground_recoveries (attempt_id TEXT PRIMARY KEY) WITHOUT ROWID",
+        "CREATE TABLE IF NOT EXISTS pending_foreground_targets (attempt_id TEXT, seq INTEGER, "
+        "agent_run_id TEXT, thread_id TEXT, PRIMARY KEY(attempt_id,seq)) WITHOUT ROWID",
+        "CREATE INDEX IF NOT EXISTS idx_foreground_target_run ON pending_foreground_targets(agent_run_id)",
+        "CREATE INDEX IF NOT EXISTS idx_foreground_target_thread ON pending_foreground_targets(thread_id) "
+        "WHERE thread_id IS NOT NULL",
+        "CREATE TRIGGER IF NOT EXISTS sync_foreground_target_delete AFTER DELETE ON pending_foreground_recoveries "
+        "BEGIN DELETE FROM pending_foreground_targets WHERE attempt_id=OLD.attempt_id; END",
+        "CREATE TRIGGER IF NOT EXISTS sync_foreground_target_insert AFTER INSERT ON pending_foreground_recoveries "
+        f"BEGIN {project_foreground_targets(inserted=True)}; END",
         *(f"CREATE TRIGGER IF NOT EXISTS sync_foreground_recovery_{verb} AFTER {verb} ON runtime_events "
           f"WHEN {source}.event_type IN {events} BEGIN {_refresh_pending_attempt(source)} END"
           for verb, source in (("insert", "NEW"), ("delete", "OLD"))),
-        "CREATE TRIGGER IF NOT EXISTS sync_foreground_recovery_update "
-        "AFTER UPDATE OF event_type,attempt_id,payload_json ON runtime_events "
+        # 原触发器没覆盖运行号和事件序号的改动。升级时在原迁移事务内换掉。
+        "DROP TRIGGER IF EXISTS sync_foreground_recovery_update",
+        "CREATE TRIGGER sync_foreground_recovery_update AFTER UPDATE ON runtime_events "
         f"WHEN OLD.event_type IN {events} OR NEW.event_type IN {events} BEGIN "
         f"{_refresh_pending_attempt('OLD')}{_refresh_pending_attempt('NEW')} END",
     )
