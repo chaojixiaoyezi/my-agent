@@ -9,7 +9,7 @@ import hashlib
 import json
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..path_access_policy import resolve_access_path
@@ -113,13 +113,12 @@ def _work_versions(store, task_id, task_path):
 def _current_workspace(agent, current, task_id, task_path):
     """接收新代次前核对原件，防止把换了主人的工作区重新激活成旧执行。"""
     from ..common.nofollow_fs import read_bytes_beneath
-    from ..user_space.run_workspace_locks import _STATE_MAX_BYTES
 
     owner = Path(agent.home_paths.owner_home_dir)
     work = (Path(task_path) / "work").relative_to(owner)
 
     def read(name):
-        raw = read_bytes_beneath(owner, (*work.parts, name), max_bytes=_STATE_MAX_BYTES)
+        raw = read_bytes_beneath(owner, (*work.parts, name))
         record = json.loads(raw) if raw else None
         if not isinstance(record, dict):
             raise ValueError(f"工作区记录缺失或格式不符，工具未启动，请核对原件 {owner / work / name}")
@@ -167,7 +166,10 @@ def promote_work_tool(agent, params):
             return _promote_and_project(agent, params)
         if (params.delivery_contract != current.delivery_contract
                 or _work_contract(agent, current) != binding.contract):
-            return _promote_and_project(agent, params)
+            # 子代理只追加进展时，链接和冻结身份没有变化，不再重新激活并抹掉已有进度。
+            if versions[:2] != binding.versions[:2]:
+                return _promote_and_project(agent, params)
+            current.work_tool_binding = replace(binding, versions=versions)
         _project_binding(current, params)
         return True
 

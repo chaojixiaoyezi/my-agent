@@ -33,10 +33,11 @@ from ..common.json_io import (
     write_private_json_file_atomic_no_newline_unlocked,
     write_private_text_file_atomic,
 )
+from ..common.nofollow_fs import read_bytes_beneath
 from ..contracts.optimization_contracts import require_schema_generation
 from ..gateway_parts.io import (
     _mark_gateway_request_started,
-    _read_json_dict_unlocked_report,
+    _json_file_version,
     locked_file_transition,
     update_json_file_atomic,
 )
@@ -502,7 +503,14 @@ def sync_task_workspace_status(
                                                         task_id=link.task_id, status=projected_status)):
                 return
         with terminal_json_path(state_path, retire_empty_lock=True) as retire:
-            existing, _, _, _ = _read_json_dict_unlocked_report(state_path, require_existing=True)
+            # 这里读的是工作区完整状态，不能套用网关信封或清理器的体积上限。
+            before = state_path.lstat()
+            raw = read_bytes_beneath(owner, state_path.relative_to(owner).parts)
+            if raw is None or _json_file_version(before) != _json_file_version(state_path.lstat()):
+                raise DataCorruptionError(f"任务状态在读取时变化，保留原件 task={link.task_id} path={state_path}")
+            existing = json.loads(raw) if raw else {}
+            if not isinstance(existing, dict):
+                raise DataCorruptionError(f"任务状态应为对象 task={link.task_id} path={state_path}")
             require_schema_generation(existing)
             if str(existing.get("task_id") or "").strip() not in ("", link.task_id):
                 return
