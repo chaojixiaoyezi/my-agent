@@ -162,8 +162,8 @@ def test_revoke_in_running_tool(linked):
 _SWAP = "import sys,os; p=sys.argv[1]; os.rename(p,p+'.saved'); os.symlink(p+'.saved',p)"
 
 
-@pytest.mark.parametrize("lane", ["wait", "owner", "bounded", "poll", "pty", "plugin", "monitor", "nested"])
-def test_consumer_rechecks_after_worker(linked, lane):
+@pytest.mark.parametrize("lane", ["wait", "owner", "bounded", "poll", "pty", "retire", "plugin", "monitor", "nested"])
+def test_consumer_rechecks_after_worker(linked, lane, monkeypatch):
     from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input as wait
     from agent_py_agent.agent.backends.bounded_call import call_with_deadline
     from agent_py_agent.agent.common.continuation import finish_immediate_steps
@@ -209,6 +209,15 @@ def test_consumer_rechecks_after_worker(linked, lane):
             elif lane == "nested":
                 future = submit_shared_dispatch(invoke, owner_key=folder)
                 assert _nested_dispatch_results([item], [future]) == [0]
+            elif lane == "retire":
+                from threading import Lock
+
+                from agent_py_agent.agent.tooling import pty_sessions as pty
+
+                session = SimpleNamespace(retirement_lock=Lock(), retirement_future=None)
+                monkeypatch.setattr(pty, "_retire_observed_session", lambda registry, session: invoke())
+                pty._retire_stale_for_write(None, session, time.monotonic() + 10)
+                assert session.retirement_future.result() == 0
             elif lane == "plugin":
                 command[3] = ("import json; request=json.loads(input()); " + _SWAP +
                     "; print(json.dumps(dict(jsonrpc='2.0',id=request['id'],result=True)),flush=True); sys.stdin.read()")

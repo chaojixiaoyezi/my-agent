@@ -35,7 +35,7 @@ from ..common.cancellation import ToolCancelled, cancellation_requested, raise_i
 from ..common.fd_wait import fd_ready
 from ..common.process_spawn import SpawnPopen as SpawnPopen
 from ..common.process_spawn import spawn_popen
-from ..common.step_looks import step_real_path
+from ..common.step_looks import after_external_change, step_real_path
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.command_policy import evaluate_command_policy
 from ..io.process_pipe_pump import watch_native_reads
@@ -1695,6 +1695,8 @@ def _retire_stale_for_write(registry, session, deadline):
         future.result(timeout=max(0.0, deadline - time.monotonic()))
     except FutureTimeout as exc:
         raise PtyWriteError("TOOL_TIMEOUT", 0) from exc
+    finally:
+        after_external_change()
     _check_write_deadline(deadline, 0)
 
 
