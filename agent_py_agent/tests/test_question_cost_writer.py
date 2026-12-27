@@ -117,6 +117,52 @@ def test_replace_before_write_and_uncertain_commit(tmp_path, monkeypatch, writer
         assert db.execute("SELECT sum(usd) FROM cost_totals WHERE tenant=? AND day<>''", (tenant,)).fetchone() == (23,)
 
 
+@pytest.mark.parametrize("n", (4500, 45000))
+@pytest.mark.parametrize("tenant", ("local/main", "providers/feishu/users/meter"))
+@pytest.mark.parametrize("during", (False, True))
+def test_crashed_writer_releases_registration(tmp_path, monkeypatch, writers, n, tenant, during):
+    ledger = _populated_ledger(tmp_path / "charges.db", n)
+    persist = ledger._persist
+    entered = threading.Event()
+    release = threading.Event()
+    crashes = []
+    batches = []
+
+    def fail_first(batch):
+        batches.append((threading.current_thread(), sum(batch.values())))
+        if len(batches) == 1:
+            entered.set()
+            assert release.wait(5)
+            raise MemoryError("费用写入中断")
+        persist(batch)
+
+    monkeypatch.setattr(ledger, "_persist", fail_first)
+    monkeypatch.setattr(threading, "excepthook", lambda error: crashes.append(error.exc_type))
+    ledger.record(2, tenant=tenant)
+    writers.append(ledger._writer)
+    try:
+        assert entered.wait(5)
+        if during:
+            ledger.record(3, tenant=tenant)
+    finally:
+        release.set()
+    writers[0].join(5)
+    assert crashes == [MemoryError]
+    assert ledger._writer is not writers[0]
+    if not during:
+        assert ledger._writer is None
+        assert ledger not in cost_ledger._LIVE_LEDGERS
+        ledger.record(3, tenant=tenant)
+    writers.append(ledger._writer)
+    assert ledger.flush(timeout=5)
+    assert batches == [(writers[0], 2), (writers[1], 3)]
+    assert ledger.total_cost() == ledger.tenant_cost(tenant) == 3
+    coverage = ledger.coverage()
+    assert coverage["process_persistence_errors"] == 1
+    assert coverage["last_persistence_error_code"] == "MemoryError"
+    assert coverage["pending_records"] == 0
+
+
 def test_recheck_parent_sidefiles_and_schema_between_batches(tmp_path, writers):
     path = tmp_path / "private" / "charges.db"
     ledger = cost_ledger.CostLedger(database=path)
