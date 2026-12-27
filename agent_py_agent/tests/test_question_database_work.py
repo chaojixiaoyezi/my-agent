@@ -1,4 +1,6 @@
 """在两档历史上按真实读写入口数调用，下一步重新判断库和观测。"""
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -49,3 +51,35 @@ def test_ratio_writes_only_on_effective_change_or_refresh(owner, history, monkey
     monkeypatch.setattr(carry, "time", SimpleNamespace(time=lambda: current["observed_at"] + carry._REFRESH_SECONDS))
     assert carry.record_owner_ratio(agent, "scope", 12000, 9000)
     assert writes == [path, path]
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53, 1), reason="本版 SQLite 没有可靠的 NOOP 帧数")
+def test_small_full_commits_leave_wal_probing_to_the_boundary(tmp_path, history, monkeypatch):
+    path = kept_files.db_path_for_root(tmp_path)
+    probes = []
+    original = kept_files._gateway_log_end
+
+    def inspect(conn, fd, size):
+        probes.append(size)
+        return original(conn, fd, size)
+
+    try:
+        with kept_files.transaction(tmp_path) as db:
+            db.execute("CREATE TABLE history(id INTEGER PRIMARY KEY, v INTEGER)")
+            history(db, "INSERT INTO history SELECT i,0")
+        with closing(sqlite3.connect(path, isolation_level=None)) as other:
+            assert other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+            monkeypatch.setattr(kept_files, "_gateway_log_end", inspect)
+            for i in (1, 2, 3):
+                with kept_files.transaction(tmp_path) as db:
+                    assert db.execute("PRAGMA synchronous").fetchone()[0] == 2
+                    db.execute("UPDATE history SET v=? WHERE id=1", (i,))
+                assert other.execute("SELECT v FROM history WHERE id=1").fetchone() == (i,)
+            assert probes == []
+            other.execute("PRAGMA wal_autocheckpoint=0")
+            other.executemany("UPDATE history SET v=? WHERE id=1", ((i,) for i in range(996)))
+            with kept_files.transaction(tmp_path) as db:
+                db.execute("UPDATE history SET v=-1 WHERE id=1")
+            assert probes == [32 + 1000 * (other.execute("PRAGMA page_size").fetchone()[0] + 24)]
+    finally:
+        kept_files.close_connections(tmp_path)
