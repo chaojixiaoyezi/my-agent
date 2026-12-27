@@ -166,7 +166,9 @@ def _readable_rows(aside: Path) -> Iterator[tuple[str, tuple]]:
         with closing(sqlite3.connect(f"{aside.as_uri()}?mode=ro", uri=True, isolation_level=None)) as conn:
             conn.text_factory = bytes.decode
             conn.execute("PRAGMA writable_schema=ON")  # 文件比开头写的页数短时，仍可读剩下的页
-            for batch, damage in rowid_batches(conn, "main", "kept_files", RETENTION_SCAN_SLICE_ENTRIES):
+            # 新库自己分配 revision，旧值即使解码失败也不影响正文和原待核决定。
+            for batch, damage in rowid_batches(conn, "main", "kept_files", RETENTION_SCAN_SLICE_ENTRIES,
+                                               positions=(0, 1, 2, 3, 5)):
                 reason = reason or damage
                 for row in batch:
                     seen += 1
@@ -174,10 +176,10 @@ def _readable_rows(aside: Path) -> Iterator[tuple[str, tuple]]:
                             or not isinstance(row[3], bytes) or type(row[4]) is not int):
                         lost += 1
                         continue
-                    if len(row) >= 7 and (type(row[6]) is not int or row[6] not in (0, 1, 2)):
+                    if len(row) == 6 and (type(row[5]) is not int or row[5] not in (0, 1, 2)):
                         lost += 1
                         continue
-                    yield "kept_files", (*row[1:5], row[6] if len(row) >= 7 else None)
+                    yield "kept_files", row[1:] if len(row) == 6 else (*row[1:], None)
             yield from fact_rows(conn, RETENTION_SCAN_SLICE_ENTRIES)
     except (sqlite3.Error, UnicodeDecodeError) as error:
         require_damage(error)

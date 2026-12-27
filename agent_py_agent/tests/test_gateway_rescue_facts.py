@@ -155,3 +155,51 @@ def test_pending_and_quarantined_versions_keep_their_original_state(opened, kind
     assert {k: state for k, _, state in again.versions(kind, keys)} == expected
     assert [k for k, _ in again.quarantined_page(kind)] == ["kept"]
     assert again.quarantined_count(kind) == 1
+
+
+def test_bad_old_revision_and_derived_columns_do_not_hide_a_readable_record(opened):
+    from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex
+
+    root = opened.root
+    activity = OwnerActivityIndex(kept_files.db_path_for_root(root))
+    owner = ("feishu", "user", "ou_timing")
+    activity.note_deadline(owner, "scheduler_due", 123.0, revision=7)
+    path = root / "input_receipts/keep-me.json"
+    kept_files.write(path, b'{"request_id":"keep-me"}')
+    with kept_files.transaction(root) as conn:
+        conn.execute("UPDATE kept_files SET revision=CAST(x'ff' AS TEXT) WHERE key=?", (path.name,))
+        conn.execute("UPDATE gw_owner_activity SET facts_checked_at=CAST(x'fe' AS TEXT)")
+        assert conn.execute("SELECT body FROM kept_files WHERE key=?", (path.name,)).fetchone()[0] == b'{"request_id":"keep-me"}'
+    _break_elsewhere(opened)
+    assert kept_files.read(path) == b'{"request_id":"keep-me"}'
+    with kept_files.read_connection(root) as conn:
+        assert tuple(conn.execute("SELECT next_job_due_at, facts_checked_at FROM gw_owner_activity").fetchone()) == (123, None)
+
+
+@pytest.mark.parametrize("n", [4500, 45000])
+def test_only_needed_kept_columns_cross_into_python(opened, monkeypatch, n):
+    from agent_py_agent.agent.user_space import gateway_db_rescue
+
+    root = opened.root
+    path = kept_files.db_path_for_root(root)
+    with kept_files.transaction(root) as conn:
+        conn.execute("""WITH RECURSIVE n(i) AS (SELECT 4501 WHERE ?>4500 UNION ALL SELECT i+1 FROM n WHERE i<?)
+                     INSERT INTO kept_files(family,key,body,mtime_ns,revision)
+                     SELECT 'gateway_request_done',printf('older-%05d.json',i),CAST('{}' AS BLOB),i,i FROM n""", (n, n))
+    kept_files.close_connections()
+    connect, scalars = sqlite3.connect, 0
+
+    def counted(cursor, row):
+        nonlocal scalars
+        if cursor.description[0][0] == "id":
+            scalars += len(row) - 1
+        return row
+
+    def traced(*args, **options):
+        conn = connect(*args, **options)
+        conn.row_factory = counted
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    assert sum(1 for _ in gateway_db_rescue._readable_rows(path)) == n
+    assert scalars == n * 5

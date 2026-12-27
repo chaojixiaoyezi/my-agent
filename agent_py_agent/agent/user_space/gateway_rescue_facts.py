@@ -7,7 +7,7 @@ import math
 import re
 from contextlib import closing
 
-from ..io.sqlite_salvage import primary_batches, read_batch, rowid_batches
+from ..io.sqlite_salvage import primary_batches, read_batch, rowid_batches, selected_columns
 from ..runtime_errors import DataCorruptionError
 from . import kept_files
 
@@ -201,21 +201,21 @@ def fact_rows(src, batch_rows):
         if not info:
             continue
         width, without = info[0]
+        columns, _ = _FACTS[table]
+        positions = ((0, 1, 2, 3, 4, 5, 10) if table == "gw_owner_activity"
+                     else tuple(range(len(columns.split(",")))))
         if without:
-            names = ",".join(f"c{i}" for i in range(width))
+            names = selected_columns(range(width))
             source = f"WITH records({names}) AS (SELECT * FROM main.{table} NOT INDEXED)"
-            batches = primary_batches(src, source, ("c0",), batch_rows, {})
+            batches = primary_batches(src, source, ("c0",), batch_rows, {}, columns=selected_columns(positions))
         else:
-            batches = rowid_batches(src, "main", table, batch_rows)
+            batches = rowid_batches(src, "main", table, batch_rows, positions=positions)
         with closing(batches):
             for batch, damage in batches:
                 if damage:
                     _LOGGER.warning("GATEWAY_DATABASE_TABLE_UNREADABLE table=%s reason=%.180s", table, damage)
                 for row in batch:
-                    values = row if without else row[1:]
-                    if table == "gw_owner_activity":
-                        values = values[:6] + values[10:11]
-                    yield table, values
+                    yield table, row if without else row[1:]
 
 
 def restore_facts(root, target, table, rows):

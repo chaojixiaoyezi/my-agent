@@ -212,8 +212,8 @@ def test_unfinished_import_is_resumed_once_without_overwriting_new_data(gateway,
     original = gateway_db_rescue.rowid_batches
     first = []
 
-    def interrupted(conn, schema, table, batch_rows):
-        with closing(original(conn, schema, table, batch_rows)) as batches:
+    def interrupted(conn, schema, table, batch_rows, *, positions):
+        with closing(original(conn, schema, table, batch_rows, positions=positions)) as batches:
             rows, error = next(batches)
             first.extend(row[2] for row in rows)
             yield rows, error

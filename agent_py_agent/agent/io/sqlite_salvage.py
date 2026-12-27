@@ -159,17 +159,24 @@ def stream_batches(conn, sql, parameters, batch_rows):
         yield batch, str(error)
 
 
+def selected_columns(positions):
+    """外层查询只返回恢复实际需要的值。内层仍用位置别名隔开受损的列名。"""
+    return ",".join(f"c{i}" for i in positions)
+
+
 def rowid_batches(conn: sqlite3.Connection, schema: str, table: str, batch_rows: int,
-                  *, start: int = -_END) -> Iterator[tuple[list[tuple], str]]:
-    """按行号单向取 (rowid, *各列)。严格前进，即使损坏的页反复交出 0 也不会回头。"""
+                  *, positions: tuple[int, ...], start: int = -_END) -> Iterator[tuple[list[tuple], str]]:
+    """按行号单向取 (rowid, *指定列)。严格前进，即使损坏的页反复交出 0 也不会回头。"""
     # Python 还会解码结果列名。用位置别名隔开坏字节，避免在第一行之前就退出。
     info, error = read_batch(conn, "SELECT ncol FROM pragma_table_list WHERE schema=? AND name=? AND type='table'", (schema, table))
     if not info:
         yield [], error or "表定义不可读"
         return
-    aliases = ",".join(f"c{i}" for i in range(info[0][0]))
+    width = info[0][0]
+    aliases = selected_columns(range(width))
+    selected = selected_columns(i for i in positions if i < width)
     sql = (f"WITH records(id,{aliases}) AS (SELECT rowid,* FROM {schema}.{quote(table)} NOT INDEXED) "
-           "SELECT * FROM records WHERE id>=? ORDER BY id")
+           f"SELECT id,{selected} FROM records WHERE id>=? ORDER BY id")
     single = sql + " LIMIT 1"
     number = f"SELECT rowid FROM {schema}.{quote(table)} NOT INDEXED WHERE rowid>=? ORDER BY rowid LIMIT 1"
     edges = None
@@ -223,7 +230,7 @@ def _still_going_on(batch, width, last, backwards):
     return batch
 
 
-def primary_batches(conn, source, keys, batch_rows, edges):
+def primary_batches(conn, source, keys, batch_rows, edges, *, columns):
     """主键表从两端读。边界留给有其他索引的调用方继续补查。"""
     marks = ",".join("?" * len(keys))
 
@@ -237,7 +244,7 @@ def primary_batches(conn, source, keys, batch_rows, edges):
         good = _still_going_on(batch, len(keys), last, order == "DESC")
         return good, damaged or ("rows out of order" if len(good) < len(batch) else "")
 
-    whole = f"{','.join(keys)},*"
+    whole = f"{','.join(keys)},{columns}"
     for order, beyond in (("ASC", ">"), ("DESC", "<")):
         while True:
             batch, damaged = read(whole, order, batch_rows)

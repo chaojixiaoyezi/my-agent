@@ -23,7 +23,7 @@ from ..io import sqlite_probe
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_salvage import _place_in_order, primary_batches
 from ..io.sqlite_salvage import quote as _quote
-from ..io.sqlite_salvage import read_batch, require_damage, rowid_batches, stream_batches
+from ..io.sqlite_salvage import read_batch, require_damage, rowid_batches, selected_columns, stream_batches
 from ..io.sqlite_scope import sqlite_connection_scope
 from .operations import (
     AGENT_RUN_TERMINAL_STATUSES,
@@ -180,14 +180,15 @@ def _keys_from_indexes(conn, table, width, keys, batch_rows):
                     break
 
 
-def _without_rowid(conn, table, width, keys, batch_rows):
+def _without_rowid(conn, table, width, keys, batch_rows, positions):
     """仍从主键两端取行，再经二级索引找两处坏页中间的主键。"""
     source = _source_records(table, width)
+    selected = selected_columns(positions)
     marks = ",".join("?" * len(keys))
     edges = {}
 
     damaged = False
-    for batch, error in primary_batches(conn, source, keys, batch_rows, edges):
+    for batch, error in primary_batches(conn, source, keys, batch_rows, edges, columns=selected):
         damaged |= bool(error)
         if batch:
             yield batch
@@ -197,7 +198,7 @@ def _without_rowid(conn, table, width, keys, batch_rows):
     def fetch(group):
         # 每批一起按主键取，只有碰到坏页的那一批才对半分开。
         values = ",".join([f"({marks})"] * len(group))
-        query = f"{source} SELECT * FROM records WHERE ({','.join(keys)}) IN (VALUES {values})"
+        query = f"{source} SELECT {selected} FROM records WHERE ({','.join(keys)}) IN (VALUES {values})"
         rows, damage = read_batch(conn, query, tuple(chain.from_iterable(group)))
         if damage and len(group) > 1:
             middle = len(group) // 2
@@ -229,11 +230,11 @@ def _strict_records(conn):
         conn.text_factory = original
 
 
-def _readable_batches(conn, table, width, keys, batch_rows):
+def _readable_batches(conn, table, width, keys, batch_rows, positions):
     if keys != ("rowid",):
-        yield from _without_rowid(conn, table, width, keys, batch_rows)
+        yield from _without_rowid(conn, table, width, keys, batch_rows, positions)
         return
-    with closing(rowid_batches(conn, "src", table, batch_rows)) as batches:
+    with closing(rowid_batches(conn, "src", table, batch_rows, positions=positions)) as batches:
         for batch, _ in batches:
             if batch:
                 yield [row[1:] for row in batch]
@@ -248,10 +249,10 @@ def _copy_readable_rows(conn, table):
         return 0
     insert = _batch_insert(table, columns, kinds)
     copied = 0
-    with _strict_records(conn), closing(_readable_batches(conn, table, width, keys, RETENTION_SCAN_SLICE_ENTRIES)) as batches:
+    batches = _readable_batches(conn, table, width, keys, RETENTION_SCAN_SLICE_ENTRIES, tuple(columns.values()))
+    with _strict_records(conn), closing(batches):
         for batch in batches:
-            rows = (tuple(row[i] for i in columns.values()) for row in batch)
-            with closing(conn.executemany(insert, rows)) as cursor:
+            with closing(conn.executemany(insert, batch)) as cursor:
                 copied += cursor.rowcount
             conn.commit()
     return copied
@@ -310,12 +311,13 @@ def _copy_events(conn, batch_rows):
         if "seq" not in columns:
             raise sqlite3.DatabaseError("源事件表缺少 seq 列")
         insert = _batch_insert("runtime_events", columns, kinds)
-        with _strict_records(conn), closing(rowid_batches(conn, "src", "runtime_events", batch_rows, start=1)) as batches:
+        batches = rowid_batches(conn, "src", "runtime_events", batch_rows, start=1, positions=tuple(columns.values()))
+        with _strict_records(conn), closing(batches):
             for batch, damage in batches:
                 startup_checkpoint(paced=True)
                 error = error or damage
                 if batch:
-                    rows = (tuple(row[i + 1] for i in columns.values()) for row in batch)
+                    rows = (row[1:] for row in batch)
                     with closing(conn.executemany(insert, rows)) as cursor:
                         added = cursor.rowcount
                     conn.commit()

@@ -111,3 +111,18 @@ def test_text_report_survives_a_failed_repair_and_stops_at_first_bad_value(tmp_p
     assert counts["events"] == 18 * 3  # 重新开工、发布前各核对一次。
     with closing(sqlite3.connect(db)) as conn:
         assert len(conn.execute("SELECT payload_json FROM runtime_events").fetchall()) == 4498
+
+
+@pytest.mark.parametrize("without_rowid", [False, True])
+def test_old_columns_outside_the_target_are_not_decoded_during_rescue(tmp_path, without_rowid):
+    source = tmp_path / "original.db"
+    with closing(sqlite3.connect(source)) as conn:
+        conn.execute("CREATE TABLE notices(k TEXT PRIMARY KEY,old TEXT,body TEXT)" + (" WITHOUT ROWID" if without_rowid else ""))
+        conn.execute("""WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4500)
+                     INSERT INTO notices SELECT printf('n-%04d',i),CAST(x'ff' AS TEXT),'原文' FROM n""")
+        conn.commit()
+    with closing(sqlite3.connect((tmp_path / "target.db").as_uri(), uri=True)) as conn:
+        conn.execute("CREATE TABLE notices(k TEXT PRIMARY KEY,body TEXT)")
+        conn.execute("ATTACH DATABASE ? AS src", (source.as_uri() + "?mode=ro",))
+        assert salvage._copy_readable_rows(conn, "notices") == 4500
+        assert conn.execute("SELECT count(*) FROM notices WHERE body='原文'").fetchone() == (4500,)
