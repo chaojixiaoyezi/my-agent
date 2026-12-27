@@ -4942,6 +4942,17 @@ def _gateway_ready_wakes(
         yield from directory()
 
 
+@contextmanager
+def planning_busy_threads(scheduler, active_threads):
+    """网关这一批不再派给正在执行的会话。只在本次就绪读取省去它们的准入查询。"""
+    key = (_ready_background_thread_ids, id(scheduler))
+    step_looks.look_again(key, lambda: frozenset(active_threads))
+    try:
+        yield
+    finally:
+        step_looks.forget(key)
+
+
 # LLM: Ready-thread discovery may inspect durable sources but must not claim, consume, or run them;
 # the per-thread execution lane remains authoritative; an admitted-thread limit skips lower-priority scans.
 # 函数用途: 按持久 wake、observation 和到期 policy 找出后台会话，满额后立即停止后续扫描。
@@ -4953,7 +4964,7 @@ def _ready_background_thread_ids(
     deadline: float | None = None,
 ) -> tuple[str, ...]:
     ready: list[str] = []
-    seen: set[str] = set()
+    seen = set(step_looks.once((_ready_background_thread_ids, id(scheduler)), frozenset))
 
     def append(thread_id: object, task_id: object = "", *, retirement=False, wake=None) -> None:
         normalized = str(thread_id or "").strip()

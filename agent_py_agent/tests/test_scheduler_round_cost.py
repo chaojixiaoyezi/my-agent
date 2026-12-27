@@ -289,3 +289,72 @@ def test_due_page_renewal_before_handoff(tmp_path, kind):
         assert other.get_active_run(claim.run_id)["claim_expires_at"] == 1073
         assert service.claim_wake(ended, now=1013).claim is None
         assert repo.get_active_run(ended.root_task_id) is None
+
+
+@pytest.mark.parametrize("kind", ("main", "user"))
+def test_planner_sees_only_free_lanes(tmp_path, kind, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.common.step_looks import one_step
+    from agent_py_agent.agent.conversation import runtime
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.cli import gateway_loops as loops
+    from agent_py_agent.tests.test_scheduler_pickup_lag import _background_scheduler
+    from agent_py_agent.tests.test_scheduler_service import _create
+
+    counts = []
+    for n in (300, 3000):
+        with kept_files.writable_process_scope(True):
+            agent, repo, service, job = _history_case(tmp_path / str(n), kind, n)
+            scheduler = _background_scheduler(agent)
+            store = service.conversation_store
+            other = store.threads.get_or_create({
+                "channel": "tui" if kind == "main" else "feishu", "channel_conversation_id": "other",
+                "canonical_user_id": agent.config.my_agent_owner_id, "channel_user_id": agent.config.my_agent_owner_id,
+                "owner_id": agent.home_paths.owner_id, "owner_home": str(agent.home_paths.owner_home_dir),
+            })
+            _create(repo, other.thread_id, name="另一个会话")
+            assert len(service.enqueue_ready_runs(now=1010)) == 2
+            supervisor = object.__new__(loops._BackgroundMainSupervisor)
+            supervisor._base_agent = agent
+            supervisor._lane_retry = loops.BackgroundLaneRetry()
+            key = ("test", kind, n)
+            supervisor._leftovers_checked = {key: scheduler}
+            checks, signatures, queries = [], [], []
+            waiting, signing, opening = runtime._wake_waits_this_tick, supervisor._owner_planner_signature, kept_files.read_leaf
+
+            def observe(scheduler, signal, current):
+                checks.append(signal.thread_id)
+                return waiting(scheduler, signal, current)
+
+            def signature(scheduler):
+                signatures.append(1)
+                return signing(scheduler)
+
+            def read(root, scope):
+                queries.append(scope)
+                return opening(root, scope)
+
+            try:
+                with monkeypatch.context() as patch, one_step():
+                    patch.setattr(runtime, "_wake_waits_this_tick", observe)
+                    patch.setattr(supervisor, "_owner_planner_signature", signature)
+                    now = time.monotonic()
+                    ready = supervisor._plan_owner_threads(
+                        key, scheduler, 4, active_threads={job["thread_id"]}, active_agents=set(),
+                        planned_at=1010, planned_mono=now, deadline=now + 2,
+                    )
+                    assert ready == [other.thread_id]
+                with monkeypatch.context() as patch, one_step():
+                    patch.setattr(kept_files, "read_leaf", read)
+                    current = store.wakes.planning_revision()
+                    assert current == store.wakes.planning_revision()
+                    counts.append((len(signatures), checks.count(job["thread_id"]), len(queries)))
+                    store.wakes.mark_handled(store.wakes.pending(thread_id=other.thread_id)[0].wake_signal_id, now=1012)
+                    assert store.wakes.planning_revision() != current
+                with one_step():
+                    assert scheduler.ready_thread_ids(now=1013, limit=4, deadline=time.monotonic() + 1) == (job["thread_id"],)
+                    assert supervisor._owner_plan_backoff_state(key, scheduler, active=False)[2] is not None
+            finally:
+                supervisor._drop_owner_planner_scope(key)
+    assert all(a == b == 0 and c <= 1 for a, b, c in counts), counts

@@ -513,11 +513,19 @@ class WakeStore:
             return base + saved[2]
         if stamp == (None,) and not kept.is_writable_process():
             return base
+        # 刚写完的库还不能跨拍复用。一步内用同一份外部版本和本进程提交代数即可。
+        key = (self, base, stamp)
+        recent = step_looks.known_record(WakeStore.planning_revision, key)
+        if recent is not None and stamp is not None:
+            return recent
+        directories = (urgent_dir, self.storage.wake_queue_dir / "normal")
         with parked_runtime_connection_reuse():
-            urgent_tok = kept.change_token(urgent_dir) or 0
-            normal_tok = kept.change_token(self.storage.wake_queue_dir / "normal") or 0
-        changes = urgent_tok + normal_tok
+            tokens = kept.change_tokens(directories)
+            # 迁移期间可能只有一边已经入库，另一边仍由目录代数覆盖。
+            changes = sum(tokens) if tokens is not None else sum(kept.change_token(path) or 0 for path in directories)
         after = _kept_db_family_stamp(db_path)
+        if _kept_stamp_data_same(stamp, after):
+            step_looks.remember_record(WakeStore.planning_revision, key, base + changes)
         if _kept_stamp_data_same(stamp, after) and _kept_stamp_trustworthy(after):
             assert after is not None
             self._kept_planning_state = (after, base, changes)
