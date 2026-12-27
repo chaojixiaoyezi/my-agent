@@ -985,7 +985,8 @@ class SkillLearningService:
 
         aux_profile = self._auxiliary_profile()
         try:
-            response = self._call_model(material)
+            # 活跃经验只供提示使用。模型忙、预算不足或直接续交草稿时无需枚举。
+            response = self._call_model(replace(material, active_lessons=_active_lessons_context(self.store)))
             if aux_profile:
                 clear_auxiliary_profile_cooldown(aux_profile)
             return response
@@ -1448,7 +1449,7 @@ def _snapshot_entries(provider: Callable[[], object]) -> tuple[object, ...]:
 
 # LLM: existing 是全部来源的名字索引（描述截断，全部受管自学 Skill 带 managed 标记以免被 200 条上限截断）；
 #   updatable 优先收本轮 skill_search get 读过、登记在册且未被用户改过的自学 Skill，再补跨任务采用证据，最多 UPDATABLE_COUNT 个；
-#   active_lessons 提供同主人活跃经验摘要避免与单句经验载体重复。登记表损坏时抛 SkillLearningStoreError。
+#   登记表损坏时抛 SkillLearningStoreError。
 # 函数用途: 组装一次总结调用的材料。
 def _material(store: SkillLearningStore, request: dict[str, object], entries: tuple[object, ...]) -> SkillLearningMaterial:
     if isinstance(entries, _UnavailableSkillEntries):
@@ -1496,8 +1497,7 @@ def _material(store: SkillLearningStore, request: dict[str, object], entries: tu
             break
     updatable = tuple(ordered.values())[:UPDATABLE_COUNT]
     taken = frozenset(str(item["name"]) for item in existing if item["name"])
-    lessons = _active_lessons_context(store)
-    return SkillLearningMaterial(request, existing, updatable, taken, active_lessons=lessons)
+    return SkillLearningMaterial(request, existing, updatable, taken)
 
 
 # LLM: 任何一项所有权条件不满足都返回 None；返回的是模型可整篇替换的字段（不含 frontmatter 原文）。
