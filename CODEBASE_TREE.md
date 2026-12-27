@@ -22,6 +22,7 @@
 - `agent_py_agent/tests/test_question_cost_writer.py`、`test_question_log_probe.py` 和 `test_question_gateway_journal.py` 验证费用连接寿命、提交帧数查询、网关临时写入和中断回滚。
 - `agent_py_agent/tests/test_question_recovery_keys.py`、`test_question_creation_sql.py`、`test_question_record_pages.py` 和 `test_question_round_commit.py` 核对恢复归属、首轮登记、调用索引写页和同户明细合并提交。
 - `agent_py_agent/tests/test_question_usage_append.py` 和 `test_question_probe_reads.py` 核对用量增量、游标边界、只读探针点查和跨连接提交后的可见性。
+- `agent_py_agent/tests/test_question_parked_reads.py` 统计两条连接交错归还后重读的页，检查租期失效、外部改写和连接清退。
 - `agent_py_agent/tests/test_question_memory.py`、`test_question_routes.py`、`test_question_process.py`、`test_question_workspace.py`、`test_question_path_lookups.py` 覆盖删除屏障、规则、进程与目录身份变更。
 
 ## 创建事务和工具索引的分层
