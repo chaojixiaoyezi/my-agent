@@ -424,11 +424,11 @@ def _abandoned_socket_tree(fd: int, path: Path, uid: int, cutoff: float | None, 
             finally:
                 os.close(child)
         elif stat.S_ISSOCK(info.st_mode):
-            if cutoff is not None:
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-                    probe.setblocking(False)
-                    if probe.connect_ex(str(path / name)) != errno.ECONNREFUSED:
-                        return False
+            # 共享目录的另一个容器可能看不到监听者的进程号。
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                probe.setblocking(False)
+                if probe.connect_ex(str(path / name)) != errno.ECONNREFUSED:
+                    return False
         else:
             return False
     return before.st_ctime_ns == os.fstat(fd).st_ctime_ns

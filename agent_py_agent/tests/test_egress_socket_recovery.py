@@ -81,6 +81,33 @@ def test_reused_pid_and_foreign_owner(runtime, monkeypatch):
     assert not root.exists()
 
 
+def test_dead_local_pid_does_not_outweigh_a_listening_socket(runtime):
+    root = broker._default_socket_root()
+    marker, = root.iterdir()
+    marker.rename(root / '.holder-2147483647-1')
+    assert not broker.holder_is_alive(2147483647, '1')
+    for name in ('closed', 'listening'):
+        (root / name).mkdir()
+    with socket.socket(socket.AF_UNIX) as stale:
+        stale.bind(str(root / 'closed' / 'egress.sock'))
+    path = root / 'listening' / 'egress.sock'
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        listener.listen()
+        listener.settimeout(5)
+        broker._default_socket_root()
+        assert path.is_socket()
+        with listener.accept()[0] as probe:
+            assert probe.recv(1) == b''
+        with socket.socket(socket.AF_UNIX) as client:
+            client.connect(str(path))
+            with listener.accept()[0] as peer:
+                peer.sendall(b'ok')
+                assert client.recv(2) == b'ok'
+    broker._default_socket_root()
+    assert not root.exists()
+
+
 def test_legacy_checks_every_socket_and_change_without_following_links(runtime):
     def legacy(name):
         root = Path('my-agent-egress-' + name)
