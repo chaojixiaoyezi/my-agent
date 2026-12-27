@@ -1378,7 +1378,7 @@ class PluginMCPClient(MCPStdioClient):
         """门面与连接代理共用 Schema/危险效果/内部参数，只有连接所有权不同。"""
         proxy = build_proxy_tool(self, self.config.name, info, transport=transport, catalog_category="plugins")
         name = plugin_tool_name(self.installation.manifest.plugin_id, info.name)
-        policy = replace(proxy.runtime_policy, resource_scopes=ResourceScopePolicy(
+        policy = replace(proxy.runtime_policy, process_launch=True, resource_scopes=ResourceScopePolicy(
             "declared", static_scopes=(f"logical:plugin:{self.activation_ref.scope.activation_id}:{info.name}",),
         ), input_policy=replace(proxy.runtime_policy.input_policy, internal_parameters=tuple(dict.fromkeys(
             (*proxy.runtime_policy.input_policy.internal_parameters, "__operation_id", "__run_scope")))))

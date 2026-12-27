@@ -112,6 +112,7 @@ class ControlledExecTool(BaseTool):
         input_policy=ToolInputPolicy(
             internal_parameters=("command_allowlist", "path_scope"),
         ),
+        process_launch=("apply", True),
         promotes_task=True,
         mutates_workspace=True,
     )

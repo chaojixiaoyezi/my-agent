@@ -651,6 +651,28 @@ def _delivery_output_dir(params, contract) -> Path | None:
 
 
 def _business_task_output_dir(agent, context, params):
+def prepare_process_output(agent, params) -> None:
+    """进程可在第一条指令直接打开交付文件。只接收宿主运行目录和已冻结合同，不解析命令。"""
+    from ..conversation.workspace_context import validate_workspace_directory
+
+    # absent: 无宿主的独立执行没有运行目录。
+    home = getattr(agent, "home_paths", None)
+    if home is None:
+        return
+    owner = Path(home.owner_home_dir)
+    workspace = _existing_workspace_paths(params.task_attributes)
+    output = _delivery_output_dir(params, params.delivery_contract)
+    internal = workspace.root / "output" if workspace else None
+    if internal is not None:
+        if not _workspace_is_owner_scoped(agent, workspace.root):
+            raise PermissionError(f"运行目录不在当前用户的真实目录内 {workspace.root}")
+        ensure_private_dir(internal, canonical_root=owner)
+    if output is not None and output != internal and output.is_relative_to(owner):
+        validate_workspace_directory(output, owner_home=owner, is_admin=False,
+                                     home_root=home.root, initializing=True)
+        ensure_private_dir(output, canonical_root=owner)
+
+
     from ..user_space.home_layout import task_workspace_path
 
     attrs = getattr(params, "task_attributes", None) or {}

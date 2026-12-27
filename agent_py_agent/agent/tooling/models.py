@@ -700,6 +700,18 @@ class ToolRuntimePolicy:
     allow_delegated_read_only: bool = True
     file_write: FileWritePolicy | None = None
     command_input: CommandInputPolicy | None = None
+    # 命令工具由 command_input 指明。其余进程工具可声明无条件启动或一个精确动作，不改变审批和权限。
+    process_launch: bool | tuple[str, str | bool] = False
+
+    def starts_process(self, arguments: object) -> bool:
+        values = arguments if isinstance(arguments, dict) else {}
+        if self.command_input is not None:
+            return bool(values.get(self.command_input.command_parameter))
+        if type(self.process_launch) is bool:
+            return self.process_launch
+        field, expected = self.process_launch
+        actual = values.get(field)
+        return type(actual) is type(expected) and actual == expected
 
     @property
     def writes_files(self) -> bool:
@@ -722,6 +734,10 @@ class ToolRuntimePolicy:
             raise ValueError("file_write must be a FileWritePolicy")
         if self.command_input is not None and not isinstance(self.command_input, CommandInputPolicy):
             raise ValueError("command_input must be a CommandInputPolicy")
+        launch = self.process_launch
+        if type(launch) is not bool and (not isinstance(launch, tuple) or len(launch) != 2
+                or not isinstance(launch[0], str) or not launch[0] or type(launch[1]) not in (str, bool)):
+            raise ValueError("process_launch requires a boolean or a field and its exact value")
         conditions = self.promotes_task_when
         if not isinstance(conditions, tuple) or any(not isinstance(item, ToolParameterCondition) for item in conditions):
             raise ValueError("task promotion conditions must be an immutable tuple")
@@ -1179,6 +1195,10 @@ def _validate_parameter_scoped_policies(
                 _validate_runtime_default(model_spec, condition.field, condition.value)
             elif model_spec.input_schema["properties"][condition.field].get("type") != "string":
                 raise ValueError(f"{purpose} requires a string parameter: {model_spec.name}.{condition.field}")
+    if isinstance(runtime_policy.process_launch, tuple):
+        field, expected = runtime_policy.process_launch
+        _require_public_input_parameter(model_spec, public_names, field, "process launch")
+        _validate_runtime_default(model_spec, field, expected)
     file_write = runtime_policy.file_write
     command_input = runtime_policy.command_input
     if file_write is None and command_input is None:

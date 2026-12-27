@@ -610,6 +610,7 @@ def _post_commit_failure(name, error, *, params=None):
 
 def _policy(name, reads, dangerous):
     return ToolRuntimePolicy(
+        process_launch=("action", "run"),
         effect_resolver=EffectResolverPolicy(
             "mutating",
             by_parameter=(

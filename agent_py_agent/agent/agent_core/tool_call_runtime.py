@@ -219,6 +219,8 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest, *, schedul
         if outcome is None:
             if delegated:
                 return None
+            outcome = _prepare_process_delivery(prepared_request)
+        if outcome is None:
             # 能力包 v2 块 3：本 run 第一次改工作区之前记基线（开关关着时零开销）。
             try:
                 _pack_verification_hooks().capture_baseline_before_tool(
@@ -498,11 +500,29 @@ def _record_passive_verification(
     return verification_runtime.record_tool_verification(agent, call, result)
 
 
+def _prepare_process_delivery(runtime_request):
+    from .run_task_workspace_writer import prepare_process_output
+
+    params = runtime_request.request.params
+    call = runtime_request.call
+    snapshot = params.tool_runtime_snapshot
+    runtime = snapshot.runtime(call.tool_name) if snapshot is not None else None
+    if runtime is None or not runtime.runtime_policy.starts_process(call.arguments):
+        return None
+    try:
+        prepare_process_output(runtime_request.agent, params)
+    except (OSError, ValueError) as exc:  # keep: 原审批已通过，交付目录不可用仍不能让进程开工。
+        _LOGGER.warning("进程交付目录未就绪 tool=%s: %s", call.tool_name, exc)
+        return _workspace_refusal(call.tool_name, exc)
+    return None
+
+
 def _workspace_refusal(tool_name, exc):
-    code = errno.errorcode.get(exc.errno, type(exc).__name__)
-    if exc.errno == errno.ENOSPC:
+    number = exc.errno if isinstance(exc, OSError) else None
+    code = errno.errorcode.get(number, type(exc).__name__)
+    if number == errno.ENOSPC:
         advice = "磁盘空间不足，请释放磁盘空间后重试。"
-    elif exc.errno in (errno.EMFILE, errno.ENFILE):
+    elif number in (errno.EMFILE, errno.ENFILE):
         advice = "可用文件句柄已耗尽，请关闭不再使用的文件或进程后重试。"
     else:
         advice = "请核对工作区的目录类型和写入权限后重试。"
@@ -527,7 +547,8 @@ def _promote_conversation_task_for_work_tool(
     tool_name = runtime_request.call.tool_name
     snapshot = runtime_request.request.params.tool_runtime_snapshot
     runtime = snapshot.runtime(tool_name) if snapshot is not None else None
-    if runtime is None or not tool_promotes_task(runtime.runtime_policy, runtime_request.call.arguments):
+    if runtime is None or not (tool_promotes_task(runtime.runtime_policy, runtime_request.call.arguments)
+                               or runtime.runtime_policy.starts_process(runtime_request.call.arguments)):
         return None
 
     handler_root = getattr(runtime.handler, "workspace_root", None)
