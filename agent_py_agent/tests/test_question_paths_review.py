@@ -36,6 +36,29 @@ def linked(tmp_path, request):
     return home, link
 
 
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_known_child_needs_no_open(linked, monkeypatch, n):
+    home, _ = linked
+    root = home.owner_home_dir
+    directory = root / "workspace"
+    directory.mkdir()
+    calls = []
+    with step_looks.one_step():
+        assert step_looks.step_real_directory(root) == root
+        assert stat.S_ISDIR(step_looks.entry(directory).st_mode)
+        with monkeypatch.context() as watch:
+            for name in ("open", "lstat", "stat"):
+                original = getattr(os, name)
+                watch.setattr(os, name, lambda *a, f=original, **kw: calls.append(a[0]) or f(*a, **kw))
+            for _ in range(n):
+                assert step_looks.step_real_directory(directory) == directory
+        assert not calls
+        saved = directory.rename(root / "saved")
+        directory.symlink_to(saved)
+        step_looks.forget_file(directory)
+        assert step_looks.step_real_directory(directory) == saved
+
+
 @pytest.mark.parametrize("case", ["home", "folder", "file", "project"])
 def test_initial_link(linked, case):
     home, link = linked

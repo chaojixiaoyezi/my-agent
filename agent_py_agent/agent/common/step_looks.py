@@ -376,16 +376,25 @@ def step_is_real(target: Path, *, strict: bool = False, directory: bool = False)
         return False
     root = None
     # 不打开类型未知的末级，避免触及同进程已连的数据库。先证明父目录，再只查末级。
-    if not _STEP.looks or ("entry", "/") not in _STEP.looks:
+    looks = _STEP.looks
+    if not looks or ("entry", "/") not in looks:
         positions = once(step_is_real, set)
-        parent = target if directory else target.parent
-        if (parent, strict) in positions or (parent, True) in positions or is_real_path(parent, strict=strict):
-            positions.add((parent, strict))
-            if directory:
-                return True
-            root = target
-        elif not in_step():
-            return False
+        level = target
+        while (level, strict) not in positions and (level, True) not in positions:
+            if level.name and ((not directory and level == target) or (looks and ("entry", str(level)) in looks)):
+                root, level = level, level.parent
+                continue
+            if is_real_path(level, strict=strict):
+                # 已核实的目录也证明了上级的拼写。非严格解析不能用来证明目录存在。
+                if looks is not None:
+                    positions.update((path, strict) for path in (level, *level.parents))
+                break
+            if looks is None:
+                return False
+            root = Path("/")
+            break
+        if root is None:
+            return True
     try:
         for level, info in path_chain(target, root=root):
             if info is None:

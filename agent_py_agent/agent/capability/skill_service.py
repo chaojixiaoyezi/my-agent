@@ -23,7 +23,6 @@ from weakref import WeakValueDictionary
 from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
-from ..common.step_looks import step_real_path
 from ..contracts.gates.skill_guard import SkillGuardRequest, evaluate_skill_guard_gate
 from ..settings.defaults import owner_agent_slot_count
 from ..user_space.owner_policy import EffectiveOwnerPolicy
@@ -206,7 +205,7 @@ class SkillsService:
         # 已启用插件自带的 Skill 目录（来源 plugin:<ID>）；每次快照都重新读取，停用后下一轮自然消失
         self.plugin_roots = plugin_roots
         self.package_provider = package_provider
-        self.workspace_root = step_real_path(Path(workspace_root).expanduser())
+        self.workspace_root = step_looks.step_real_directory(Path(workspace_root).expanduser())
         self.policy_provider = policy_provider
         self._extra_roots: tuple[Path, ...] = ()
         # 缺失的工作区根不参与身份，相同技能树共用一份内容，工作区仅在出口绑定。
@@ -293,9 +292,9 @@ class SkillsService:
     ) -> SkillSnapshot:
         turn_entry = primary_workspace_root is not None
         raw_workspace = workspace_root or self.workspace_root
-        workspace = step_real_path(Path(raw_workspace).expanduser())
+        workspace = step_looks.step_real_directory(Path(raw_workspace).expanduser())
         if primary_workspace_root and str(primary_workspace_root) not in (str(raw_workspace), str(workspace)):
-            resolved_primary = step_real_path(Path(primary_workspace_root).expanduser())
+            resolved_primary = step_looks.step_real_directory(Path(primary_workspace_root).expanduser())
             primary = None if resolved_primary == workspace else resolved_primary
         else:
             primary = None
@@ -1282,16 +1281,18 @@ def _dedupe_roots(roots: list[SkillRoot], missing: set[Path] | None = None) -> t
     result: list[SkillRoot] = []
     seen: set[tuple[str, str]] = set()
     for root in roots:
-        resolved = step_looks.step_real_directory(root.path)
+        try:
+            mode = step_looks.kind(root.path)
+        except OSError:  # keep: 看不清的根仍交发现器复核，不能据此跳过或把受管链接当目录。
+            mode = stat.S_IFLNK
+        # 末级已经看过，父目录沿用同一步的核对。遇到链接仍完整解析后去重。
+        resolved = (root.path if mode != stat.S_IFLNK and root.path.name not in ("", "..")
+                    and step_looks.step_is_real(root.path.parent, directory=True) else root.path.resolve(strict=False))
         key = (root.source, str(resolved))
         if key in seen:
             continue
         seen.add(key)
         public = root.source in _PUBLIC_SKILL_SOURCES
-        try:
-            mode = step_looks.kind(root.path)
-        except OSError:  # keep: 看不清的根仍交发现器复核，不能据此跳过或把受管链接当目录。
-            mode = stat.S_IFLNK
         if public and mode == stat.S_IFLNK:
             resolved = Path(os.path.abspath(root.path))
         elif missing is not None and mode is None and not public and root.path == resolved:
