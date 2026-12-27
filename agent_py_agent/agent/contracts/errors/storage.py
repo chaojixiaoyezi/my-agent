@@ -131,6 +131,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前会话不满足目录切换或分叉命令的输入/状态要求；读取原会话及目录状态，修正准确参数，不凭正文猜目标或自动重复无效控制。",
     ),
     error_entry(
+        "WORKSPACE_PREPARATION_FAILED", "resource",
+        RecoveryAction.MANUAL_REVIEW,
+        "工作区准备中断，工具没有启动。按回执中的系统错误检查空间、文件句柄或目录权限，恢复后可在原会话重试。",
+    ),
+    error_entry(
         "WORKSPACE_DIR_INVALID", "contract",
         RecoveryAction.CHANGE_STRATEGY,
         "原工作目录不存在、类型不符或不满足路径要求；核对准确目录及原权限，不自动创建替身目录、换owner或扩大路径范围。",

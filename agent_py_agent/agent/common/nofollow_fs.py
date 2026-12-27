@@ -67,6 +67,9 @@ def _single_regular(info: os.stat_result) -> bool:
 
 def open_verified_nofollow_directory(directory: str | Path) -> int:
     target = Path(os.path.abspath(directory))
+    no_links = os.__dict__.get("O_NOFOLLOW_ANY", 0)
+    if no_links:
+        return os.open(target, os.O_RDONLY | os.O_DIRECTORY | no_links)
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     if _supports_dir_fd() and o_dir and o_nofollow:
@@ -214,6 +217,33 @@ def read_text_beneath(
 
 # LLM: 严格只读打开复用原逐段目录和普通单链接文件校验；调用方拥有返回 fd，权限仍由原业务合同检查。
 # 函数用途: 安全打开需要 seek/fstat/分页读取的普通文件，平台能力不足不降级跟随路径。
+def open_private_regular(path: str | Path, flags: int = os.O_RDONLY) -> int:
+    """只供受管原件读、追加或独占新建。验证前不允许截断，返回的描述符交调用方关闭。"""
+    if flags & os.O_TRUNC:
+        raise ValueError("核验私有文件前不能截断")
+    target = Path(os.path.abspath(path))
+    no_links = os.__dict__.get("O_NOFOLLOW_ANY", 0)
+    if no_links:
+        descriptor = os.open(target, flags | no_links | os.O_NONBLOCK, 0o600)
+    elif _supports_dir_fd():
+        parent = open_verified_nofollow_directory(target.parent)
+        try:
+            return _openat_file(parent, target.name, flags, 0o600)
+        finally:
+            os.close(parent)
+    else:
+        _portable_directory(Path(target.anchor), target.parts[1:-1], create=False)
+        descriptor = os.open(target, flags | os.__dict__.get("O_BINARY", 0), 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not _single_regular(info) or (not no_links and not os.path.samestat(target.lstat(), info)):
+            raise NoFollowPathError(f"私有文件必须是同一单链接普通文件 {target}")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def open_readonly_file_beneath(
     root: str | Path, relative_parts: tuple[str, ...], *,
     directory_observations: list[tuple[int, int]] | None = None,
@@ -1066,19 +1096,12 @@ def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
     if (opened := _open_lock_directly(str(target))) is not None:
         return _tightened_lock(*opened)
     parent = target.parent
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
-    if _supports_dir_fd() and o_dir and o_nofollow:
-        dir_flags = os.O_RDONLY | o_dir | o_nofollow | getattr(os, "O_CLOEXEC", 0)
+    if _supports_dir_fd():
+        directory = open_directory_beneath(Path(target.anchor), target.parts[1:-1], create=True, require_dir_fd=True)
         try:
-            parent_fd = os.open(parent, dir_flags)
-        except OSError:
-            parent_fd = -1
-        if parent_fd >= 0:
-            try:
-                return _tightened_lock(_open_lock_leaf(parent_fd, target.name, exclusive=False))
-            finally:
-                os.close(parent_fd)
+            return _tightened_lock(_open_lock_leaf(directory, target.name, exclusive=False))
+        finally:
+            os.close(directory)
     anchor, missing = split_existing_anchor(parent)
     return _tightened_lock(_walk_to_private_lock(anchor, (*missing, target.name)))
 
@@ -1670,6 +1693,7 @@ __all__ = [
     "open_verified_nofollow_directory",
     "list_names_beneath",
     "open_directory_beneath",
+    "open_private_regular",
     "open_readonly_file_beneath",
     "publish_exclusive",
     "stat_regular_file_beneath",

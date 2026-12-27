@@ -3,31 +3,44 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import stat
 import time
+import uuid
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..common.cache_freshness import cache_stat_signature
 from ..common.json_io import (
-    append_private_jsonl_records,
+    _sync_parent_directory,
+    append_private_jsonl_records_unlocked,
+    ensure_durable_private_dir,
     locked_json_path,
     private_text_file_matches,
+    read_private_text,
+    terminal_json_path,
     workspace_pin_owner,
     workspace_pin_publication,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
-    write_private_text_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
     BinaryFileSnapshot,
+    _openat_directory,
     ensure_private_dir,
+    open_directory_beneath,
+    open_readonly_file_beneath,
+    publish_exclusive,
+    read_bytes_beneath,
     read_bytes_snapshot_beneath,
     read_tail_snapshot_beneath,
 )
 from ..contracts.state_machine import REGISTERED_STATES, VERIFICATION_STATES
+from ..path_access_policy import resolve_access_path
 from .home_layout import task_workspace_path
 from .task_title import (
     collapse_dashes,
@@ -122,80 +135,118 @@ def ensure_run_workspace(request: EnsureRunWorkspaceRequest) -> RunWorkspacePath
     return activate_run_workspace(run_workspace_paths(request).root, request)
 
 
-# LLM: This cleanup is deliberately narrower than retention: it removes only an exact
-# owner/tasks descendant whose persisted identity matches the superseded task and whose complete
-# tree is still the untouched scaffold produced by activate_run_workspace. Any unknown file,
-# directory, symlink, identity mismatch, or concurrent filesystem change makes it a no-op.
-# 函数用途: 续作回绑成功后安全清掉未承载用户内容的临时任务空壳；发现任何真实内容就原样保留。
+@dataclass
+class _DirectoryBirth:
+    root: Path
+    owner: Path
+    task_id: str
+    run_id: str
+    pid: int
+    directory: os.stat_result
+    work: os.stat_result | None = None
+    pending: bool = True
+
+    def publish(self) -> os.stat_result:
+        if not self.pending or self.pid != os.getpid() or not os.path.samestat(self.directory, self.root.lstat()):
+            raise ValueError(f"新建目录已交出或已换件，未重复发表 {self.root}")
+        self.pending = False
+        return self.directory
+
+
+@dataclass(frozen=True)
+class WorkspaceCleanup:
+    status: str
+    files: int = 0
+    directories: int = 0
+    failed_kind: str = ""
+
+
 def remove_unmodified_run_workspace(
     root: str | Path,
     *,
     owner_home: str | Path,
     task_id: str,
-) -> bool:
-    expected_task_id = str(task_id or "").strip()
+    run_id: str = "",
+    birth: _DirectoryBirth | None = None,
+) -> WorkspaceCleanup:
+    """只消费本进程仍持有的创建凭据。原件内容相似、任务被替代均不能作创建证明。"""
+    kept = WorkspaceCleanup("kept")
+    if (not task_id or not run_id or not owner_home or not isinstance(birth, _DirectoryBirth)
+            or not birth.pending or birth.pid != os.getpid() or birth.run_id != run_id or birth.task_id != task_id
+            or birth.root != Path(root) or birth.owner != Path(owner_home)):
+        return kept
+    birth.pending = False
+    target = birth.root
     try:
-        workspace_root = Path(root).expanduser().resolve(strict=True)
-        tasks_root = (Path(owner_home).expanduser().resolve(strict=True) / "tasks").resolve(
-            strict=False
-        )
-        relative_root = workspace_root.relative_to(tasks_root)
-    except (OSError, RuntimeError, ValueError):
-        return False
-    if not expected_task_id or not relative_root.parts or not workspace_root.is_dir():
-        return False
-    paths = _run_workspace_paths_for_root(workspace_root)
-    identity = _workspace_identity(workspace_root)
-    if str(identity.get("task_id") or "").strip() != expected_task_id:
-        return False
-    scaffold_files = {
-        paths.collab_blackboard_md,
-        paths.collab_messages_jsonl,
-        paths.collab_findings_jsonl,
-        paths.artifact_manifest_json,
-        paths.task_yaml,
-        paths.workspace_json,
-        paths.state_json,
-        paths.timeline_jsonl,
-    }
-    allowed_files = scaffold_files | {
-        path.with_name(path.name + ".lock") for path in scaffold_files
-    }
-    allowed_dirs = {
-        paths.work_dir,
-        paths.output_dir,
-        paths.runtime_dir,
-        paths.agents_dir,
-        paths.logs_dir,
-        paths.collab_dir,
-        paths.collab_evidence_packets_dir,
-        paths.artifacts_dir,
-        paths.summaries_dir,
-        paths.artifacts_dir.parent,
-    }
+        parts = target.relative_to(birth.owner).parts
+        if len(parts) != 3 or parts[0] not in ("tasks", "runs") or ".." in parts:
+            return kept
+        with ExitStack() as stack:
+            parent = open_directory_beneath(birth.owner, parts[:-1], require_dir_fd=True)
+            stack.callback(os.close, parent)
+            current = _openat_directory(parent, target.name)
+            stack.callback(os.close, current)
+            if (not os.path.samestat(os.fstat(current), birth.directory)
+                    or not _unchanged_empty_run(current, birth)):
+                return kept
+            # 不逐件删除。先用同一父目录句柄独占改名，再看一次原目录，后来者可以安全占用原名。
+            private = f".withdraw-{uuid.uuid4().hex}"
+            publish_exclusive(target.name, private, directory=parent)
+            return _withdraw_empty_run(parent, current, private, birth)
+    except (OSError, RuntimeError, ValueError) as exc:  # keep: 未取得可核验的私名就不清理。
+        logging.getLogger(__name__).warning("未撤销运行目录 task=%s run=%s path=%s: %s", task_id, run_id, target, exc)
+        return kept
+
+
+def _unchanged_empty_run(current: int, birth: _DirectoryBirth) -> bool:
+    with os.scandir(current) as entries:
+        first = next(entries, None)
+        if birth.work is None:
+            return first is None
+        if first is None or first.name != "work" or next(entries, None) is not None:
+            return False
+    work = _openat_directory(current, "work")
     try:
-        entries = list(workspace_root.rglob("*"))
-    except OSError:
-        return False
-    for entry in entries:
-        if entry.is_symlink():
+        if cache_stat_signature(os.fstat(work)) != cache_stat_signature(birth.work):
             return False
-        if entry.is_file() and entry not in allowed_files:
-            return False
-        if entry.is_dir() and entry not in allowed_dirs:
-            return False
-        if not entry.is_file() and not entry.is_dir():
-            return False
+        with os.scandir(work) as contents:
+            return next(contents, None) is None
+    finally:
+        os.close(work)
+
+
+def _withdraw_empty_run(parent: int, current: int, private: str, birth: _DirectoryBirth) -> WorkspaceCleanup:
+    removed = 0
+    location = birth.root.with_name(private)
+    reason = "目录内容已变化"
     try:
-        for entry in sorted(entries, key=lambda path: len(path.parts), reverse=True):
-            if entry.is_file():
-                entry.unlink()
-            else:
-                entry.rmdir()
-        workspace_root.rmdir()
-    except OSError:
-        return False
-    return not workspace_root.exists()
+        if not os.path.samestat(os.stat(private, dir_fd=parent, follow_symlinks=False), birth.directory):
+            raise FileExistsError("私名不再指向本次创建的目录")
+        if _unchanged_empty_run(current, birth):
+            if birth.work is not None:
+                os.rmdir("work", dir_fd=current)
+                removed += 1
+            if not os.path.samestat(os.stat(private, dir_fd=parent, follow_symlinks=False), birth.directory):
+                raise FileExistsError("原目录在撤销过程中被替换")
+            os.rmdir(private, dir_fd=parent)
+            return WorkspaceCleanup("removed", directories=removed + 1)
+    except (OSError, ValueError) as exc:  # keep: 只恢复名字，任何后来写入的内容必须原样保留。
+        reason = str(exc)
+    try:
+        if not os.path.samestat(os.stat(private, dir_fd=parent, follow_symlinks=False), birth.directory):
+            raise FileExistsError("私名不再指向本次创建的目录，停止恢复")
+        publish_exclusive(private, birth.root.name, directory=parent)
+        location = birth.root
+    except OSError as exc:  # keep: 不得覆盖已占用的原名，保留完整目录并告知准确位置。
+        reason = f"{reason}，原名未恢复 {exc}"
+    if not removed and location == birth.root:
+        return WorkspaceCleanup("kept")
+    code = "RUN_WORKSPACE_PARTIAL_CLEANUP" if removed else "RUN_WORKSPACE_RELOCATED"
+    logging.getLogger(__name__).warning(
+        "%s task=%s run=%s files=0 directories=%d failed_kind=directory path=%s: %s",
+        code, birth.task_id, birth.run_id, removed, location, reason,
+    )
+    return WorkspaceCleanup("partial" if removed else "relocated", directories=removed, failed_kind="directory")
 
 
 # LLM: 这是 standalone 主运行工作区的唯一终态写入口；只接受结构化运行结果和精确
@@ -252,18 +303,9 @@ def finish_run_workspace(request: FinishRunWorkspaceRequest) -> RunWorkspacePath
             write_private_json_file_atomic_unlocked(paths.state_json, updated)
         changed = True
     if changed:
-        append_private_jsonl_records(
-            paths.timeline_jsonl,
-            [
-                _finish_timeline_payload(
-                    request,
-                    terminal.status,
-                    terminal.verification,
-                    terminal.finished_at,
-                )
-            ],
-            sort_keys=True,
-        )
+        append_run_event(paths.timeline_jsonl, _finish_timeline_payload(
+            request, terminal.status, terminal.verification, terminal.finished_at,
+        ), identity=identity)
     return paths
 
 
@@ -291,11 +333,92 @@ def _finished_state_payload(
     return updated
 
 
-# LLM: 运行工作区各目录缺失按 0700 新建（pdp）；task.yaml 与 work/ 投影走私有写（0600/0700）。
-# 函数用途: 建好一个运行工作区的目录骨架并写入任务与状态文件。
+# 运行归档只创建身份所需目录，正文由各自的私有写入口建立父目录。
+def first_run_root(owner: Path, task_id: str, created_at: float) -> Path:
+    from ..common.home_paths import owner_run_storage_key
+
+    return owner / "runs" / datetime.fromtimestamp(created_at).date().isoformat() / owner_run_storage_key(task_id)
+
+
+def _private_first_directory(stack: ExitStack, owner: Path, path: Path):
+    if os.name == "nt":
+        if resolve_access_path(path) != path or not stat.S_ISDIR(path.lstat().st_mode):
+            raise ValueError(f"首绑目录类型已变化，请核对原目录 {path}")
+        return path
+    descriptor = open_directory_beneath(owner, path.relative_to(owner).parts, require_dir_fd=True)
+    stack.callback(os.close, descriptor)
+    if stat.S_IMODE(os.fstat(descriptor).st_mode) != 0o700:
+        raise ValueError(f"首绑目录权限已变化，请核对原目录 {path}")
+    return descriptor
+
+
+def recover_first_directory(owner: Path, task_id: str, created_at: float) -> Path:
+    """只补空路径首绑。目录已建时必须还是规范的私有空目录，不能接管任何已有内容。"""
+    root = first_run_root(owner, task_id, created_at)
+    if not os.path.lexists(root):
+        create_run_directory(root, owner=owner, task_id=task_id, run_id=task_id)
+        return root
+    with ExitStack() as stack:
+        current = _private_first_directory(stack, owner, root)
+        with os.scandir(current) as entries:
+            entry = next(entries, None)
+            if entry is not None:
+                if entry.name != "work" or next(entries, None) is not None or not entry.is_dir(follow_symlinks=False):
+                    raise FileExistsError(f"首绑目录已有内容，未覆盖，请核对任务来源 {root}")
+                work = root / "work"
+                with os.scandir(_private_first_directory(stack, owner, work)) as contents:
+                    if next(contents, None) is not None:
+                        raise FileExistsError(f"首绑工作目录已有内容，未覆盖，请核对任务来源 {work}")
+    _sync_parent_directory(root)
+    return root
+
+
+@contextmanager
+def pending_run_directory(root: Path, *, owner: Path, task_id: str, run_id: str):
+    """凭据不跨创建作用域，交出目录、异常退出或跨进程后不能再用。"""
+    if not task_id or not run_id or root.parent.parent not in (owner / "runs", owner / "tasks"):
+        raise ValueError(f"缺少准确运行编号或本人任务根，未创建 {root}")
+    if not root.is_absolute() or ".." in root.parts or (os.name == "nt" and resolve_access_path(root) != root):
+        raise ValueError(f"新运行路径含别名，未创建目录，请核对宿主目录 {root}")
+    # 按当前户根逐段创建并拒绝链接，未建日目录时不必先从卷根逐段解析不存在的叶子。
+    ensure_durable_private_dir(root.parent, canonical_root=owner)
+    birth = None
+    try:
+        with ExitStack() as stack:
+            work = root / "work"
+            if os.name == "nt":
+                root.mkdir(mode=0o700)
+                birth = _DirectoryBirth(root, owner, task_id, run_id, os.getpid(), root.lstat())
+                work.mkdir(mode=0o700)
+                birth.work = work.lstat()
+            else:
+                # 目录创建与落盘使用同一个父句柄，不沿后来换入的链接建立子目录。
+                parent = open_directory_beneath(owner, root.parent.relative_to(owner).parts, require_dir_fd=True)
+                stack.callback(os.close, parent)
+                os.mkdir(root.name, mode=0o700, dir_fd=parent)
+                directory = _openat_directory(parent, root.name)
+                stack.callback(os.close, directory)
+                birth = _DirectoryBirth(root, owner, task_id, run_id, os.getpid(), os.fstat(directory))
+                os.mkdir("work", mode=0o700, dir_fd=directory)
+                birth.work = os.stat("work", dir_fd=directory, follow_symlinks=False)
+                os.fsync(parent)
+            if not stat.S_ISDIR(birth.work.st_mode):
+                raise ValueError(f"刚建的工作目录已被替换 {work}")
+        yield birth
+    finally:
+        if birth is not None and birth.pending:
+            remove_unmodified_run_workspace(root, owner_home=owner, task_id=task_id, run_id=run_id, birth=birth)
+
+
+def create_run_directory(root: Path, *, owner: Path, task_id: str, run_id: str) -> os.stat_result:
+    with pending_run_directory(root, owner=owner, task_id=task_id, run_id=run_id) as birth:
+        return birth.publish()
+
+
 def activate_run_workspace(
     root: str | Path,
     request: EnsureRunWorkspaceRequest,
+    *, new_link: os.stat_result | None = None,
 ) -> RunWorkspacePaths:
     """Project the current execution onto an existing or newly resolved task directory.
 
@@ -308,30 +431,28 @@ def activate_run_workspace(
     # 经包门面延迟取打包入口（run_dir_pack 用到 owner_state 与月段，不能成为本模块的静态依赖）。
     from . import RUN_PACK_ORIGIN, RUN_PACK_ORIGIN_KEY, restore_packed_run, run_pack_origin_due
 
-    paths = _run_workspace_paths_for_root(Path(root).expanduser().resolve(strict=False))
-    # 续作一个已整目录打包的运行：先按原字节放回缺的正文（state.json 最先；放回到一半死掉的下次补齐），
-    # 再照常激活。八份正文都在只多八次 lstat；本户从没打包过运行目录再多一次 stat。
-    restore_packed_run(paths.root)
-    previous_identity = _activation_identity(paths.workspace_json)
-    same_activation = _same_run_activation(previous_identity, request)
-    for directory in (
-        paths.root,
-        paths.work_dir,
-        paths.output_dir,
-        paths.runtime_dir,
-        paths.agents_dir,
-        paths.logs_dir,
-        paths.collab_dir,
-        paths.collab_evidence_packets_dir,
-        paths.artifacts_dir,
-        paths.summaries_dir,
-    ):
-        ensure_private_dir(directory)
+    root = Path(root).expanduser()
+    if new_link is not None:
+        if (not stat.S_ISDIR(new_link.st_mode) or not os.path.samestat(new_link, root.lstat())
+                or resolve_access_path(root) != root):
+            raise ValueError(f"刚登记的目录已经变化，请核对运行目录 {root}")
+    else:
+        # 不把经过别名的旧根解析成另一个户的路径；目录恢复和后续读写都使用原来的名称。
+        root = Path(os.path.abspath(root))
+        restore_packed_run(root)
+    paths = _run_workspace_paths_for_root(root)
+    if not new_link:
+        _activation_identity(paths.workspace_json)
+    # 首次独立运行可能连个人目录也没有。由卷根逐段建立，不把既有别名当作创建锚点。
+    ensure_private_dir(paths.work_dir, canonical_root=Path(root.anchor))
     # work/ 下的运行投影走私有写（0600/0700），存量宽权限文件下次写入即收紧；内容逐字节不变。
     # 同一任务的交付合同首写冻结；重试不得因配置或日期变化改交付落点。
-    with locked_json_path(paths.workspace_json):
+    with terminal_json_path(paths.workspace_json, retire_empty_lock=True) as retire:
         current = _activation_identity(paths.workspace_json)
+        if new_link and current:
+            raise FileExistsError(f"运行身份已被占用，未覆盖，请按原链接恢复 {paths.workspace_json}")
         existing = bool(current)
+        same_activation = _same_run_activation(current, request)
         payload = _workspace_identity_payload(request, paths)
         # 本版新建的规范运行根带归属标记（只有带标记的才整目录打包）；已有的只沿用原有的，旧版建的永远不带。
         if run_pack_origin_due(paths.root, request.home, existing=existing, current=current):
@@ -353,27 +474,25 @@ def activate_run_workspace(
             payload["delivery_contract"] = frozen
         elif request.delivery_contract is not None:
             payload["delivery_contract"] = request.delivery_contract
-        # 每次工作工具都会重新晋升。仅同一已激活执行、冻结合同及私有身份文件完全一致时，
+        # 仅同一已激活执行、冻结合同及私有身份文件完全一致时，
         # updated_at 仍表示上次投影变更；不把每次工具调用变成一次新激活。
         repeated = _same_workspace_projection(paths, request, current, payload) if same_activation else None
         if repeated is None:
             # 同一任务原先冻结的交付位置和会话库不能从重启后的配置推断。
             write_private_json_file_atomic_unlocked(paths.workspace_json, payload)
+        if new_link:
+            retire()
     paths = replace(paths, delivery_contract=payload.get("delivery_contract"))
-    # 首次拒写后，默认选址仍能核对同一份身份和已冻结的合同。
-    _write_task_yaml(paths.task_yaml, request)
-    # 状态一经发表即可被查询。先完成所有首次激活的依赖，拒写时不能留下 RUNNING。
-    _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
-    _write_seed_file(paths.collab_messages_jsonl, "")
-    _write_seed_file(paths.collab_findings_jsonl, "")
-    # 续作时只有身份发表成功，才把留有旧条目的清单交给新运行。
-    _activate_artifact_manifest(paths.artifact_manifest_json, request)
-    if repeated is not None:
-        initial = _activate_task_state(paths.state_json, request, repeated=repeated)
-    else:
-        initial = _activate_task_state(paths.state_json, request)
-    if not same_activation or (initial and not paths.timeline_jsonl.exists()):
-        append_private_jsonl_records(paths.timeline_jsonl, [_timeline_payload(request)], sort_keys=True)
+    # 首次绑定已有会话任务记录；独立任务和既有目录沿用原任务卡。
+    if not new_link:
+        _write_task_yaml(paths.task_yaml, request)
+    # 旧清单里的条目仍归续作，首次登记前无需建立空清单。
+    if paths.artifact_manifest_json.exists():
+        _activate_artifact_manifest(paths.artifact_manifest_json, request)
+    _activate_task_state(paths.state_json, request, repeated=repeated, new_link=new_link is not None)
+    # 初次运行的身份已经有保存时间。换代时才需要把两次身份并列记下。
+    if existing and not same_activation:
+        append_run_event(paths.timeline_jsonl, _timeline_payload(request), identity=current)
     return paths
 
 
@@ -410,19 +529,18 @@ def _run_workspace_paths_for_root(root: Path) -> RunWorkspacePaths:
 def _write_task_yaml(path: Path, request: EnsureRunWorkspaceRequest) -> None:
     # task_id 是机器身份，task_title 才是人类标题；两者不能再互相兜底。
     # 身份文件含 owner/来源等运行数据，走私有原子写（0600/0700）；文本逐字节不变。
-    task_id = str(request.task_id or request.run_id or request.request_id or "").strip()
-    text = (
-        f'task_id: "{_yaml_escape(task_id)}"\n'
-        f'task_title: "{_yaml_escape(_workspace_task_name(request))}"\n'
-        f'request_id: "{_yaml_escape(request.request_id)}"\n'
-        f'run_id: "{_yaml_escape(request.run_id)}"\n'
-        f'owner_id: "{_yaml_escape(request.owner_id)}"\n'
-        f'owner_home: "{_yaml_escape(request.owner_home)}"\n'
-        f'source: "{_yaml_escape(request.source)}"\n'
-    )
+    text = _task_card_text(dict(_identity_values(request), task_title=_workspace_task_name(request),
+                                owner_id=request.owner_id, owner_home=request.owner_home, source=request.source))
     with locked_json_path(path):
         if not private_text_file_matches(path, text):
             write_private_text_file_atomic_unlocked(path, text, durable=False)
+
+
+def _task_card_text(identity: dict) -> str:
+    fields = ("task_id", "task_title", "request_id", "run_id", "owner_id", "owner_home", "source")
+    key = str(identity.get("task_id") or identity.get("run_id") or identity.get("request_id") or "").strip()
+    return "".join(f'{field}: "{_yaml_escape(key if field == "task_id" else identity[field])}"\n'
+                   for field in fields)
 
 
 def _workspace_identity_payload(request: EnsureRunWorkspaceRequest, paths: RunWorkspacePaths) -> dict[str, object]:
@@ -469,6 +587,35 @@ def _initial_state(identity: dict) -> dict[str, object]:
         "child_run_ids": [],
         "updated_at": time.time(),
     }
+
+
+def read_workspace_state_bytes(owner: Path, path: Path) -> bytes:
+    """在原户根下读取完整状态。代次核对覆盖替换和原位写入，不把清理器的字节预算带进执行。"""
+    parts = path.relative_to(owner).parts
+    if not parts or ".." in path.parts:
+        raise ValueError(f"任务状态路径未限定在原所有者目录内 {path}")
+    if os.name == "nt":
+        before = path.lstat()
+        raw = read_bytes_beneath(owner, parts)
+    else:
+        # 内核能在打开时拒绝整条路径上的链接时，直接查验返回的普通文件。其它平台按原目录句柄逐层打开。
+        no_links = os.__dict__.get("O_NOFOLLOW_ANY", 0)
+        if no_links and path.is_absolute():
+            descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | no_links)
+        else:
+            descriptor = open_readonly_file_beneath(owner, parts)
+        try:
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                raise ValueError(f"任务状态必须是单链接普通文件 {path}")
+            with open(descriptor, "rb", closefd=False) as source:
+                raw = source.read(before.st_size)
+        finally:
+            os.close(descriptor)
+    if (raw is None or len(raw) != before.st_size or before.st_nlink != 1
+            or cache_stat_signature(before) != cache_stat_signature(path.lstat())):
+        raise ValueError(f"任务状态在读取时变化，保留原件，请重新核对 {path}")
+    return raw
 
 
 def empty_workspace_state(path: Path, *, missing_ok: bool = False) -> bool:
@@ -617,6 +764,27 @@ def _artifact_manifest_payload(request: EnsureRunWorkspaceRequest) -> dict[str, 
     }
 
 
+def append_run_event(path: Path, event: dict, *, identity: dict | None = None, duplicate=None) -> None:
+    """父任务、子代理和沙箱共用原时间线锁，首写同一批保存父运行的出生记录和本次事件。"""
+    with locked_json_path(path):
+        try:
+            first = path.lstat().st_size == 0
+        except FileNotFoundError:  # absent: 尚无事件时由首个写者补首行。
+            first = True
+        if not first and duplicate is not None and duplicate(path, event):
+            return
+        events = []
+        if first:
+            parent = identity if identity is not None else _activation_identity(path.with_name("run_workspace.json"))
+            if parent.get("schema_version") == "run_workspace.v1" and parent.get("updated_at"):
+                saved = {name: parent.get(name, "") for name in (
+                    "request_id", "run_id", "task_id", "owner_id", "owner_home", "source",
+                )}
+                events.append(dict(saved, event_type="run_workspace_saved", created_at=parent["updated_at"]))
+        events.append(event)
+        append_private_jsonl_records_unlocked(path, events, sort_keys=True)
+
+
 def _timeline_payload(request: EnsureRunWorkspaceRequest) -> dict[str, object]:
     return {
         "event_type": "run_workspace_saved",
@@ -730,7 +898,7 @@ def _activation_identity(path: Path) -> dict[str, object]:
     if not stat.S_ISREG(info.st_mode):
         raise ValueError(f"{message}，期望普通文件")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise ValueError(f"{message}，{exc}") from exc
     if not isinstance(payload, dict) or not payload:
@@ -746,7 +914,7 @@ def _workspace_identity(root: Path) -> dict[str, object]:
 #   之内；元数据缺失、版本不符、字段为空或指向别处都返回 None，调用方不得据此扩大查找范围。不写文件。
 # 函数用途: 从任务工作区的身份元数据里找出它所属 owner 的家目录，供后台续跑查 owner 级工具索引。
 def run_workspace_owner_home(task_root: str | Path) -> Path | None:
-    root = Path(task_root).expanduser().resolve(strict=False)
+    root = Path(os.path.abspath(Path(task_root).expanduser()))
     identity = _workspace_identity(root)
     owner_home = str(identity.get("owner_home") or "").strip()
     if identity.get("schema_version") != "run_workspace.v1" or not owner_home:
@@ -759,7 +927,7 @@ def _read_json_object(path: Path) -> dict[str, object]:
     if not path.exists():
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     # absent: 不完整的投影不提供任何状态或身份，保留原件供排查
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
         return {}
@@ -836,14 +1004,6 @@ def _yaml_escape(value: object) -> str:
     return str(value or "").replace('"', '\\"')
 
 
-# LLM: 种子文件走私有写（0600/0700）；内容与旧实现逐字节一致。
-# 函数用途: 写一个种子文件（不存在时创建）。
-def _write_seed_file(path: Path, content: str) -> None:
-    if not path.exists():
-        # 任务协作种子文件属宿主运行数据：私有原子写（0600/0700）；内容逐字节不变。
-        write_private_text_file_atomic(path, content, durable=False)
-
-
 # LLM: 只在原叶锁内比较；严格 FD 快照核父链、普通单链接、文件身份和代次，宽权限或平台不支持时仍走原私有耐久写。
 # 函数用途: 核对磁盘是否已是这份投影的规范字节（仅复用原更新时间）。
 def _matching_projection(owner: Path, path: Path, payload: dict, stamp: object) -> BinaryFileSnapshot | None:
@@ -903,21 +1063,22 @@ def _same_active_projection(path, owner, state, stamp, repeated: BinaryFileSnaps
 # 函数用途: 写入运行工作区的任务状态文件。
 def _activate_task_state(
     path: Path, request: EnsureRunWorkspaceRequest, *, repeated: BinaryFileSnapshot | None = None,
-) -> bool:
-    """返回本次是否从空白发表初态，供首次拒写后的续作补记激活事件。"""
-
+    new_link: bool = False,
+) -> None:
     incoming = _task_state_payload(request)
+    if new_link:
+        incoming["current_step"] = "RUNNING"
     with locked_json_path(path):
         if empty_workspace_state(path, missing_ok=True):
             with workspace_pin_publication(path):
                 # 冻结身份已经落盘，初态可重建，不让每句话再等一次同步。
                 write_private_json_file_atomic_unlocked(path, incoming, durable=False)
-            return True
+            return
         current = _read_json_object(path)
         if not current:
             # An unreadable projection is evidence worth preserving for doctor/query
             # commands; do not silently erase it while activating a new run.
-            return False
+            return
         current_task_id = str(current.get("task_id") or "").strip()
         incoming_task_id = str(incoming.get("task_id") or "").strip()
         if current_task_id == incoming_task_id:
@@ -942,13 +1103,12 @@ def _activate_task_state(
             if repeated is not None and _same_active_projection(
                 path, Path(request.owner_home), current, previous_stamp, repeated,
             ):
-                return False
+                return
             with workspace_pin_publication(path):
                 write_private_json_file_atomic_unlocked(path, current)
-            return False
+            return
         with workspace_pin_publication(path):
             write_private_json_file_atomic_unlocked(path, incoming)
-        return False
 
 
 # LLM: 产物清单 JSON 走私有写（0600/0700）；结构不变。
@@ -958,7 +1118,7 @@ def _activate_artifact_manifest(path: Path, request: EnsureRunWorkspaceRequest) 
 
     incoming = _artifact_manifest_payload(request)
     # 断电后只剩空文件时没有要保住的产物记录，和没建过一样重写。
-    if not path.exists() or not path.stat().st_size:
+    if not path.stat().st_size:
         write_private_json_file_atomic(path, incoming, durable=False)
         return
     current = _read_json_object(path)

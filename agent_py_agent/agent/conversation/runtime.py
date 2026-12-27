@@ -4330,7 +4330,12 @@ def _wake_signal_root_is_inactive(store: object, signal: WakeSignal, *, agent: o
             return False
         if str(getattr(link, "thread_id", "") or "") != str(signal.thread_id or ""):
             return False
-        if str(getattr(link, "status", "") or "").strip().lower() != "active":
+        # absent: 链接未提供状态时沿用原来的非活动判断。
+        status = str(getattr(link, "status", "") or "").strip().lower()
+        if status == "interrupted" and signal.reason == "thread_goal_continue":
+            # 目标的唤醒还有自己的活动身份和停止围栏，执行前另在换代锁内复核新请求。
+            return _wake_signal_is_stale(agent, store, signal, signal.reason)
+        if status != "active":
             return True
         return bool(_ended_scheduled_run_status(agent, signal))
     try:
@@ -8280,6 +8285,10 @@ def _claimed_background_task_is_terminal(
         ),
         store=store,
     )
+    if (status == "interrupted" and isinstance(signal, WakeSignal)
+            and signal.thread_id == thread_id and signal.root_task_id == task_id
+            and signal.reason == kwargs.get("reason") == "thread_goal_continue"):
+        return _wake_signal_is_stale(agent, store, signal, signal.reason)
     return status.upper() in _TASK_LINK_TERMINAL_STATUSES
 
 

@@ -34,6 +34,7 @@ from ..concurrency.creation_scope import (
     holds_any_creation_guard as holds_any_creation_guard,
 )
 from ..concurrency.lock_order import LockLevel
+from ..path_access_policy import resolve_access_path
 
 # 每个业务任务自己的创建锁放在这个目录里。停止和回合收尾撞在同一刻就会留下它，和有没有过子代理无关。
 CREATION_ROOTS_DIRECTORY = ".creation-roots"
@@ -62,25 +63,40 @@ def _guard_path(workspace: str | Path) -> Path:
     if os.name == "nt" or os.path.realpath is not _DEFAULT_OS_REALPATH:
         return (Path(workspace) / ".create-subagents.guard").resolve()
     # 收口一次要问七八遍同一把锁在哪；锁本身照旧每次真的去取。
-    return step_looks.once(("creation guard", os.fspath(workspace)), lambda: _look_up_guard_path(os.fspath(workspace)))
+    raw = os.fspath(workspace)
+    key = ("creation guard", raw)
+    path, confirmed = step_looks.once(key, lambda: _look_up_guard_path(raw))
+    # 目录缺席时只是临时拼写。同一步中祖先目录或链接出现后，必须重新解析整条路径。
+    if not confirmed:
+        step_looks.forget(key)
+    return path
 
 
-def _look_up_guard_path(raw_key: str) -> Path:
+def _look_up_guard_path(raw_key: str) -> tuple[Path, bool]:
     tag = _workspace_dir_tag(raw_key)
     if tag not in ("missing", "non_dir"):
         with _CREATION_GENERATIONS_LOCK:
             cached = _GUARD_PATHS.get(raw_key)
             if cached is not None and cached[0] == tag:
                 _GUARD_PATHS.move_to_end(raw_key)
-                return cached[1]
-    resolved = (Path(raw_key) / ".create-subagents.guard").resolve()
-    if tag not in ("missing", "non_dir") and _workspace_dir_tag(str(resolved.parent)) == tag:
+                return cached[1], True
+    workspace = Path(raw_key)
+    if tag == "missing":
+        # 单独解析项目名，避免缺席的锁连带从卷根重走所有祖先。每一次调用仍现场确认。
+        parent = resolve_access_path(workspace)
+        try:
+            workspace.lstat()
+        except FileNotFoundError:  # absent: 没有目录便没有锁叶子，临时拼写不跨此次查询。
+            return parent / ".create-subagents.guard", False
+    resolved = resolve_access_path(workspace / ".create-subagents.guard")
+    confirmed = tag not in ("missing", "non_dir") and _workspace_dir_tag(str(resolved.parent)) == tag
+    if confirmed:
         with _CREATION_GENERATIONS_LOCK:
             _GUARD_PATHS[raw_key] = (tag, resolved)
             _GUARD_PATHS.move_to_end(raw_key)
             while len(_GUARD_PATHS) > _CREATION_GENERATION_MAX_ENTRIES:
                 _GUARD_PATHS.popitem(last=False)
-    return resolved
+    return resolved, confirmed
 
 
 def _root_guard_path_at(project: Path, root_id: str) -> Path:
@@ -358,6 +374,10 @@ def empty_closeout_barrier(workspace: str | Path, root_id: str, *, unused: Calla
 
 
 def creation_root_sidecars_exist(workspace: str | Path, root_id: str) -> bool:
+    try:
+        os.lstat(workspace)
+    except FileNotFoundError:  # absent: 仅观察是否有根锁，目录缺席时不解析锁名，也不记住这个答案。
+        return False
     project = _guard_path(workspace)
     path = _root_guard_path_at(project, root_id)
     return _root_sidecars_present(path)

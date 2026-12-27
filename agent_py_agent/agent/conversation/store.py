@@ -57,6 +57,7 @@ class ConversationStore:
             load_thread_report=self.threads.load_report,
             recent_messages_report=self.messages.recent_report,
             disable_task_progress_policies=self.progress.disable_task,
+            update_thread_atomic=self.threads.update_atomic,
             subagent_workspace=subagent_workspace if initialize else None,
         )
         # 会话间派活（第一期）：只存派活记录与状态；正文引用 guidance，目标执行链接结构化。

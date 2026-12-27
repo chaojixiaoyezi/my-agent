@@ -258,7 +258,8 @@ def test_memory_resume_reads_home_task_workspace_by_task_id(tmp_path: Path, caps
     assert payload["task_fact_sources"][0]["source"] == "home_task_workspace"
     assert payload["task_fact_sources"][0]["state_path"] == str(paths.state_json)
     assert "compact" not in payload["task_fact_sources"][0]
-    assert str(paths.timeline_jsonl) in payload["resume"]["recommended_read_paths"]
+    assert str(paths.timeline_jsonl) not in payload["resume"]["recommended_read_paths"]
+    assert str(paths.state_json) in payload["resume"]["recommended_read_paths"]
 
 
 def test_saved_run_workspace_writer_uses_local_main_owner_home(tmp_path: Path):
@@ -507,7 +508,7 @@ def test_task_workspace_list_cli_shows_home_tasks(tmp_path: Path, capsys):
     assert payload["tasks"][0]["state"]["run_id"] == "run-debug"
 
 
-def test_run_workspace_creates_v2_task_ledgers(tmp_path: Path):
+def test_run_workspace_defers_unused_task_ledgers(tmp_path: Path):
     home = tmp_path / "home"
     paths = ensure_run_workspace(
         EnsureRunWorkspaceRequest(
@@ -522,13 +523,12 @@ def test_run_workspace_creates_v2_task_ledgers(tmp_path: Path):
         )
     )
 
-    assert paths.collab_blackboard_md.exists()
-    assert paths.collab_messages_jsonl.exists()
-    assert paths.collab_evidence_packets_dir.is_dir()
-    assert paths.artifact_manifest_json.exists()
+    assert not paths.collab_dir.exists()
+    assert not paths.artifacts_dir.exists()
+    assert not paths.output_dir.exists()
     assert paths.output_dir == home / "tasks" / "2026-05-13" / "长任务分析" / "output"
     assert paths.work_dir == home / "tasks" / "2026-05-13" / "长任务分析" / "work"
-    assert paths.summaries_dir.is_dir()
+    assert not paths.summaries_dir.exists()
 
 
 def test_task_workspace_payload_uses_single_output_name(tmp_path: Path):

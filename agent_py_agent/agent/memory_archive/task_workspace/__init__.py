@@ -291,7 +291,8 @@ def _sync_task_workspace_identity(request: _TaskWorkspaceIdentityRequest) -> Non
             WriteTaskYamlRequest(paths.task_yaml, task_id, request.task, request.now, primary_run_id=run_id)
         )
         return
-    if paths.task_yaml.exists():
+    # 父运行已有宿主身份时，子代理不能用自己的输入反向建立父任务卡。
+    if paths.task_yaml.exists() or (paths.work_dir / "run_workspace.json").exists():
         return
     write_task_yaml(
         WriteTaskYamlRequest(paths.task_yaml, task_id, request.task, request.now, primary_run_id=task_id, parent_run_id="")
@@ -398,23 +399,7 @@ def _default_daily_ledger(workspace: str | Path) -> DailyLedgerAppendResult:
 
 
 def _ensure_directories(paths: TaskWorkspacePaths) -> None:
-    for directory in [
-        paths.root,
-        paths.root / "output",
-        paths.work_dir,
-        paths.current_summary.parent,
-        paths.shared_dir,
-        paths.shared_dir / "evidence_packets",
-        paths.shared_dir / "handoffs",
-        paths.shared_dir / "locks",
-        paths.artifacts_dir,
-        paths.artifacts_dir / "tool_outputs",
-        paths.artifacts_dir / "log_samples",
-        paths.artifacts_dir / "code_snapshots",
-        paths.artifacts_dir / "reports",
-        paths.agents_dir,
-        paths.agent_adapter_dir,
-    ]:
+    for directory in (paths.work_dir, paths.agent_adapter_dir):
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
         ensure_private_dir(directory)
 

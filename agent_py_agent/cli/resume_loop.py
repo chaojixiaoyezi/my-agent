@@ -700,7 +700,13 @@ def _resume_workspace_facts(scope, work: Path, search: _ResumeSearch, expected: 
             return None
         if identity != expected:
             return None
-    if damaged or not (card.read_found and workspace.read_found):
+    # 仅规范会话运行可用首绑时已经冻结的完整身份独立恢复；旧卡损坏、冲突仍按原规则拒绝。
+    linked = (ws.get("schema_version") == "run_workspace.v1"
+              and ws.get("owner_id") == scope.owner_id and ws.get("owner_home") == str(owner)
+              and ws.get("work_dir") == str(work) and ws.get("task_root") == str(work.parent)
+              and all(isinstance(ws.get(k), str) and ws[k].strip()
+                      for k in ("task_link_store", "task_id", "run_id", "request_id")))
+    if damaged or not workspace.read_found or not (card.read_found or linked):
         search.unreadable = True
         return None
 

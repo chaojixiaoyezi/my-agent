@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import threading
 import uuid
 from collections.abc import Callable, Iterable
@@ -24,11 +25,18 @@ from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
     jsonl_lines,
     locked_json_path,
+    observe_json_commit,
+    read_private_text,
+    terminal_json_path,
+    verified_json_commit,
     workspace_pin_owner,
     workspace_pin_publication,
+    write_private_json_file_atomic_no_newline_unlocked,
     write_private_text_file_atomic,
 )
+from ..contracts.optimization_contracts import require_schema_generation
 from ..gateway_parts.io import (
+    _mark_gateway_request_started,
     locked_file_transition,
     update_json_file_atomic,
 )
@@ -39,69 +47,6 @@ from .capability_selection_state import TaskCapabilitySelection
 from .host_actor import HostActorError, HostChannelActor
 from .host_message_context import HostMessageContextBinding
 from .store_index import _file_fingerprint, _look_at_file
-
-
-def _update_thread_file_atomic(
-    path: Path,
-    updater: Callable[[dict[str, Any]], dict[str, Any]],
-    *,
-    require_existing: bool = True,
-    durable: bool = False,
-) -> dict[str, Any]:
-    from ..user_space import kept_files
-    from .store_layout import ConversationStorage
-    from .store_threads import (
-        ThreadStore,
-        _drop_cached_thread,
-        _owner_kept_tx,
-        flush_staged_thread_path,
-    )
-    from .thread_read_index import publish_thread
-
-    if kept_files.active_ref(path) is not None:
-        from .session_list_index import _stamp
-
-        # 先拿这条会话的锁再开写事务，和会话自己的写入同一个次序；反过来，两边会各占一样、互相等。
-        with locked_file_transition(path), _owner_kept_tx(path, durable=durable):
-            flush_staged_thread_path(path, thread_locked=True)
-            dir_before = _stamp(path.parent)
-            changed = False
-
-            def wrapped_updater(data: dict[str, Any]) -> dict[str, Any]:
-                nonlocal changed
-                result = updater(data)
-                if result != data:
-                    changed = True
-                return result
-
-            try:
-                saved = update_json_file_atomic(path, wrapped_updater, require_existing=require_existing)
-            finally:
-                _drop_cached_thread(path)
-            if changed:
-                publish_thread(
-                    ThreadStore(ConversationStorage(path.parent.parent, initialize=False)),
-                    path,
-                    source_before=dir_before,
-                )
-            return saved
-
-    committed = False
-
-    @contextmanager
-    def on_commit():
-        nonlocal committed
-        yield
-        committed = True
-        _drop_cached_thread(path)
-
-    try:
-        return update_json_file_atomic(
-            path, updater, require_existing=require_existing, commit_scope=on_commit, durable=durable,
-        )
-    finally:
-        if not committed:
-            _drop_cached_thread(path)
 
 
 # LLM: 身份只来自 typed keyword；已有主根不能被新发言人覆盖，旧未知根不自动补认。
@@ -362,7 +307,8 @@ def update_task_link_file(
         return updater(data)
 
     try:
-        return update_json_file_atomic(path, update, require_existing=True, blocking=blocking)
+        return update_json_file_atomic(path, update, require_existing=True, blocking=blocking,
+                                       commit_scope=lambda: observe_json_commit(path))
     except FileNotFoundError:
         if started or not (_restore_packed_link(path, blocking=blocking) or os.path.lexists(path)):
             raise
@@ -397,8 +343,10 @@ def _read_task_link(
     resolved_path = path if isinstance(path, Path) else Path(path)
     key = str(resolved_path)
     gone = False
+    committed = None
     try:
-        before_fp = _look_at_file(resolved_path)
+        committed = verified_json_commit(resolved_path)
+        before_fp = committed[0][1:] if committed else _look_at_file(resolved_path)
     except OSError as error:  # absent: 原件不在就去打包件里找；其它错误由下面真正读它的那一步报出来
         before_fp, gone = None, isinstance(error, FileNotFoundError)
     cache = _TASK_LINK_CACHE
@@ -418,7 +366,10 @@ def _read_task_link(
                 return _clone_cached_task_link(cached_link), None
     try:
         try:
-            text = _packed_link_text(resolved_path, packed) if gone else resolved_path.read_text(encoding="utf-8")
+            if committed is not None:
+                text = committed[1]
+            else:
+                text = _packed_link_text(resolved_path, packed) if gone else read_private_text(resolved_path)
         except FileNotFoundError:
             if gone:
                 raise
@@ -433,7 +384,7 @@ def _read_task_link(
         link = ThreadTaskLink.from_dict(payload)
         if link.task_id != task_id:
             raise ValueError("conversation task link identity does not match requested task")
-        after_fp = _file_fingerprint(resolved_path)
+        after_fp = before_fp if committed else _file_fingerprint(resolved_path)
         if before_fp is not None and after_fp == before_fp:
             if isinstance(cache, ShardedByteBudgetCache):
                 entry_bytes = after_fp[1] + len(key) + _TASK_LINK_CACHE_ENTRY_OVERHEAD_BYTES
@@ -462,7 +413,10 @@ def _no_task_link(answer: tuple[ThreadTaskLink | None, dict[str, Any] | None]) -
     return answer[1] is not None and answer[1].get("error_type") == "FileNotFoundError"
 
 
-# LLM: TaskLink是生命周期权威；原路径/身份拒门不变，同状态重放须补工作区及摘要，已同步则不打开state锁、不更新时间。
+_PROJECTION_ERRORS = (DataCorruptionError, OSError, TypeError, ValueError, sqlite3.Error, OverflowError, RecursionError)
+
+
+# 同状态重放仍补摘要和索引。只在原状态锁内读一次原件，状态已同步时不重写也不更新时间。
 # 函数用途: 幂等同步当前任务的工作区状态和摘要，既修复部分提交，也避免覆盖复用目录中的另一任务。
 def sync_task_workspace_status(
     link: ThreadTaskLink,
@@ -476,16 +430,26 @@ def sync_task_workspace_status(
     if not task_path or not owner_path:
         return
     try:
-        task_root = validated_durable_work_path(
-            owner_path,
-            task_path,
-            str(link.work_kind or ""),
-        )
-        unresolved_state_path = task_root / "work" / "state.json"
-        if unresolved_state_path.is_symlink() or unresolved_state_path.parent.is_symlink():
-            raise ValueError("task workspace state path cannot use symbolic links")
-        state_path = resolve_access_path(unresolved_state_path)
-        state_path.relative_to(task_root)
+        owner = Path(owner_path)
+        task_root = Path(task_path)
+        state_path = task_root / "work" / "state.json"
+        # 只缩短规范 runs 目录的解析。内核逐段拒绝链接，旧目录、别名和不支持的平台照常完整校验。
+        direct = (task_root.parent.parent == owner / "runs" and str(link.work_kind).strip().lower() != "audit"
+                  and step_looks.directory_without_links(state_path.parent))
+        if direct:
+            try:
+                state_mode = state_path.lstat().st_mode
+            except FileNotFoundError:  # absent: 缺失状态只允许按冻结身份修复
+                state_mode = 0
+            if stat.S_ISLNK(state_mode):
+                raise ValueError("task workspace state path cannot use symbolic links")
+        else:
+            task_root = validated_durable_work_path(owner_path, task_path, str(link.work_kind or ""))
+            unresolved = task_root / "work" / "state.json"
+            if unresolved.is_symlink() or unresolved.parent.is_symlink():
+                raise ValueError("task workspace state path cannot use symbolic links")
+            state_path = resolve_access_path(unresolved)
+            state_path.relative_to(task_root)
     except ValueError as exc:
         _STORE_LOGGER.warning(
             "task workspace state path rejected(task=%s): %s",
@@ -533,41 +497,41 @@ def sync_task_workspace_status(
         return updated
 
     try:
-        if not state_path.is_file():
+        if not (stat.S_ISREG(state_mode) if direct else state_path.is_file()):
             from ..user_space.run_workspace import repair_empty_workspace_state
 
             if (link.status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
                     or not repair_empty_workspace_state(state_path, Path(owner_path),
                                                         task_id=link.task_id, status=projected_status)):
                 return
-        try:
-            existing_raw = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            existing_raw = None
-        if isinstance(existing_raw, dict):
-            state_task_id = str(existing_raw.get("task_id") or "").strip()
-            if state_task_id and state_task_id != link.task_id:
+        with terminal_json_path(state_path, retire_empty_lock=True) as retire:
+            from ..user_space.run_workspace import read_workspace_state_bytes
+
+            raw = read_workspace_state_bytes(owner, state_path)
+            existing = json.loads(raw) if raw else {}
+            if not isinstance(existing, dict):
+                raise DataCorruptionError(f"任务状态应为对象 task={link.task_id} path={state_path}")
+            require_schema_generation(existing)
+            if str(existing.get("task_id") or "").strip() not in ("", link.task_id):
                 return
-            if (existing_raw.get("task_id") == link.task_id and existing_raw.get("status") == projected_status
-                    and existing_raw.get("current_step") == projected_step):
-                _sync_task_workspace_summary_status(
-                    task_root, state_path.parent / "summaries" / "current_summary.md", existing_raw,
-                )
-                _publish_task_workspace_index(task_root, Path(owner_path), existing_raw)
-                return
-        commit_scope = None
-        if workspace_pin_owner(state_path) == resolve_access_path(Path(owner_path)):
-            def commit_scope():
-                return workspace_pin_publication(state_path)
-        updated_state = update_json_file_atomic(state_path, updater, require_existing=True, commit_scope=commit_scope)
-        _sync_task_workspace_summary_status(
-            task_root,
-            state_path.parent / "summaries" / "current_summary.md",
-            updated_state,
-        )
-        _publish_task_workspace_index(task_root, Path(owner_path), updated_state)
+            updated = updater(existing)
+            require_schema_generation(updated)
+            if updated is not existing:
+                _mark_gateway_request_started()
+                managed = direct or workspace_pin_owner(state_path) == resolve_access_path(owner)
+                with workspace_pin_publication(state_path) if managed else nullcontext():
+                    write_private_json_file_atomic_no_newline_unlocked(
+                        state_path, updated, sort_keys=True, durable=False,
+                    )
+            try:
+                _publish_task_workspace_index(task_root, owner, updated, link, retire)
+            # keep: 状态已提交。先记下首个失败，摘要仍须更新，下次同状态同步可补索引。
+            except _PROJECTION_ERRORS as exc:
+                _STORE_LOGGER.warning("任务索引发布失败 task=%s root=%s status=%s: %s",
+                                      link.task_id, task_root, updated.get("status"), exc)
+        _sync_task_workspace_summary_status(task_root, state_path.parent / "summaries" / "current_summary.md", updated)
     # keep: 运行证明不可读时保留原目录，链接本身已写入。
-    except (DataCorruptionError, OSError, TypeError, ValueError, sqlite3.Error, OverflowError, RecursionError) as exc:
+    except _PROJECTION_ERRORS as exc:
         _STORE_LOGGER.warning(
             "task workspace state sync failed(task=%s,status=%s): %s",
             link.task_id,
@@ -576,11 +540,11 @@ def sync_task_workspace_status(
         )
 
 
-def _publish_task_workspace_index(task_root: Path, owner_root: Path, state: dict) -> None:
+def _publish_task_workspace_index(task_root: Path, owner_root: Path, state: dict, link: ThreadTaskLink, retire) -> None:
     """任务状态原提交边刷新共享投影；未知 owner 布局不猜全局根。"""
     from dataclasses import replace
 
-    from ..user_space.home_indexes import publish_workspace_refs
+    from ..user_space.home_indexes import publish_locked_workspace_refs
     from ..user_space.home_layout import home_paths
 
     for ancestor in owner_root.parents:
@@ -593,10 +557,10 @@ def _publish_task_workspace_index(task_root: Path, owner_root: Path, state: dict
             return
         run_id = str(state.get("primary_run_id") or state.get("run_id") or "")
         if run_id:
-            publish_workspace_refs(
-                replace(home_paths(ancestor.parent), owner_id=owner_id),
+            publish_locked_workspace_refs(
+                replace(home_paths(ancestor.parent), owner_id=owner_id), state=state, retire=retire,
                 task_id=str(state.get("task_id") or ""), run_id=run_id,
-                root=task_root, title=str(state.get("task_name") or ""),
+                root=task_root, title=str(state.get("task_name") or str(link.goal or "").strip()[:160]),
             )
         return
 
@@ -618,7 +582,8 @@ def _sync_task_workspace_summary_status(
     status = str(state.get("status") or "UNKNOWN").strip().upper() or "UNKNOWN"
     # 这个函数会按行重写文件，所以边界必须与写回时用的 "\n" 一致：用 splitlines() 会把
     # 摘要正文里的 NEL/U+2028 等字符当成换行切开，重写时又被落成 LF——静默改写任务产物。
-    lines = list(jsonl_lines(summary_path.read_text(encoding="utf-8")))
+    current_text = read_private_text(summary_path)
+    lines = jsonl_lines(current_text)
     next_lines: list[str] = []
     status_found = False
     step_found = False
@@ -634,7 +599,6 @@ def _sync_task_workspace_summary_status(
     if not status_found or not step_found:
         return
     next_text = "\n".join(next_lines) + ("\n" if lines else "")
-    current_text = summary_path.read_text(encoding="utf-8")
     if next_text != current_text:
         # 任务摘要含任务标题与步骤，私有落盘：目录缺失按 0700 建、文件出生 0600、原子替换；
         # 文本内容与原来逐字节一致。
@@ -938,6 +902,7 @@ class TaskStore:
         ],
         recent_messages_report: Callable[..., tuple[list[MessageLogEntry], list[dict[str, Any]]]],
         disable_task_progress_policies: Callable[..., tuple[str, ...]],
+        update_thread_atomic: Callable[..., ConversationThread],
         subagent_workspace: str | Path | None = None,
     ) -> None:
         self.storage = storage
@@ -946,6 +911,46 @@ class TaskStore:
         self._recent_messages_report = recent_messages_report
         self._disable_task_progress_policies = disable_task_progress_policies
         self._subagent_workspace = subagent_workspace
+        self._update_thread_atomic = update_thread_atomic
+
+    def _update_thread_file_atomic(
+        self,
+        path: Path,
+        updater: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        require_existing: bool = True,
+        durable: bool = False,
+    ) -> dict[str, Any]:
+        from ..user_space import kept_files
+        from .store_threads import _drop_cached_thread, _owner_kept_tx
+
+        if kept_files.active_ref(path) is not None:
+            # 先拿原会话锁再开事务。会话写者按同一基准代次合入尚未落盘的展示字段和本次成员变化，
+            # 只发布一次；代次变了仍丢弃旧投影。事务回滚前不提前清掉待写字段。
+
+            def apply(thread: ConversationThread) -> ConversationThread:
+                return ConversationThread.from_dict(updater(thread.to_dict()))
+
+            with locked_file_transition(path), _owner_kept_tx(path, durable=durable):
+                return self._update_thread_atomic(path.stem, apply, thread_locked=True).to_dict()
+
+        committed = False
+
+        @contextmanager
+        def on_commit():
+            nonlocal committed
+            yield
+            committed = True
+            _drop_cached_thread(path)
+
+        try:
+            return update_json_file_atomic(
+                path, updater, require_existing=require_existing, commit_scope=on_commit, durable=durable,
+            )
+        finally:
+            if not committed:
+                _drop_cached_thread(path)
+
 
     # LLM: store_tasks 的持久化合同：返回停止、引导和完成共用的精确任务锁，不在此执行状态变更；修改须同步本领域调用方与存储回归。
     # 函数用途: 返回停止、引导和完成共用的精确任务锁，不在此执行状态变更。
@@ -986,6 +991,35 @@ class TaskStore:
             )
         )
 
+    def recover_first_binding(self, thread: ConversationThread, task_id: str) -> ConversationThread:
+        """原请求已写入新链接，尚未发表会话成员时，按精确身份补齐这一处。"""
+        from .models import TASK_LINK_PACK_ORIGIN
+
+        link, error = self.load_report(task_id)
+        if (error or link is None or link.pack_origin != TASK_LINK_PACK_ORIGIN
+                or link.task_id != task_id or link.thread_id != thread.thread_id
+                or link.status != "active" or link.superseded_by_task_id
+                or link.cancellation_scope == "detached" or link.work_kind):
+            return thread
+        if not link.task_path:
+            from ..user_space.run_workspace import recover_first_directory
+
+            def publish(data):
+                if ThreadTaskLink.from_dict(data) != link:
+                    return data
+                directory = recover_first_directory(Path(thread.owner_home), task_id, link.created_at)
+                return replace(link, task_path=str(directory)).to_dict()
+
+            updated = ThreadTaskLink.from_dict(update_task_link_file(self.storage.task_path(task_id), publish))
+            if not updated.task_path or replace(updated, task_path="") != link:
+                return thread
+            link = updated
+        root = validated_durable_work_path(thread.owner_home, link.task_path, link.work_kind)
+        if root.parent.parent != Path(thread.owner_home) / "runs" or str(root) != link.task_path:
+            return thread
+        return self.update_thread_index(thread.thread_id, task_id, link.status, now(None),
+                                        select_workspace=True, expected_link=link)
+
     # LLM: 在原线程文件锁内合并索引；成员未变时保留原payload和时间戳，避免重复状态写入驱动索引投影。
     #   已中断标记随锁内重读的本线程链接同次维护；只改标记时不推进 updated_at/历史版本，停放不改变会话近期顺序与保留期。
     # 函数用途: 修复任务历史/活动成员关系及已中断标记，关系已满足时不重写线程。
@@ -997,6 +1031,8 @@ class TaskStore:
         current: float,
         *,
         durable: bool = False,
+        select_workspace: bool = False,
+        expected_link: ThreadTaskLink | None = None,
     ) -> ConversationThread:
         # LLM: 身份验证先于去重；只有历史及活动成员都相同时返回原字典，实际变化仍沿原时间戳规则。
         # 函数用途: 持锁合并索引并跳过无变化写入，保留并发字段。
@@ -1008,6 +1044,8 @@ class TaskStore:
                 raise DataCorruptionError(f"conversation thread identity is invalid: {thread_id}")
             # 线程锁内重读精确TaskLink，晚到的bind/status投影不能把终态重新放回活动集。
             canonical, error = _read_task_link(self.storage.task_path(task_id), task_id)
+            if expected_link is not None and (canonical != expected_link or task_id in latest.active_task_ids):
+                return data
             owned = canonical is not None and canonical.thread_id == thread_id
             actual_status = canonical.status if owned else status
             if error is not None and error.get('error_type') != 'FileNotFoundError':
@@ -1023,14 +1061,18 @@ class TaskStore:
             updated = replace(updated, task_ids=tuple(dict.fromkeys((*recent, *updated.active_task_ids))), task_history_version=version)
             # 标记只认锁内重读到的本线程 interrupted 链接；链接缺失时不按调用方状态标记，状态查询照常核读。
             marks = _interrupted_marks(updated, task_id, owned and canonical.status == "interrupted")
-            if (updated.task_ids == latest.task_ids and updated.active_task_ids == latest.active_task_ids
+            # 首绑的存放地已经在原链接提交，随成员一起登记位置。工具仍要等身份落盘与回合回执确认。
+            if select_workspace and owned and actual_status == "active" and canonical.task_path:
+                updated = replace(updated, workspace_task_id=task_id)
+            if (updated.workspace_task_id == latest.workspace_task_id
+                    and updated.task_ids == latest.task_ids and updated.active_task_ids == latest.active_task_ids
                     and version == latest.task_history_version):
                 if marks == latest.interrupted_task_ids:
                     return data
                 return replace(latest, interrupted_task_ids=marks).to_dict()
             return replace(updated, interrupted_task_ids=marks).to_dict()
 
-        payload = _update_thread_file_atomic(
+        payload = self._update_thread_file_atomic(
             self.storage.thread_path(thread_id),
             updater,
             require_existing=True,
@@ -1059,7 +1101,7 @@ class TaskStore:
                 value for value in latest.interrupted_task_ids if value != task_id)).to_dict()
 
         try:
-            _update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+            self._update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
         except FileNotFoundError:
             return False
         return released
@@ -1098,7 +1140,7 @@ class TaskStore:
                     recent = task_history.recent(path, latest)
                     return replace(latest, task_ids=tuple(dict.fromkeys((*recent, *latest.active_task_ids))),
                                    task_history_version=1).to_dict()
-                return ConversationThread.from_dict(_update_thread_file_atomic(
+                return ConversationThread.from_dict(self._update_thread_file_atomic(
                     self.storage.thread_path(thread.thread_id), update, require_existing=True))
             thread = write(migrate)
         marked = frozenset(thread.interrupted_task_ids)
@@ -1203,7 +1245,7 @@ class TaskStore:
                            interrupted_task_ids=tuple(key for key in latest.interrupted_task_ids
                                                       if key != proof.task_id)).to_dict()
 
-        _update_thread_file_atomic(self.storage.thread_path(thread.thread_id), retire, durable=True)
+        self._update_thread_file_atomic(self.storage.thread_path(thread.thread_id), retire, durable=True)
         return "retired_active_task_ids" if removed else "unresolved_task_links"
 
     # LLM: 只由 heal_broken_links 经维护写入口调用：线程锁内重读给定链接，本线程且为 interrupted 才标记，缺失/坏账/其它状态摘除；
@@ -1233,7 +1275,7 @@ class TaskStore:
             changed = True
             return replace(latest, interrupted_task_ids=marks).to_dict()
 
-        _update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+        self._update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
         return changed
 
     # LLM: 先无锁读一次，只有读出坏账才进原 JSON 锁（非阻塞，忙就留到下个维护周期）复核并移动；字节保留在归档目录。
@@ -1290,7 +1332,7 @@ class TaskStore:
                     task_history.initialize(thread_path, replace(latest, task_ids=kept))
             return replace(latest, task_ids=kept).to_dict() if removed else data
 
-        _update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+        self._update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
         if removed:
             _STORE_LOGGER.warning("TASK_LINK_GHOSTS_PRUNED thread=%s removed=%d", thread_id, removed)
         return removed
@@ -1301,7 +1343,7 @@ class TaskStore:
     def bind(self, request: dict, *, capability_selection: TaskCapabilitySelection | None = None,
              host_channel_actor: HostChannelActor | None = None,
              host_message_context: HostMessageContextBinding | None = None,
-             pack_origin: str = "") -> ThreadTaskLink:
+             pack_origin: str = "", new_workspace: Callable[[float], Path] | None = None) -> ThreadTaskLink:
         if capability_selection is not None and (
             not isinstance(capability_selection, TaskCapabilitySelection) or capability_selection.status != "pending"
         ):
@@ -1340,7 +1382,8 @@ class TaskStore:
                 nonlocal created
                 data = _current_link_payload(path, data)
                 created = not data
-                return _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
+                # 散件及打包件均不存在才可占用本轮位置。回放、换代不能用新日期覆盖旧存放地。
+                candidate = _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
                     data,
                     request=request,
                     thread_id=thread.thread_id,
@@ -1349,9 +1392,18 @@ class TaskStore:
                     path_exists=bool(data) or _record_written(path),
                     capability_selection=capability_selection,
                     pack_origin=pack_origin,
-                ), host_channel_actor, thread), host_message_context).to_dict()
+                ), host_channel_actor, thread), host_message_context)
+                if created and new_workspace:
+                    # mkdir 和任务文件不能原子提交。先保全空路径与生日，重启可按同一编号接回空目录。
+                    reservation = replace(candidate, task_path="").to_dict()
+                    require_schema_generation(reservation)
+                    _mark_gateway_request_started()
+                    write_private_json_file_atomic_no_newline_unlocked(path, reservation, sort_keys=True, durable=True)
+                    candidate = replace(candidate, task_path=str(new_workspace(current)))
+                return candidate.to_dict()
 
-            payload = update_json_file_atomic(path, write, durable=lambda: created and not pack_origin)
+            payload = update_json_file_atomic(path, write, durable=lambda: created and not pack_origin,
+                                              commit_scope=lambda: observe_json_commit(path))
             link = ThreadTaskLink.from_dict(payload)
             indexed_thread = self.update_thread_index(
                 thread.thread_id,
@@ -1360,8 +1412,11 @@ class TaskStore:
                 current,
                 # 分页成员只记历史位置，独立任务的活动身份仍要随会话行落盘。
                 durable=not link.pack_origin,
+                select_workspace=created and new_workspace is not None,
             )
-            sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
+            # 新根已落盘，身份和初态由激活写者一次发布。
+            if not (created and new_workspace):
+                sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
             return link
 
     # LLM: 仅pending可领取；宿主身份、候选和准备时实际模型绑定摘要在I/O前写入原文件，claimed重启不会重新请求。
@@ -1419,6 +1474,9 @@ class TaskStore:
             )
         if link.thread_id != thread.thread_id:
             raise ValueError(f"task {task_id} is not bound to conversation thread {thread_id}")
+        if (link.status == "active" and thread.workspace_task_id == task_id
+                and task_id in thread.active_task_ids):
+            return thread
         current = now(request.get("now"))
 
         # LLM: store_tasks 的持久化合同：只更新已被线程索引的任务显示指针，不授予新的执行目录权限；修改须同步本领域调用方与存储回归。
@@ -1433,13 +1491,15 @@ class TaskStore:
                 raise ValueError(
                     f"task {task_id} is not indexed by conversation thread {thread_id}"
                 )
+            if latest.workspace_task_id == task_id:
+                return data
             return replace(
                 latest,
                 workspace_task_id=task_id,
                 updated_at=max(latest.updated_at, current),
             ).to_dict()
 
-        payload = _update_thread_file_atomic(
+        payload = self._update_thread_file_atomic(
             self.storage.thread_path(thread_id),
             updater,
             require_existing=True,
@@ -1640,7 +1700,8 @@ class TaskStore:
     ) -> tuple[list[ThreadTaskLink], list[dict[str, Any]]]:
         links: list[ThreadTaskLink] = []
         load_errors: list[dict[str, Any]] = []
-        packed = _packed_links([self.storage.task_path(task_id) for task_id in task_ids])
+        # 单条读口已在缺件时精确查包，无需先为批量读取逐件查看一次。
+        packed = _packed_links([self.storage.task_path(task_id) for task_id in task_ids]) if len(task_ids) > 1 else None
         for task_id in task_ids:
             link, error = _read_task_link(self.storage.task_path(task_id), str(task_id), packed=packed)
             if link is not None:
@@ -1745,10 +1806,13 @@ class _UnconfirmedTaskEnd(Exception):
 def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | None:
     task_id = str(request.get("task_id") or "")
     path = store.storage.task_path(task_id)
-    cached_link = store.load(task_id)
     requested_status = str(request.get("status") or "active")
     expected_status = str(request.get("expected_status") or "").strip().lower()
-    if cached_link is None:
+    # 指定从 active 关闭的 CAS 不会重开或命中同状态；直接用锁内的链接核对，缺件不走无条件补链。
+    closing = bool(request.get("thread_id") and expected_status == "active"
+                   and requested_status in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES)
+    cached_link = None if closing else store.load(task_id)
+    if cached_link is None and not closing:
         if expected_status or (requested_status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
                                and requested_status.lower() != "blocked"):
             return None
@@ -1776,6 +1840,10 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         link_current = ThreadTaskLink.from_dict(data)
         if not link_current.thread_id or link_current.task_id != task_id:
             raise DataCorruptionError(f"conversation task link identity is invalid: {task_id}")
+        if closing and (link_current.thread_id != request["thread_id"] or link_current.superseded_by_task_id
+                        or link_current.status.strip().lower() != expected_status):
+            # 即使旧件的空白、键顺序不同，也不能在失去执行权后借规范化重写。
+            raise _UnconfirmedTaskEnd
         if (
             expected_status
             and str(link_current.status or "").strip().lower() != expected_status
@@ -1796,7 +1864,7 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
     released = (cached_link is not None and requested_status.strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES
                 and str(cached_link.status or "") == "interrupted"
                 and store.release_interrupted_index(cached_link.thread_id, task_id))
-    if cached_link is None:
+    if cached_link is None and not closing:
         from ..settings.defaults import default_config_int
         from .runtime_reconciliation import link_from_run
 
@@ -1830,7 +1898,15 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
             _STORE_LOGGER.info("TASK_END_UNCONFIRMED task=%s status=%s", task_id, requested_status)
             return None
     else:
-        payload = update_task_link_file(path, updater)
+        try:
+            payload = update_task_link_file(path, updater)
+        except _UnconfirmedTaskEnd:  # keep: 锁内发现会话或执行代次已变，原件保持逐字节不动
+            return None
+        except FileNotFoundError as exc:
+            # absent: 精确活动链接已不存在，不能仅凭会话成员新建终态。
+            if closing and (exc.filename == str(path) or exc.args == (path,)) and _task_link_absent(path):
+                return None
+            raise
     if not updated and not already_satisfied:
         if released:
             # CAS 未命中：按链接现状重新推导，补回刚摘掉的标记。

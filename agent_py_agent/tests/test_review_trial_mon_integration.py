@@ -460,7 +460,7 @@ def test_late_workspace_and_receipt_views_keep_other_packed_facts(tmp_path, monk
             assert set(members) == set(work._FILES)
             # Real, non-authorizing staging helper only. Never call the release-fence/writer entry point.
             staged = x.base / "component-restored"
-            work._write_tree(staged, unit, members)
+            work._write_tree(x.base, (staged.name,), unit, members, work._write_member)
             assert not x.run.exists()
             for name, (raw, stamp, mode) in members.items():
                 p = staged / name

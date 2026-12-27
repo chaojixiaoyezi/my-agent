@@ -1659,17 +1659,24 @@ def retire_terminal_creation_root(workspace, task_store, link) -> bool:
 
 def close_task_creation_root(workspace, task_store, link) -> None:
     """终态收尾先尝试即时退役，未能退役时保留可重试的维护定位。"""
+    import logging
     import sqlite3
 
+    from ..subagents.coordination import creation_root_sidecars_exist
     from ..subagents.services.persistence.run_index import SubagentRunIndexUnavailable
 
-    if retire_terminal_creation_root(workspace, task_store, link):
-        return
     try:
-        persist_creation_root_retirement_intent(workspace, task_store, link)
-    except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
-        # 原任务终态已成立。索引、路径或锁不能核实则保留，不能回写终态。
-        pass
+        # 终态链接已提交。确实没有待收的文件时，不再把它当成退役失败而重新登记。
+        if not creation_root_sidecars_exist(workspace, link.task_id):
+            return
+        if not retire_terminal_creation_root(workspace, task_store, link):
+            persist_creation_root_retirement_intent(workspace, task_store, link)
+    # keep: CREATION_ROOT_RETIREMENT_DEFERRED 终态已成立，保留创建锁与提交前的退役定位供维护复核。
+    except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as exc:
+        logging.getLogger(__name__).warning(
+            "CREATION_ROOT_RETIREMENT_DEFERRED task=%s workspace=%s 终态已提交，保留原件待维护复核 %s",
+            link.task_id, workspace, exc,
+        )
 
 
 def owner_has_active_subagents(home, scoped, workspace):

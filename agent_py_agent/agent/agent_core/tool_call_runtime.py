@@ -6,6 +6,7 @@ from __future__ import annotations
 模块用途: 在真正调用工具前冻结工作目录、活动回合和结构化运行事实，再统一记录执行结果。
 """
 
+import errno
 import json
 import logging
 import math
@@ -218,6 +219,8 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest, *, schedul
         if outcome is None:
             if delegated:
                 return None
+            outcome = _prepare_process_delivery(prepared_request)
+        if outcome is None:
             # 能力包 v2 块 3：本 run 第一次改工作区之前记基线（开关关着时零开销）。
             try:
                 _pack_verification_hooks().capture_baseline_before_tool(
@@ -497,6 +500,38 @@ def _record_passive_verification(
     return verification_runtime.record_tool_verification(agent, call, result)
 
 
+def _prepare_process_delivery(runtime_request):
+    from .run_task_workspace_writer import prepare_process_output
+
+    params = runtime_request.request.params
+    call = runtime_request.call
+    snapshot = params.tool_runtime_snapshot
+    runtime = snapshot.runtime(call.tool_name) if snapshot is not None else None
+    if runtime is None or not runtime.runtime_policy.starts_process(call.arguments):
+        return None
+    try:
+        prepare_process_output(runtime_request.agent, params)
+    except (OSError, ValueError) as exc:  # keep: 原审批已通过，交付目录不可用仍不能让进程开工。
+        _LOGGER.warning("进程交付目录未就绪 tool=%s: %s", call.tool_name, exc)
+        return _workspace_refusal(call.tool_name, exc)
+    return None
+
+
+def _workspace_refusal(tool_name, exc):
+    number = exc.errno if isinstance(exc, OSError) else None
+    code = errno.errorcode.get(number, type(exc).__name__)
+    if number == errno.ENOSPC:
+        advice = "磁盘空间不足，请释放磁盘空间后重试。"
+    elif number in (errno.EMFILE, errno.ENFILE):
+        advice = "可用文件句柄已耗尽，请关闭不再使用的文件或进程后重试。"
+    else:
+        advice = "请核对工作区的目录类型和写入权限后重试。"
+    return ToolHandlerOutcome(
+        tool_name, False, f"WORKSPACE_PREPARATION_FAILED ({code}) 工作区未就绪，工具未启动。{advice}",
+        error_code="WORKSPACE_PREPARATION_FAILED", effect_outcome="not_started",
+    )
+
+
 # LLM: 局部导入，和 _record_passive_verification 一样让通用工具运行时不在模块初始化时依赖能力包子系统。
 # 函数用途: 返回能力包宿主核验的工具钩子模块（执行前记基线、写后核验）。
 def _pack_verification_hooks():
@@ -542,7 +577,7 @@ def _promote_conversation_task_for_work_tool(
     )
 
     try:
-        promoted = task_promotion.promote_conversation_task_for_run(runtime_request.agent, runtime_request.request.params)
+        promoted = task_promotion.promote_work_tool(runtime_request.agent, runtime_request.request.params)
     except (InterruptedError, KeyboardInterrupt, ToolCancelled):
         return ToolHandlerOutcome(
             tool_name or "conversation_task_binding",
@@ -551,6 +586,8 @@ def _promote_conversation_task_for_work_tool(
             error_code="CANCELLED",
             effect_outcome="not_started",
         )
+    except task_promotion.WorkspacePreparationError as exc:
+        return _workspace_refusal(tool_name, exc)
     except Exception as exc:
         # 这个步骤尚未进入工具处理器。交给原请求收口核已有账本，保留读取阶段和完整性事实。
         if (recovery_guard.is_retryable_projection_read(exc) or isinstance(exc, runtime_errors.DataCorruptionError)

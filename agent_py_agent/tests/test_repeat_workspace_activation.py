@@ -39,10 +39,11 @@ def _stamp(path):
 @pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
 def test_repeat_activation_does_not_republish_identical_running_state(tmp_path, owner):
     paths, request, pin = _case(tmp_path, owner)
-    targets = [paths.workspace_json, paths.state_json, paths.timeline_jsonl, pin]
+    targets = [paths.workspace_json, paths.state_json, pin]
     before = [_stamp(p) for p in targets]
     assert activate_run_workspace(paths.root, request) == paths
     assert [_stamp(p) for p in targets] == before
+    assert not paths.timeline_jsonl.exists()
 
 
 @pytest.mark.parametrize("change", [{"request_id": "next"}, {"run_id": "next"}, {"task_id": "next"}])

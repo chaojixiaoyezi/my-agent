@@ -121,6 +121,14 @@ class RunParams:
         default=None, kw_only=True, repr=False, metadata={"host_only": True}
     )
 
+    # 回执只属于当前对象，不能成为构造参数、恢复字段或打包内容。新对象在首次晋升前没有回执。
+    work_tool_binding = None
+
+    def __getstate__(self):
+        state = vars(self).copy()
+        state.pop("work_tool_binding", None)
+        return state
+
     def __post_init__(self) -> None:
         if self.workspace_ref is not None and type(self.workspace_ref) is not WorkspaceRef:
             raise TypeError("workspace_ref 必须是宿主 WorkspaceRef 或 None")

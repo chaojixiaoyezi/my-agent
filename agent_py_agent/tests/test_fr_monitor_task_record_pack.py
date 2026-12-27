@@ -336,8 +336,8 @@ def test_run_workspace_locks_still_retire_after_the_task_record_is_packed(tmp_pa
     _activate(env)
     time.sleep(0.01)
     ids = [_run(env, n, workspace=True) for n in range(3)]
-    retired = ("task.yaml", "run_workspace.json", "refs/artifacts/manifest.json", "collab/messages.jsonl",
-               "collab/findings.jsonl", "collab/blackboard.md")
+    retired = ("task.yaml", "run_workspace.json")
+    assert all(not (env.works[task] / "collab").exists() for task in ids)
     locks = [env.works[task] / (body + ".lock") for task in ids for body in retired]
     assert all(p.exists() for p in locks)
     now = time.time() + GRACE + 60

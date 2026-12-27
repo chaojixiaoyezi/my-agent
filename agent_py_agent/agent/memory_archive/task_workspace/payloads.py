@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ...common.json_io import append_private_jsonl_records, read_json_object
+from ...common.json_io import read_json_object
 from ..tail_lines import last_event_signature
 
 
@@ -46,11 +46,13 @@ def timeline_event(task: Any, now: float, previous_state: dict[str, object]) -> 
 
 
 def append_timeline(path: Path, payload: dict[str, object]) -> None:
-    # LLM: 时间线带任务状态与摘要，改走私有追加（0600/0700）；同事件签名不重复追加。
-    # 函数用途: 把一条任务工作区时间线事件追加到账本（写文件、可能 chmod 目录与文件）。
-    if _last_event_signature(path) == _event_signature(payload):
-        return
-    append_private_jsonl_records(path, [payload])
+    from ...user_space.run_workspace import append_run_event
+
+    append_run_event(path, payload, duplicate=_already_appended)
+
+
+def _already_appended(path: Path, payload: dict[str, object]) -> bool:
+    return _last_event_signature(path) == _event_signature(payload)
 
 
 def _last_event_signature(path: Path) -> tuple[object, ...] | None:

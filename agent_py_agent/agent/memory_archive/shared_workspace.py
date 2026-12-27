@@ -74,7 +74,6 @@ def sync_shared_workspace(
         now=now,
     )
     paths = shared_workspace_paths(inputs.task_workspace_root)
-    paths.evidence_packets_dir.mkdir(parents=True, exist_ok=True)
     _append_message(paths.messages_jsonl, _message_payload(inputs.task, inputs.now))
     findings = _merge_jsonl_by_id(paths.findings_jsonl, _finding_records(inputs.task, inputs.now))
     evidence_index = _write_evidence_packets(
@@ -279,6 +278,8 @@ def _merge_jsonl_by_id(path: Path, records: list[dict[str, object]]) -> list[dic
     # LLM: findings/证据索引整文件重写，走私有原子写（0600/0700）；按 id 合并语义不变。
     # 函数用途: 按 id 合并写回 JSONL 账本并返回合并结果（写文件、可能 chmod 目录）。
     merged = read_jsonl_objects(path)
+    if not records:
+        return merged
     positions = {str(item.get("id") or ""): index for index, item in enumerate(merged) if item.get("id")}
     for record in records:
         _merge_record_by_id(merged, positions, record)

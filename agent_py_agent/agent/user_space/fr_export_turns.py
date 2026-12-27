@@ -98,14 +98,14 @@ def _resumed_outputs(source, unit, store, step):
             or not isinstance(status, str) or status not in REGISTERED_STATES):
         raise journal.Refusal('CONFLICT', name, relative=path(_STATE))
 
-    # 同一执行可以只改 state；重新激活的新执行必须另有原 timeline 记下的宿主激活记录。
-    if _TIMELINE not in files:
-        raise journal.Refusal('RUN_SOURCE_INCOMPLETE', name, relative=path(_TIMELINE))
-    before = packed(_TIMELINE)
-    timeline = present(_TIMELINE, observe(_TIMELINE))
-    if not timeline.startswith(before):
-        raise journal.Refusal('CONFLICT', name, relative=path(_TIMELINE))
-    if active != (original.get('run_id'), original.get('request_id')):
+    # 首次运行可只有身份和状态。原包有时间线时必须完整保留；换代仍须有宿主激活事件。
+    changed_run = active != (original.get('run_id'), original.get('request_id'))
+    if _TIMELINE in files or changed_run:
+        before = packed(_TIMELINE) if _TIMELINE in files else b''
+        timeline = present(_TIMELINE, observe(_TIMELINE))
+        if not timeline.startswith(before):
+            raise journal.Refusal('CONFLICT', name, relative=path(_TIMELINE))
+    if changed_run:
         activation = dict(zip(('run_id', 'request_id'), active, strict=True), event_type='run_workspace_saved',
                           task_id=current['task_id'], owner_id=current['owner_id'], owner_home=current['owner_home'])
         events = (_object(source, path(_TIMELINE), line) for line in timeline[len(before):].splitlines())

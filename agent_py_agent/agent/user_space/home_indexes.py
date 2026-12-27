@@ -20,16 +20,19 @@ from typing import Any
 
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
 from ..common.bounded_read import read_at_most
+from ..common.cache_freshness import cache_stat_signature
 from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
     locked_json_path,
     read_jsonl_objects_report,
+    terminal_json_path,
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
+    open_private_regular,
 )
 from .home_layout import MyAgentHomePaths, home_paths
 from .owner_resolver import OwnerHomeResult
@@ -286,7 +289,7 @@ def _sync_task_ref_source(scope: TaskRefLookupScope, conn: sqlite3.Connection, m
         reset = old[:2] != (info.st_dev, info.st_ino) or info.st_size < old[2]
         reset |= info.st_size == old[2] and stamp != previous
     scanned = errors = 0
-    with scope.source.open("rb") as stream:
+    with os.fdopen(open_private_regular(scope.source), "rb") as stream:
         if _task_ref_source_stamp(os.fstat(stream.fileno())) != stamp:
             raise OSError("task reference source changed before open")
         if not reset and offset:
@@ -674,29 +677,30 @@ def _append_changed_index_record(
     cache_key = _index_cache_key(path, payload, key_fields)
     file_key = cache_key.partition(_INDEX_CACHE_KEY_SEP)[0]
     fingerprint = _index_fingerprint(payload)
-    if _index_record_cached(cache_key, fingerprint):
+    cached = _INDEX_WRITE_CACHE.get(cache_key)
+    if cached is not None and cached[1] == fingerprint and cached[0] == _index_file_generation(file_key):
         return False
-    ensure_private_dir(path.parent)
+    # 内容不同必然要写。直接追加已核过文件身份，只在可能去重或通用写口时提前查一次。
     with locked_json_path(path):
-        # 等待期间同路径可能已追加相同记录，或被其它进程替换。
-        if _index_record_cached(cache_key, fingerprint):
+        cached = _INDEX_WRITE_CACHE.get(cache_key)
+        same = cached is not None and cached[1] == fingerprint
+        generation = _index_file_generation(file_key) if same or os.name == "nt" else None
+        if same and cached[0] == generation:
             return False
-        generation = _index_file_generation(file_key)
-        append_private_jsonl_records_unlocked(path, [payload], sort_keys=True)
+        before = append_private_jsonl_records_unlocked(path, [payload], sort_keys=True)
         stamp = _index_file_stamp(file_key)
+        if before is not None:
+            prior = cache_stat_signature(before)
+            if not stamp or stamp[:2] != prior[:2]:
+                raise OSError(f"INDEX_REPLACED_DURING_APPEND 已追加的索引文件被更换，请重新核对投影 {path}")
+            generation = _index_generation_for_stamp(file_key, prior)
+        elif generation is None:
+            # 新建或补过半行的文件不能沿用旧代次。
+            generation = object()
         _remember_index_fingerprint(cache_key, fingerprint, generation)
         _remember_index_generation(file_key, stamp, generation)
     return True
 
-
-def _index_record_cached(cache_key: str, fingerprint: str) -> bool:
-    file_key = cache_key.partition(_INDEX_CACHE_KEY_SEP)[0]
-    stamp = _index_file_stamp(file_key)
-    generation = _INDEX_WRITE_FILES.get(file_key)
-    if generation is None or generation[0] != stamp:
-        return False
-    cached = _INDEX_WRITE_CACHE.get(cache_key)
-    return cached == (generation[1], fingerprint)
 
 # LLM: A rebuild is a projection compaction, not an event append. Each file is
 # replaced atomically under the same sidecar lock used by appenders, then the
@@ -784,7 +788,8 @@ def _index_cache_key(
     payload: dict[str, Any],
     key_fields: tuple[str, ...],
 ) -> str:
-    return _format_index_cache_key(str(path.resolve()), payload, key_fields)
+    # 这里只给去重指纹分组，不据此定位文件。另一个拼写最多多记一行；每次命中仍核对文件代次。
+    return _format_index_cache_key(str(path.absolute()), payload, key_fields)
 
 
 # LLM: The semantic fingerprint intentionally ignores updated_at; otherwise an
@@ -814,12 +819,15 @@ def _index_file_stamp(path: str) -> tuple[int, ...] | None:
         identity = Path(path).stat(follow_symlinks=False)
     except FileNotFoundError:
         return None
-    return (identity.st_dev, identity.st_ino, identity.st_size, identity.st_mtime_ns, identity.st_ctime_ns)
+    return cache_stat_signature(identity)
 
 
 def _index_file_generation(path: str) -> object:
     """外部替换/改写使整份投影换代；旧实体通过代次比较失效，不扫描全局缓存。"""
-    stamp = _index_file_stamp(path)
+    return _index_generation_for_stamp(path, _index_file_stamp(path))
+
+
+def _index_generation_for_stamp(path: str, stamp: tuple[int, ...] | None) -> object:
     cached = _INDEX_WRITE_FILES.get(path)
     return cached[1] if cached is not None and cached[0] == stamp else object()
 
@@ -934,32 +942,42 @@ def publish_workspace_refs(home, *, task_id: str, run_id: str, root: Path, title
     if not state_path.parent.is_dir():
         # 迟到归档碰上已整目录打包退役的运行（run_dir_pack）：答案同原来读不到状态，不为取锁重建空的 work/。
         return {"status": "unknown", "code": "FileNotFoundError"}
-    with locked_json_path(state_path):
+    with terminal_json_path(state_path, retire_empty_lock=True) as retire:
         try:
-            with state_path.open("rb") as source:
+            with os.fdopen(open_private_regular(state_path), "rb") as source:
                 if max_bytes is not None:
-                    import os
                     if os.fstat(source.fileno()).st_size > max_bytes:
                         return {"status": "unknown", "code": "CANONICAL_STATE_EXCEEDS_BUDGET"}
                 raw = source.read() if max_bytes is None else read_at_most(source, max_bytes)
             state = json.loads(raw)
         except (OSError, ValueError, UnicodeError) as exc:
             return {"status": "unknown", "code": type(exc).__name__}
-        if not isinstance(state, dict) or str(state.get("task_id") or "") != task_id:
-            return {"status": "unknown", "code": "TASK_IDENTITY_MISMATCH"}
-        current_run = str(state.get("primary_run_id") or state.get("run_id") or "")
-        if current_run and current_run != run_id:
-            return {"status": "protected", "code": "RUN_GENERATION_CHANGED"}
-        task_status, run_status = workspace_index_statuses(state, run_id)
-        register_task_ref(home, TaskIndexRef(
-            owner_id=home.owner_id, task_id=task_id, task_path=Path(root),
-            status=task_status, title=title or str(state.get("task_name") or task_id),
-        ))
-        register_run_ref(home, RunIndexRef(
-            owner_id=home.owner_id, task_id=task_id, run_id=run_id,
-            run_path=Path(root) / "work", status=run_status,
-        ))
-        return {"status": "published"}
+        return publish_locked_workspace_refs(home, root=Path(root), state=state,
+                                             task_id=task_id, run_id=run_id, title=title, retire=retire)
+
+
+def publish_locked_workspace_refs(home, *, root: Path, state: dict, task_id: str, run_id: str, title: str, retire) -> dict:
+    """仅供持有 state.json 原锁的写者发表刚提交或读回的状态。"""
+    state_path = root / "work" / "state.json"
+    if not isinstance(state, dict) or str(state.get("task_id") or "") != task_id:
+        return {"status": "unknown", "code": "TASK_IDENTITY_MISMATCH"}
+    current_run = str(state.get("primary_run_id") or state.get("run_id") or "")
+    if current_run and current_run != run_id:
+        return {"status": "protected", "code": "RUN_GENERATION_CHANGED"}
+    task_status, run_status = workspace_index_statuses(state, run_id)
+    register_task_ref(home, TaskIndexRef(
+        owner_id=home.owner_id, task_id=task_id, task_path=Path(root),
+        status=task_status, title=title or str(state.get("task_name") or task_id),
+    ))
+    register_run_ref(home, RunIndexRef(
+        owner_id=home.owner_id, task_id=task_id, run_id=run_id,
+        run_path=Path(root) / "work", status=run_status,
+    ))
+    if (task_status == "done" and not state.get("child_run_ids")
+            and Path(root).parent.parent == Path(home.root) / "owners" / home.owner_id / "runs"
+            and not os.path.lexists(state_path.with_name("task.yaml"))):
+        retire()
+    return {"status": "published"}
 
 
 def workspace_index_statuses(state: dict, run_id: str) -> tuple[str, str]:

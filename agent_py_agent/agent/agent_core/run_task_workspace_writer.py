@@ -9,6 +9,7 @@ import logging
 import os
 import secrets
 import stat
+import time
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -16,7 +17,6 @@ from pathlib import Path
 
 from ..common import step_looks
 from ..common.home_paths import owner_run_storage_key
-from ..common.json_io import append_private_jsonl_records
 from ..common.nofollow_fs import (
     NoFollowPathError,
     _openat_directory,
@@ -38,8 +38,11 @@ from ..user_space.run_workspace import (
     FinishRunWorkspaceRequest,
     _now_iso,
     activate_run_workspace,
+    append_run_event,
+    create_run_directory,
     ensure_run_workspace,
     finish_run_workspace,
+    first_run_root,
 )
 from ..user_space.task_title import concise_task_title
 from ._runtime_params import ArchiveRunParams
@@ -134,9 +137,7 @@ def write_run_task_workspace_if_needed(agent, params: ArchiveRunParams) -> str:
     if existing is None and _unpromoted_conversation_turn(params):
         return ""
     if existing is not None:
-        existing.root.mkdir(parents=True, exist_ok=True)
-        existing.output_dir.mkdir(parents=True, exist_ok=True)
-        existing.work_dir.mkdir(parents=True, exist_ok=True)
+        # 旧目录即使已经打包也只做定位，归档不得反向建出空的 work 或 output。
         register_saved_run_task_ref(agent, _SavedWorkspaceRef(existing.root, existing.work_dir), _root_task_params(params))
         return str(existing.root)
     result = ensure_run_workspace(_run_workspace_request(agent, params, params.user_prompt))
@@ -209,19 +210,14 @@ def _publish_sandbox_tmp_outputs(root: Path, run_id: str) -> list[str]:
             descriptors.callback(publisher.close)
             published = publisher.publish_directory(source_fd, ())
         if published:
-            append_private_jsonl_records(
-                root / "work" / "timeline.jsonl",
-                [
-                    {
-                        "created_at": _now_iso(),
-                        "event_type": "sandbox_tmp_published",
-                        "run_id": run_id,
-                        "count": len(published),
-                        "source": str(root.joinpath(*source_parts)),
-                        "target": str(root / "output" / _SANDBOX_TMP_DIR),
-                    }
-                ],
-            )
+            append_run_event(root / "work" / "timeline.jsonl", {
+                "created_at": _now_iso(),
+                "event_type": "sandbox_tmp_published",
+                "run_id": run_id,
+                "count": len(published),
+                "source": str(root.joinpath(*source_parts)),
+                "target": str(root / "output" / _SANDBOX_TMP_DIR),
+            })
         return published
     except OSError:
         return []
@@ -650,6 +646,28 @@ def _delivery_output_dir(params, contract) -> Path | None:
     return None
 
 
+def prepare_process_output(agent, params) -> None:
+    """进程可在第一条指令直接打开交付文件。只接收宿主运行目录和已冻结合同，不解析命令。"""
+    from ..conversation.workspace_context import validate_workspace_directory
+
+    # absent: 无宿主的独立执行没有运行目录。
+    home = getattr(agent, "home_paths", None)
+    if home is None:
+        return
+    owner = Path(home.owner_home_dir)
+    workspace = _existing_workspace_paths(params.task_attributes)
+    output = _delivery_output_dir(params, params.delivery_contract)
+    internal = workspace.root / "output" if workspace else None
+    if internal is not None:
+        if not _workspace_is_owner_scoped(agent, workspace.root):
+            raise PermissionError(f"运行目录不在当前用户的真实目录内 {workspace.root}")
+        ensure_private_dir(internal, canonical_root=owner)
+    if output is not None and output != internal and output.is_relative_to(owner):
+        validate_workspace_directory(output, owner_home=owner, is_admin=False,
+                                     home_root=home.root, initializing=True)
+        ensure_private_dir(output, canonical_root=owner)
+
+
 def _business_task_output_dir(agent, context, params):
     from ..user_space.home_layout import task_workspace_path
 
@@ -825,7 +843,12 @@ def _main_task_delivery_output_dir(agent, params) -> Path | None:
 
     validate_workspace_directory(output, owner_home=owner, is_admin=False,
         home_root=getattr(home, "root", None), initializing=True)
-    ensure_private_dir(output, canonical_root=owner)
+    # 这里只冻结交付位置，仍要拒绝途中的链接。输出文件的写者按原权限检查建目录。
+    try:
+        descriptor = open_directory_beneath(owner, output.relative_to(owner).parts)
+    except FileNotFoundError:  # absent: 交付尚未开始，首个缺失分量下没有现存目录
+        return output
+    os.close(descriptor)
     return output
 
 
@@ -862,11 +885,49 @@ def _unpromoted_conversation_turn(params: object) -> bool:
     )
 
 
-def materialize_promoted_task_workspace(agent: object, params: object, goal: str = "") -> Path | None:
+@dataclass(frozen=True)
+class _NewWorkspace:
+    request: EnsureRunWorkspaceRequest
+    root: Path
+    directory: os.stat_result | None = None
+
+    def create(self, created_at: float) -> _NewWorkspace:
+        root = first_run_root(Path(self.request.owner_home), self.request.task_id, created_at)
+        receipt = create_run_directory(root, owner=Path(self.request.owner_home),
+                                       task_id=self.request.task_id, run_id=self.request.run_id)
+        return replace(self, root=root, directory=receipt)
+
+
+def plan_new_workspace(agent, params, goal: str, task_id: str) -> _NewWorkspace | None:
+    """只计算本次首绑的存放位置。旧链接、预选目录和缺少精确身份的运行按原入口激活。"""
+    # absent: 独立运行可以没有宿主目录，未绑定运行也没有可确认的请求编号。
+    if (getattr(agent, "home_paths", None) is None or getattr(params, "source", "") != "gateway"
+            # absent: 首绑只能认本轮的请求身份；恢复、代跑和未指定请求号都不能证明新建。
+            or getattr(params, "request_id", "") != task_id or getattr(params, "run_id", "") != task_id
+            or durable_task_id(params) != task_id or _existing_workspace_paths(params.task_attributes) is not None):
+        return None
+    request = _run_workspace_location(agent, params, goal)
+    # 首绑只接受规范主目录。已有同名对象交给原激活入口裁决，不在只读规划阶段寻找后缀。
+    if not request.task_link_store or request.template != str(Path("runs") / "{date}" / owner_run_storage_key(task_id)):
+        return None
+    root = first_run_root(Path(request.owner_home), task_id, time.time())
+    if os.path.lexists(root):
+        return None
+    return _NewWorkspace(request, root)
+
+
+def materialize_promoted_task_workspace(
+    agent: object, params: object, goal: str = "", *, birth: _NewWorkspace | None = None,
+) -> Path | None:
     """TaskRun 晋升后的唯一懒建入口；同步 attrs、delivery contract 与当前工具边界。"""
     if getattr(agent, "home_paths", None) is None:
         return None
-    result = _ensure_workspace_for_run(agent, params, goal or str(getattr(params, "root_user_prompt", "") or ""))
+    if birth is None:
+        # absent: 恢复旧任务时可以没有本轮输入，沿用被冻结的交付合同。
+        result = _ensure_workspace_for_run(agent, params, goal or str(getattr(params, "root_user_prompt", "") or ""))
+    else:
+        request = replace(birth.request, delivery_contract=_host_delivery_contract(agent, params))
+        result = activate_run_workspace(birth.root, request, new_link=birth.directory)
     attrs = getattr(params, "task_attributes", None)
     if not isinstance(attrs, dict):
         return None
@@ -906,6 +967,11 @@ def _ensure_workspace_for_run(agent, params, user_prompt: str):
 # LLM: 新 run 归档写入 canonical owner_runs_dir；task_id 只决定不透明存储键，不从自然语言选择用户目录。
 # 函数用途: 生成唯一宿主运行归档请求，并带入由原业务身份绑定的独立交付合同；已有运行沿原链接恢复。
 def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspaceRequest:
+    return replace(_run_workspace_location(agent, params, user_prompt),
+                   delivery_contract=_host_delivery_contract(agent, params))
+
+
+def _run_workspace_location(agent, params, user_prompt: str) -> EnsureRunWorkspaceRequest:
     home_paths = agent.home_paths
     owner_home = getattr(home_paths, "owner_home_dir", None)
     target_home = Path(owner_home) if owner_home else Path(home_paths.root)
@@ -918,7 +984,7 @@ def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspac
     if not identity:
         raise ValueError("run workspace requires an explicit runtime identity")
     runs_root = Path(getattr(home_paths, "owner_runs_dir", target_home / "runs"))
-    relative_root = runs_root.resolve(strict=False).relative_to(target_home.resolve(strict=False))
+    relative_root = step_looks.step_real_directory(runs_root).relative_to(step_looks.step_real_directory(target_home))
     return EnsureRunWorkspaceRequest(
         home=target_home,
         template=str(relative_root / "{date}" / owner_run_storage_key(identity)),
@@ -930,7 +996,6 @@ def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspac
         owner_id=str(getattr(home_paths, "owner_id", "") or ""),
         owner_home=str(owner_home or ""),
         source=str(getattr(params, "source", "") or "run"),
-        delivery_contract=_host_delivery_contract(agent, params),
         task_link_store=_task_link_store(agent, target_home),
     )
 
@@ -938,8 +1003,8 @@ def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspac
 # 函数用途: 返回这个代理写任务链接的会话库相对户根的位置（调度的 _prepare_task_link 写进同一个库）。
 #   配置的 conversation_workspace 在户外时返回空：运行目录页对这样的运行不找链接，留着并计数（task_link_store_unnamed）。
 def _task_link_store(agent, owner_home: Path) -> str:
-    root = Path(agent.conversation_store.storage.root).resolve(strict=False)
-    home = owner_home.resolve(strict=False)
+    root = step_looks.step_real_directory(agent.conversation_store.storage.root)
+    home = step_looks.step_real_directory(owner_home)
     return root.relative_to(home).as_posix() if root.is_relative_to(home) else ""
 
 
