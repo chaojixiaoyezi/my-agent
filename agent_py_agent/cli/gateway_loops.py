@@ -276,6 +276,10 @@ def _check_what_the_last_process_left(agent) -> None:
 
 def _cleanup_runtime_repositories(agents):
     from ..agent.runtime_db.maintenance import runtime_settlement_due
+    from ..agent.runtime_db.repository import (
+        _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS,
+        RuntimeRepository,
+    )
     from ..agent.user_space.owner_maintenance import runtime_cleanup_idle
 
     seen = set()
@@ -291,7 +295,7 @@ def _cleanup_runtime_repositories(agents):
                     # 先核对再清理：清理会把超过一天的直接结清，接着做的那一步就不知道做过什么了。
                     if repo.recover_stale_attempts():
                         resume_killed_background_turns(item)
-                    if runtime_settlement_due(repo):
+                    if type(repo) is not RuntimeRepository or runtime_settlement_due(repo, _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS):
                         cleanup()
             except Exception as exc:
                 logging.getLogger(__name__).warning("owner runtime cleanup failed: %s", type(exc).__name__)

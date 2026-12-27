@@ -8,14 +8,11 @@ from contextlib import closing
 from ..io.sqlite_scope import _cleanup_preserving_error
 
 
-def runtime_settlement_due(repo):
+def runtime_settlement_due(repo, orphan_min_age):
     """进程死亡核验之后，只有资源锁、满龄的未决执行或孤儿需要再开清理事务。"""
     from ..common.cleanup_calendar import DAY_SECONDS
     from .current_obligations import open_attempt
-    from .repository import RuntimeRepository, _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS
 
-    if type(repo) is not RuntimeRepository:
-        return True
     now = time.time()
     with repo._kept_read_connection() as conn:
         return conn.execute(
@@ -24,7 +21,7 @@ def runtime_settlement_due(repo):
             f"WHERE {open_attempt()} AND started_at<=?) OR EXISTS("
             "SELECT 1 FROM agent_runs INDEXED BY idx_agent_runs_created_time "
             "WHERE status='created' AND created_at<=?)",
-            (now - DAY_SECONDS, now - _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS),
+            (now - DAY_SECONDS, now - orphan_min_age),
         ).fetchone()[0]
 
 
