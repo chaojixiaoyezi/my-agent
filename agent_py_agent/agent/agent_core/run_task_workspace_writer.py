@@ -38,6 +38,7 @@ from ..user_space.run_workspace import (
     FinishRunWorkspaceRequest,
     _now_iso,
     activate_run_workspace,
+    create_run_directory,
     ensure_run_workspace,
     finish_run_workspace,
     run_workspace_paths,
@@ -870,6 +871,10 @@ def _unpromoted_conversation_turn(params: object) -> bool:
 class _NewWorkspace:
     request: EnsureRunWorkspaceRequest
     root: Path
+    directory: os.stat_result | None = None
+
+    def create(self) -> _NewWorkspace:
+        return replace(self, directory=create_run_directory(self.root))
 
 
 def plan_new_workspace(agent, params, goal: str, task_id: str) -> _NewWorkspace | None:
@@ -899,7 +904,7 @@ def materialize_promoted_task_workspace(
         result = _ensure_workspace_for_run(agent, params, goal or str(getattr(params, "root_user_prompt", "") or ""))
     else:
         request = replace(birth.request, delivery_contract=_host_delivery_contract(agent, params))
-        result = activate_run_workspace(birth.root, request, new_link=True)
+        result = activate_run_workspace(birth.root, request, new_link=birth.directory)
     attrs = getattr(params, "task_attributes", None)
     if not isinstance(attrs, dict):
         return None

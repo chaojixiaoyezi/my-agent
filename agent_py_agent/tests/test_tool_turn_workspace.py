@@ -243,7 +243,7 @@ def test_crash_after_reserving_link_keeps_original_day(tmp_path, monkeypatch, ki
         patch.setattr(writer, "activate_run_workspace", crash)
         assert _promote(env) is None
     original = env.store.tasks.load(env.task)
-    assert original.task_path and not Path(original.task_path).exists()
+    assert Path(original.task_path).is_dir() and not list(Path(original.task_path).iterdir())
     assert env.params.work_tool_binding is None
     # 下一次启动没有上次留在内存的参数；即使已跨日，也必须查原位置的存档。
     env.attrs = {"conversation_thread_id": env.thread}

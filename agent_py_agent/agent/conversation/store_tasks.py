@@ -1338,17 +1338,19 @@ class TaskStore:
                 data = _current_link_payload(path, data)
                 created = not data
                 # 散件及打包件均不存在才可占用本轮位置。回放、换代不能用新日期覆盖旧存放地。
-                initial = dict(request, task_path=str(new_workspace())) if created and new_workspace else request
-                return _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
+                candidate = _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
                     data,
-                    request=initial,
+                    request=request,
                     thread_id=thread.thread_id,
                     task_id=task_id,
                     current=current,
                     path_exists=bool(data) or _record_written(path),
                     capability_selection=capability_selection,
                     pack_origin=pack_origin,
-                ), host_channel_actor, thread), host_message_context).to_dict()
+                ), host_channel_actor, thread), host_message_context)
+                if created and new_workspace:
+                    candidate = replace(candidate, task_path=str(new_workspace()))
+                return candidate.to_dict()
 
             payload = update_json_file_atomic(path, write, durable=lambda: created and not pack_origin,
                                               commit_scope=lambda: observe_json_commit(path))
@@ -1362,7 +1364,7 @@ class TaskStore:
                 durable=not link.pack_origin,
                 select_workspace=created and new_workspace is not None,
             )
-            # 此时新目录还没建立。激活成功后由原写者发布初态；失败留下可恢复的精确链接。
+            # 新根已落盘，身份和初态由激活写者一次发布。
             if not (created and new_workspace):
                 sync_task_workspace_status(link, current, owner_home=indexed_thread.owner_home)
             return link

@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common.json_io import (
+    _sync_parent_directory,
+    ensure_durable_private_dir,
     append_private_jsonl_records_unlocked,
     locked_json_path,
     private_text_file_matches,
@@ -325,10 +327,20 @@ def _finished_state_payload(
 
 
 # 运行归档只创建身份所需目录，正文由各自的私有写入口建立父目录。
+def create_run_directory(root: Path) -> os.stat_result:
+    """只在首绑锁内的身份核验之后占位。链接可见前，父目录和运行目录必须都能在重启后找到。"""
+    ensure_durable_private_dir(root.parent)
+    if resolve_access_path(root) != root:
+        raise ValueError(f"新运行路径含别名，未创建目录，请核对宿主目录 {root}")
+    root.mkdir(mode=0o700)
+    _sync_parent_directory(root)
+    return root.lstat()
+
+
 def activate_run_workspace(
     root: str | Path,
     request: EnsureRunWorkspaceRequest,
-    *, new_link: bool = False,
+    *, new_link: os.stat_result | None = None,
 ) -> RunWorkspacePaths:
     """Project the current execution onto an existing or newly resolved task directory.
 
@@ -342,12 +354,10 @@ def activate_run_workspace(
     from . import RUN_PACK_ORIGIN, RUN_PACK_ORIGIN_KEY, restore_packed_run, run_pack_origin_due
 
     root = Path(root).expanduser()
-    if new_link:
-        # 只有链接原锁内核过散件与打包件均为空才会走到这里。目录被抢占时不得当成自己的新目录。
-        ensure_private_dir(root.parent)
-        if resolve_access_path(root) != root:
-            raise ValueError(f"新运行路径含别名，未创建目录，请核对宿主目录 {root}")
-        root.mkdir(mode=0o700)
+    if new_link is not None:
+        if (not stat.S_ISDIR(new_link.st_mode) or not os.path.samestat(new_link, root.lstat())
+                or resolve_access_path(root) != root):
+            raise ValueError(f"刚登记的目录已经变化，请核对运行目录 {root}")
     else:
         root = resolve_access_path(root)
         restore_packed_run(root)
@@ -399,7 +409,7 @@ def activate_run_workspace(
     # 旧清单里的条目仍归续作，首次登记前无需建立空清单。
     if paths.artifact_manifest_json.exists():
         _activate_artifact_manifest(paths.artifact_manifest_json, request)
-    _activate_task_state(paths.state_json, request, repeated=repeated, new_link=new_link)
+    _activate_task_state(paths.state_json, request, repeated=repeated, new_link=new_link is not None)
     # 初次运行的身份已经有保存时间。换代时才需要把两次身份并列记下。
     if existing and not same_activation:
         _append_run_event(paths.timeline_jsonl, current, _timeline_payload(request))

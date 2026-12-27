@@ -253,7 +253,7 @@ def promote_current_conversation_task(
 
     def reserve() -> Path:
         nonlocal birth
-        birth = plan
+        birth = plan.create()
         return birth.root
 
     try:
