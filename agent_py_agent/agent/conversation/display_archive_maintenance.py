@@ -34,10 +34,11 @@ def _check_leaf(parent, name):
 
 def _remove_old(parent, name, cutoff):
     info = os.lstat(name, dir_fd=parent)
+    # 没到期的只看这一眼。旧版最后一次改动（合页或只留说明）那天起满 14 天，整档一起走。
+    if info.st_mtime > cutoff:
+        return 0
     with _directory(parent, name) as folder, os.scandir(folder) as entries:
         leaves = [entry.name for entry in entries]
-        if info.st_mtime > cutoff and leaves != ["manifest.json"]:
-            return 0
         # 先查完全部文件再动手，遇到未知项或链接要整档留下。
         if not os.path.samestat(info, os.fstat(folder)) or not all(map(_LEAF.fullmatch, leaves)):
             raise OSError("展示归档目录已变化或有未知文件")

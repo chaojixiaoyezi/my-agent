@@ -272,9 +272,9 @@ def test_legacy_pages_bundle_and_tombstone(owners, flat):
             assert caught.value.code == "DISPLAY_ARCHIVE_EXPIRED"
         else:
             assert archive.read_display_archive_page(store(root), ref, 0)["rows"][0]["text"] == "旧原文"
-            os.utime(directory, (NOW - 13 * DAY,) * 2)
-    assert sum(r["deleted_items"] for r in drain(home)) == 1 and not directory.exists()
-    assert sum(r["deleted_items"] for r in drain(home, now=NOW + 2 * DAY)) == 2
+        os.utime(directory, (NOW - 13 * DAY,) * 2)
+    assert sum(r["deleted_items"] for r in drain(home)) == 0 and directory.exists()
+    assert sum(r["deleted_items"] for r in drain(home, now=NOW + 2 * DAY)) == 3 and not directory.exists()
 
 
 def test_preserve_bad_leaves_and_unknown_names(owners):
@@ -315,7 +315,7 @@ def test_old_folder_cost_and_cursor_after_interruption(owners):
         def measured(action):
             value, calls = _file_calls(action)
             print(size, len(calls), calls.count("scandir"), calls.count("lstat"))
-            assert calls.count("scandir") == 130 and calls.count("lstat") == 129 and "read" not in calls
+            assert calls.count("scandir") == 2 and calls.count("lstat") == 129 and "read" not in calls
             counts.append(len(calls))
             return value
 
