@@ -31,13 +31,14 @@ from scripts.prod_scale_fixture.remap import identity
 from .seed import people
 
 
-# 函数用途: 规格表按会话数等比例取整，满表的模型记录不随规模变化。
-def sizes(conversations):
+# 缩短会话历史时也要跨过未决回执等分页边界，账户存量只随档位变化。
+def sizes(conversations, scale):
     with Path(__file__).with_name("history_sizes.tsv").open(encoding="utf-8") as file:
         rows = list(csv.reader(file, delimiter="\t"))[1:]
     unit = int(rows[0][1])
-    return {name: int(one) if one == ten else (int(one) * conversations + unit // 2) // unit
-            for name, one, ten in rows}
+    return {name: {"会话": (int(one) * conversations + unit // 2) // unit,
+                   "账户": int(one if scale == 1 else ten)}[basis]
+            for name, one, ten, basis in rows}
 
 
 # 函数用途: 分给每个飞书用户约千分之五的对话和执行历史，余量和满表都放入被测主用户。
@@ -134,12 +135,12 @@ def task_plan(owner, amount, now, source):
 
 
 # 函数用途: 每个归档工作目录单独保留工具索引，避免把几万行都挤进当前索引。
-def write_run(owner, store, task, source):
+def write_run(owner, store, task, source, files):
     work = task.folder / "work"
     at = iso(task.stamp)
     output = owner.home_dir / "tasks" / at[:10] / task.key / "output"
-    output.mkdir(parents=True)
-    (task.folder / "output").mkdir(parents=True)
+    files.directory(output)
+    files.directory(task.folder / "output")
     ws = dict(source.workspace, request_id=task.key, run_id=task.key, task_id=task.key, updated_at=at,
               owner_id=owner.owner_id, owner_home=str(owner.home_dir), task_root=str(task.folder),
               task_link_store=str(store.storage.root.relative_to(owner.home_dir)), work_dir=str(work),
@@ -150,13 +151,13 @@ def write_run(owner, store, task, source):
     index = dict(source.index, task_id=task.key, run_id=task.key, request_id=task.key,
                  conversation_request_id=task.key, attempt_id=task.name("attempt"), created_at=at, call_id=call,
                  scoped_call_id=task.key + ":" + call, turn_id=task.key + ":model:1:after-tools:0:" + call[5:])
-    write_json(work / "run_workspace.json", ws, task.stamp)
-    write_json(work / "state.json", state, task.stamp + 1)
-    write_json(work / "blobs/tool_outputs/index.jsonl", index, task.stamp)
+    files.json(work / "run_workspace.json", ws, task.stamp)
+    files.json(work / "state.json", state, task.stamp + 1)
+    files.json(work / "blobs/tool_outputs/index.jsonl", index, task.stamp)
 
 
 # 函数用途: 通过原会话存储发布线程及列表索引，任务与消息采用相同的链接和时间顺序。
-def conversations(owner, tasks, source):
+def conversations(owner, tasks, source, files):
     home = owner.home_dir
     root = home / "workspace/runtime/workspaces" / _workspace_scope_id(home) / "conversations"
     store = ConversationStore(root)
@@ -168,21 +169,21 @@ def conversations(owner, tasks, source):
     for tid, group in groupby(tasks, key=lambda t: t.thread):
         members = list(group)
         log = store.storage.message_path(tid)
-        with log.open("x", encoding="utf-8") as messages:
-            for task in members:
-                if task.folder:
-                    write_run(owner, store, task, source)
-                    counts["run_folders"] += 1
-                link = ThreadTaskLink(tid, task.key, "请确认", status="completed", created_at=task.stamp,
-                                      task_path=str(task.folder) if task.folder else "")
-                write_json(store.storage.task_path(task.key), link.to_dict(), task.stamp + 1)
-                counts["task_records"] += 1
-                for j, (role, content) in enumerate((("user", "请确认"), ("assistant", "合成回合已完成。"))):
-                    msg = MessageLogEntry("msg-" + digest(task.key, j, 16), tid, role, content, channel,
-                                          created_at=task.stamp + j, metadata={"conversation_request_id": task.key})
-                    messages.write(json.dumps(msg.to_dict(), ensure_ascii=False) + "\n")
+        messages = []
+        for task in members:
+            if task.folder:
+                write_run(owner, store, task, source, files)
+                counts["run_folders"] += 1
+            link = ThreadTaskLink(tid, task.key, "请确认", status="completed", created_at=task.stamp,
+                                  task_path=str(task.folder) if task.folder else "")
+            files.json(store.storage.task_path(task.key), link.to_dict(), task.stamp + 1)
+            counts["task_records"] += 1
+            for j, (role, content) in enumerate((("user", "请确认"), ("assistant", "合成回合已完成。"))):
+                msg = MessageLogEntry("msg-" + digest(task.key, j, 16), tid, role, content, channel,
+                                      created_at=task.stamp + j, metadata={"conversation_request_id": task.key})
+                messages.append(json.dumps(msg.to_dict(), ensure_ascii=False) + "\n")
         last = members[-1]
-        os.utime(log, (last.stamp + 1, last.stamp + 1))
+        files.text(log, "".join(messages), last.stamp + 1)
         thread = ConversationThread(tid, user, owner_id=owner.owner_id, owner_home=str(home),
                                     title="确认", status="archived", task_ids=tuple(t.key for t in members),
                                     last_user_message_id="msg-" + digest(last.key, 0, 16),
@@ -191,12 +192,12 @@ def conversations(owner, tasks, source):
         history = task_history.history_root(path)
         for start in range(0, len(members), task_history.PAGE_SIZE):
             page = start // task_history.PAGE_SIZE
-            write_json(history / "pages" / f"{page}.json",
+            files.json(history / "pages" / f"{page}.json",
                        thread.task_ids[start:start + task_history.PAGE_SIZE], thread.updated_at)
         for pos, key in enumerate(thread.task_ids):
-            write_json(history.joinpath(*task_history._member_parts(key)), {"task_id": key, "position": pos},
+            files.json(history.joinpath(*task_history._member_parts(key)), {"task_id": key, "position": pos},
                        thread.updated_at)
-        write_json(history / "index.json", {"version": 1, "count": len(members), "generation": 0,
+        files.json(history / "index.json", {"version": 1, "count": len(members), "generation": 0,
                                            "incomplete": False}, thread.updated_at)
         threads.append((path, replace(thread, task_history_version=1)))
         counts["conversations"] += 1

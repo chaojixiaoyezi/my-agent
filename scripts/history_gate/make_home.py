@@ -1,6 +1,7 @@
 """创建一个可复用的离线合成历史归档。归档内的工作区引用绑定到此缓存目录。"""
 
 import argparse
+import io
 import json
 import os
 import shutil
@@ -57,43 +58,51 @@ def workspace(cache, count):
 
 
 # 函数用途: 只复制合成模板的必要事实，拒绝把种子网关的凭据、活动进程或未完成请求打包。
-def multiply(root, prototype, count, now):
+def multiply(root, prototype, layout, count, scale, now, files):
     from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_resolver import ensure_owner_home
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        ensure_owner_home,
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
     from scripts.history_gate import assets, history, receipts, runtime
     from scripts.prod_scale_fixture.databases import checkpoint
 
     source = history.Template.read(prototype)
     kept_files.declare_writable_process()
     base = ensure_my_agent_home(root / "home")
-    target = history.sizes(count)
-    owners = {}
+    base = home_paths_with_owner(base, resolve_owner_home(base.root))
+    target = history.sizes(count, scale)
+    plans = [(ensure_owner_home(base.root, identity), plan) for identity, plan in history.partition(target)]
+    manifest = {"format": "history-gate.v4", "root": str(root), "as_of": now, "sizes": target,
+                "owners": {owner.owner_id: plan for owner, plan in plans}, "cost_wal_bytes": runtime.cost_ledger(base, now)}
+    files.json(root / "history.json", manifest, now)
     totals = Counter()
-    for identity, plan in history.partition(target):
-        owner = ensure_owner_home(base.root, identity)
+    for owner, plan in plans:
         tasks = list(history.task_plan(owner, plan, now, source))
-        store, actual = history.conversations(owner, tasks, source)
-        actual.update(runtime.populate(owner, tasks, plan))
+        store, actual = history.conversations(owner, tasks, source, files)
+        actual.update(runtime.populate(owner, tasks, plan, now))
         if plan["finished_monitor_rounds"]:
-            actual["finished_monitor_rounds"] = assets.monitors(
-                base, owner, tasks, prototype, plan["finished_monitor_rounds"], now)
+            actual.update(assets.monitors(base, owner, tasks, prototype, plan, now))
         if plan["control_receipts"]:
-            actual.update(receipts.controls(prototype, owner, tasks, plan))
+            actual.update(receipts.controls(prototype, owner, tasks, plan, files))
+            actual["undecided_controls"] = receipts.undecided(owner, plan["undecided_controls"], now)
+            actual["workspaces"] = assets.workspaces(base, layout, plan["workspaces"])
+            actual["context_snapshots"] = assets.snapshots(base, plan["context_snapshots"], now, files)
             actual["finished_background_commands"] = receipts.background(
                 prototype, owner, store, tasks, plan["finished_background_commands"])
-            actual["memory_candidates"] = assets.memory(prototype, owner.home_dir, tasks, plan["memory_candidates"])
+            actual["memory_candidates"] = assets.memory(prototype, owner.home_dir, tasks, plan["memory_candidates"], files)
             actual.update(assets.assets(owner, tasks, plan))
         history.finish_curator(owner, tasks, plan["memory_candidates"])
         if actual != Counter(plan):
             raise ValueError(f"{owner.owner_id} 合成数量不符，期望 {plan}，实际 {actual}")
-        owners[owner.owner_id] = dict(actual)
         totals.update(actual)
         kept_files.close_connections()
         checkpoint(owner.home_dir / "runtime.db")
     if totals != Counter(target):
         raise ValueError(f"合计数量异常，期望 {target}，实际 {totals}")
-    return {"format": "history-gate.v3", "root": str(root), "as_of": now, "sizes": dict(totals), "owners": owners}
+    return manifest
 
 
 # 函数用途: 归档里只允许普通文件和目录，拒绝设备、链接、绝对路径和向上跳转。
@@ -106,25 +115,45 @@ def check_member(item):
     return item
 
 
-# 函数用途: 打包前所有写入已结束，原子发布前不会出现一个可被复用的半包。
-def pack(root, output, manifest):
-    scratch = root.parent / "building.tar"
-    record = root / "history.json"
-    record.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+class HistoryArchive:
+    """不参与建库读回的小文件直接入包，省去数十万次落盘、重读和删除。"""
 
-    # 函数用途: 派生文件和目录也统一放到历史时间，保留更早的原始记录时间。
-    def old(item):
-        item.mtime = min(int(item.mtime), int(manifest["as_of"]) - 3 * 3600)
+    def __init__(self, archive, root, now):
+        self.archive = archive
+        self.root = root
+        self.latest = int(now) - 3 * 3600
+        self.size = 0
+
+    def old(self, item):
+        item.mtime = min(int(item.mtime), self.latest)
+        self.size += item.size
+        # tarfile 在写入模式下仍会逐个保留成员，单向生成无需回看。
+        self.archive.members.clear()
         return check_member(item)
 
-    with tarfile.open(scratch, "x", format=tarfile.GNU_FORMAT, stream=True) as archive:
-        archive.add(record, "history.json", filter=old)
-        archive.add(root / "home", "home", filter=old)
-    os.link(scratch, output)
+    def directory(self, path):
+        item = tarfile.TarInfo(str(path.relative_to(self.root)))
+        item.type = tarfile.DIRTYPE
+        item.mode = 0o700
+        item.mtime = self.latest
+        self.archive.addfile(self.old(item))
+
+    def text(self, path, text, stamp):
+        item = tarfile.TarInfo(str(path.relative_to(self.root)))
+        data = text.encode("utf-8")
+        item.mode = 0o600
+        item.mtime = stamp
+        item.size = len(data)
+        self.archive.addfile(self.old(item), io.BytesIO(data))
+
+    def json(self, path, value, stamp):
+        self.text(path, json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n", stamp)
 
 
 # 函数用途: 先核对归档身份及路径，再以数据模式解包到全新的目录，保留产品生成的绝对引用。
-def unpack(root, archive_path, count):
+def unpack(root, archive_path, count, scale):
+    from agent_py_agent.agent.memory_store import candidates
+    from agent_py_agent.agent.memory_store.candidate_ledger import iter_candidate_rows
     from scripts.history_gate.history import sizes
 
     # 函数用途: 禁止任何成员跨越本次试验目录。
@@ -137,37 +166,51 @@ def unpack(root, archive_path, count):
             raise ValueError(f"{archive_path} 缺少合成历史清单，请改用新缓存目录")
         with archive.extractfile(first) as record:
             manifest = json.load(record)
-        if (manifest["format"] != "history-gate.v3" or manifest["root"] != str(root)
-                or manifest["sizes"] != sizes(count) or len(manifest["owners"]) != 21):
+        if (manifest["format"] != "history-gate.v4" or manifest["root"] != str(root)
+                or manifest["sizes"] != sizes(count, scale) or len(manifest["owners"]) != 21):
             raise ValueError(f"{archive_path} 的路径、用户或规模不匹配，请改用新缓存目录")
         archive.extractall(root, filter=regular)
+    path = root / "home/owners/local/main/memory/candidates.jsonl"
+    head = candidates.read_manifest(path)
+    if head["count"] != manifest["sizes"]["memory_candidates"] or next(iter_candidate_rows(path, head)).status != "rejected":
+        raise ValueError(f"{archive_path} 解包后产品读回的候选数量或审核状态不符 {path}")
     return manifest
 
 
 # 函数用途: 每个规模只建一次。种子与放大库是两个独立根，确保后者不继承种子运行状态。
 def main():
-    args = options(__doc__).parse_args()
+    parser = options(__doc__)
+    parser.add_argument("--tenfold", action="store_true", help="建十倍档，会话数仍填基准值")
+    args = parser.parse_args()
     tree, cache = locations(args)
-    count = args.conversations
+    scale = 10 if args.tenfold else 1
+    count = args.conversations * scale
     archive = cache / f"history-{count}.tar"
     if archive.exists():
         print(f"复用 {archive}", file=sys.stderr)
         return
+    start = time.monotonic()
     print(f"建库 {count} 个会话，先运行离线问答", file=sys.stderr)
     with workspace(cache, count) as work:
         origin = work / "seed"
         isolate(tree, origin)
         try:
-            seed(origin)
+            layout = seed(origin)
         finally:
             if (origin / "gateway.log").is_file():
                 shutil.copyfile(origin / "gateway.log", cache / f"seed-{count}.log")
         root = work / "run"
         isolate(tree, root)
         now = time.time()
-        manifest = multiply(root, origin / "home/owners/local/main", count, now)
-        print(f"实有 {manifest['sizes']}，写入 {archive}", file=sys.stderr)
-        pack(root, archive, manifest)
+        scratch = work / "building.tar"
+        with tarfile.open(scratch, "x", format=tarfile.GNU_FORMAT, stream=True) as output:
+            files = HistoryArchive(output, root, now)
+            manifest = multiply(root, origin / "home/owners/local/main", layout, count, scale, now, files)
+            print(f"实有 {manifest['sizes']}，写入 {archive}", file=sys.stderr)
+            output.add(root / "home", "home", filter=files.old)
+        os.link(scratch, archive)
+    print(f"{count} 会话建库耗时 {time.monotonic() - start:.2f} 秒，账户文件内容 {files.size} 字节，"
+          f"归档 {archive.stat().st_size} 字节，成本 WAL {manifest['cost_wal_bytes']} 字节", file=sys.stderr)
 
 
 if __name__ == "__main__":

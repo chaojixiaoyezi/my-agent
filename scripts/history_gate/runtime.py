@@ -1,23 +1,43 @@
-"""在产品创建的运行库中批量填入已经结清的执行、工具和模型账本。"""
+"""在产品运行库中生成执行、恢复事件、工具及模型账本。"""
 
 import hashlib
 import json
+import uuid
 from collections import Counter
+from datetime import date
 
 from agent_py_agent.agent.agent_core.model.llm_metrics import _record_database
+from agent_py_agent.agent.llm_scale.cost_ledger import local_cost_ledger
 from agent_py_agent.agent.memory_archive import tokens
+from agent_py_agent.agent.runtime_db.history_retention import _retire_verdicts
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import kept_files
 from scripts.prod_scale_fixture.databases import _join_counts, _table_count, _tables
 
-from .history import digest, spread
+from .history import Task, digest, spread
+
+
+def cost_ledger(base, now):
+    """沿用产品短连接不做关闭检查点的写法，留下已提交、尚未回填的真实 WAL。"""
+    folder = base.system_metrics_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    ledger = local_cost_ledger(folder)
+    day = date.fromtimestamp(now - 86400).isoformat()
+    for _ in range(300):
+        ledger._persist({(base.owner_id, day): 1.0})
+    total = ledger.tenant_cost(base.owner_id)
+    size = (folder / "local-model-cost.sqlite3-wal").stat().st_size
+    if total != 300 or not 1_100_000 <= size <= 1_400_000:
+        raise ValueError(f"{folder} 成本账应为 300 且 WAL 约 1.2 MB，实有 {total}、{size} 字节")
+    return size
 
 
 # 函数用途: 根执行和子执行共享 task_run，子执行另有独立的委派和尝试。
 def executions(conn, owner, tasks, count):
     conn.executemany("INSERT INTO tasks(task_id,owner_id,thread_id,conversation_task_id,goal,created_at,updated_at)"
                      " VALUES (?,?,?,?,?,?,?)",
-                     ((t.key, owner.owner_id, t.thread, t.key, "请确认", t.stamp, t.stamp + 1) for t in tasks))
+                     ((t.key, owner.owner_id, t.thread, t.key if t.thread else "", "请确认", t.stamp, t.stamp + 1)
+                      for t in tasks))
     runs = [t for t in tasks if t.run]
     children = Counter(spread(runs, count - len(runs)))
     attempts = []
@@ -45,21 +65,53 @@ def executions(conn, owner, tasks, count):
     return attempts
 
 
-# 函数用途: 每次尝试内代次递增，最后一条与高水位一致，不带执行权或活动租约。
-def operations(conn, attempts, count):
+def recoveries(repo, conn, owner, count, now):
+    """另建没有会话绑定的旧任务，保留原有会话和执行间的全部链接。"""
+    tasks = []
+    for i in range(count):
+        at = now - (58 - i * 38 / (count - 1)) * 86400 - 1
+        key = "gwreq-msg-" + digest("recovery", i, 32)
+        tasks.append(Task("", key, at, f"taskrun-{int(at)}-{digest(key, i, 64)}", None))
+    attempts = executions(conn, owner, tasks, count)
+    # 产品恢复入口只取当前时间。按其事件格式回填历史时间，由原触发器维护待办。
+    payload = json.dumps({"status": "recovered", "operator": "foreground-user-turn",
+                          "effect_disposition": "abandoned", "reason": "前台恢复后尚未交接",
+                          "run_status_before": "unknown", "run_status_after": "created"})
+    for task, agent, attempt in attempts:
+        conn.execute("UPDATE agent_attempts SET status='recovered' WHERE attempt_id=?", (attempt,))
+        conn.execute("INSERT INTO runtime_events(event_id,event_type,attempt_id,agent_run_id,task_run_id,"
+                     "payload_json,created_at) VALUES (?,'attempt_recovered',?,?,?,?,?)",
+                     (uuid.uuid4().hex, attempt, agent, task.run, payload, task.stamp + 1))
+    pending = [r[0] for r in conn.execute("SELECT attempt_id FROM pending_foreground_recoveries")]
+    events = repo._foreground_recovery_events_conn(conn, attempt_ids=pending)
+    return sum(1 for row in events if not row["thread_id"] and not row["delivered_event_id"])
+
+
+def operations(conn, attempts, count, protected, now):
+    # 一次尝试中有一条待核实，整次尝试都要保留。表头每次单独一条，使可删分界精确。
+    per_run, extra = divmod(count - protected, len(attempts) - protected)
     for i, (task, agent, attempt) in enumerate(attempts):
-        high = count // len(attempts) + int(i < count % len(attempts))
+        high = 1 if i < protected else per_run + int(i - protected < extra)
         for gen in range(1, high + 1):
             op = digest(attempt, gen, 32)
             at = task.stamp + gen / (high + 1)
             outcome = {"task_id": task.key, "idempotency_key": "idem:operation:" + op[:24],
                        "result": {"ok": True, "handler_executed": True, "effect_outcome": "committed",
                                   "error_code": "", "output": "history"}}
+            if i < protected:
+                outcome["result"].update(ok=False, effect_outcome="unknown", error_code="TOOL_TIMEOUT", output="")
             conn.execute("INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
                          "tool_operation_generation,operation_type,status,handler_started_at,settled_at,"
-                         "outcome_json,created_at,updated_at) VALUES (?,?,?,1,?,'run_command','SUCCEEDED',?,?,?,?,?)",
-                         ("tool_operation:" + op, agent, attempt, gen, at, at, json.dumps(outcome), at, at))
+                         "outcome_json,created_at,updated_at) VALUES (?,?,?,1,?,'run_command',?,?,?,?,?,?)",
+                         ("tool_operation:" + op, agent, attempt, gen, "FAILED" if i < protected else "SUCCEEDED",
+                          at, at, json.dumps(outcome), at, at))
         conn.execute("INSERT INTO attempt_tool_generations(attempt_id,high_water) VALUES (?,?)", (attempt, high))
+    if protected:
+        rows = conn.execute("SELECT rowid,operation_id,status,settled_at,agent_run_id FROM tool_operations "
+                            "ORDER BY rowid LIMIT ?", (protected + 1,)).fetchall()
+        verdicts = _retire_verdicts(conn, rows, cutoff=now - 30 * 86400, held=())
+        if [verdicts[row[1]] for row in rows] != [("keep", "recovery_pending")] * protected + [("deletable", "")]:
+            raise ValueError(f"工具账表头应有 {protected} 条到龄待核实记录，其后第一条应可删除")
 
 
 # 函数用途: 按任务分配模型调用，满表时只保留最近的调用，记录号由调用号重新计算。
@@ -99,17 +151,22 @@ def token_ledger(home, turns):
 
 
 # 函数用途: 启用原表和全部索引，事务内逐项核验插入数量和跨表关联。
-def populate(owner, tasks, plan):
+def populate(owner, tasks, plan, now):
     home = owner.home_dir
-    RuntimeRepository(home / "runtime.db")
+    repo = RuntimeRepository(home / "runtime.db")
+    orphan_count = plan["foreground_recoveries"]
     with _record_database(home) as conn:
+        recovered = recoveries(repo, conn, owner, orphan_count, now) if orphan_count else 0
         attempts = executions(conn, owner, tasks, plan["attempts"])
-        operations(conn, attempts, plan["tool_operations"])
+        operations(conn, attempts, plan["tool_operations"], plan["protected_tools"], now)
         turns = model_calls(conn, owner, tasks, plan["model_calls"])
         expected = {"tasks": plan["task_records"], "task_runs": plan["task_runs"], "agent_runs": plan["attempts"],
                     "agent_attempts": plan["attempts"], "tool_operations": plan["tool_operations"],
                     "llm_call_records": plan["model_calls"], "threadlist_entries": plan["conversations"],
                     "delegations": plan["attempts"] - plan["task_runs"]}
+        for name in ("tasks", "task_runs", "agent_runs", "agent_attempts"):
+            expected[name] += orphan_count
+        expected["pending_foreground_recoveries"] = orphan_count
         actual = {name: _table_count(conn, "main", name) for name in expected}
         if expected != actual:
             raise ValueError(f"{home} 运行库计数不匹配，期望 {expected}，实有 {actual}")
@@ -118,5 +175,6 @@ def populate(owner, tasks, plan):
             if table in expected and matched != actual[table]:
                 raise ValueError(f"{home} 关联缺失 {relation}，仅匹配 {matched} 条")
     token_ledger(home, turns)
-    return {"task_runs": actual["task_runs"], "attempts": actual["agent_attempts"],
+    return {"task_runs": actual["task_runs"] - recovered, "attempts": actual["agent_attempts"] - recovered,
+            "foreground_recoveries": recovered, "protected_tools": plan["protected_tools"],
             "tool_operations": actual["tool_operations"], "model_calls": actual["llm_call_records"]}

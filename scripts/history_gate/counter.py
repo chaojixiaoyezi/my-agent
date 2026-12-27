@@ -14,8 +14,9 @@ from pathlib import Path
 _HEADER = struct.Struct("=4Q")
 # 与 C 的 Place 对齐，每个槽 1 KiB。同一调用路径只保存一份路径样例。
 _SLOT = struct.Struct("=4Q64s24s168s736s")
-# 阶段编号 0 关闭记录，预热窗口独立保存，不混入四个正式窗口。
-_PHASES = ("idle", "plain", "tool", "terminal", "warm", "feishu")
+# 阶段编号 0 关闭记录。两次提问分别记账，不能在计数槽里提前相加。
+QUESTIONS = ("first", "plain", "tool", "tools5", "terminal", "feishu")
+_PHASES = ("warm", "idle", *(f"{name}.{n}" for name in QUESTIONS for n in (1, 2)))
 
 
 # 函数用途: 用当前平台的动态加载约定构建计数库。
