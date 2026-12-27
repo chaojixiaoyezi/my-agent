@@ -17,7 +17,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TypeVar
 
-from ..path_access_policy import is_real_path, real_path
+from ..path_access_policy import is_real_path
 from .settled_files import (
     kind_now,
     settled_bytes,
@@ -110,7 +110,14 @@ def forget_records(family: Hashable | None = None) -> None:
                 looks[remember_record].pop(family, None)
 
 
-# 函数用途: 现在重新看一眼，这一步里后面再问就用这一眼。
+def file_look(path: str | os.PathLike[str], family: Hashable, look: Callable[[], _Answer]) -> _Answer:
+    """同一文件的不同读法分别记忆，写入时由 forget_file 一起失效。"""
+    answers = once(("file", os.fspath(path)), dict)
+    if family not in answers:
+        answers[family] = look()
+    return answers[family]
+
+
 def look_again(key: Hashable, look: Callable[[], _Answer]) -> _Answer:
     answer = look()
     if _STEP.looks is not None:
@@ -180,10 +187,7 @@ def missing_directory(root: Path, directory: Path) -> bool:
     parts = directory.relative_to(root).parts
     if len(parts) < 2 or ".." in parts or entry(directory.parent) is not None:
         return False
-    current = root
-    for name in ("", *parts[:-1]):
-        current /= name
-        info = entry(current)
+    for current, info in path_chain(directory.parent, root=root):
         if info is None:
             try:
                 os.lstat(current)
@@ -286,7 +290,8 @@ def forget_file(path: str | os.PathLike[str]) -> None:
         if not looks:
             continue
         looks.pop(name, None)
-        for look in ("private", "entry", "missing"):
+        looks.pop(step_is_real, None)
+        for look in ("private", "entry", "missing", "file"):
             looks.pop((look, name), None)
         current = name
         while (folder := os.path.dirname(current)) != current:
@@ -310,9 +315,10 @@ class StepFile:
         return self.path
 
 
-def path_chain(target: Path, *, fresh: bool = False) -> Iterator[tuple[Path, os.stat_result | None]]:
+def path_chain(target: Path, *, fresh: bool = False, root: Path | None = None) -> Iterator[tuple[Path, os.stat_result | None]]:
     """从根到首个缺失或非目录项，逐级交出名字和不跟链接的身份、类型。提交前逐级现查。"""
-    for level in (*reversed(target.parents), target):
+    levels = target.parents if root is None else target.parents[:len(target.relative_to(root).parts)]
+    for level in (*reversed(levels), target):
         info = os.lstat(level) if fresh else entry(level)
         yield level, info
         if info is None or not stat.S_ISDIR(info.st_mode):
@@ -321,10 +327,24 @@ def path_chain(target: Path, *, fresh: bool = False) -> Iterator[tuple[Path, os.
 
 def step_is_real(target: Path, *, strict: bool = False) -> bool:
     """只供步内只读定位。链接、非规范拼写或无法核实的路径交回系统解析。"""
-    if not in_step() or target.anchor != "/" or ".." in target.parts:
+    looks = _STEP.looks
+    if looks is None or target.anchor != "/" or ".." in target.parts:
         return is_real_path(target, strict=strict)
+    # 只需要位置且尚未收集身份时，内核可一次证明现存路径。这个结论不冒充各级身份。
+    positions = once(step_is_real, set)
+    if (target, strict) in positions or (target, True) in positions:
+        return True
+    root = None
+    if ("entry", "/") not in looks:
+        if is_real_path(target, strict=strict):
+            positions.add((target, strict))
+            return True
+        # 系统只能整条核验目录时，普通文件只差末级，父目录已证明便不用再从根逐级看。
+        if (target.parent, True) in positions or is_real_path(target.parent, strict=True):
+            positions.add((target.parent, True))
+            root = target
     try:
-        for level, info in path_chain(target):
+        for level, info in path_chain(target, root=root):
             if info is None:
                 return not strict
             if not stat.S_ISDIR(info.st_mode):
@@ -336,7 +356,7 @@ def step_is_real(target: Path, *, strict: bool = False) -> bool:
 
 def step_real_path(path: str | os.PathLike[str], *, strict: bool = False) -> Path:
     target = Path(path)
-    return target if in_step() and step_is_real(target, strict=strict) else real_path(target, strict=strict)
+    return target if step_is_real(target, strict=strict) else target.resolve(strict=strict)
 
 
 def directory_without_links(target: Path) -> bool:

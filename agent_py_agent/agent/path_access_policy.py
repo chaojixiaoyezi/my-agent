@@ -687,8 +687,6 @@ def directory_real_path(descriptor: int) -> bytes | None:
     return None
 
 
-_directory_real_path = directory_real_path
-
 
 # LLM: Linux 报出的是这个句柄现在的名字：被删掉、被别的文件顶替的带 (deleted)，被改名的是新名字，所以一次就能答"现在这个路径就是它"。
 #   macOS 报的可能是旧名字，答不了，一律 False，由调用方按路径再看一次。
@@ -811,7 +809,7 @@ def resolve_access_paths(paths: Iterable[Path]) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(resolved.values()))
 
 
-def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
+def _verified_dir_location(path: Path, read_name: Callable[[int], bytes | None] = directory_real_path) -> tuple[tuple[int, int], bytes] | None:
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         descriptor = os.open(path, flags)
@@ -819,7 +817,7 @@ def _verified_dir_location(path: Path) -> tuple[tuple[int, int], bytes] | None:
         return None
     try:
         info = os.fstat(descriptor)
-        real = _directory_real_path(descriptor)
+        real = read_name(descriptor)
     except OSError:
         return None
     finally:

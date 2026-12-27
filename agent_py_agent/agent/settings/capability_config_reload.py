@@ -145,7 +145,7 @@ def capability_config_for_agent(agent: object):
         # 兼容显式内存注入；真实文件快照必须每次按完整 stat 身份重新核验。
         if not isinstance(snapshot, CapabilityConfigSnapshot):
             return config
-        stat_key = _snapshot_stat_key(snapshot.path)
+        stat_key = _config_stat_key(snapshot.path, fresh=True)
         if stat_key == getattr(snapshot, "_runtime_stat_key", None) and stat_key[1] != -1:
             return config
         try:
@@ -159,8 +159,8 @@ def capability_config_for_agent(agent: object):
     user_path = _capability_user_path(
         root=root or ".", user_path=getattr(agent, "capability_config_path", ""),
     )
-    loaded, snapshot, selected_user = step_looks.once(
-        ("capability config", str(user_path), str(root)), lambda: _read_capability_config(user_path, root))
+    loaded, snapshot, selected_user = step_looks.file_look(
+        user_path, (_read_capability_config, str(root)), lambda: _read_capability_config(user_path, root))
     if snapshot is not None:
         try:
             agent._capability_config_runtime_snapshot = snapshot
@@ -270,36 +270,26 @@ def capability_config_version(config_path: str | Path) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-# LLM: 与 _config_stat_key 保持同一六字段键；热路径不先 exists，避免一次读取产生两次 stat。
-# 函数用途: 获取能力文件完整身份，读失败返回与原 LRU 一致的不可缓存哨兵。
-def _snapshot_stat_key(path: Path) -> tuple:
-    try:
-        stat = path.stat()
-    except OSError:
-        return (str(path), -1, -1, -1, -1, -1)
-    return (str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-
-
 # LLM: 沿用 stat LRU 加载真实配置，将初始身份附在本进程快照上，不改变公开 DTO 或文件格式。
 # 函数用途: 加载可在下次读取时重新核验的能力快照。
 def load_capability_config_snapshot(config_path: str | Path) -> CapabilityConfigSnapshot:
     path = Path(config_path)
-    stat = path.stat()
+    step_looks.forget_file(path)
+    stat_key = _config_stat_key(path)
     # 配置仍经原 load_capability_config 入口取得（保留既有替换/观测接缝）；诊断随后从同一 stat 代次的缓存取，
     # 不重新解析。两者若不属于同一文件代次，下面的 stat 复核会拒绝发布。
     parsed = load_capability_config(path)
     diagnostics = load_capability_config_report(path)[1]
     version = capability_config_version(path)
-    stat_key = (str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    if _snapshot_stat_key(path) != stat_key:
+    if stat_key[1] == -1 or _config_stat_key(path, fresh=True) != stat_key:
         # 解析与哈希属于不同文件代次时不发布；下次调用沿原入口重新读取。
         raise ValueError("能力配置在加载期间发生变化。")
     snapshot = CapabilityConfigSnapshot(
         path=path,
         config=parsed,
         version=version,
-        mtime_ns=stat.st_mtime_ns,
-        size=stat.st_size,
+        mtime_ns=stat_key[4],
+        size=stat_key[3],
     )
     object.__setattr__(snapshot, "_runtime_stat_key", stat_key)
     # B1-R1：与配置同一次解析的诊断数，只供安全开关判断选中文件是否有坏行；不改其它能力的回落行为。

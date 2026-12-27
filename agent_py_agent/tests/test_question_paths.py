@@ -141,6 +141,45 @@ def test_index_rechecks_generation_after_lock(owner, monkeypatch, n):
 
 
 @pytest.mark.parametrize("n", [1000, 10000])
+def test_policy_stamps_and_fresh_authority(owner, monkeypatch, n):
+    from agent_py_agent.agent.settings import capability_config as config
+    from agent_py_agent.agent.user_space import owner_policy
+
+    path, yaml = owner / "permissions.json", owner / "capability_config.yaml"
+    path.write_text('{"schema_version":"permissions.v1","network":{"enabled":true}}')
+    yaml.write_text("background_user_action_notice_enabled: false")
+    calls, original = Counter(), os.lstat
+
+    def count(name, **options):
+        calls[str(name)] += 1
+        return original(name, **options)
+
+    monkeypatch.setattr(os, "lstat", count)
+    read = owner_policy._read_permissions_snapshot_at
+    parses, parse = [], config._load_capability_config
+    monkeypatch.setattr(config, "_load_capability_config", lambda file: parses.append(file) or parse(file))
+    with sqlite_wakeup():
+        key = config._config_stat_key(yaml)
+        for _ in range(n):
+            assert config._config_stat_key(yaml) == key
+            assert read(path, once_per_step=True).report.payload["network"]["enabled"]
+        assert calls[str(yaml)] == 1 and calls[str(path)] <= 2
+        first = config.load_capability_config(yaml)
+        first.background_user_action_notice_enabled = True
+        assert not config.load_capability_config(yaml).background_user_action_notice_enabled
+        assert parses == [yaml]
+        path.rename(owner / "old")
+        path.symlink_to(owner / "old")
+        assert read(path).report.load_error
+        release_idle_scope_connections()
+        assert read(path, once_per_step=True).report.load_error
+        yaml.rename(owner / "prior")
+        yaml.write_text("background_user_action_notice_enabled: true")
+        assert config._config_stat_key(yaml) != key
+        assert config.load_capability_config(yaml).background_user_action_notice_enabled
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
 def test_builtins_shared_and_user_template_link_rejected(owner, monkeypatch, n):
     from agent_py_agent.agent.subagents import role_templates as roles
 

@@ -150,7 +150,7 @@ def read_owner_policy_bundle(home: MyAgentHomePaths) -> OwnerPolicyBundle:
 # LLM: 各原文件仍只有一份读取报告；权限文件额外验证存在性及网络 schema，坏原件保留、不写回默认值。
 # 函数用途: 读取 owner 的原策略与错误，让调用方明确区分初次缺失和已存授权损坏。
 def read_owner_policy_bundle_report(home: MyAgentHomePaths) -> OwnerPolicyBundleReport:
-    permissions = _read_permissions_report(home.owner_permissions_json)
+    permissions = _read_permissions_snapshot_at(home.owner_permissions_json, once_per_step=True).report
     quota = read_owner_quota_policy_report(home.owner_quota_json, once_per_step=True)
     retention = read_json_object_once_per_step(home.owner_retention_json, context="owner_policy.retention")
     memory_policy = read_json_object_once_per_step(home.owner_memory_policy_json, context="owner_policy.memory_policy")
@@ -334,7 +334,7 @@ def resolve_staging_owner_network(
     ceiling: EffectiveOwnerPolicy | None = None,
 ) -> tuple[NetworkEgressPolicy | None, str]:
     """重新读取原 owner 的网络授权，并与宿主已保存的父级上界取交集。"""
-    report = _read_permissions_report(permissions_path)
+    report = _read_permissions_snapshot_at(permissions_path).report
     if report.load_error is not None:
         return None, str(report.load_error['error_code'])
     if not _effective_network_enabled(report.payload, None):
@@ -375,10 +375,6 @@ def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
 
 # LLM: lstat 区分真正不存在与坏链接/不可读；原 JSON 报告保留原因字段并明确权限失败码，禁止空 payload 补授权或自动重试。
 # 函数用途: 只读检查原 permissions 文件及 network 布尔合同，不初始化或覆盖坏文件。
-def _read_permissions_report(path: Path) -> JsonObjectReadReport:
-    return _read_permissions_snapshot_at(path).report
-
-
 def _validate_permissions_document(path, payload):
     network = payload.get("network")
     if (payload.get("schema_version") != "permissions.v1" or not isinstance(network, dict)
@@ -721,9 +717,12 @@ def _owner_policy_home(home_root: Path, owner_id: str):
 
 # LLM: 联网授权是执行前当场核对的：工具跑到一半时撤回，下一次核对就要看得见，所以每次都现看，不用这一步里记下的那一眼。
 #   文件没变过时只多一次 lstat，不再打开。
-def _read_permissions_snapshot_at(path, *, root=None):
+def _read_permissions_snapshot_at(path, *, root=None, once_per_step=False):
+    def read():
+        return _read_owner_policy_bytes(path, root=root)
+
     try:
-        raw = _read_owner_policy_bytes(path, root=root)
+        raw = step_looks.file_look(path, ("policy", root), read) if once_per_step else read()
     except NoFollowPathError as exc:
         code = "OWNER_PERMISSIONS_UNAVAILABLE" if exc.transient_open_race else "OWNER_PERMISSIONS_INVALID"
         return OwnerPermissionsSnapshot("", JsonObjectReadReport({}, _permissions_error(path, code)))
