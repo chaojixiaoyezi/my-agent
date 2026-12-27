@@ -1509,6 +1509,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             bind_stamp(stamp)
         digest = hashlib.sha256()
         scope = None
+        verified = self.contents["pass_token"]
         offset = 0
         checked = False
         while True:
@@ -1519,7 +1520,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 checked = False
             scope = current_scope
             if checked and offset == stamp[3]:
-                # 最后一个原句柄已证明完整字节；暂停后再核路径，不为查询 EOF 重新打开文件。
+                # 同一片内文件和父目录刚在读后复核过。跨片必须重新验路径。
+                if verified is self.contents["pass_token"]:
+                    break
                 self._check_parents(path)
                 leaf = path.stat(follow_symlinks=False)
                 if leaf.st_nlink != 1 or reference_pins._metadata_stamp(leaf) != stamp:
@@ -1530,7 +1533,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             if window <= 0 and offset != stamp[3]:
                 yield b""
                 continue
-            self._check_parents(path)
+            if verified is not self.contents["pass_token"]:
+                self._check_parents(path)
             with closing(_fingerprint_source(path)) as source:
                 opened = os.fstat(source.fileno())
                 if opened.st_nlink != 1:
@@ -1556,6 +1560,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                         or self._stamp(path) != stamp):
                     raise _PinReadChanged(11, "pin source changed while reading", str(path))
                 self._check_parents(path)
+                verified = self.contents["pass_token"]
             checked = True
             if not received:
                 break
@@ -1575,7 +1580,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         for raw in self._chunks(path):
             chunks.append(raw)
             yield
-        yield
+        if not chunks:  # 空文件和缺失也计一次，非空块已计过。
+            yield
         return b"".join(chunks) if self.sources[path][0] is not None else None
 
     def _immutable_bytes(self, directory, reference, suffix):
@@ -1654,11 +1660,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 continue
             identifier, reference = index.lookup(position)
             raw = yield from self._immutable_bytes(directory, reference, ".row")
-            candidate = _parse_candidate_line(raw.decode("utf-8"))
+            candidate = _parse_candidate_line(raw.decode("utf-8"), preserve_raw=False)
             if candidate.candidate_id != identifier:
                 raise ValueError("candidate identity index mismatches")
             index.position = position
-            yield candidate.to_record()
+            yield candidate
 
     def _rows(self, path, *, required=False, jsonl=None, strict_lines=False, allow_torn_tail=False):
         if not (path.suffix == ".jsonl" if jsonl is None else jsonl):
@@ -3089,7 +3095,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 yield 1
                 continue
             try:
-                candidate = MemoryCandidate.from_record(row)
+                candidate = row if isinstance(row, MemoryCandidate) else MemoryCandidate.from_record(row)
             except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
                 raise _CandidatePinSourceUnreadable(22, "candidate record is invalid", str(candidate_path)) from exc
             if candidate.candidate_id in seen:
@@ -3118,6 +3124,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                         yield int(envelope is not None)
                     cold_cache[match[1]] = monthly
                 candidate = _hydrate_candidate(candidate_path, candidate, cold_cache)
+            if cold_detail or indexed is not None:
                 row = candidate.to_record()
             contribution = _RetentionPins(pins.home) if indexed is not None else pins
             yield from contribution.collect_steps(row, candidate_path)

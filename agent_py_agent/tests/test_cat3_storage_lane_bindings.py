@@ -208,11 +208,11 @@ def test_projection_check_only_survives_outer_yield_without_running_completed_do
     monkeypatch.setattr(storage_lanes, 'resolve_storage_lane', resolve)
     monkeypatch.setattr(owner_maintenance, '_owner_pressure', lambda home: None)
     monkeypatch.setattr(owner_maintenance, '_deferred_quota_reconciliation', lambda *args, **kwargs: {'complete': True})
-    retention = SimpleNamespace(applied=True, legal_hold=False, load_errors=[], scan_partial=True)
+    retention = SimpleNamespace(applied=True, legal_hold=True, load_errors=[], scan_partial=True)
     config = SimpleNamespace(retention_scan_slice_entries=128, retention_scan_slice_bytes=8192,
                              retention_scan_slice_ms=1000)
-    # 保全模式仍可续扫自证的运行历史，完整的投影仅保留待复核身份。
-    pending = ['runtime_history']
+    # 保全模式只跑投影，完整的投影仅保留待复核身份。
+    pending = ['process_sessions']
     projection_checks = {'task_call_telemetry', 'thread_index'}
     previous = {'storage_maintenance': {
         'continuation_pending': True,

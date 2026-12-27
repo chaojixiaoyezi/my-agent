@@ -48,7 +48,7 @@ from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionStore,
     process_session_store_root,
 )
-from agent_py_agent.agent.user_space import home_retention, storage_lanes
+from agent_py_agent.agent.user_space import home_retention, owner_maintenance, storage_lanes
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
@@ -389,7 +389,7 @@ def _observe_state(home):
     if not state['retention_deletion_safe']:
         lanes = state['preservation_lanes']
         assert lanes['fallback_kinds'] == lanes['errors'] == []
-        allowed = set(storage_lanes.LANE_PROJECTION_BINDINGS) | storage_lanes.LANE_OWN_STORE_PROOF_KINDS
+        allowed = storage_lanes.LANE_BINDINGS.keys() - owner_maintenance._PIN_READING_LANES
         assert state['deletion_enabled'] is False
         assert set(state['unbound_kinds']) == (
             {kind.kind for kind in home_retention.storage_kind_registry()} - allowed)

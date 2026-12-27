@@ -21,7 +21,7 @@ from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
 _DAY = 86400.0
 _NOW = 2_000_000_000.0
-_OWN = storage_lanes.LANE_OWN_STORE_PROOF_KINDS
+_OWN = {"runtime_history", "local_events", "display_archives"}
 
 
 def _retention(*, applied=True, legal_hold=False, scan_partial=False, errors=()):
@@ -68,11 +68,11 @@ def test_pin_veto_no_longer_blocks_own_store_lanes(tmp_path, monkeypatch, retent
     home = ensure_my_agent_home(tmp_path / "home")
     calls = _run_slice(monkeypatch, home, retention, include_global_indexes=include_global_indexes)
     deleting = {kind for kind, (projection_only, _request) in calls.items() if not projection_only}
-    assert deleting == _OWN
-    projections = set(storage_lanes.LANE_PROJECTION_BINDINGS)
+    expected = storage_lanes.LANE_BINDINGS.keys() - maintenance._PIN_READING_LANES
     if not include_global_indexes:
-        projections.discard("global_indexes")
-    assert set(calls) == projections | _OWN
+        expected.discard("global_indexes")
+    assert deleting == expected
+    assert set(calls) == expected
     assert all(request.legal_hold is False for _projection, request in calls.values())
 
 

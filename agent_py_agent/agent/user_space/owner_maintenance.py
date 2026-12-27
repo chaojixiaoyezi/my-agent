@@ -2720,7 +2720,7 @@ def _canonical_owner_home(home) -> bool:
                 and '..' not in Path(owner_id).parts and not Path(owner_id).is_absolute())
 
 
-# LLM: S2-2：只给 LANE_OWN_STORE_PROOF_KINDS 用。这些通道从本库事实证明可删、自读策略、从不读 pin，
+# 不读引用的通道由本库事实证明可删，
 #   所以不受 pin 覆盖未完成（scan_partial）、路径级错误或候选账本错误的连坐；只要求 legal hold 已知为否。
 #   全局证明不完整时，策略中只要有按任务的法律保留，就不放行这些通道。
 #   并要求 home 的 owner 身份规范——它读的是该 home 下的策略，身份对不上就不知道读的是谁的策略。
@@ -2736,16 +2736,15 @@ def _own_store_deletion_safe(retention, home) -> bool:
         if code in _POLICY_FILE_ERROR_CODES:
             return False
     policy, error = _load_policy(Path(home.owner_retention_json))
-    return error is None and policy is not None and not policy.legal_hold and not policy.legal_hold_task_ids
+    return (error is None and policy is not None and policy.maintenance_enabled and policy.maintenance_interval_seconds > 0
+            and not policy.legal_hold and not policy.legal_hold_task_ids)
 
 
 # 函数用途: 按通道声明的依赖选择删除闸门：全局闸门放行时照旧；不放行时只有"本库自证"通道看自己的闸门。
 def _lane_deletion_safe(kind: str, retention, home) -> bool:
-    from .storage_lanes import LANE_OWN_STORE_PROOF_KINDS
-
     if _retention_deletion_safe(retention):
         return True
-    return kind in LANE_OWN_STORE_PROOF_KINDS and _own_store_deletion_safe(retention, home)
+    return kind not in _PIN_READING_LANES and _own_store_deletion_safe(retention, home)
 
 
 # LLM: 所有普通与transition维护写者共用此路径，不能另建epoch账本。
@@ -3661,7 +3660,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     from .storage_lanes import (
         LANE_BINDINGS,
         LANE_EVICTION_ORDER,
-        LANE_OWN_STORE_PROOF_KINDS,
         LANE_PROJECTION_BINDINGS,
         STORAGE_LANE_SLICE_ENTRIES,
         StorageLaneBudget,
@@ -3905,6 +3903,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                     raw = {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0,
                            'deferred_reason': 'legacy_segment_policy_unavailable'}
             if raw is None:
+                # 入队后可能已经执行过别的通道，交给领域前重新确认本户策略。
+                if not retention_safe and not projection_only and not _own_store_deletion_safe(retention, home):
+                    return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
                 request = StorageLaneRequest(kind=kind.kind, home=home, now=float(now), cursor=cursor,
                     budget=bounded, legal_hold=bool(retention.legal_hold),
                     include_global_indexes=kind.kind == 'global_indexes' and global_allowed,
@@ -4014,21 +4015,29 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     if retention_safe:
         # 正常保留轮由原进程会话通道续扫，保全投影不加入该轮的跨拍探测。
         projection_kinds.discard('process_sessions')
-    # S2-2：全局闸门不放行时，"本库自证"通道按自己声明的依赖放行；legal hold 两边都拦。
+    # 只有读引用的通道必须等全户扫描结束。
     own_store_safe = not retention_safe and _own_store_deletion_safe(retention, home)
 
     def deletion_allowed(name):
-        return retention_safe or (own_store_safe and name in LANE_OWN_STORE_PROOF_KINDS)
+        return retention_safe or (own_store_safe and name not in _PIN_READING_LANES)
 
     # 保留服务有自己的分页。它尚未取证完毕时，空的待办集也代表本轮已经清完。
     expired, pass_started_at = _storage_lane_pass_anchor(original, float(now))
     same_pass = (not expired and previous.get('maintenance_partial') is True
-                 and original.get('retention_deletion_safe') is retention_safe
+                 and (original.get('retention_deletion_safe') is retention_safe
+                      or (retention_safe and 'unbound_kinds' in original))
                  and previous.get('legal_hold') == retention.legal_hold
                  and not _daily_cleanup_due(home.owner_home_dir, previous, now)
                  and not _maintenance_pressure_due(home.owner_home_dir, previous, now,
                                                    _timestamp(previous.get('last_attempt_at')))
                  and _retention_policy_matches(home.owner_home_dir, previous))
+
+    # 旧轮次中未绑定的领域首次取得资格时补进来。只跑过投影的入口仍欠删除工作。
+    def remaining(adapters):
+        added = set(original.get('unbound_kinds') or ()) & adapters.keys()
+        if (added & LANE_BINDINGS.keys()) - _PIN_READING_LANES - LANE_PROJECTION_BINDINGS.keys():
+            added.update(k for k, lane in LANE_PROJECTION_BINDINGS.items() if lane != LANE_BINDINGS[k])
+        return (added | set(original.get('pending_kinds') or ())) & adapters.keys()
 
     # 函数用途: 同轮续页只排仍欠账的附属步骤。跨日、换策略或资格改变会重新核验。
     def advance_pending(state):
@@ -4073,7 +4082,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             previous_lanes = original.get('preservation_lanes', original.get('coordinator_lanes'))
             if ((original.get('continuation_pending') or same_pass) and original.get('retention_deletion_safe') is not True
                     and isinstance(previous_lanes, dict) and not expired):
-                pending = set(original.get('pending_kinds') or ()) & lane_adapters.keys()
+                pending = remaining(lane_adapters)
                 state['pending_kinds'] = schedule_projection_checks(pending, lane_adapters)
             else:
                 state.pop('pending_kinds', None)
@@ -4328,7 +4337,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 if kind.kind not in {'cache_tmp_trash', 'gateway_terminal', 'session_pair_rate'}}
     adapters.update(cache_tmp_trash=quota_step, gateway_terminal=receipt_step, session_pair_rate=session_pair_step)
     original = {**original, 'schema_generation': expected[0], 'maintenance_epoch': expected[1]}
-    if (not original.get('continuation_pending', False)
+    if same_pass:
+        original['pending_kinds'] = sorted(remaining(adapters))
+    elif (not original.get('continuation_pending', False)
             or original.get('retention_deletion_safe') is False or expired):
         # 新一轮：全部通道重新排入；本轮到最长时长时也在这里开新一轮（见 _storage_lane_pass_anchor）。
         original.pop('pending_kinds', None)
