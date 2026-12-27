@@ -1332,10 +1332,12 @@ def transaction(
     scope: KeptScope = "gateway",
     durable: bool = True,
     wait_ms: int | None = None,
+    single_record: bool = False,
 ) -> Iterator[sqlite3.Connection]:
     """合并同一线程内的多次读写为一个事务，嵌套时并入外层；每次写使用 BEGIN IMMEDIATE。
 
     不能等的调用方传 wait_ms（0 为不等）：别人正在写时报 BlockingIOError；不传就按库的统一设置等。
+    single_record 仅用于网关一条记录及其派生行的原子变更，不用于批处理、建表或导入。
     """
     db_path = db_path_for_root(root, scope)
     db_key = str(db_path)
@@ -1357,7 +1359,7 @@ def transaction(
 
     durability = SQLiteCommitDurability.PRE_EFFECT if durable else SQLiteCommitDurability.POST_EFFECT
     if scope == "gateway":
-        with _gateway_transaction(db_path, durability, wait_ms) as conn:
+        with _gateway_transaction(db_path, durability, wait_ms, single_record) as conn:
             yield conn
         return
 
@@ -1372,7 +1374,7 @@ def transaction(
 # 函数用途: SQLite 提交后先交还写权，再等本次需要的日志同步，最后才执行提交后回调。
 @contextmanager
 def _gateway_transaction(
-    db_path: Path, durability: SQLiteCommitDurability, wait_ms: int | None,
+    db_path: Path, durability: SQLiteCommitDurability, wait_ms: int | None, single_record: bool,
 ) -> Iterator[sqlite3.Connection]:
     db_key = str(db_path)
     patience = _GATEWAY_SQLITE_TIMEOUT_SECONDS if wait_ms is None else max(0, wait_ms) / 1000
@@ -1380,7 +1382,23 @@ def _gateway_transaction(
     with ExitStack() as lease:
         with sqlite_writer_turn(db_path, patience):
             conn, _ = _checkout_gateway_connection(db_path, initialize=True)
-            lease.callback(_release_gateway_connection, db_key, conn)
+            original = None
+
+            def release() -> None:
+                if original is not None and not conn.in_transaction:
+                    try:
+                        conn.execute(f"PRAGMA temp_store={original}")
+                    except sqlite3.Error as exc:  # keep: 本笔已结束，无法还原的连接直接关掉，不影响提交后通知。
+                        _LOGGER.warning("GATEWAY_TEMP_RESTORE_FAILED path=%s 已弃用连接，请核对临时库：%s", db_path, exc)
+                        conn.close()
+                        return
+                _release_gateway_connection(db_key, conn)
+
+            lease.callback(release)
+            if single_record:
+                # 同一页本笔改两次时 SQLite 要为语句回滚留副本。只让这一条的临时副本留在内存，主库 WAL 照常同步。
+                original = conn.execute("PRAGMA temp_store").fetchone()[0]
+                conn.execute("PRAGMA temp_store=MEMORY")
             pool = _pool_for(db_key)
             conn.execute(f"PRAGMA synchronous={durability.value}")
             _begin_write(conn, db_path, wait_ms, observe_wait=True, deadline=deadline)

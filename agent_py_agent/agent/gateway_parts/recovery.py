@@ -3890,7 +3890,7 @@ def _commit_gateway_terminal_request(
     else:
         # 第一次收尾：终态、确认、热记录退出、原结果意图和展示行同一笔提交，要么都在，要么都不在。
         try:
-            with kept_files.one_commit(paths.root):
+            with kept_files.transaction(paths.root, scope="gateway", durable=True, single_record=True):
                 write()
         except _TerminalConfirmationError as exc:
             raise exc.source from exc  # 整笔已经退回，终态没有发表，不能按“已发表、待确认”处理。
