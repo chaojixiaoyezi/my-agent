@@ -263,8 +263,9 @@ class SchedulerHistoryCheckpoint:
 class SchedulerHistoryIndex:
     # LLM: 只建本owner同目录的投影；SQLite文件私有创建，拒绝链接及非常规文件。
     # 函数用途: 初始化可重建索引，不读取历史正文。
-    def __init__(self, source: Path, owner: dict, parser, *, read_only: bool = False):
+    def __init__(self, source: Path, owner: dict, parser, *, read_only: bool = False, on_indexed=None):
         self.source, self.owner, self.parser = Path(source), dict(owner), parser
+        self._on_indexed = on_indexed
         # schema随文件名定版：旧版本仍打开原文件，本版本从不原地ALTER它，回滚后旧写者不会遇到多出的列。
         self.path = self.source.with_suffix(".index.v2.sqlite3")
         self.legacy_path = self.source.with_suffix(".index.sqlite3")
@@ -626,7 +627,13 @@ class SchedulerHistoryIndex:
             with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 state, start, position = self._index_appended_rows(conn, records, sealed)
-                self._save_append(conn, state, start, position)
+                clean = (self._on_indexed is not None and state.get("legacy_retired") and not state.get("stale")
+                         and not state.get("rebuilding") and self._complete(state, sealed)
+                         and self._schema_status(conn)[0])
+                appended = self._save_append(conn, state, start, position)
+            # 索引已经提交且连接已关闭。只有连续追加到末尾、没有旧代待清的结果才交给维护拍。
+            if clean and self._complete(state, appended):
+                self._on_indexed(tuple(sealed["stamp"]), tuple(state["stamp"]))
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             self._report_deferred_append(records, exc)
 
@@ -642,9 +649,11 @@ class SchedulerHistoryIndex:
         if state["cursor"] == start and not state.get("pending") and not state.get("skipping"):
             state["cursor"] = position
             state.pop("rebuilding", None)
-        state.update(_snapshot(self.source))
+        appended = _snapshot(self.source)
+        state.update(appended)
         self._save(conn, state)
         conn.commit()
+        return appended
 
     def _report_deferred_append(self, records, exc):
         logger.warning("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended rows=%d path=%s error=%s",

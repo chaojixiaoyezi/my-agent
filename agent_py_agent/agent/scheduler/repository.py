@@ -2608,6 +2608,15 @@ class _SchedulerRunOperations:
                     for run in selected]
         return deepcopy(selected), sorted(set(errors))
 
+    def _advance_indexed_history(self, before, after):
+        prior = self._history_maintenance_complete
+        if prior is None or prior[0][0] != before or time.monotonic() >= prior[1]:
+            return
+        # 只推进已经证明干净的原索引，不能因连续有写入就推迟原来约定的定期复核。
+        published = self._history_index.maintenance_stamp()
+        if published and published[0] == after and published[1][:2] == prior[0][1][:2]:
+            self._history_maintenance_complete = published, prior[1]
+
     # LLM: 显式维护入口保持原契约：每次恰好一批有界回填(≤256行/256KiB)，完整后才退役旧派生遗留；
     #      构造、恢复与读路径都不做；失败保留持久游标及不完整诊断，不妨碍其他原job判断。
     # 函数用途: 推进一批旧历史回填，读history/effect时不做这项工作。
@@ -4940,7 +4949,8 @@ class SchedulerRepository(
         if initialize_storage:
             ensure_private_dir(self.root)
         # 只读状态入口不创建目录或历史投影；执行入口的回填仍由后台调度拍推进。
-        self._history_index = (SchedulerHistoryIndex(self.history_path, self.owner, self._parse_run)
+        self._history_index = (SchedulerHistoryIndex(self.history_path, self.owner, self._parse_run,
+                                                    on_indexed=self._advance_indexed_history)
                                if initialize_storage else None)
 
     def dispose_ephemeral_runtime_references(self) -> None:

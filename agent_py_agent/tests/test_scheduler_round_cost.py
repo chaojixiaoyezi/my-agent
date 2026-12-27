@@ -358,3 +358,44 @@ def test_planner_sees_only_free_lanes(tmp_path, kind, monkeypatch):
             finally:
                 supervisor._drop_owner_planner_scope(key)
     assert all(a == b == 0 and c <= 1 for a, b, c in counts), counts
+
+
+@pytest.mark.parametrize("kind", ("main", "user"))
+def test_own_close_advances_existing_history_proof(tmp_path, kind, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.scheduler import repository
+
+    counts = []
+    for n in (300, 3000):
+        _, repo, _, job = _history_case(tmp_path / str(n), kind, n)
+        run = repo.reserve_manual_run(job["job_id"], now=940)
+        key = run["run_id"]
+        cid = repo.claim_run(key, now=run["dispatch_after"], lease_seconds=120)["claim_id"]
+        repo.mark_run_running(key, cid, now=990)
+        index = repo._history_index
+        advance = repo._advance_history_index_slice
+        assert advance(deadline=time.monotonic() + 2)["complete"]
+        before = repo._history_maintenance_complete
+        assert before is not None
+        probes = []
+        maintain = index.maintain
+
+        def count(**options):
+            probes.append(1)
+            return maintain(**options)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(index, "maintain", count)
+            repo.finish_run(key, cid, repository.SchedulerRunFinish(status="done", now=991))
+            assert advance(deadline=time.monotonic() + 2)["complete"]
+            counts.append(len(probes))
+            assert repo._history_maintenance_complete[0] == index.maintenance_stamp() != before[0]
+            other = _other_writer(repo)
+            row = repository._reserved_run(job, trigger="due", scheduled_for=400, dispatch_after=400, now=400)
+            terminal = repository._terminal_run_payload(row, repository.SchedulerRunFinish(status="done", now=406), now=406)
+            other._history_index.append([terminal])
+            assert advance(deadline=time.monotonic() + 2)["complete"]
+            assert len(probes) == counts[-1] + 1
+            assert index.membership(frozenset([key, row["run_id"]])) == (frozenset([key, row["run_id"]]), True)
+    assert counts == [0, 0], counts
