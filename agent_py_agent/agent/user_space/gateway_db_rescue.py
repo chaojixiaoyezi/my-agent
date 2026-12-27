@@ -9,49 +9,137 @@ import json
 import logging
 import os
 import sqlite3
-import time
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import dataclass, field, replace
+from itertools import batched, groupby
+from operator import itemgetter
 from pathlib import Path
 
+from ..common.json_io import _sync_parent_directory
 from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_probe import require_plain_sqlite_files
+from ..io.sqlite_salvage import require_damage, rowid_batches
 from . import kept_files
 
 _LOGGER = logging.getLogger(__name__)
 #: SQLite 用这两种主码说“文件坏了”和“这不是数据库”；忙、满、没权限、读盘出错都不算坏。
 _DAMAGE_CODES = frozenset((sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB))
-#: 有的页坏了，按行号走和按主键目录走坏在不同的地方，两条路都从头、从尾各走一遍，合起来漏得最少。
-_WAYS_THROUGH = tuple(
-    f"SELECT rowid FROM kept_files {way} {order}"
-    for way, orders in (
-        ("NOT INDEXED ORDER BY rowid", ("ASC", "DESC")),
-        ("INDEXED BY sqlite_autoindex_kept_files_1 ORDER BY family", ("ASC, key ASC", "DESC, key DESC")),
-    )
-    for order in orders
-)
+_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+@dataclass
+class _RescueCounts:
+    seen: int = 0
+    back: int = 0
+    derived: int = 0
+    history_kept: int = 0
+    history_renumbered: int = 0
+    terminal_review: Counter[str] = field(default_factory=Counter)
+    refused: Counter[str] = field(default_factory=Counter)
+    read_errors: Counter[str] = field(default_factory=Counter)
+    first_error: str = ""
+
+    def unreadable(self, table, error):
+        # 多次探到同一处、跳过的区间里夹着好页都可能发生。只数读错次数，不换算成丢失行数。
+        self.read_errors[table] += 1
+        if not self.first_error:
+            self.first_error = str(error)
+
+    def log(self, aside):
+        reasons = ",".join(f"{key}={n}" for key, n in sorted(self.refused.items()) if n)
+        places = ",".join(f"{table}={n}" for table, n in sorted(self.read_errors.items()))
+        review = ",".join(f"{key}={n}" for key, n in sorted(self.terminal_review.items()))
+        _LOGGER.error(
+            "GATEWAY_DATABASE_RESCUED kept_as=%s records_back=%d records_seen=%d records_refused=%d "
+            "history_kept=%d history_renumbered=%d terminal_review=%d review_by_reason=%s "
+            "refused_by_reason=%s derived_skipped=%d read_errors=%d read_errors_by_table=%s "
+            "unreadable_rows=%s first_error=%.180s 仅统计读到的记录，跳过的区间未核实",
+            aside, self.back, self.seen, self.refused.total(), self.history_kept, self.history_renumbered,
+            self.terminal_review.total(), review or "-", reasons or "-", self.derived,
+            self.read_errors.total(), places or "-", "unknown" if self.read_errors else "none_detected",
+            self.first_error or "-",
+        )
 
 
 def open_gateway_records(root: Path) -> None:
-    """网关启动时接好自己的记录库；发现库坏了就换一份新的，再把读得出来的记录放回去。"""
+    """单实例启动锁内接好共享记录。只有新库的导入已经落盘，坏件才从待接名字转为永久留存。"""
     root = Path(root)
-    # 自己走完停机的，库是好好关上的；被杀掉、断过电的先整库查一遍，坏在哪一页都看得见。
-    aside = None if _ended_by_itself(root) else _set_aside_if_damaged(root)
+    db = kept_files.db_path_for_root(root, "gateway")
+    pending = db.with_name(db.name + ".damaged-pending")
+    if _present(pending):
+        require_plain_sqlite_files(pending)
+        _LOGGER.warning("GATEWAY_DATABASE_RESCUE_RESUMED kept_as=%s", pending)
+    elif _has_sidecar(pending) or (not _ended_by_itself(root) and _present(db) and not _intact(db)):
+        _set_aside(root, db, pending)
+    else:
+        try:
+            kept_files.enable_gateway_on_startup(root)
+            return
+        except sqlite3.DatabaseError as error:
+            # 快查不比对索引键和正文。启用时真的报错才做完整核对，证实坏了再换库。
+            if sqlite_error_details(error)["sqlite_primary_code"] not in _DAMAGE_CODES | {sqlite3.SQLITE_ERROR}:
+                raise
+            if not _present(db) or _intact(db, full=True):
+                raise
+            _set_aside(root, db, pending)
+
+    kept_files.enable_gateway_on_startup(root)
+    # 同目录保留着原件时文件号不会复用。归档只在提交后开始，搬到一半重启也能接上余下的文件。
+    aside = db.with_name(f"{db.name}.damaged-{pending.stat().st_ino}")
+    if not _has_sidecar(aside):
+        from ..gateway_rescue_facts import restore_facts, settle_rescued_terminals
+
+        counts = _RescueCounts()
+        # 正文先入库，随后才能用本次恢复出的 processing 身份核对收尾记录。所有表一道耐久提交。
+        with kept_files.transaction(root, durable=True) as target, closing(_readable_rows(pending, counts)) as rows:
+            # 只记本事务开始时已结的目标行号。导入只插入、不覆盖，已有终答的决定不随坏件改变。
+            target.execute("CREATE TEMP TABLE rescue_settled(id INTEGER PRIMARY KEY)")
+            target.execute("INSERT INTO rescue_settled SELECT rowid FROM kept_files "
+                           "WHERE family='gateway_request_terminal' AND pending=0")
+            for table, group in groupby(rows, key=itemgetter(0)):
+                records = (row for _, row in group)
+                if table == "kept_files":
+                    _put_back_kept(root, target, records, counts)
+                else:
+                    restore_facts(root, target, table, records, counts)
+            settle_rescued_terminals(target, counts)
+            target.execute("DROP TABLE temp.rescue_settled")
+        counts.log(aside)
+    _move_together(pending, aside)
+
+
+def _present(path: Path) -> bool:
     try:
-        kept_files.enable_gateway_on_startup(root)
-    except sqlite3.DatabaseError as error:
-        if not _says_damaged(error):
-            raise
-        aside = _set_aside_if_damaged(root, check="integrity_check")  # 用的时候说坏了而快查看不出来：慢一点，连索引一起核
-        if aside is None:
-            raise
-        kept_files.enable_gateway_on_startup(root)
-    if aside is not None:
-        back = kept_files.put_back_rows(root, _readable_rows(aside))
-        _LOGGER.error("GATEWAY_DATABASE_RESCUED kept_as=%s records_back=%d", aside, back)
+        path.lstat()
+    except FileNotFoundError:  # absent: 不存在才算没有，权限和读盘错误不能让启动忘掉未完成的抢救
+        return False
+    return True
 
 
-def _says_damaged(error: sqlite3.Error) -> bool:
-    return sqlite_error_details(error)["sqlite_primary_code"] in _DAMAGE_CODES
+def _has_sidecar(db: Path) -> bool:
+    return any(_present(Path(f"{db}{suffix}")) for suffix in _SIDECARS)
+
+
+def _move_together(source: Path, destination: Path) -> None:
+    # 主文件最后移动。中途停下时已经移走的旁件保留，未搬完的由下次启动接着搬。
+    for suffix in (*_SIDECARS, ""):
+        part = Path(f"{source}{suffix}")
+        if suffix and not _present(part):
+            continue
+        target = Path(f"{destination}{suffix}")
+        if _present(target):
+            raise FileExistsError(f"抢救文件已存在，原件保留在 {part}，请核对 {target}")
+        os.rename(part, target)
+    _sync_parent_directory(destination)
+
+
+def _set_aside(root: Path, db: Path, pending: Path) -> None:
+    kept_files.close_connections(root, scope="gateway")
+    require_plain_sqlite_files(db)
+    _move_together(db, pending)
+    _LOGGER.error("GATEWAY_DATABASE_DAMAGED kept_as=%s; 另建新库，接回可读记录", pending)
 
 
 # 函数用途: 上一个网关是不是自己走完停机的；看不出来就当作不是，多查一遍库。
@@ -63,62 +151,119 @@ def _ended_by_itself(root: Path) -> bool:
     return isinstance(state, dict) and state.get("status") == "stopped"
 
 
-# LLM: 只在网关单实例启动锁里调用，本进程还没有别的连接开着这个库。飞书转接进程可能正开着它：改名以后它的旧连接还指着坏件，
-#   下一次唤醒发现文件换了就自己重开。主文件最后改名，中间就不会有人在原来的路径上建出空库、把 WAL 当成没用的删掉。
-# 函数用途: 整库查一遍，坏了就把主文件和 WAL 原样改名留在旁边，返回新名字；没坏返回 None。
-def _set_aside_if_damaged(root: Path, *, check: str = "quick_check") -> Path | None:
-    db = kept_files.db_path_for_root(root, "gateway")
-    if not os.path.lexists(db) or _intact(db, check):
-        return None
-    kept_files.close_connections(root, scope="gateway")
-    aside = db.with_name(f"{db.name}.damaged-{time.time_ns()}")
-    for suffix in ("-wal", "-shm", ""):
-        if os.path.lexists(f"{db}{suffix}"):
-            os.rename(f"{db}{suffix}", f"{aside}{suffix}")
-    _LOGGER.error("GATEWAY_DATABASE_DAMAGED kept_as=%s; a new one is built from the records that can still be read", aside)
-    return aside
+def _index_ends_match(conn):
+    """异常退出后核对按键翻页的两个入口。先截取各一页索引项，再按行号查表，不能扫完整个索引。"""
+    size = kept_files._LISTING_DEFAULT_PAGE_ROWS
+    return conn.execute("""
+        WITH first_keys AS (
+            SELECT rowid AS id, family, key FROM kept_files INDEXED BY sqlite_autoindex_kept_files_1
+            ORDER BY family, key LIMIT ?
+        ), last_keys AS (
+            SELECT rowid AS id, family, key FROM kept_files INDEXED BY sqlite_autoindex_kept_files_1
+            ORDER BY family DESC, key DESC LIMIT ?
+        ), ends AS (SELECT * FROM first_keys UNION ALL SELECT * FROM last_keys)
+        SELECT 1 FROM ends LEFT JOIN kept_files AS original NOT INDEXED ON original.rowid=ends.id
+        WHERE original.family IS NOT ends.family OR original.key IS NOT ends.key LIMIT 1
+    """, (size, size)).fetchone() is None
 
 
-def _intact(db: Path, check: str) -> bool:
+def _intact(db: Path, *, full: bool = False) -> bool:
     with closing(sqlite3.connect(db, isolation_level=None)) as conn:
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)  # 只是来看：关上时不把 WAL 并进坏库
         try:
-            return conn.execute(f"PRAGMA {check}(1)").fetchone()[0] == "ok"
+            probe = "PRAGMA integrity_check(1)" if full else "PRAGMA quick_check(1)"
+            if conn.execute(probe).fetchone()[0] != "ok":
+                return False
+            # 表内自洽仍可能有未建索引的列改了名。编译列引用即可发现，无需把正文读出来。
+            conn("SELECT family, key, body, mtime_ns, revision, pending FROM kept_files")
+            if not full and not _index_ends_match(conn):
+                return conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
+            return True
         except UnicodeDecodeError:  # keep: SQLite 的报错里都带着坏字节，这就是目录页坏了，交给抢救
             return False
         except sqlite3.DatabaseError as error:
-            if not _says_damaged(error):
-                raise
-            return False
-
-
-def _readable_rows(aside: Path) -> Iterator[tuple[str, str, bytes, int]]:
-    """坏一页只丢那一页：先找出还看得见的全部行号，再一行一行读，读不出来的那几行跳过。"""
-    lost = 0
-    with closing(sqlite3.connect(f"{aside.as_uri()}?mode=ro", uri=True, isolation_level=None)) as conn:
-        conn.text_factory = bytes.decode  # 名字里有坏字节的行按解码错误停下，只丢这一行
-        numbers: set[int] = set()
-        for statement in _WAYS_THROUGH:
-            try:
-                conn.execute("PRAGMA writable_schema=ON")  # 文件比开头写的页数短时默认整份拒读，这样前半段仍读得出来
-                numbers.update(number for (number,) in _until_damaged(conn, statement, ()))
-            except sqlite3.DatabaseError as error:  # keep: 这条路一步也走不通，换下一条；都走不通就是一条也没有
-                _LOGGER.warning("GATEWAY_DATABASE_WAY_CLOSED reason=%s", error)
-        for number in sorted(numbers):
-            row = next(_until_damaged(conn, "SELECT family,key,body,mtime_ns FROM kept_files WHERE rowid=?", (number,)), None)
-            if row is None:
-                lost += 1
-            else:
-                yield row
-    _LOGGER.error("GATEWAY_DATABASE_READ kept_as=%s records_seen=%d records_unreadable=%d", aside, len(numbers), lost)
-
-
-def _until_damaged(conn: sqlite3.Connection, statement: str, values: tuple[int, ...]) -> Iterator[tuple]:
-    """逐行交回，走到坏页或文字读不出来的行就停；别的错照样抛出。"""
-    try:
-        yield from conn.execute(statement, values)
-    except UnicodeDecodeError as error:  # keep: 这一行的名字坏了，读的一方算它丢了，接着读下一行
-        _LOGGER.warning("GATEWAY_DATABASE_ROW_UNREADABLE reason=%s", error.reason)
-    except sqlite3.DatabaseError as error:
-        if not _says_damaged(error):
+            code = sqlite_error_details(error)["sqlite_primary_code"]
+            if code in _DAMAGE_CODES:
+                return False
+            if code == sqlite3.SQLITE_ERROR:
+                # 空库或尚未启用的旧库由原安装入口接手。已有表却编译不出规范列，才认作目录损坏。
+                return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_files'").fetchone() is None
             raise
+
+
+def _state_families(pending):
+    from .kept_file_families import families_for_scope
+
+    def original_state(_body, _conn, _key):
+        return pending
+
+    # 正文和队列决定来自同一行。旁边的收尾标记不能按导入次序改变已隔离的状态或覆盖新库里的新版本。
+    # 无待核列的旧表沿用正文检查，也不允许凭据在导入时改写已有终答。
+    return {family.name: replace(family, is_pending=family.is_pending if pending is None else original_state,
+                                 terminal_marker_settles_canonical=False)
+            for family in families_for_scope("gateway")}
+
+
+def _put_back_kept(root, target, records, counts):
+    from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
+
+    families = {state: _state_families(state) for state in (None, 0, 1, 2)}
+    for state, group in groupby(records, key=itemgetter(4)):
+        bodies = (row[:4] for row in group)
+        for batch in batched(bodies, RETENTION_SCAN_SLICE_ENTRIES):
+            added = kept_files.put_back_rows(root, batch, families=families[state])
+            counts.back += added
+            if added < len(batch):
+                # 只有部分接回的批次才回查目标主键，已有的新版本优先，缺键则是接管入口拒收了正文。
+                missing = sum(target.execute("SELECT 1 FROM kept_files WHERE family=? AND key=?", row[:2]).fetchone() is None
+                              for row in batch)
+                counts.refused["kept_files.invalid_content"] += missing
+                counts.refused["kept_files.key_present"] += len(batch) - added - missing
+
+
+def _readable_rows(aside: Path, counts: _RescueCounts) -> Iterator[tuple[str, tuple]]:
+    """先取业务正文，再取不能从正文重建的各表记录。"""
+    from ..gateway_rescue_facts import fact_rows
+    from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
+    from .kept_file_families import FAMILIES
+
+    try:
+        with closing(sqlite3.connect(f"{aside.as_uri()}?mode=ro", uri=True, isolation_level=None)) as conn:
+            conn.text_factory = bytes.decode
+            conn.execute("PRAGMA writable_schema=ON")  # 文件比开头写的页数短时，仍可读剩下的页
+            # 新库自己分配 revision，旧值即使解码失败也不影响正文和原待核决定。
+            for batch, damage in rowid_batches(conn, "main", "kept_files", RETENTION_SCAN_SLICE_ENTRIES,
+                                               positions=(0, 1, 2, 3, 5)):
+                if damage:
+                    counts.unreadable("kept_files", damage)
+                for row in batch:
+                    counts.seen += 1
+                    if (len(row) < 5 or not isinstance(row[1], str) or not isinstance(row[2], str)
+                            or not isinstance(row[3], bytes) or type(row[4]) is not int):
+                        counts.refused["kept_files.invalid_type"] += 1
+                        continue
+                    family = FAMILIES.get(row[1])
+                    if family is None or family.scope != "gateway":
+                        counts.refused["kept_files.unknown_family"] += 1
+                        continue
+                    if not _valid_key(family, row[2]):
+                        counts.refused["kept_files.invalid_key"] += 1
+                        continue
+                    if len(row) == 6 and (type(row[5]) is not int or row[5] not in (0, 1, 2)):
+                        counts.refused["kept_files.invalid_pending"] += 1
+                        continue
+                    yield "kept_files", row[1:] if len(row) == 6 else (*row[1:], None)
+            yield from fact_rows(conn, RETENTION_SCAN_SLICE_ENTRIES, counts)
+    except (sqlite3.Error, UnicodeDecodeError) as error:
+        require_damage(error)
+        counts.unreadable("database", error)
+
+
+def _valid_key(family, key):
+    if "\x00" in key:
+        return False
+    try:
+        *directory, name = family.materialize_relative_path(key)
+    except ValueError:  # keep: 无法归属到登记路径的键留在坏件，计入 invalid_key
+        return False
+    return family.matches_name(name) and family.match_dir_parts(tuple(directory)) is not None

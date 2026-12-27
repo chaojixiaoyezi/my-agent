@@ -88,6 +88,7 @@ from ..contracts.effect_settlement import (
     classify_effect_settlement,
 )
 from ..conversation.business_contracts import BusinessExecutionContext, HostParentExecutionRef
+from ..io.sqlite_error_codes import sqlite_error_codes
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..owner_activity_index import note_orphan_change
 from ..scheduler.repository import (
@@ -939,6 +940,9 @@ def _active_turn_effect_recovery_report(
     return report
 
 
+TEXT_DECODE_ERROR = "RUNTIME_TEXT_DECODE"
+
+
 # LLM: RuntimeRepository 是 owner runtime.db 的唯一写入口；新增状态前必须区分
 # 长期 Task 身份与可停止、失败、恢复的 TaskRun/AgentRun/Attempt 执行状态。
 # wake合并探针只读取原WHERE条件，提交与取消仍走现有事务。
@@ -978,6 +982,15 @@ class RuntimeRepository(
                         or recovery_status not in {"recovered", "healthy", "already_recovered"}):
                     raise
                 self._init_runtime_schema()
+
+    def _observe_runtime_db_error(self, error: BaseException, identity) -> None:
+        # CPython sqlite3 默认解码失败没有结果码或 cause。只认驱动这一种诊断，先去掉其附带的原文。
+        if (type(error) is sqlite3.OperationalError and sqlite_error_codes(error)[0] is None
+                and len(error.args) == 1 and isinstance(error.args[0], str)
+                and error.args[0].startswith("Could not decode to UTF-8 column '")):
+            error.args = ("运行库文本无法按 UTF-8 解码，需复核原库",)
+            error.sqlite_errorcode, error.sqlite_errorname = sqlite3.SQLITE_CORRUPT, TEXT_DECODE_ERROR
+        super()._observe_runtime_db_error(error, identity)
 
     # 函数用途: 在可写库安装时补齐同线程任务索引。只读旧库仍按原字段核对交接。
     def _install_runtime_schema(self, conn) -> bool:
