@@ -272,6 +272,8 @@ def test_one_bad_page_needs_no_per_row_queries(tmp_path, monkeypatch, count):
         open_gateway_records(root)
         kept_files.close_connections()
         assert len(seen) == baseline + (status == "running")
+        assert sum(sql == "PRAGMA quick_check(1)" for sql in seen) == (status == "running")
+        assert "PRAGMA integrity_check(1)" not in seen
         seen.clear()
     _wipe_a_middle_leaf(db, "kept_files")
     seen.clear()
@@ -280,7 +282,7 @@ def test_one_bad_page_needs_no_per_row_queries(tmp_path, monkeypatch, count):
     assert len(seen) < 2 * 64 + 10  # 最宽的 64 位行号空洞也只倍增、二分各一趟
 
 
-def test_an_index_key_can_be_wrong_even_when_quick_check_says_ok(gateway):
+def test_an_index_key_can_be_wrong_even_when_quick_check_says_ok(gateway, monkeypatch):
     db = _sudden_end(gateway)
     with closing(sqlite3.connect(db)) as conn:
         page = conn.execute("PRAGMA page_size").fetchone()[0]
@@ -290,9 +292,28 @@ def test_an_index_key_can_be_wrong_even_when_quick_check_says_ok(gateway):
     while data[start] == 2:  # 索引内页的最右子页
         start = (int.from_bytes(data[start + 8:start + 12]) - 1) * page
     assert data[start] == 10
-    data[data.index(b".json", start, start + page) + 1] ^= 1
+    # 空闲区可能留着过去的键，按槽位只改第一条在用的索引项。
+    cell = start + int.from_bytes(data[start + 8:start + 10])
+    data[data.index(b".json", cell, start + page) + 1] ^= 1
     db.write_bytes(data)
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
+    assert gateway_db_rescue._intact(db) and not gateway_db_rescue._intact(db, full=True)
+    enable = kept_files.enable_gateway_on_startup
+    errors = []
+
+    def touch_index(root):
+        if db.is_file():
+            # 让 SQLite 在按原行维护索引时实际遇到缺键。关闭时回滚，旧库仍可逐行核对。
+            with closing(sqlite3.connect(db)) as conn:
+                try:
+                    conn.execute("UPDATE kept_files NOT INDEXED SET key=key")
+                except sqlite3.DatabaseError as error:
+                    errors.append(error.sqlite_errorcode & 255)
+                    raise
+        enable(root)
+
+    monkeypatch.setattr(kept_files, "enable_gateway_on_startup", touch_index)
     open_gateway_records(gateway)
+    assert errors == [sqlite3.SQLITE_CORRUPT]
     assert _done(gateway) == list(range(_MANY))

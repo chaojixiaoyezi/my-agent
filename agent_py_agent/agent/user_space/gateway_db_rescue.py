@@ -42,10 +42,10 @@ def open_gateway_records(root: Path) -> None:
             kept_files.enable_gateway_on_startup(root)
             return
         except sqlite3.DatabaseError as error:
-            # 正常停机不做体检，用时才发现缺列或坏索引。只在复查证实坏了后才换库。
+            # 快查不比对索引键和正文。启用时真的报错才做完整核对，证实坏了再换库。
             if sqlite_error_details(error)["sqlite_primary_code"] not in _DAMAGE_CODES | {sqlite3.SQLITE_ERROR}:
                 raise
-            if not _present(db) or _intact(db):
+            if not _present(db) or _intact(db, full=True):
                 raise
             _set_aside(root, db, pending)
 
@@ -109,12 +109,12 @@ def _ended_by_itself(root: Path) -> bool:
     return isinstance(state, dict) and state.get("status") == "stopped"
 
 
-def _intact(db: Path) -> bool:
+def _intact(db: Path, *, full: bool = False) -> bool:
     with closing(sqlite3.connect(db, isolation_level=None)) as conn:
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)  # 只是来看：关上时不把 WAL 并进坏库
         try:
-            # 断电后还要核索引和正文是否相符；仅查页结构会漏掉索引中的坏键。
-            if conn.execute("PRAGMA integrity_check(1)").fetchone()[0] != "ok":
+            probe = "PRAGMA integrity_check(1)" if full else "PRAGMA quick_check(1)"
+            if conn.execute(probe).fetchone()[0] != "ok":
                 return False
             # 表内自洽仍可能有未建索引的列改了名。异常停机复查时只让 SQLite 编译列引用，不执行读表语句。
             conn("SELECT family, key, body, mtime_ns, revision, pending FROM kept_files")
