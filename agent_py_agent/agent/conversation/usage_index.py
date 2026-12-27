@@ -849,13 +849,18 @@ def _with_events(scope, state, events):
     return state
 
 
-def _project_event(conn, space, scope, event, offset):
+def _projection_rows(conn, space, thread_id, scope):
+    return {key: (offset, state) for key, offset, state in conn.execute(
+        "SELECT scope_key,last_offset,state FROM model_usage_totals "
+        "WHERE space=? AND thread_id=? AND scope_key IN ('',?)", (space, thread_id, scope),
+    )}
+
+
+def _project_event(conn, space, scope, event, offset, *, previous=None):
+    if previous is None:
+        previous = _projection_rows(conn, space, event.thread_id, scope)
     for key in ("", scope):
-        row = conn.execute(
-            "SELECT state FROM model_usage_totals WHERE space=? AND thread_id=? AND scope_key=?",
-            (space, event.thread_id, key),
-        ).fetchone()
-        state = _with_events(key, None if row is None else _load_state(row[0]), [event])
+        state = _with_events(key, _load_state(previous[key][1]) if key in previous else None, [event])
         conn.execute(
             "INSERT INTO model_usage_totals VALUES(?,?,?,?,?) ON CONFLICT(space,thread_id,scope_key) "
             "DO UPDATE SET last_offset=excluded.last_offset, state=excluded.state",
@@ -873,8 +878,11 @@ def _total_position(conn, space, thread_id):
 
 def _prepare_thread_totals(conn, space, thread_id):
     tail, offset, _ = _total_position(conn, space, thread_id)
-    if tail == offset:
-        return
+    if tail != offset:
+        _rebuild_thread_totals(conn, space, thread_id)
+
+
+def _rebuild_thread_totals(conn, space, thread_id):
     # 累计丢了或者落后了（旧版本搬进来的账、清掉重算的）：从原账算一遍，算完才写。
     def events():
         for offset, scope, raw in conn.execute(
@@ -1050,23 +1058,22 @@ def append_event_in_db(
             existing_event = ThreadModelUsageEvent.from_dict(json.loads(unpack(existing_row[0])))
             return replay_fn(existing_event, snapshot, is_snap)
 
-        _prepare_thread_totals(conn, space, snapshot.thread_id)
-        prior = []
-        if is_snap:
-            row = conn.execute(
-                "SELECT state FROM model_usage_totals WHERE space=? AND thread_id=? AND scope_key=?",
-                (space, snapshot.thread_id, scope_key),
-            ).fetchone()
-            if row is not None:
-                prior.append(_load_state(row[0]))
-
-        committed = delta_fn(snapshot, snapshot_request, prior)
-        raw_line = serialize_usage_event_line(committed)
+        # 同一写事务里的尾行既决定新偏移，也能核对累计。旧账末尾可能还有跳过的行，它不计入累计。
         tail = conn.execute(
-            "SELECT byte_offset, raw_line FROM model_usage_events "
+            "SELECT byte_offset, raw_line, row_kind FROM model_usage_events "
             "WHERE space=? AND thread_id=? ORDER BY byte_offset DESC LIMIT 1",
             (space, snapshot.thread_id),
         ).fetchone()
+        previous = _projection_rows(conn, space, snapshot.thread_id, scope_key)
+        last = tail[0] if tail is not None else None
+        if tail is not None and tail[2] != 0:
+            last, _, _ = _total_position(conn, space, snapshot.thread_id)
+        if last != (previous[""][0] if "" in previous else None):
+            _rebuild_thread_totals(conn, space, snapshot.thread_id)
+            previous = _projection_rows(conn, space, snapshot.thread_id, scope_key)
+        prior = [_load_state(previous[scope_key][1])] if is_snap and scope_key in previous else []
+        committed = delta_fn(snapshot, snapshot_request, prior)
+        raw_line = serialize_usage_event_line(committed)
         if tail is None:
             next_offset = 0
         else:
@@ -1096,7 +1103,7 @@ def append_event_in_db(
                 pack(raw_line),
             ),
         )
-        _project_event(conn, space, scope_key, committed, next_offset)
+        _project_event(conn, space, scope_key, committed, next_offset, previous=previous)
 
     return committed
 
@@ -1124,23 +1131,6 @@ def collect_events_report_from_db(
             if after > 0:
                 raise ValueError("model usage cursor exceeds canonical ledger")
             return [], []
-        if after > 0:
-            tail = conn.execute(
-                f"SELECT byte_offset + {_LINE_SIZE_SQL} FROM model_usage_events "
-                "WHERE space=? AND thread_id=? ORDER BY byte_offset DESC LIMIT 1",
-                (space, thread_id),
-            ).fetchone()
-            total_bytes = int(tail[0]) if tail is not None else 0
-            if after > total_bytes:
-                raise ValueError("model usage cursor exceeds canonical ledger")
-            if after < total_bytes:
-                boundary = conn.execute(
-                    "SELECT 1 FROM model_usage_events WHERE space=? AND thread_id=? AND byte_offset=? LIMIT 1",
-                    (space, thread_id, after),
-                ).fetchone()
-                if boundary is None:
-                    raise ValueError("model usage cursor is not a complete row boundary")
-
         cursor = conn.execute(
             "SELECT byte_offset, row_kind, raw_line FROM model_usage_events "
             "WHERE space=? AND thread_id=? AND byte_offset>=? ORDER BY byte_offset",
@@ -1149,6 +1139,9 @@ def collect_events_report_from_db(
         try:
             line_no = 0
             while rows := cursor.fetchmany(_USAGE_QUERY_PAGE_ROWS):
+                # 第一行就是游标边界的证据。只有没读到行时，才需要区分恰好到尾、越界和落在末行中间。
+                if after and not line_no and rows[0][0] != after:
+                    raise ValueError("model usage cursor is not a complete row boundary")
                 for _offset, row_kind, raw_blob in rows:
                     line_no += 1
                     raw = unpack(raw_blob)
@@ -1178,6 +1171,17 @@ def collect_events_report_from_db(
                             return events, errors
         finally:
             cursor.close()
+        if after and not line_no:
+            tail = conn.execute(
+                f"SELECT byte_offset + {_LINE_SIZE_SQL} FROM model_usage_events "
+                "WHERE space=? AND thread_id=? ORDER BY byte_offset DESC LIMIT 1",
+                (space, thread_id),
+            ).fetchone()
+            total_bytes = int(tail[0]) if tail is not None else 0
+            if after > total_bytes:
+                raise ValueError("model usage cursor exceeds canonical ledger")
+            if after < total_bytes:
+                raise ValueError("model usage cursor is not a complete row boundary")
     return events, errors
 
 
