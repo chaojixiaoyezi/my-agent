@@ -143,3 +143,19 @@ def test_legacy_checks_every_socket_and_change_without_following_links(runtime):
     _age(recent / 'route' / 'egress.sock')
     broker._default_socket_root()
     assert not live.exists() and not recent.exists()
+
+
+def test_runtime_directory_reached_through_a_link(tmp_path, monkeypatch):
+    # 旧系统的 /dev/shm 是指向 /run/shm 的链接，联网工具仍须可用，孤儿目录也照样收走。
+    real = tmp_path / 'run-shm'
+    real.mkdir()
+    (tmp_path / 'shm').symlink_to(real)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path / 'shm'))
+    access = os.access
+    monkeypatch.setattr(os, 'access', lambda path, mode: path != Path('/dev/shm') and access(path, mode))
+    orphan = real / 'my-agent-egress-orphan'
+    orphan.mkdir(mode=0o700)
+    (orphan / '.holder-2147483646-1.5').touch()
+    root = broker._default_socket_root()
+    assert root.is_dir() and root.parent == tmp_path / 'shm'
+    assert not orphan.exists()

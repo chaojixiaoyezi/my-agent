@@ -53,7 +53,6 @@ from ..common.cancellation import (
 )
 from ..common.cleanup_calendar import DAY_SECONDS
 from ..common.heartbeat import process_start_time
-from ..common.nofollow_fs import open_verified_nofollow_directory
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.network_safety import (
     EgressDecision,
@@ -436,7 +435,8 @@ def _abandoned_socket_tree(fd: int, path: Path, uid: int, cutoff: float | None, 
 
 def _reap_socket_roots(base: Path, new: Path) -> None:
     uid, cutoff = os.geteuid(), time.time() - DAY_SECONDS
-    parent = open_verified_nofollow_directory(base)
+    # 系统给的上级目录本身可以是链接（旧系统的 /dev/shm 指向 /run/shm）。往下每一项都不跟随链接。
+    parent = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
     try:
         with os.scandir(parent) as siblings:
             for entry in siblings:
@@ -472,7 +472,7 @@ def _default_socket_root() -> Path:
     if runtime_dir:
         candidates.append(Path(runtime_dir))
     for base in candidates:
-        if base.is_dir(follow_symlinks=False) and os.access(base, os.W_OK | os.X_OK):
+        if base.is_dir() and os.access(base, os.W_OK | os.X_OK):
             try:
                 root = Path(tempfile.mkdtemp(prefix=_SOCKET_ROOT_PREFIX, dir=base))
                 root.chmod(0o700)
