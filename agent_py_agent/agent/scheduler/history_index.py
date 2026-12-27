@@ -649,7 +649,7 @@ class SchedulerHistoryIndex:
                 appended = self._save_append(conn, state, start, position)
             # 索引已经提交且连接已关闭。只有连续追加到末尾、没有旧代待清的结果才交给维护拍。
             if clean and self._complete(state, appended):
-                self._on_indexed(tuple(sealed["stamp"]), tuple(state["stamp"]), records)
+                self._on_indexed(tuple(sealed["stamp"]), tuple(state["stamp"]))
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             self._report_deferred_append(records, exc)
 

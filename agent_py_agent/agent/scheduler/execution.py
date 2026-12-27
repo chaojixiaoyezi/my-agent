@@ -43,7 +43,7 @@ def pending_script_step(agent, service, signal, now):
     from .monitor_state import _view, run_matches_definition
     from .policy import queue_expired
     from .repository import SchedulerRepositoryError
-    from .service import is_scheduler_run_wake, reserved_for_wake
+    from .service import is_scheduler_run_wake
 
     try:
         if (service is None or service.conversation_store is not agent.conversation_store
@@ -58,8 +58,7 @@ def pending_script_step(agent, service, signal, now):
             return False
         run = repo.get_active_run(signal.root_task_id, include_clock=False)
         meta = signal.metadata
-        if (not run or run['owner'] != repo.owner
-                or ((run['status'] != 'queued' or run.get('claim_id')) and not reserved_for_wake(service, run))
+        if (not run or run['owner'] != repo.owner or run['status'] != 'queued' or run.get('claim_id')
                 or run.get('cancel_requested_at') or run.get('dispatch_retired') or run.get('business_context') is not None
                 or run['run_id'] != signal.root_task_id or run['thread_id'] != signal.thread_id
                 or not signal.wake_signal_id or run['wake_signal_id'] != signal.wake_signal_id

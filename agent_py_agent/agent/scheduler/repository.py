@@ -466,7 +466,6 @@ class SchedulerHistoryIndexUnreadable(SchedulerStateError):
 
 _SCHEDULER_TICK_DEADLINE = ContextVar("scheduler_tick_deadline", default=None)
 _CLAIM_HISTORY = ContextVar("scheduler_claim_history", default=None)
-_DUE_CLAIMS = ContextVar("scheduler_due_claims", default=None)
 
 
 @contextmanager
@@ -1717,36 +1716,6 @@ def round_not_started(run) -> bool:
                 and not run.get("pending_effects") and not run.get("effect_receipts") and run.get("reexecutable") is not False)
 
 
-@dataclass
-class DueClaimPage:
-    """仅在同一次唤醒消费中保存还未交给执行者的领取，持久身份仍在原账。"""
-    candidates: dict[str, tuple[str, str]]
-    jitter_seconds: int
-    reserved: dict[str, dict] = field(default_factory=dict)
-    history: dict[str, tuple] = field(default_factory=dict)
-
-    def advance_history(self, before, after, records):
-        # 同一消费页刚写完的兄弟轮次，不改变其余领取的终态结论。中间夹过外部写就对不上。
-        closed = {record["run_id"] for record in records}
-        for key in self.reserved:
-            if key not in closed and self.history.get(key) == before:
-                self.history[key] = after
-
-
-def _new_run_claim(run, current, lease_seconds, runner):
-    epoch = int(run.get("claim_epoch") or 0) + 1
-    return {
-        **run,
-        "status": "claimed",
-        "claim_id": f"claim_{epoch}_{uuid.uuid4().hex}",
-        "claim_epoch": epoch,
-        "claimed_at": current,
-        "claim_expires_at": current + max(1, int(lease_seconds or 1)),
-        **runner,
-        "updated_at": current,
-    }
-
-
 class _SchedulerRunOperations:
     """Public durable run claim, completion, and history operations."""
 
@@ -1951,55 +1920,6 @@ class _SchedulerRunOperations:
                 store, admission, publish_due=not keep_projection, refresh_clock=not keep_projection,
             )
 
-    def _due_peers_unlocked(self, store, run_id, wake_signal_id, page, current):
-        from .schedule import monitor_dispatch_after
-
-        first, _error = self._parse_run(store["runs"].get(run_id))
-        if (first is None or first["status"] != "queued" or first["trigger"] != "due"
-                or first.get("claim_epoch") or first.get("wake_signal_id") != wake_signal_id
-                or page.candidates.get(run_id) != (first["job_id"], wake_signal_id)):
-            return {}
-        peers = {}
-        for key, (job_id, wake_id) in page.candidates.items():
-            if key == run_id or key in page.reserved:
-                continue
-            row, _error = self._parse_run(store["runs"].get(key))
-            if (row is not None and row["run_id"] == key and row["job_id"] == job_id
-                    and row["thread_id"] == first["thread_id"] and row.get("wake_signal_id") == wake_id
-                    and row["trigger"] == "due" and int(row["scheduled_for"]) == int(first["scheduled_for"])
-                    and row["status"] == "queued" and not row.get("claim_epoch") and not row.get("started_at")
-                    and not row.get("cancel_requested_at") and not row.get("dispatch_retired")
-                    and row.get("event_source") is None and "credential_targets" in row and round_not_started(row)
-                    and monitor_dispatch_after(row, owner_id=self.owner["id"],
-                                               window_seconds=page.jitter_seconds) <= current):
-                peers[key] = row
-        return peers
-
-    def _due_history_stamp(self):
-        info = self._tick_history_info()
-        if info is None:
-            return ()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise SchedulerHistoryIndexPending()
-        return cache_stat_signature(info)
-
-    def confirm_reserved_claim(self, run, page):
-        """上一条执行期间，对端可能只写完终态就中断。原账仍有领取也必须先对账。"""
-        key = run["run_id"]
-        held = page.reserved[key]
-        if any(held.get(k) != run.get(k) for k in ("job_id", "thread_id", "origin_thread_id")):
-            return False
-        if page.history.get(key) == self._due_history_stamp():
-            return True
-        with self._mutation_scope() as (store, admission), _claim_history_scope(self):
-            latest, _error = self._parse_run(store["runs"].get(key))
-            if latest != run:
-                return False
-            if self._reconcile_history_runs_unlocked(store, run_id=key):
-                self._write_store_unlocked(store, admission)
-                return False
-            return True
-
     # LLM: 原owner事务先复核本run已持久终态；未命中仍按原job/claim/PID合同领取，不授第二份执行权。
     # 函数用途: 拒绝历史已完成的旧副本，再原子领取任务唯一执行权。
     def claim_run(
@@ -2010,7 +1930,6 @@ class _SchedulerRunOperations:
         now: float | None = None,
         expected_queued: Mapping[str, object] | None = None,
         wake_signal_id: str | None = None,
-        due_page: DueClaimPage | None = None,
     ) -> dict[str, object] | None:
         current = _now(now)
         history = self._dispatch_history_proof(run_id, expected_queued)
@@ -2021,20 +1940,7 @@ class _SchedulerRunOperations:
                 run, _error = self._parse_run(store["runs"].get(run_id))
                 if run is None or run["status"] != "queued" or run != expected_queued:
                     return None
-            peers = {}
-            if due_page is not None and wake_signal_id and expected_queued is None:
-                peers = self._due_peers_unlocked(store, run_id, wake_signal_id, due_page, current)
-            if peers:
-                history_stamp = self._due_history_stamp()
-                terminals = self._history_terminal_runs(store, run_ids=[run_id, *peers])
-                if run_id in terminals:
-                    self._apply_history_terminal_unlocked(store, run_id, terminals[run_id])
-                    self._write_store_unlocked(store, admission)
-                    return None
-                # 旁支已有终态时留给它自己的唤醒按原路径对账，不能顺带给它执行权。
-                for key in terminals:
-                    peers.pop(key, None)
-            elif self._reconcile_dispatch_history_unlocked(store, run_id, history):
+            if self._reconcile_dispatch_history_unlocked(store, run_id, history):
                 self._write_store_unlocked(store, admission)
                 return None
             if run is None:
@@ -2062,24 +1968,23 @@ class _SchedulerRunOperations:
                 return None
             if 'credential_targets' not in run:
                 run = self._freeze_legacy_claim(store, run)
-            # 同一进程持有整页，死亡证明相同。每轮仍有自己的编号、代次和开工记录。
-            runner = {
+            claim_epoch = int(run.get("claim_epoch") or 0) + 1
+            claim_id = f"claim_{claim_epoch}_{uuid.uuid4().hex}"
+            claimed = {
+                **run,
+                "status": "claimed",
+                "claim_id": claim_id,
+                "claim_epoch": claim_epoch,
+                "claimed_at": current,
+                "claim_expires_at": current + max(1, int(lease_seconds or 1)),
+                # P0-4: 记录持有 claim 的进程身份(崩溃恢复判活的死亡证明来源);
+                # runner_start_time 是跨平台启动指纹字符串(schedstart 统一口径), 不可读时 None。
                 "runner_pid": os.getpid(),
                 "runner_start_time": process_start_time(os.getpid()),
                 "runner_host": tool_operation_host_id(),
+                "updated_at": current,
             }
-            claimed = _new_run_claim(run, current, lease_seconds, runner)
             store["runs"][run_id] = claimed
-            if peers:
-                due_page.reserved[run_id] = claimed
-                due_page.history[run_id] = history_stamp
-            for key, row in peers.items():
-                if _job_run_blocker(self, store, row) is None:
-                    peer = _new_run_claim(row, current, lease_seconds, runner)
-                    store["runs"][key] = peer
-                    # 发表后的投影也会失败，写之前登记，退出时只按同一编号交还未开工的领取。
-                    due_page.reserved[key] = peer
-                    due_page.history[key] = history_stamp
             if (self.due_index is not None and wake_signal_id and fresh_queued
                     and _SCHEDULER_TICK_DEADLINE.get() is None):
                 later_due = self._write_queued_claim_unlocked(store, admission, run, claimed)
@@ -2646,11 +2551,7 @@ class _SchedulerRunOperations:
                     for run in selected]
         return deepcopy(selected), sorted(set(errors))
 
-    def _advance_indexed_history(self, before, after, records):
-        state = _DUE_CLAIMS.get()
-        if (state is not None and state[2] is not None and state[1] is threading.current_thread()
-                and state[0].repository is self):
-            state[2].advance_history(before, after, records)
+    def _advance_indexed_history(self, before, after):
         prior = self._history_maintenance_complete
         if prior is None or prior[0][0] != before or time.monotonic() >= prior[1]:
             return

@@ -168,177 +168,39 @@ def test_one_lookup_per_recovery_page(tmp_path, kind, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ("main", "user"))
-def test_one_claim_commit_per_due_page(tmp_path, kind, monkeypatch):
-    from agent_py_agent.agent.scheduler.service import due_claim_page
-
-    counts = []
-    for n in (300, 3000):
-        repo, service, signals = _due_group(tmp_path / str(n), kind, n)
-        writes, history = [], []
-        write, lookup = repo._write_store_unlocked, repo._history_terminal_runs
-
-        def publish(store, admission, **options):
-            writes.append(sum(run["status"] == "claimed" for run in store["runs"].values()))
-            return write(store, admission, **options)
-
-        def locate(store, **options):
-            history.append(1)
-            return lookup(store, **options)
-
-        with monkeypatch.context() as patch:
-            patch.setattr(repo, "_write_store_unlocked", publish)
-            patch.setattr(repo, "_history_terminal_runs", locate)
-            with due_claim_page(service, signals, now=1011, ready=lambda row: True):
-                claimed = [service.claim_wake(s, now=1011, lease_seconds=60).claim for s in signals]
-        assert len({c.claim_id for c in claimed}) == 5
-        assert all(c.run["claim_epoch"] == 1 and not c.run["started_at"] for c in claimed)
-        counts.append((writes, len(history)))
-        for claim in claimed:
-            assert service.release(claim, now=1012)
-    assert counts == [([5], 1), ([5], 1)], counts
-
-
-@pytest.mark.parametrize("kind", ("main", "user"))
-def test_due_page_interruption_and_fencing(tmp_path, kind):
-    from agent_py_agent.agent.scheduler.service import due_claim_page
-
-    repo, service, signals = _due_group(tmp_path, kind, 3000)
-    other = _other_writer(repo)
-    first, cancel, waiting, untouched, changed = signals
-    with pytest.raises(InterruptedError), due_claim_page(service, signals, now=1011, ready=lambda s: s != waiting):
-        active = service.claim_wake(first, now=1011, lease_seconds=60).claim
-        assert active is not None
-        assert other.get_active_run(waiting.root_task_id)["status"] == "queued"
-        taken = other.get_active_run(untouched.root_task_id)
-        assert taken["status"] == "claimed"
-        assert other.claim_run(untouched.root_task_id, lease_seconds=60, now=1012) is None
-        newer = other.get_active_run(changed.root_task_id)
-        assert other.release_run_claim(changed.root_task_id, newer["claim_id"], now=1012)
-        held = other.claim_run(changed.root_task_id, now=1013, lease_seconds=60)
-        assert held["claim_id"] != newer["claim_id"]
-        assert service.claim_wake(changed, now=1014).claim is None
-        job = other.get_job(cancel.metadata["scheduler_job_id"])
-        other.cancel_job_runs(job["job_id"], expected_version=job["version"])
-        assert service.claim_wake(cancel, now=1014).claim is None
-        raise InterruptedError
-    assert repo.get_active_run(untouched.root_task_id)["status"] == "queued"
-    assert repo.get_active_run(changed.root_task_id)["claim_id"] == held["claim_id"]
-    assert repo.get_active_run(first.root_task_id)["claim_id"] == active.claim_id
-    assert service.conversation_store.wakes.pending_one(untouched.wake_signal_id) is not None
-    assert service.claim_wake(untouched, now=1015).claim.run["claim_epoch"] == 2
-
-
-@pytest.mark.parametrize("kind", ("main", "user"))
-def test_due_page_process_exit(tmp_path, kind):
+def test_process_exit_leaves_other_due_rounds_queued(tmp_path, kind):
     import json
     import subprocess
     import sys
 
     repo, _, signals = _due_group(tmp_path, kind, 3000)
-    rows = {s.root_task_id: (s.metadata["scheduler_job_id"], s.wake_signal_id) for s in signals}
-    # 领取进程在一个开工、其余未开工时直接退出，不执行任何归还回调。
+    rows = {s.root_task_id: s.wake_signal_id for s in signals}
+    # 第一个消费者刚开工就退出。其余四轮还未交给执行者，不能带走它们的领取。
     script = """
 import json, os, sys
 from pathlib import Path
-from agent_py_agent.agent.scheduler.repository import SchedulerRepository, DueClaimPage
+from agent_py_agent.agent.scheduler.repository import SchedulerRepository
 
-owner, rows = json.loads(sys.argv[2])
+owner, first, wake = json.loads(sys.argv[2])
 repo = SchedulerRepository(Path(sys.argv[1]), owner_provider=owner["provider"], owner_kind=owner["kind"],
                            owner_id=owner["id"])
-page = DueClaimPage({key: tuple(pair) for key, pair in rows.items()}, 0)
-first = next(iter(rows))
-claim = repo.claim_run(first, now=1011, lease_seconds=60, wake_signal_id=rows[first][1], due_page=page)
+claim = repo.claim_run(first, now=1011, lease_seconds=60, wake_signal_id=wake)
 repo.mark_run_running(first, claim["claim_id"], now=1012)
 os._exit(0)
 """
-    subprocess.run([sys.executable, "-c", script, str(repo.root), json.dumps([repo.owner, rows])],
-                   check=True, timeout=60)
-    for i, key in enumerate(rows):
+    first = signals[0]
+    request = json.dumps([repo.owner, first.root_task_id, first.wake_signal_id])
+    subprocess.run([sys.executable, "-c", script, str(repo.root), request], check=True, timeout=60)
+    for i, (key, wake) in enumerate(rows.items()):
         old = repo.get_active_run(key)
-        assert old["claim_epoch"] == 1 and old["status"] == ("running" if not i else "claimed")
-        current = repo.claim_run(key, now=1013, lease_seconds=60, wake_signal_id=rows[key][1])
         if not i:
-            assert current is None
+            assert old["claim_epoch"] == 1 and old["status"] == "running"
+            assert repo.claim_run(key, now=1013, lease_seconds=60, wake_signal_id=wake) is None
             continue
-        assert current["claim_epoch"] == 2
-        assert not repo.release_run_claim(key, old["claim_id"], now=1014)
-        assert repo.claim_run(key, now=1015, lease_seconds=60) is None
-
-
-@pytest.mark.parametrize("kind", ("main", "user"))
-def test_due_page_accounts_for_own_completions(tmp_path, kind, monkeypatch):
-    import time
-
-    from agent_py_agent.agent.scheduler.service import due_claim_page
-
-    counts = []
-    for n in (300, 3000):
-        repo, service, signals = _due_group(tmp_path / str(n), kind, n)
-        assert repo._advance_history_index_slice(deadline=time.monotonic() + 2)["complete"]
-        history = []
-        lookup = repo._history_terminal_runs
-
-        def locate(store, **options):
-            history.append(1)
-            return lookup(store, **options)
-
-        with monkeypatch.context() as patch, due_claim_page(service, signals, now=1011, ready=lambda s: True):
-            patch.setattr(repo, "_history_terminal_runs", locate)
-            for i, signal in enumerate(signals):
-                at = 1011 + i * 3
-                claim = service.claim_wake(signal, now=at, lease_seconds=60).claim
-                repo.mark_run_running(claim.run_id, claim.claim_id, now=at + 1)
-                assert service.finish(claim, status="done", now=at + 2)["run_id"] == claim.run_id
-            counts.append(len(history))
-        assert all(repo.get_active_run(signal.root_task_id) is None for signal in signals)
-    assert counts == [1, 1], counts
-
-
-@pytest.mark.parametrize("kind", ("main", "user"))
-def test_due_page_foreign_terminal_before_handoff(tmp_path, kind):
-    from agent_py_agent.agent.scheduler import repository
-    from agent_py_agent.agent.scheduler.service import due_claim_page
-
-    repo, service, signals = _due_group(tmp_path, kind, 3000)
-    first, second, third = signals[:3]
-    other = _other_writer(repo)
-    with due_claim_page(service, signals, now=1011, ready=lambda s: True):
-        assert service.claim_wake(first, now=1011, lease_seconds=60).claim is not None
-        old = other.get_active_run(second.root_task_id)
-        assert old["status"] == "claimed"
-        # 对端已经追加终态，在移除原账的活动行之前退出。
-        terminal = repository._terminal_run_payload(old, repository.SchedulerRunFinish(status="done", now=1012), now=1012)
-        other._history_index.append([terminal])
-        assert service.claim_wake(second, now=1013).claim is None
-        assert repo.get_active_run(second.root_task_id) is None
-        assert service.claim_wake(third, now=1014).claim.claim_id == other.get_active_run(third.root_task_id)["claim_id"]
-
-
-@pytest.mark.parametrize("kind", ("main", "user"))
-def test_due_page_renewal_before_handoff(tmp_path, kind):
-    from agent_py_agent.agent.scheduler.service import due_claim_page
-
-    repo, service, signals = _due_group(tmp_path, kind, 3000)
-    first, second, rebound, ended, parked = signals
-    with due_claim_page(service, signals, now=1011, ready=lambda s: s != parked):
-        # 信封换代和历史先落、活动副本尚在的情况不能顺便取得领取。
-        from agent_py_agent.agent.scheduler import repository
-
-        repo.attach_wake_signal(rebound.root_task_id, "wake_new")
-        terminal = repository._terminal_run_payload(repo.get_active_run(ended.root_task_id),
-                                                   repository.SchedulerRunFinish(status="done", now=1011), now=1011)
-        repo._history_index.append([terminal])
-        assert service.claim_wake(first, now=1011, lease_seconds=1).claim is not None
-        for signal in (rebound, ended, parked):
-            assert repo.get_active_run(signal.root_task_id)["status"] == "queued"
-        other = _other_writer(repo)
-        old = other.get_active_run(second.root_task_id)
-        assert old["claim_expires_at"] == 1012
-        claim = service.claim_wake(second, now=1013, lease_seconds=60).claim
-        assert claim.claim_id == old["claim_id"]
-        assert other.get_active_run(claim.run_id)["claim_expires_at"] == 1073
-        assert service.claim_wake(ended, now=1013).claim is None
-        assert repo.get_active_run(ended.root_task_id) is None
+        assert old["claim_epoch"] == 0 and old["status"] == "queued" and not old["claim_id"]
+        current = repo.claim_run(key, now=1013, lease_seconds=60, wake_signal_id=wake)
+        assert current["claim_epoch"] == 1
+        assert repo.claim_run(key, now=1014, lease_seconds=60, wake_signal_id=wake) is None
 
 
 @pytest.mark.parametrize("kind", ("main", "user"))
