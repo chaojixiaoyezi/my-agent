@@ -23,6 +23,7 @@ from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.kept_file_families import FAMILIES
 from agent_py_agent.agent.user_space.storage_migration import foreground_activity, is_speaking
 from agent_py_agent.cli import kept_export
+from agent_py_agent.cli import supervisor as supervisor_cli
 
 KEPT_VIEW = False
 _TALKS = "workspace/runtime/workspaces/main-0123456789ab/conversations"
@@ -382,6 +383,31 @@ def test_who_waits_for_the_start_sees_how_far_it_is(tmp_path, capsys):
         paths.heartbeat.write_text(json.dumps({"pid": pid, "status": "starting", **({"starting_note": note} if note else {})}))
         progress.show(None)
     assert capsys.readouterr().out.splitlines() == ["共 28 步，做完了 3 步", "共 28 步，做完了 9 步"]
+
+
+def test_start_all_waits_as_long_as_the_gateway_says_it_is_starting(monkeypatch):
+    """升级后的第一次启动比平常久：网关自己还在报“正在启动”，start-all 就接着等，等到了才去启动飞书适配器。"""
+    looks = []
+
+    class Watch:
+        def __init__(self, *_args, **_kwargs):
+            self.starts_for = 5
+
+        def gateway_is_still_starting(self):
+            looks.append("starting")
+            return len(looks) < self.starts_for
+
+        def _is_gateway_healthy(self):
+            return len(looks) >= healthy_after
+
+    monkeypatch.setattr(supervisor_cli, "GatewaySupervisor", Watch)
+    monkeypatch.setattr(supervisor_cli.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(supervisor_cli, "get_running_pid_report", lambda *_args, **_kwargs: SimpleNamespace(pid=7, load_error=None))
+    agent, healthy_after = SimpleNamespace(config=SimpleNamespace(config_path="agent.yaml")), 4
+    assert supervisor_cli._wait_for_gateway_ready(SimpleNamespace(pid="pid"), agent, timeout=0) == (7, True)
+    looks.clear()
+    healthy_after = 9  # 不再报“正在启动”，也没有好：照旧到点就说没起来
+    assert supervisor_cli._wait_for_gateway_ready(SimpleNamespace(pid="pid"), agent, timeout=0) is None and len(looks) == 5
 
 
 def _old_tokens(home, turns=3):
