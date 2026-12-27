@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import time
 from collections.abc import Iterable, Mapping
@@ -203,6 +204,15 @@ class _RecoveryObservation:
     rebase_pending: bool = False
 
 
+def _live_local_claim(batch, key, current):
+    if batch is None or key in batch.history[1]:
+        return False
+    run = batch.runs.get(key)
+    return (isinstance(run, Mapping) and run.get("status") in ("claimed", "running")
+            and run.get("runner_pid") == os.getpid() and type(run.get("claim_expires_at")) in (int, float)
+            and run["claim_expires_at"] > current)
+
+
 def recover_run_page(repository, *, current, page):
     """逐键保留完成的读取、进程观察与编码，再原子核验并结算。"""
     from .repository import SchedulerTickBudgetExhausted
@@ -220,11 +230,15 @@ def recover_run_page(repository, *, current, page):
         return []
     recovered = []
     sweep = page.after
+    prepared = None
     while candidates and not page.expired():
         try:
-            if sweep.draft is None and not _prepare_recovery_batch(repository, page, candidates):
-                break
             key = candidates[0]
+            # 只复用同页本机活租约的观察。可能做死亡恢复的行、续片和提交后仍先重查历史。
+            if sweep.draft is None and (prepared is not sweep.inputs or not _live_local_claim(prepared, key, current)):
+                if not _prepare_recovery_batch(repository, page, candidates):
+                    break
+                prepared = sweep.inputs
             completed, changed = _recover_key(repository, key, current, page)
         except SchedulerTickBudgetExhausted:
             break
@@ -233,6 +247,7 @@ def recover_run_page(repository, *, current, page):
         page.examined = 1
         page.complete_keys()
         if changed:
+            prepared = None
             recovered.append(key)
         page.examined = 0
     if not candidates:
@@ -250,7 +265,8 @@ def _prepare_recovery_batch(repository, page, candidates):
     if batch is not None and batch.history is not None and batch.history[0] == stamp:
         return True
     if batch is None or batch.history is not None:
-        source = repository._tick_store_source()
+        # 这一页已读过的原账只供观察。提交前仍由 _recover_key 在原写锁下核代次、历史和续租。
+        source = repository._tick_discovery_source(page, asset_lock=True)
         selected = {key: source.store["runs"].get(key) for key in candidates}
         claims = {
             key: str(row.get("claim_id") or "") for key, row in selected.items()
@@ -264,7 +280,7 @@ def _prepare_recovery_batch(repository, page, candidates):
     from .repository import _STORE_PROJECTION_MAX_ROWS_COUNT
     proof = repository._history_maintenance_complete
     reusable = (stamp is not None and proof is not None and time.monotonic() < proof[1]
-                and repository._history_index.maintenance_stamp() == proof[0])
+                and repository._history_index.planning_stamp(repository._tick_history_info()) == proof[0])
     identity = (batch.source.generation, stamp, proof) if reusable else None
     previous = repository._recovery_history_absent
     known = previous[1] if identity is not None and previous and previous[0] == identity else frozenset()

@@ -4938,9 +4938,11 @@ def _ready_background_thread_ids(
     current: float,
     limit: int = 0,
     deadline: float | None = None,
+    active_threads: Iterable[str] = (),
 ) -> tuple[str, ...]:
     ready: list[str] = []
-    seen: set[str] = set()
+    # 已经在跑的会话不再占本次就绪名额，下一次由调用者重新给出在途集合。
+    seen = set(active_threads)
 
     def append(thread_id: object, task_id: object = "", *, retirement=False, wake=None) -> None:
         normalized = str(thread_id or "").strip()
@@ -5498,9 +5500,12 @@ class _BackgroundSchedulerThreadLaneMixin:
         now: float | None = None,
         limit: int = 0,
         deadline: float | None = None,
+        active_threads: Iterable[str] = (),
     ) -> tuple[str, ...]:
         current = now if now is not None else __import__("time").time()
-        return _ready_background_thread_ids(self, current=current, limit=max(0, int(limit)), deadline=deadline)
+        return _ready_background_thread_ids(
+            self, current=current, limit=max(0, int(limit)), deadline=deadline, active_threads=active_threads,
+        )
 
     # 函数用途: 只有各步骤上次都已收尾且本次仍未到期，才允许网关略过整轮空规划。
     def gateway_step_idle(self, now: float) -> bool:

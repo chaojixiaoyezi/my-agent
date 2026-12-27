@@ -397,7 +397,7 @@ def _visits(scheduler, clock, *, discovery_running):
             scheduler._advance_wake_reconcile(now=now, deadline=deadline)
 
     # 函数用途: 让规划器面对相同的空车道。
-    def ready(*, now, limit, deadline):
+    def ready(*, now, limit, deadline, active_threads=()):
         return ()
 
     scheduler.prepare_tick = prepare

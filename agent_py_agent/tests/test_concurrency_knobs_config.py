@@ -228,7 +228,7 @@ class _ReadyBackgroundScheduler:
     def prepare_tick(self, *, now, include_orphan_supervision, deadline):
         assert include_orphan_supervision is False
 
-    def ready_thread_ids(self, *, now, limit, deadline):
+    def ready_thread_ids(self, *, now, limit, deadline, active_threads=()):
         self.limits.append(limit)
         return self.rows[:limit]
 

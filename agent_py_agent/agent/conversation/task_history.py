@@ -154,7 +154,7 @@ def _ensure_member(thread_path, thread, task_id):
             manifest = _read(root, ('index.json',))
     member = _read_member(root, task_id)
     if _member_visible(member, manifest, task_id):
-        return manifest, member
+        return manifest, member, None
     position = manifest['count']
     page_path = root / 'pages' / f'{position // PAGE_SIZE}.json'
     page = _read(root, ('pages', page_path.name)) or []
@@ -167,7 +167,7 @@ def _ensure_member(thread_path, thread, task_id):
     write_private_json_file_atomic_unlocked(root.joinpath(*_member_parts(task_id)), member)
     manifest = {**manifest, 'count': position + 1, 'generation': manifest.get('generation', 0) + 1}
     write_private_json_file_atomic_unlocked(root / 'index.json', manifest)
-    return manifest, member
+    return manifest, member, page
 
 
 # 函数用途: 绑定和状态更新在同一线程锁内复用这一次的清单和成员，不跨调用保留。
@@ -184,9 +184,15 @@ def add_and_recent(thread_path, thread, task_id, link):
         ids = tuple(dict.fromkeys((*thread.task_ids, *thread.active_task_ids, task_id)))
         if len(ids) <= PAGE_SIZE and _read(history_root(thread_path), ('index.json',)) is None:
             return ids, 0
-    manifest, member = _ensure_member(thread_path, thread, task_id)
+    manifest, member, tail = _ensure_member(thread_path, thread, task_id)
     start = max(0, manifest["count"] - PAGE_SIZE)
-    rows, _ = _page_rows(history_root(thread_path), manifest, start, PAGE_SIZE, False, False, {task_id: member})
+    # 清理可能写完删除标记就中断，旧窗口仍记着这个编号。新任务首次入窗必须核对最近一页，
+    # 只有同一任务后续改状态才沿用已展示的成员。查询和执行始终核对原件。
+    displayed = frozenset()
+    if tail is None and task_id in thread.task_ids and thread.task_history_version == 1 and not manifest.get("incomplete"):
+        displayed = frozenset(thread.task_ids) - {task_id}
+    rows, _ = _page_rows(history_root(thread_path), manifest, start, PAGE_SIZE, False, False,
+                         {task_id: member}, displayed=displayed, tail=tail)
     return rows, 1
 
 
@@ -222,25 +228,26 @@ def page(thread_path: Path, thread, *, cursor: int = 0, limit: int = PAGE_SIZE, 
 
 
 # 函数用途: 从同一份清单取页，已读成员仍按位置、代次和删除标记核对。
-def _page_rows(root, manifest, cursor, limit, with_positions, once_per_step, known):
+def _page_rows(root, manifest, cursor, limit, with_positions, once_per_step, known, *, displayed=(), tail=None):
     count = manifest['count']
     stop = min(count, cursor + limit)
     result = []
     position = cursor
     while position < stop:
         number = position // PAGE_SIZE
-        rows = _read(root, ('pages', f'{number}.json'), once_per_step=once_per_step)
+        rows = (tail if tail is not None and number == (count - 1) // PAGE_SIZE
+                else _read(root, ('pages', f'{number}.json'), once_per_step=once_per_step))
         if rows is None:
             raise ValueError('任务历史分页缺失')
         end = min(stop, (number + 1) * PAGE_SIZE)
         chunk = tuple(enumerate(rows[position % PAGE_SIZE:position % PAGE_SIZE + end - position], position))
         records = {key: known[key] if key in known else _read(root, _member_parts(key), once_per_step=once_per_step)
-                   for _, key in chunk}
+                   for _, key in chunk if key not in displayed}
         missing = [identifier for identifier, record in records.items() if record is None]
         if missing:
             records.update(_packed_members(root, missing))
         for slot, identifier in chunk:
-            if _member_visible(records.get(identifier), manifest, identifier, position=slot):
+            if identifier in displayed or _member_visible(records.get(identifier), manifest, identifier, position=slot):
                 result.append((slot, identifier) if with_positions else identifier)
         position = end
     return tuple(result), stop if stop < count else None

@@ -13,6 +13,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from operator import methodcaller
 from typing import Any
@@ -39,6 +40,7 @@ from .repository import (
     SchedulerRunFinish,
     SchedulerStateError,
     round_not_started,
+    scheduler_job_thread_ids,
 )
 
 _SCHEDULER_WAKE_REASON = "scheduled_job_due"
@@ -310,8 +312,8 @@ class SchedulerService:
         summary = repo._last_tick_idle_summary
         if summary is None:
             return
-        generation, has_jobs, can_idle, min_due = summary
-        if not can_idle or not self._supervision_clean(generation):
+        generation, has_jobs, min_due = summary.generation, summary.has_jobs, summary.min_due
+        if not summary.can_idle or not self._supervision_clean(generation):
             return
         if (has_jobs
                 and self.__dict__.get("round_supervision") is not None
@@ -346,14 +348,43 @@ class SchedulerService:
     def has_schedule_book(self) -> bool:
         return self.repository._fast_store_stat_signature() is not None
 
+    def _closed_schedule_idle(self, progress, repo, now):
+        summary = repo._last_tick_idle_summary
+        if (summary is None or not summary.closed or now >= summary.min_due
+                or progress.pending() or progress.cancel_retries or progress.settle_retries
+                or repo._monitor_aliases_deferred or time.monotonic() >= progress._attention_scan_after
+                or repo._round_check_hint != (summary.generation, 0.)
+                or not self._supervision_clean(summary.generation)):
+            return False
+        # 供应退避存在内存里，上一轮欠发的答复在唤醒队列里。单看最后结清的任务无法排除它们。
+        try:
+            committed = repo._active_committed_generation()
+            if (committed is None or committed.generation != summary.generation
+                    or progress._has_pending_asset_batch(repo) or progress._has_pending_recovery_intent(repo)
+                    or progress._history_idle_token(repo) is None):
+                return False
+            supervisor = self.__dict__.get("round_supervision")
+            if supervisor is not None and supervisor.provider_ready_at is not None:
+                if any(supervisor.provider_ready_at(thread) > now for job in committed.frozen_store["jobs"].values()
+                       for thread in scheduler_job_thread_ids(job)):
+                    return False
+            with closing(self.conversation_store.wakes.planning_pending_cursor()) as cursor:
+                if cursor.page(limit=1, deadline=progress._attention_scan_after) or not cursor.done or cursor.had_read_error:
+                    return False
+            return repo._last_tick_idle_summary is summary
+        except (OSError, sqlite3.Error):  # keep: 判空读失败时仍派原调度阶段，沿原错误码和退避报告具体故障。
+            return False
+
     def _verify_service_idle_state(self, progress, *, now: float) -> bool:
         state = self.__dict__.get("_service_idle_state")
         repo = self.repository
-        if state is None or not isinstance(repo, SchedulerRepository):
+        if not isinstance(repo, SchedulerRepository):
             return False
-        store_stat, mutation_seq, history_token, min_due, attention_seen, has_jobs, generation = state
-        if (repo._inproc_mutation_seq != mutation_seq
-                or progress.pending()
+        if state is None or repo._inproc_mutation_seq != state[1]:
+            self._service_idle_state = None
+            return self._closed_schedule_idle(progress, repo, now)
+        store_stat, _, history_token, min_due, attention_seen, has_jobs, generation = state
+        if (progress.pending()
                 or progress.cancel_retries
                 or progress.settle_retries
                 or repo._monitor_aliases_deferred

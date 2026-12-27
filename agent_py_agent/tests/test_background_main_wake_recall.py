@@ -348,7 +348,7 @@ def test_blocked_base_tick_does_not_starve_scoped_owner_tick() -> None:
             preparation_modes.append(include_orphan_supervision)
             return None
 
-        def ready_thread_ids(self, *, now=None, limit=0, deadline=None):
+        def ready_thread_ids(self, *, now=None, limit=0, deadline=None, active_threads=()):
             return ("thread-base",)
 
         def tick_thread(self, thread_id, *, now=None):
@@ -364,7 +364,7 @@ def test_blocked_base_tick_does_not_starve_scoped_owner_tick() -> None:
             preparation_modes.append(include_orphan_supervision)
             return None
 
-        def ready_thread_ids(self, *, now=None, limit=0, deadline=None):
+        def ready_thread_ids(self, *, now=None, limit=0, deadline=None, active_threads=()):
             return ("thread-owner",)
 
         def tick_thread(self, thread_id, *, now=None):
@@ -426,7 +426,7 @@ def test_blocked_thread_does_not_starve_sibling_thread_for_same_owner() -> None:
             assert include_orphan_supervision is False
             return None
 
-        def ready_thread_ids(self, *, now=None, limit=0, deadline=None):
+        def ready_thread_ids(self, *, now=None, limit=0, deadline=None, active_threads=()):
             return ("thread-long", "thread-child-finished")
 
         def tick_thread(self, thread_id, *, now=None):

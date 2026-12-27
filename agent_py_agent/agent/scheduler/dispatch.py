@@ -294,13 +294,15 @@ class SchedulerTickProgress:
         return hint
 
     def _has_pending_asset_batch(self, repo) -> bool:
+        from ..assets import asset_root_lock_held
         from ..assets.workspace_assets import _BATCH_FILE
         from ..common.nofollow_fs import regular_file_exists_beneath
 
         if repo._foreign_asset_batch_visible():
             return True
         root = getattr(repo, "root", None)
-        if root is not None and root.parts[-2:] == ("data", "scheduler"):
+        # 只有正持有根锁时，前一眼才略过了自己的在途批量。
+        if root is not None and root.parts[-2:] == ("data", "scheduler") and asset_root_lock_held(root.parent.parent):
             return regular_file_exists_beneath(root.parent.parent, (_BATCH_FILE,))
         return False
 
@@ -425,12 +427,12 @@ class SchedulerTickProgress:
         store_path = getattr(repo, "store_path", None)
         if not callable(claim_gen) or hist_index is None or source is None or store_path is None:
             return
-        if self._has_pending_asset_batch(repo) or self._has_pending_recovery_intent(repo):
-            return
         store = source.store
         generation = getattr(source, "generation", None)
         if (store.get("runs") or generation is None or not self._retry_idle(generation)
                 or not self._supervision_idle(service, repo, generation)):
+            return
+        if self._has_pending_asset_batch(repo) or self._has_pending_recovery_intent(repo):
             return
         min_due = math.inf
         # The ordinary bounded attention sweep already visited these tombstones. Never

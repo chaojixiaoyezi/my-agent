@@ -18,7 +18,7 @@ from functools import partial
 from itertools import islice
 from pathlib import Path
 
-from ..common import nofollow_fs
+from ..common import nofollow_fs, step_looks
 from ..common.cache_freshness import cache_stat_signature, wal_stat_signature
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
@@ -263,21 +263,35 @@ class SchedulerHistoryCheckpoint:
 class SchedulerHistoryIndex:
     # LLM: 只建本owner同目录的投影；SQLite文件私有创建，拒绝链接及非常规文件。
     # 函数用途: 初始化可重建索引，不读取历史正文。
-    def __init__(self, source: Path, owner: dict, parser, *, read_only: bool = False):
+    def __init__(self, source: Path, owner: dict, parser, *, read_only: bool = False, on_indexed=None):
         self.source, self.owner, self.parser = Path(source), dict(owner), parser
+        self._on_indexed = on_indexed
         # schema随文件名定版：旧版本仍打开原文件，本版本从不原地ALTER它，回滚后旧写者不会遇到多出的列。
         self.path = self.source.with_suffix(".index.v2.sqlite3")
         self.legacy_path = self.source.with_suffix(".index.sqlite3")
         if not read_only:
             self._install()
 
-    def maintenance_stamp(self):
+    def planning_stamp(self, source_info):
+        """同一步的恢复和维护共享索引代次。历史文件本身每次现看，写入、提交后核对不用这里。"""
+        if source_info is None or not stat.S_ISREG(source_info.st_mode) or source_info.st_nlink != 1:
+            return None
+        family = SchedulerHistoryIndex.planning_stamp, self.path
+        source = cache_stat_signature(source_info)
+        stamp = step_looks.known_record(family, source)
+        if stamp is None:
+            stamp = self.maintenance_stamp(source_info=source_info)
+            if stamp is not None:
+                step_looks.remember_record(family, source, stamp)
+        return stamp
+
+    def maintenance_stamp(self, *, source_info=None):
         """只复用已完成的维护；规范历史、索引或 SQLite 事务文件变更都重新核实。"""
         stamps = []
         for path in (self.source, self.path, self.path.with_name(self.path.name + '-wal'),
                      self.path.with_name(self.path.name + '-journal')):
             try:
-                info = path.lstat()
+                info = source_info if path == self.source and source_info is not None else path.lstat()
             except FileNotFoundError:
                 if path in (self.source, self.path):
                     return None
@@ -360,6 +374,7 @@ class SchedulerHistoryIndex:
         with conn:
             if self._schema_status(conn)[0]:
                 return
+            step_looks.forget_records((SchedulerHistoryIndex.planning_stamp, self.path))
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
             complete, partial = self._schema_status(conn)
@@ -518,6 +533,7 @@ class SchedulerHistoryIndex:
     # LLM: 进度与本批行在同一个SQLite事务提交；失败不能提前消费旧游标。
     # 函数用途: 发布新的已回放位置及来源指纹。
     def _save(self, conn, state):
+        step_looks.forget_records((SchedulerHistoryIndex.planning_stamp, self.path))
         conn.execute("INSERT INTO history_state(key,payload) VALUES('progress',?) "
                      "ON CONFLICT(key) DO UPDATE SET payload=excluded.payload", (json.dumps(state, ensure_ascii=False),))
 
@@ -557,6 +573,7 @@ class SchedulerHistoryIndex:
     def append(self, records, *, deadline=None, source_proof=None):
         if not records:
             return
+        step_looks.forget_records((SchedulerHistoryIndex.planning_stamp, self.path))
         if source_proof is not None:
             self._append_bounded(records, deadline, source_proof[0])
             return
@@ -626,7 +643,13 @@ class SchedulerHistoryIndex:
             with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 state, start, position = self._index_appended_rows(conn, records, sealed)
-                self._save_append(conn, state, start, position)
+                clean = (self._on_indexed is not None and state.get("legacy_retired") and not state.get("stale")
+                         and not state.get("rebuilding") and self._complete(state, sealed)
+                         and self._schema_status(conn)[0])
+                appended = self._save_append(conn, state, start, position)
+            # 索引已经提交且连接已关闭。只有连续追加到末尾、没有旧代待清的结果才交给维护拍。
+            if clean and self._complete(state, appended):
+                self._on_indexed(tuple(sealed["stamp"]), tuple(state["stamp"]))
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
             self._report_deferred_append(records, exc)
 
@@ -642,9 +665,11 @@ class SchedulerHistoryIndex:
         if state["cursor"] == start and not state.get("pending") and not state.get("skipping"):
             state["cursor"] = position
             state.pop("rebuilding", None)
-        state.update(_snapshot(self.source))
+        appended = _snapshot(self.source)
+        state.update(appended)
         self._save(conn, state)
         conn.commit()
+        return appended
 
     def _report_deferred_append(self, records, exc):
         logger.warning("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended rows=%d path=%s error=%s",

@@ -56,6 +56,7 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     open_readonly_file_beneath,
     regular_file_exists_beneath,
+    stat_regular_file_beneath,
 )
 from ..common.process_identity import linux_process_exited
 from ..io.projection_read_error import ProjectionReadUnavailableError
@@ -114,6 +115,7 @@ from .monitor_attention import (
     record_model_choice,
     record_pickup,
     retired_space_monitor,
+    retryable_notices,
     update_attention_due,
 )
 from .monitor_state import (
@@ -1525,7 +1527,7 @@ class _SchedulerReservationOperations:
             if page.expired():
                 return []
             if sweep.inputs is None:
-                source = self._tick_store_source(asset_lock=False)
+                source = self._tick_discovery_source(page)
                 sweep.inputs = (
                     source, source.editable_rows(),
                     self._tick_active_runs(source, {candidate_job(key) for key in candidates}),
@@ -2549,6 +2551,15 @@ class _SchedulerRunOperations:
                     for run in selected]
         return deepcopy(selected), sorted(set(errors))
 
+    def _advance_indexed_history(self, before, after):
+        prior = self._history_maintenance_complete
+        if prior is None or prior[0][0] != before or time.monotonic() >= prior[1]:
+            return
+        # 只推进已经证明干净的原索引，不能因连续有写入就推迟原来约定的定期复核。
+        published = self._history_index.maintenance_stamp()
+        if published and published[0] == after and published[1][:2] == prior[0][1][:2]:
+            self._history_maintenance_complete = published, prior[1]
+
     # LLM: 显式维护入口保持原契约：每次恰好一批有界回填(≤256行/256KiB)，完整后才退役旧派生遗留；
     #      构造、恢复与读路径都不做；失败保留持久游标及不完整诊断，不妨碍其他原job判断。
     # 函数用途: 推进一批旧历史回填，读history/effect时不做这项工作。
@@ -2562,12 +2573,14 @@ class _SchedulerRunOperations:
     # 函数用途: 在调度后台拍内按片预算推进历史回填，不进入构造与启动恢复。
     def _advance_history_index_slice(self, *, deadline=None):
         try:
+            stamp = None
             if deadline is not None:
                 if time.monotonic() >= deadline:
                     return {"complete": False, "rows": 0, "bytes": 0}
-                if self._tick_history_is_new():
+                info = self._tick_history_info()
+                if info is None:
                     return {"complete": True, "rows": 0, "bytes": 0}
-            stamp = self._history_index.maintenance_stamp() if deadline is not None else None
+                stamp = self._history_index.planning_stamp(info)
             cached = self._history_maintenance_complete
             if stamp is not None and cached is not None and cached[0] == stamp and time.monotonic() < cached[1]:
                 return {"complete": True, "rows": 0, "bytes": 0, "cleanup_pending": False}
@@ -2638,9 +2651,9 @@ class _SchedulerRunOperations:
         """在未观察到在途批量且文件代次稳定时复用不可变快照。"""
         if self._foreign_asset_batch_visible():
             return None
-        stamp = _store_payload_stamp(self.store_path)
+        stamp = self._fast_store_stat_signature()
         hit = self._store_payload_cache_hit(stamp, readonly=True)
-        if hit is None or self._foreign_asset_batch_visible() or _store_payload_stamp(self.store_path) != stamp:
+        if hit is None or self._foreign_asset_batch_visible() or self._fast_store_stat_signature() != stamp:
             return None
         return self._with_claim_clock(hit, readonly=True) if include_clock else hit
 
@@ -2877,38 +2890,48 @@ def _thaw_store_payload(value):
     return value
 
 
-# LLM: 集中原解析/owner校验/配额锁顺序；缓存只交换引用与代次，不因缓存缺失推断运行结束。
-# 类用途: 提供调度账本读写、恢复、身份与同job活动运行检查。
+@dataclass(frozen=True)
+class _IdleSummary:
+    generation: str | None
+    has_jobs: bool
+    can_idle: bool = False
+    min_due: float = 0.0
+    closed: bool = False
+
+
 def _summarize_store_idle_eligibility(
-    generation: str | None, store: Mapping[str, Any],
-) -> tuple[str | None, bool, bool, float]:
+    generation: str | None, store: Mapping[str, Any], *, closed=False,
+) -> _IdleSummary:
     runs = store.get("runs") or {}
     jobs = store.get("jobs") or {}
     has_jobs = bool(jobs)
-    if runs:
-        return generation, has_jobs, False, 0.0
+    if runs or closed and (len(jobs) > STORAGE_LANE_SLICE_ENTRIES or store.get("health_due")
+                           or store.get("health_dispatch") or store.get("stall_batch")):
+        return _IdleSummary(generation, has_jobs)
     min_due = math.inf
     for job in jobs.values():
         if not isinstance(job, Mapping):
-            return generation, has_jobs, False, 0.0
-        if job.get("cancel_pending_run_ids"):
-            return generation, has_jobs, False, 0.0
+            return _IdleSummary(generation, has_jobs)
+        if job.get("cancel_pending_run_ids") or closed and retryable_notices(job, include_held=True):
+            return _IdleSummary(generation, has_jobs)
         if job.get("status") != "active":
             continue
         if job.get("event_source") or job.get("event_source_state") or job.get("rules"):
-            return generation, has_jobs, False, 0.0
+            return _IdleSummary(generation, has_jobs)
         due = job.get("next_run_at")
         if not isinstance(due, (int, float)) or isinstance(due, bool) or not math.isfinite(due) or due <= 0:
-            return generation, has_jobs, False, 0.0
+            return _IdleSummary(generation, has_jobs)
         backoff = job.get("backoff_until")
         effective = float(due)
         if isinstance(backoff, (int, float)) and not isinstance(backoff, bool) and math.isfinite(backoff):
             effective = max(effective, float(backoff))
         if effective < min_due:
             min_due = effective
-    return generation, has_jobs, True, min_due
+    return _IdleSummary(generation, has_jobs, True, min_due, closed)
 
 
+# LLM: 集中原解析/owner校验/配额锁顺序；缓存只交换引用与代次，不因缓存缺失推断运行结束。
+# 类用途: 提供调度账本读写、恢复、身份与同job活动运行检查。
 class _SchedulerStoreSupport:
     """Private owner-store parsing, locking, quota admission, and validation support."""
 
@@ -2927,10 +2950,12 @@ class _SchedulerStoreSupport:
 
     def _tick_store_source(self, *, asset_lock=True):
         """调度拍内复用一代原账本。选中记录修改前由原事务校验文件指纹。"""
-        cached = self._tick_source_candidate()
-        if (cached is not None and cached.committed_generation is None
-                and self._claim_store_generation() == cached.generation and self._bounded_store_source is cached):
-            return cached
+        cached = self._bounded_store_source
+        if cached is not None and cached.committed_generation is None:
+            cached = self._tick_source_candidate()
+            if (cached is not None and cached.committed_generation is None
+                    and self._claim_store_generation() == cached.generation and self._bounded_store_source is cached):
+                return cached
         committed = self._active_committed_generation()
         if committed is not None and not self._foreign_asset_batch_visible():
             if cached is not None and cached.committed_generation is committed:
@@ -2959,12 +2984,12 @@ class _SchedulerStoreSupport:
         self._last_tick_idle_summary = _summarize_store_idle_eligibility(generation, store)
         return source
 
-    def _tick_discovery_source(self, page):
+    def _tick_discovery_source(self, page, *, asset_lock=False):
         """仅供候选发现；消费、执行和变更不接收页内提示。"""
         source = getattr(page, "discovery", None)
         if source is not None and source is self._bounded_store_source and source.store["owner"] == self.owner:
             return source
-        return self._tick_store_source(asset_lock=False)
+        return self._tick_store_source(asset_lock=asset_lock)
 
     def _tick_store_view(self, page=None):
         if _SCHEDULER_TICK_DEADLINE.get() is None:
@@ -3034,11 +3059,6 @@ class _SchedulerStoreSupport:
         with lock:
             return self._store_payload_cache_epoch
 
-    def _current_committed_file_generation(self) -> str | None:
-        if _store_stat_key(self.store_path) is None:
-            return None
-        return self._claim_store_generation()
-
     @contextmanager
     def store_consumer_scope(self):
         """复用一次后台消费内的提交。最后一个消费者离开时撤掉大账本的强引用。"""
@@ -3057,20 +3077,22 @@ class _SchedulerStoreSupport:
     def _active_committed_generation(self) -> _CommittedStoreGeneration | None:
         with self._store_payload_cache_lock:
             published = self._committed_generation
+            summary = self._last_tick_idle_summary
         committed = published() if isinstance(published, weakref.ReferenceType) else published
         if committed is None:
             return None
-        valid = (
-            not committed.expired() and committed.owner == self.owner
-            and self._current_committed_file_generation() == committed.generation
-        )
-        # 正常提交会原子替换并更新 updated_at。同一时钟刻度内的外部等长原地写若恢复 mtime
-        # 且保留 updated_at，文件签名与尾部见证都无法立即识别。
-        if valid and not cache_entry_trustworthy(max(committed.stamp[3:])):
+        valid = not committed.expired() and committed.owner == self.owner
+        # 结清后可能直接判空。同一时钟刻度内的等长原地写可以连 updated_at 都不动，
+        # 所以对这批小账本逐字核对。核完仍查路径代次，防止打开以后又被换走。
+        if valid and summary is not None and summary.closed and summary.generation == committed.generation:
+            valid = _verify_committed_witness(self.root, self.store_path.name, committed.generation, (0, committed.content))
+        elif valid and not cache_entry_trustworthy(max(committed.stamp[3:])):
             valid = (
-                _verify_committed_witness(self.root, self.store_path.name, committed.generation, committed.write_witness)
-                and self._current_committed_file_generation() == committed.generation
+                self._fast_store_stat_signature() == committed.stamp
+                and _verify_committed_witness(self.root, self.store_path.name, committed.generation, committed.write_witness)
             )
+        if valid:
+            valid = self._claim_store_generation() == committed.generation
         with self._store_payload_cache_lock:
             if self._committed_generation is not published:
                 return None
@@ -3094,7 +3116,8 @@ class _SchedulerStoreSupport:
         committed = self._active_committed_generation()
         if committed is not None:
             copied = committed.frozen_store if readonly else _thaw_store_payload(committed.frozen_store)
-            if copied["owner"] != self.owner or self._current_committed_file_generation() != committed.generation:
+            # 只读返回的就是刚才核过的不可变引用。只有深复制才需要在复制后再查文件。
+            if copied["owner"] != self.owner or (not readonly and self._claim_store_generation() != committed.generation):
                 return None
             with lock:
                 valid = self._store_payload_cache_epoch == epoch
@@ -3340,7 +3363,7 @@ class _SchedulerStoreSupport:
             if source is None:
                 return False
             source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{source}"
-            old_size = clock.path.stat().st_size if clock.exists() else 0
+            old_size = clock.file_size() or 0
             raw = None
             if not old_size:
                 raw = self._load_store_unlocked(recover=False, include_clock=False)
@@ -3458,9 +3481,12 @@ class _SchedulerStoreSupport:
         return cache_stat_signature(st)
 
     def _claim_store_generation(self) -> str | None:
+        # 从已核实的父目录下取单链接普通文件的完整身份，避免另查路径时把两代拼在一起。
         try:
+            if os.name == "posix":
+                return json.dumps(cache_stat_signature(stat_regular_file_beneath(self.root, (self.store_path.name,))))
             stamp = cache_stat_signature(self.store_path.stat(follow_symlinks=False))
-        except FileNotFoundError:
+        except (FileNotFoundError, NoFollowPathError):  # absent: 缺失或链接均不能提供可用的调度账本代次。
             return None
         if not regular_file_exists_beneath(self.root, (self.store_path.name,)):
             return None
@@ -3479,7 +3505,7 @@ class _SchedulerStoreSupport:
         if round_checks is None:
             round_checks = watchdog.due_entries(store, compute_next_run)
         self._round_check_hint = (generation, round_checks[0][0] if round_checks else 0.)
-        exists = clock.exists()
+        old_size = clock.file_size()
         runs = store["runs"]
         # 拍内派发要为下一笔领取保留连续的时钟代次。拍外独立排队仍按原合同省去短连接。
         in_tick = _SCHEDULER_TICK_DEADLINE.get() is not None
@@ -3488,14 +3514,13 @@ class _SchedulerStoreSupport:
             if (sole is not None and sole["status"] == "queued" and sole.get("claim_epoch") == 0
                     and _round_checks_local_to_job(store, sole.get("job_id"))):
                 return
-        if not exists and not (in_tick and runs):
+        if old_size is None and not (in_tick and runs):
             has_claims = bool(components[1]) if components is not None else any(
                 isinstance(row, Mapping) and row.get("status") in {"claimed", "running"} for row in runs.values()
             )
             if not has_claims:
                 return
         source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{generation}"
-        old_size = clock.path.stat().st_size if exists else 0
         if not old_size:
             if admission is None:
                 return  # 批量恢复不隐式新建时钟账本，旧 claim 由下一写入拍播种。
@@ -3512,10 +3537,12 @@ class _SchedulerStoreSupport:
                     components=components,
                     round_checks=round_checks,
                     clock_delta=clock_delta,
+                    # 同一 BEGIN IMMEDIATE 内已取过时钟来源，提交前没有第二个写者。
+                    previous_source=previous_source,
                 )
                 if admission is not None:
                     size = clock.logical_bytes(conn)
-                    if previous_source is None or size > old_size:
+                    if previous_source is None or size > (old_size or 0):
                         admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
             conn.commit()
 
@@ -3760,10 +3787,29 @@ class _SchedulerStoreSupport:
             commit_bundle=bundle,
         )
 
+    def _carry_recovery_absence(self, bundle, committed):
+        """只沿本次提交未改变的历史匹配条件移交阴性结果。历史、索引与期限仍由恢复页现查。"""
+        previous = self._recovery_history_absent
+        base = bundle.base_generation
+        if (not previous or base is None or previous[0][0] != base.generation
+                or len(bundle.changed_runs) > STORAGE_LANE_SLICE_ENTRIES):
+            return
+        (_, stamp, proof), known = previous
+        for key in bundle.changed_runs:
+            if key not in known:
+                continue
+            old = base.due_state.run_parsed.get(key)
+            new = committed.due_state.run_parsed.get(key)
+            # 只有两边都是已校验的活跃记录才不涉及旧版 unknown 的代次匹配。
+            if (old is None or new is None or old["run_id"] != key
+                    or any(old.get(k) != new.get(k) for k in ("run_id", "job_id", "thread_id", "origin_thread_id"))):
+                return
+        self._recovery_history_absent = (committed.generation, stamp, proof), known
+
     def _install_committed_generation_unlocked(
-        self, store: dict[str, Any], prepared: _SchedulerStoreEncoding
+        self, store: dict[str, Any], prepared: _SchedulerStoreEncoding, *, closed=False,
     ) -> str | None:
-        generation = self._current_committed_file_generation()
+        generation = self._claim_store_generation()
         bundle = prepared.commit_bundle
         if (
             generation is None
@@ -3809,6 +3855,10 @@ class _SchedulerStoreSupport:
             jobs_map.mark_committed(frozen["jobs"], committed)
         if isinstance(runs_map, _TrackedTable):
             runs_map.mark_committed(frozen["runs"], committed, committed.due_state.runs_by_job)
+        self._carry_recovery_absence(bundle, committed)
+        # 只把本次确实写过终态、且一页可以查清的结果交给下一拍，大账继续按原游标推进。
+        summary = (_summarize_store_idle_eligibility(generation, frozen, closed=True)
+                   if closed and stamp[2] <= _STORE_PAYLOAD_CACHE_MAX_BYTES else None)
         tick_source = committed.tick_source() if _SCHEDULER_TICK_DEADLINE.get() is not None else None
         with self._store_payload_cache_lock:
             discarded = self._cached_store_entry, self._committed_generation, self._bounded_store_source
@@ -3819,6 +3869,7 @@ class _SchedulerStoreSupport:
                 else weakref.ref(committed)
             )
             self._bounded_store_source = tick_source
+            self._last_tick_idle_summary = summary
             self._store_payload_cache_epoch += 1
         del discarded
         return generation
@@ -3910,7 +3961,9 @@ class _SchedulerStoreSupport:
             capture_store_preimage(self.root)
         self._store_preimage_ready = True
         write_text_file_atomic_unlocked(self.store_path, store_blob)
-        generation = self._install_committed_generation_unlocked(store, prepared)
+        closed = (len(history_rows) == 1 and history_rows[0]["status"] == "done"
+                  and history_rows[0].get("delivery_status") != "pending")
+        generation = self._install_committed_generation_unlocked(store, prepared, closed=closed)
         clock_delta = prepared.commit_bundle.clock_delta if prepared.commit_bundle is not None else None
         # 拍内派发可省全局投影，不能让本地续租时钟和监督提示落后一代。
         if refresh_clock or not publish_due:
@@ -4196,13 +4249,14 @@ class _SchedulerStoreSupport:
 
         if len(runs) > page.limit:
             return False
-        if not self._tick_history_is_new():
+        info = self._tick_history_info()
+        if info is not None:
             proof = self._history_maintenance_complete
             absent = self._recovery_history_absent
             if (not proof or not absent or time.monotonic() >= proof[1]
                     or absent[0] != (generation, _history_file_stamp(self.history_path), proof)
                     or not absent[1].issuperset(runs)
-                    or self._history_index.maintenance_stamp() != proof[0]):
+                    or self._history_index.planning_stamp(info) != proof[0]):
                 return False
         renewed = _read_recovery_claims(
             self, runs, {key: row["claim_id"] for key, row in runs.items()}, deadline=page.deadline,
@@ -4211,16 +4265,19 @@ class _SchedulerStoreSupport:
                    for row in renewed.values())
 
     def _tick_history_is_new(self):
+        return self._tick_history_info() is None
+
+    def _tick_history_info(self):
         try:
-            self.history_path.lstat()
+            info = self.history_path.lstat()
         except FileNotFoundError as exc:
             if self._history_source_seen:
                 raise SchedulerHistoryIndexPending() from exc
-            return True
+            return None
         except OSError as exc:
             raise _history_read_error(exc) from exc
         self._history_source_seen = True
-        return False
+        return info
 
     def _advance_recovery_prefix(self, batch, *, deadline):
         """按现有尾段预算只核对恢复页的旧编号，完整读过且无命中才发表。命中仍由原索引核实终态。"""
@@ -4864,7 +4921,7 @@ class SchedulerRepository(
         self._history_prefixes = OrderedDict()
         self._bounded_store_source: _SchedulerStoreSource | None = None
         self._inproc_mutation_seq = 0
-        self._last_tick_idle_summary: tuple[str | None, bool, bool, float] | None = None
+        self._last_tick_idle_summary: _IdleSummary | None = None
         self._monitor_aliases_deferred = False
         self._history_read_index: OwnerReadIndex | None = None
         self._history_source_parts: tuple[str, ...] = ()
@@ -4882,7 +4939,8 @@ class SchedulerRepository(
         if initialize_storage:
             ensure_private_dir(self.root)
         # 只读状态入口不创建目录或历史投影；执行入口的回填仍由后台调度拍推进。
-        self._history_index = (SchedulerHistoryIndex(self.history_path, self.owner, self._parse_run)
+        self._history_index = (SchedulerHistoryIndex(self.history_path, self.owner, self._parse_run,
+                                                    on_indexed=self._advance_indexed_history)
                                if initialize_storage else None)
 
     def dispose_ephemeral_runtime_references(self) -> None:
