@@ -1103,7 +1103,7 @@ class SubAgentPersistenceService:
         )
 
     # 函数用途: 旧失败首次读规范记录，非供应失败随页签收，读坏或未提交的记录不签收。
-    def supply_failures_report(self):
+    def supply_failures_report(self, *, review_stamps=None):
         if self.workspace_has_no_subagents(verify_disk=False):
             return SubAgentListRunsReport(coverage="complete", complete=True)
         identity = self._run_index_identity()
@@ -1128,6 +1128,8 @@ class SubAgentPersistenceService:
                     continue
                 if known_failure_type(task.failure_type) in PROVIDER_SUPPLY_FAILURE_TYPES:
                     runs.append(task)
+                    if review_stamps is not None:
+                        review_stamps[task.id] = selected[task.id]
                 else:
                     checked.append((task.id, selected[task.id]))
             self._require_run_index_identity(identity)
