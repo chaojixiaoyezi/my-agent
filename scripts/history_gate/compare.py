@@ -14,6 +14,35 @@ if __name__ == "__main__":
 from scripts.history_gate.counter import QUESTIONS
 
 
+def read_limits(path: Path) -> dict[str, int]:
+    """所有正式窗口只能各出现一次，缺行不能令该项免检。"""
+    limits = {}
+    with path.open(encoding="utf-8", newline="") as file:
+        rows = csv.reader(file, delimiter="\t")
+        if next(rows, None) != ["窗口", "1×调用上限"]:
+            raise ValueError(f"{path} 表头应为窗口和 1×调用上限，以制表符分隔")
+        for row in rows:
+            if len(row) != 2 or row[0] in limits or not row[1].isdecimal():
+                raise ValueError(f"{path} 第 {rows.line_num} 行应为唯一窗口和非负整数，收到 {row!r}")
+            limits[row[0]] = int(row[1])
+    required = {*QUESTIONS, "idle"}
+    if limits.keys() != required:
+        raise ValueError(f"{path} 窗口缺失或多余，请检查 {sorted(limits.keys() ^ required)}")
+    return limits
+
+
+def check_limits(totals: dict, limits: dict[str, int], out: TextIO) -> int:
+    exceeded = False
+    for name, limit in limits.items():
+        actual = totals[name]
+        if actual > limit:
+            print(f"{name} 1× 实测 {actual} 次，超过上限 {limit}", file=out)
+            exceeded = True
+        elif actual * 100 < limit * 85:
+            print(f"{name} 1× 实测 {actual} 次，limit can be lowered to {(actual * 11 + 9) // 10}", file=out)
+    return int(exceeded)
+
+
 # 函数用途: 在各自阶段内累加每个位置和线程的合成计数，不读取路径或运行状态。
 def _tally(profile: dict) -> tuple[int, Counter]:
     size = profile["conversations"]

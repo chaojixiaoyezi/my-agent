@@ -17,7 +17,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.history_gate import make_home
-from scripts.history_gate.compare import write_comparison
+from scripts.history_gate.compare import check_limits, read_limits, write_comparison
 from scripts.history_gate.counter import QUESTIONS, CounterFile, compile_counter
 from scripts.history_gate.gateway import READ_FILES, gateway, isolate
 from scripts.history_gate.seed import answered, check_tools, gateway_errors, people
@@ -143,7 +143,7 @@ def measure(tree, cache, count, scale):
 def main():
     parser = make_home.options(__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--one-home", action="store_true", help="只建并测基准档")
+    mode.add_argument("--one-home", action="store_true", help="只建并测基准档，检查七个调用上限")
     mode.add_argument("--collect", type=int, choices=(1, 10), help=argparse.SUPPRESS)
     parser.add_argument("--max-extra-calls", type=int, default=32, help="各阶段每个位置和线程允许的绝对增量")
     args = parser.parse_args()
@@ -159,17 +159,19 @@ def main():
             subprocess.run([*python, make_home.__file__, *common, *flags], check=True)
         measure(tree, cache, count, args.collect)
         return 0
+    limits = read_limits(Path(__file__).with_name("limits.tsv"))
 
-    # 每档进程退出后才启动下一档。
+    # 每档进程退出后才启动下一档。基准档超限仍要完整采集十倍档，不能遮住增量。
     def collect(scale):
         subprocess.run([*python, __file__, *common, "--collect", str(scale)], check=True)
         profile = cache / f"profile-{args.conversations * scale}.json"
         return json.loads(profile.read_text(encoding="utf-8"))
 
     small = collect(1)
-    if args.one_home:
-        return 2 if small["log_errors"] else 0
-    return write_comparison(small, collect(10), args.max_extra_calls, sys.stdout)
+    exceeded = check_limits(small["totals"], limits, sys.stderr)
+    if not args.one_home:
+        return max(exceeded, write_comparison(small, collect(10), args.max_extra_calls, sys.stdout))
+    return 2 if small["log_errors"] else exceeded
 
 
 if __name__ == "__main__":
