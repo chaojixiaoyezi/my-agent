@@ -3,13 +3,17 @@ import time
 
 import pytest
 
+from agent_py_agent.agent.common.step_looks import one_step
+from agent_py_agent.agent.scheduler import repository
 from agent_py_agent.agent.conversation.store_wakes import WakePlanningCursor
 from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
 from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 from agent_py_agent.tests.test_m1_post_storm_quiet import BOTH
-from agent_py_agent.tests.test_scheduler_closed_tick import _running
-from agent_py_agent.tests.test_scheduler_pre_script_lane import monitor as monitor
-from agent_py_agent.tests.test_scheduler_round_cost import _history_case
+from agent_py_agent.tests.test_scheduler_closed_tick import _assert_dispatch, _running, _tick
+from agent_py_agent.tests.test_scheduler_pre_script_lane import _consume, _create, monitor as monitor
+from agent_py_agent.tests.test_scheduler_round_cost import _history_case, _other_writer
+
+histories = pytest.mark.parametrize(("kind", "n"), [(k, n) for k in ("main", "user") for n in (300, 3000)])
 
 
 @BOTH
@@ -45,7 +49,6 @@ def test_script_round_reads_definition_and_records_once(monitor, monkeypatch, n)
     from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.agent.workflows import run_summary_index
     from agent_py_agent.tests.test_hist_index import _append_history
-    from agent_py_agent.tests.test_scheduler_pre_script_lane import _consume, _create
 
     job = _create(monitor, output=False)
     _append_history(monitor.repo, job, n)
@@ -64,11 +67,7 @@ def test_script_round_reads_definition_and_records_once(monitor, monkeypatch, n)
     def observe(module, name):
         original = getattr(module, name)
 
-        def counted(*args, **kwargs):
-            calls.append(name)
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(module, name, counted)
+        monkeypatch.setattr(module, name, lambda *a, **kw: calls.append(name) or original(*a, **kw))
 
     observe(run_summary_index.RunSummaryIndex, "connection")
     observe(runtime_mixin, "_turn_skill_snapshot")
@@ -93,8 +92,7 @@ def test_script_round_reads_definition_and_records_once(monitor, monkeypatch, n)
     assert counts == [(1, 0, 1)] * 2, counts
 
 
-@BOTH
-@pytest.mark.parametrize("n", (300, 3000))
+@histories
 def test_one_path_batch_per_launch(tmp_path, kind, monkeypatch, n):
     from agent_py_agent.agent.agent_core.self_map_bootstrap import _script_runtime_options
     from agent_py_agent.agent.tooling import registry_workspace, write_boundary
@@ -108,11 +106,7 @@ def test_one_path_batch_per_launch(tmp_path, kind, monkeypatch, n):
     calls = []
     resolve = script_runner.resolve_protection_paths
 
-    def count(group):
-        calls.append(len(group))
-        return resolve(group)
-
-    monkeypatch.setattr(script_runner, "resolve_protection_paths", count)
+    monkeypatch.setattr(script_runner, "resolve_protection_paths", lambda g: calls.append(len(g)) or resolve(g))
     probes = []
     real = registry_workspace.real_path
     monkeypatch.setattr(registry_workspace, "real_path", lambda p: probes.append(p) or real(p))
@@ -139,22 +133,15 @@ def test_one_path_batch_per_launch(tmp_path, kind, monkeypatch, n):
     assert previous == [60] and calls == [60, 60], calls
 
 
-@BOTH
-@pytest.mark.parametrize("n", (300, 3000))
+@histories
 def test_step_connections_and_claim_witness(tmp_path, kind, monkeypatch, n):
     import sqlite3
-
-    from agent_py_agent.agent.common.step_looks import one_step
-    from agent_py_agent.agent.scheduler import repository
-    from agent_py_agent.tests.test_scheduler_round_cost import _other_writer
 
     _, repo, service, job = _history_case(tmp_path, kind, n)
     key, cid = _running(repo, service, job)
     due, clock = repo.due_index, repo._claim_clock
     calls = []
-    connect = sqlite3.connect
-    read = clock.connect
-    overlay = clock.apply_renewals
+    connect, read, overlay = sqlite3.connect, clock.connect, clock.apply_renewals
     verify = repository._verify_committed_witness
 
     def opened(path, *args, **kwargs):
@@ -181,14 +168,11 @@ def test_step_connections_and_claim_witness(tmp_path, kind, monkeypatch, n):
     assert counts == [1, 1, 1, 1], counts
 
 
-@BOTH
-@pytest.mark.parametrize("n", (300, 3000))
+@histories
 def test_step_read_loses_to_other_process(tmp_path, kind, n):
     import json
     import subprocess
     import sys
-
-    from agent_py_agent.agent.common.step_looks import one_step
 
     _, repo, _, job = _history_case(tmp_path, kind, n)
     row = repo.reserve_manual_run(job["job_id"], now=940)
@@ -218,14 +202,8 @@ sys.stdin.readline()
         assert repo.claim_run(key, now=now + 1, lease_seconds=120)["claim_epoch"] == 2
 
 
-@BOTH
-@pytest.mark.parametrize("n", (300, 3000))
+@histories
 def test_cold_planning_and_live_local_recovery(tmp_path, kind, monkeypatch, n):
-    from agent_py_agent.agent.common.step_looks import one_step
-    from agent_py_agent.agent.scheduler import repository
-    from agent_py_agent.tests.test_scheduler_closed_tick import _tick
-    from agent_py_agent.tests.test_scheduler_round_cost import _other_writer
-
     _, repo, service, job = _history_case(tmp_path, kind, n)
     key, cid = _running(repo, service, job)
     cold, calls = _other_writer(repo), []
@@ -237,11 +215,7 @@ def test_cold_planning_and_live_local_recovery(tmp_path, kind, monkeypatch, n):
             assert cold._tick_store_source().store["runs"][key]["claim_id"] == cid
             cold._release_tick_store_source()
     with monkeypatch.context() as patch:
-        def renew(*args, **kw):
-            calls.append("clock")
-            return apply(*args, **kw)
-
-        patch.setattr(repo._claim_clock, "apply_selected_renewals", renew)
+        patch.setattr(repo._claim_clock, "apply_selected_renewals", lambda *a, **kw: calls.append("clock") or apply(*a, **kw))
         # 初次回填完成后要先确认本页没有终态，随后四拍才有可复用的证明。
         assert not _tick(service, 953)
         assert key in repo._recovery_history_absent[1]
@@ -258,3 +232,33 @@ def test_cold_planning_and_live_local_recovery(tmp_path, kind, monkeypatch, n):
                 break
         assert repo.get_active_run(key) is None
     assert counts == [1, 0], counts
+
+
+@histories
+def test_idle_reads_only_intent_and_one_history_stamp(tmp_path, kind, n, monkeypatch):
+    from agent_py_agent.agent.runtime_db import recovery_guard
+
+    _, repo, service, job = _history_case(tmp_path, kind, n)
+    _running(repo, service, job)
+    progress, calls = service._tick_progress, []
+    stamp, probe = repo._history_index.maintenance_stamp, recovery_guard._look_at_database
+    monkeypatch.setattr(repo._history_index, "maintenance_stamp", lambda **k: calls.append("history") or stamp(**k))
+    monkeypatch.setattr(recovery_guard, "_look_at_database", lambda path: calls.append("db") or probe(path))
+    with recovery_guard.sqlite_wakeup():
+        for _ in range(4):
+            assert progress._history_idle_token(repo) is not None
+            assert not progress._has_pending_recovery_intent(repo)
+    assert calls == ["history"], calls
+
+
+@histories
+def test_history_yield_after_dispatch(tmp_path, kind, n, monkeypatch):
+    _, repo, service, job = _history_case(tmp_path, kind, n)
+    advance = repo._advance_history_index_slice
+
+    def exhausted(*, deadline):
+        monkeypatch.setattr(repo, "_advance_history_index_slice", advance)
+        return advance(deadline=time.monotonic())
+
+    monkeypatch.setattr(repo, "_advance_history_index_slice", exhausted)
+    _assert_dispatch(repo, service, _tick(service, 1002), job, 1002)

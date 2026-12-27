@@ -308,13 +308,12 @@ class SchedulerTickProgress:
 
     def _history_idle_token(self, repo):
         try:
-            is_new = getattr(repo, "_tick_history_is_new", None)
-            if callable(is_new) and is_new():
-                return ("new",)
-            hist_index = getattr(repo, "_history_index", None)
-            if hist_index is None:
+            if not isinstance(repo, SchedulerRepository):
                 return None
-            stamp = hist_index.maintenance_stamp()
+            info = repo._tick_history_info()
+            if info is None:
+                return ("new",)
+            stamp = repo._history_index.planning_stamp(info)
         except (OSError, SchedulerStateError):
             # 历史被清理或暂不可读，只撤销快路；由原历史阶段保留续点，不阻断其它阶段。
             return None
@@ -352,13 +351,12 @@ class SchedulerTickProgress:
         return generation if self._idle_store_generation(repo) == generation else None
 
     def _has_pending_recovery_intent(self, repo) -> bool:
-        from ..runtime_db.recovery_guard import runtime_db_recovery_pending
+        from ..runtime_db.recovery_guard import runtime_db_recovery_pending, sqlite_wakeup
 
-        for component in (getattr(repo, "_claim_clock", None), getattr(repo, "_history_index", None)):
-            path = getattr(component, "path", None)
-            if path is not None and runtime_db_recovery_pending(path):
-                return True
-        return False
+        # 判空只问恢复意图是否存在。现看标志，不预读借连接才用的库、抢救请求与代次锁。
+        with sqlite_wakeup(False):
+            return any(runtime_db_recovery_pending(component.path)
+                       for component in (repo._claim_clock, repo._history_index))
 
     def _supervision_idle(self, service, repo, generation):
         from .active_run_closeout import RoundSupervision
@@ -628,7 +626,11 @@ class SchedulerTickProgress:
                     self._phase_waits.pop(name, None)
                     self._held_log_at.pop(name, None)
                     if name == "history":
-                        self.history_pending = not result.get("complete", False)
+                        # 直接维护首次让片时续历史。唤醒可能刚在上一片交出，回到派发会重复交号。
+                        # 已经欠着的回填仍按原轮询让出，不能一直挡住新到期的任务。
+                        pending = not result.get("complete", False)
+                        page.resume_phase = direct_history and pending and not self.history_pending
+                        self.history_pending = pending
                     elif name == "dispatch":
                         ready_wake_ids.extend(result)
                     if page.resume_phase:
