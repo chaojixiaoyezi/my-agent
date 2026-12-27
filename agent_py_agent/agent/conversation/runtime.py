@@ -3730,9 +3730,10 @@ def _scheduled_wake_waits_for_user_turn(scheduler, signal, current):
             or scheduler.store.claims.foreground_blocks_background(signal.thread_id, current=current)):
         return False
     from ..scheduler.policy import queue_expired
+    from ..scheduler.service import reserved_for_wake
 
     run = repo.get_active_run(signal.root_task_id, include_clock=False)
-    if not (run and run["status"] == "queued"
+    if not (run and (run["status"] == "queued" or reserved_for_wake(scheduler.scheduler_service, run))
             and run["job_id"] == metadata.get("scheduler_job_id")
             and run["thread_id"] == signal.thread_id and run["wake_signal_id"] == signal.wake_signal_id
             and not run.get("started_at") and not run.get("cancel_requested_at")
@@ -3842,7 +3843,19 @@ def _consume_pending_wake_signals(
     wakes = scheduler.store.wakes
     wake_signals = wakes.pending(limit=0, thread_id=target_thread_id) if target_thread_id else wakes.pending(limit=0)
     _prefer_independent_due(wake_signals, current)
-    with user_input_lane_view():
+    from ..scheduler.service import due_claim_page
+
+    def ready(item):
+        return (not current_slice_stopping() and not current_slice_restart_parked()
+                and (not target_thread_id or item.thread_id == target_thread_id)
+                and not _is_scheduler_attention_wake(item) and cached_owner_delivery(item) is None
+                and not _wake_waits_this_tick(scheduler, item, current)
+                and scheduler._recovery_guard.block_for_task(item.root_task_id) is None
+                and _wake_supply_ready(scheduler, item, current))
+
+    with user_input_lane_view(), due_claim_page(
+        scheduler.scheduler_service, wake_signals[:wake_limit], now=current, ready=ready,
+    ):
         for signal in wake_signals:
             if current_slice_stopping() or current_slice_restart_parked():
                 break

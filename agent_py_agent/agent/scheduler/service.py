@@ -13,6 +13,8 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from operator import methodcaller
 from typing import Any
@@ -31,6 +33,7 @@ from .due_index import SchedulerDueIndexError
 from .postcheck import evaluate_postcheck, snapshot_execution_root, verify_execution_root
 from .recovery import fail_unstarted, prepare_repository
 from .repository import (
+    DueClaimPage,
     SchedulerClaimProjectionPending,
     SchedulerConflictError,
     SchedulerHistoryIndexPending,
@@ -105,6 +108,59 @@ class SchedulerWakeClaimResult:
 def close_owed(run_id: str) -> bool:
     """这一轮已经执行完，只差把收口写进账。"""
     return run_id in _OWED_CLOSES
+
+
+_DUE_CLAIMS = ContextVar("scheduler_due_claims", default=None)
+
+
+def _current_due_page(service):
+    state = _DUE_CLAIMS.get()
+    if state is not None and state[0] is service and state[1] is threading.current_thread():
+        return state[2]
+    return None
+
+
+def reserved_for_wake(service, run):
+    page = _current_due_page(service)
+    held = page.reserved.get(run["run_id"]) if page is not None else None
+    return (held is not None and held["claim_id"] == run.get("claim_id") and run["status"] == "claimed"
+            and held["wake_signal_id"] == run.get("wake_signal_id") and not run.get("started_at"))
+
+
+@contextmanager
+def due_claim_page(service, signals, *, now, ready):
+    """只合并本消费窗口内的首次到期唤醒。每条仍在原位置检查准入、尝试账和绑定。"""
+    from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
+
+    groups = {}
+    if service is not None and len(signals) > 1:
+        for signal in signals[:STORAGE_LANE_SLICE_ENTRIES]:
+            if signal.status != "pending" or not is_scheduler_run_wake(signal) or close_owed(signal.root_task_id):
+                continue
+            meta = signal.metadata
+            due = meta.get("scheduler_scheduled_for")
+            if (meta.get("scheduler_trigger") == "due" and type(due) in (int, float)
+                    and 0 < due <= now and signal.wake_signal_id):
+                groups.setdefault((signal.thread_id, int(due)), []).append(signal)
+    candidates = {
+        s.root_task_id: (s.metadata["scheduler_job_id"], s.wake_signal_id)
+        for group in groups.values() if len(group) > 1 for s in group if ready(s)
+    }
+    page = DueClaimPage(candidates, service.monitor_jitter_window_seconds) if len(candidates) > 1 else None
+    token = _DUE_CLAIMS.set((service, threading.current_thread(), page))
+    try:
+        yield
+    finally:
+        _DUE_CLAIMS.reset(token)
+        # 供应退避、停服、前序唤醒异常都可能让本页提前结束。逐笔 CAS，失败仍走原欠账。
+        if page is not None:
+            with ExitStack() as releases:
+                for key, row in page.reserved.items():
+                    claim = SchedulerRunClaim(key, row["claim_id"], row)
+                    release = methodcaller("release_run_claim", key, claim.claim_id, now=now, own_claim=True)
+                    releases.callback(service._write_close, claim, release)
+                page.reserved.clear()
+                page.candidates.clear()
 
 
 class SchedulerRunHeartbeat:
@@ -469,13 +525,26 @@ class SchedulerService:
             or str(getattr(signal, "root_task_id", "") or "") != run_id
         ):
             return SchedulerWakeClaimResult("stale")
+        page = _current_due_page(self)
         try:
-            claimed = self.repository.claim_run(
-                run_id,
-                lease_seconds=max(1, int(lease_seconds or 1)),
-                now=now,
-                wake_signal_id=wake_id,
-            )
+            if reserved_for_wake(self, run):
+                if run.get("cancel_requested_at") or run.get("dispatch_retired") or not round_not_started(run):
+                    return SchedulerWakeClaimResult("busy")
+                # 头一条可能跑得很久。过期时必须用同一领取号续租成功才能交接。
+                current = _current_timestamp(now)
+                if run["claim_expires_at"] <= current:
+                    if not self.repository.heartbeat_run(run_id, run["claim_id"], lease_seconds=lease_seconds, now=current):
+                        return SchedulerWakeClaimResult("busy")
+                    run["claim_expires_at"] = current + max(1, int(lease_seconds or 1))
+                claimed = run
+            else:
+                claimed = self.repository.claim_run(
+                    run_id,
+                    lease_seconds=max(1, int(lease_seconds or 1)),
+                    now=now,
+                    wake_signal_id=wake_id,
+                    due_page=page,
+                )
         except SchedulerHistoryIndexPending as exc:
             # 尚未取得领取权。释放账本与配额锁后只推进一片，保留同一唤醒，下一次重新证明。
             from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
@@ -488,6 +557,9 @@ class SchedulerService:
             return SchedulerWakeClaimResult("busy", reason_code=exc.error_code)
         if claimed is None:
             return SchedulerWakeClaimResult("busy")
+        if page is not None:
+            page.reserved.pop(run_id, None)
+            page.candidates.pop(run_id, None)
         try:
             self._note_claim_latency(claimed, now=now, outcome="lease_acquired")
         except Exception:

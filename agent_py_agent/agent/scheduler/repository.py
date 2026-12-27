@@ -1715,6 +1715,28 @@ def round_not_started(run) -> bool:
                 and not run.get("pending_effects") and not run.get("effect_receipts") and run.get("reexecutable") is not False)
 
 
+@dataclass
+class DueClaimPage:
+    """仅在同一次唤醒消费中保存还未交给执行者的领取，持久身份仍在原账。"""
+    candidates: dict[str, tuple[str, str]]
+    jitter_seconds: int
+    reserved: dict[str, dict] = field(default_factory=dict)
+
+
+def _new_run_claim(run, current, lease_seconds, runner):
+    epoch = int(run.get("claim_epoch") or 0) + 1
+    return {
+        **run,
+        "status": "claimed",
+        "claim_id": f"claim_{epoch}_{uuid.uuid4().hex}",
+        "claim_epoch": epoch,
+        "claimed_at": current,
+        "claim_expires_at": current + max(1, int(lease_seconds or 1)),
+        **runner,
+        "updated_at": current,
+    }
+
+
 class _SchedulerRunOperations:
     """Public durable run claim, completion, and history operations."""
 
@@ -1919,6 +1941,30 @@ class _SchedulerRunOperations:
                 store, admission, publish_due=not keep_projection, refresh_clock=not keep_projection,
             )
 
+    def _due_peers_unlocked(self, store, run_id, wake_signal_id, page, current):
+        from .schedule import monitor_dispatch_after
+
+        first, _error = self._parse_run(store["runs"].get(run_id))
+        if (first is None or first["status"] != "queued" or first["trigger"] != "due"
+                or first.get("claim_epoch") or first.get("wake_signal_id") != wake_signal_id
+                or page.candidates.get(run_id) != (first["job_id"], wake_signal_id)):
+            return {}
+        peers = {}
+        for key, (job_id, wake_id) in page.candidates.items():
+            if key == run_id or key in page.reserved:
+                continue
+            row, _error = self._parse_run(store["runs"].get(key))
+            if (row is not None and row["run_id"] == key and row["job_id"] == job_id
+                    and row["thread_id"] == first["thread_id"] and row.get("wake_signal_id") == wake_id
+                    and row["trigger"] == "due" and int(row["scheduled_for"]) == int(first["scheduled_for"])
+                    and row["status"] == "queued" and not row.get("claim_epoch") and not row.get("started_at")
+                    and not row.get("cancel_requested_at") and not row.get("dispatch_retired")
+                    and row.get("event_source") is None and "credential_targets" in row and round_not_started(row)
+                    and monitor_dispatch_after(row, owner_id=self.owner["id"],
+                                               window_seconds=page.jitter_seconds) <= current):
+                peers[key] = row
+        return peers
+
     # LLM: 原owner事务先复核本run已持久终态；未命中仍按原job/claim/PID合同领取，不授第二份执行权。
     # 函数用途: 拒绝历史已完成的旧副本，再原子领取任务唯一执行权。
     def claim_run(
@@ -1929,6 +1975,7 @@ class _SchedulerRunOperations:
         now: float | None = None,
         expected_queued: Mapping[str, object] | None = None,
         wake_signal_id: str | None = None,
+        due_page: DueClaimPage | None = None,
     ) -> dict[str, object] | None:
         current = _now(now)
         history = self._dispatch_history_proof(run_id, expected_queued)
@@ -1939,7 +1986,19 @@ class _SchedulerRunOperations:
                 run, _error = self._parse_run(store["runs"].get(run_id))
                 if run is None or run["status"] != "queued" or run != expected_queued:
                     return None
-            if self._reconcile_dispatch_history_unlocked(store, run_id, history):
+            peers = {}
+            if due_page is not None and wake_signal_id and expected_queued is None:
+                peers = self._due_peers_unlocked(store, run_id, wake_signal_id, due_page, current)
+            if peers:
+                terminals = self._history_terminal_runs(store, run_ids=[run_id, *peers])
+                if run_id in terminals:
+                    self._apply_history_terminal_unlocked(store, run_id, terminals[run_id])
+                    self._write_store_unlocked(store, admission)
+                    return None
+                # 旁支已有终态时留给它自己的唤醒按原路径对账，不能顺带给它执行权。
+                for key in terminals:
+                    peers.pop(key, None)
+            elif self._reconcile_dispatch_history_unlocked(store, run_id, history):
                 self._write_store_unlocked(store, admission)
                 return None
             if run is None:
@@ -1967,23 +2026,22 @@ class _SchedulerRunOperations:
                 return None
             if 'credential_targets' not in run:
                 run = self._freeze_legacy_claim(store, run)
-            claim_epoch = int(run.get("claim_epoch") or 0) + 1
-            claim_id = f"claim_{claim_epoch}_{uuid.uuid4().hex}"
-            claimed = {
-                **run,
-                "status": "claimed",
-                "claim_id": claim_id,
-                "claim_epoch": claim_epoch,
-                "claimed_at": current,
-                "claim_expires_at": current + max(1, int(lease_seconds or 1)),
-                # P0-4: 记录持有 claim 的进程身份(崩溃恢复判活的死亡证明来源);
-                # runner_start_time 是跨平台启动指纹字符串(schedstart 统一口径), 不可读时 None。
+            # 同一进程持有整页，死亡证明相同。每轮仍有自己的编号、代次和开工记录。
+            runner = {
                 "runner_pid": os.getpid(),
                 "runner_start_time": process_start_time(os.getpid()),
                 "runner_host": tool_operation_host_id(),
-                "updated_at": current,
             }
+            claimed = _new_run_claim(run, current, lease_seconds, runner)
             store["runs"][run_id] = claimed
+            if peers:
+                due_page.reserved[run_id] = claimed
+            for key, row in peers.items():
+                if _job_run_blocker(self, store, row) is None:
+                    peer = _new_run_claim(row, current, lease_seconds, runner)
+                    store["runs"][key] = peer
+                    # 发表后的投影也会失败，写之前登记，退出时只按同一编号交还未开工的领取。
+                    due_page.reserved[key] = peer
             if (self.due_index is not None and wake_signal_id and fresh_queued
                     and _SCHEDULER_TICK_DEADLINE.get() is None):
                 later_due = self._write_queued_claim_unlocked(store, admission, run, claimed)
