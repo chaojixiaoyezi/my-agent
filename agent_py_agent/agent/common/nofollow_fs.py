@@ -15,6 +15,7 @@ import secrets
 import stat
 import sys
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from contextvars import ContextVar
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -1431,14 +1432,16 @@ def _openat_file(
             before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    descriptor = None
     if before is not None:
         _require_regular_leaf(parent_fd, name, before)
-    descriptor = os.open(
-        name,
-        flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
-        mode,
-        dir_fd=parent_fd,
-    )
+    elif flags & os.O_CREAT and not flags & os.O_EXCL:
+        # 两边同时按目录句柄新建同一个名字，macOS 会误报慢的那边“找不到”。独占新建则如实说已经有了，再打开那一份。
+        with suppress(FileExistsError):  # absent: 别人刚建好，下面照常打开
+            descriptor = os.open(name, flags | os.O_EXCL, mode, dir_fd=parent_fd)
+    if descriptor is None:
+        descriptor = os.open(name, flags, mode, dir_fd=parent_fd)
     after = os.fstat(descriptor)
     if not stat.S_ISREG(after.st_mode) or int(after.st_nlink) != 1:
         os.close(descriptor)

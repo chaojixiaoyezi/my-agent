@@ -7,12 +7,14 @@ import select
 import socket
 import stat
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.common import json_io
-from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
+from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError, open_private_regular
 from agent_py_agent.agent.gateway_parts import io as gateway_io
 
 
@@ -296,3 +298,21 @@ def test_p3_1_single_realpath_and_lock_helpers(monkeypatch) -> None:
     monkeypatch.setattr(os, "readlink", lambda _p: "/private/tmp/live_dir")
     assert canonical(99) == b"/private/tmp/live_dir"
     assert isdir_calls[0] == 0
+
+
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_writers_that_create_the_same_file_at_once_all_get_it(tmp_path: Path, owner_kind: str) -> None:
+    """macOS 上几个写者同时按目录句柄新建同一个名字，慢的那几个曾被误报“找不到”。"""
+    folder, gate = _owner_dir(tmp_path, owner_kind), threading.Barrier(4)
+    folder.mkdir(parents=True, mode=0o700)
+
+    def write(writer: int) -> None:
+        for n in range(200):
+            gate.wait(5)
+            descriptor = open_private_regular(folder / f"{n}.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+            os.write(descriptor, b"%d" % writer)
+            os.close(descriptor)
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(write, range(4)))
+    assert {"".join(sorted((folder / f"{n}.log").read_text())) for n in range(200)} == {"0123"}

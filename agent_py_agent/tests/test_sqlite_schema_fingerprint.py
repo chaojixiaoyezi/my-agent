@@ -41,9 +41,10 @@ def test_unchanged_schema_skips_all_ddl_and_migration_checks(tmp_path, sql_trace
     sql_trace.clear()
     store_type(path)
     assert _ddl(sql_trace) == []
-    # 退回旧版可保留指纹却移除前台待办表。运行库只核实这张表一次，不能逐列重查迁移。
-    probes = [sql.strip().upper() for sql in sql_trace if "TABLE_INFO" in sql.upper()]
-    assert probes == (["PRAGMA TABLE_INFO(PENDING_FOREGROUND_RECOVERIES)"] if store_type is RuntimeRepository else [])
+    # 退回旧版可保留指纹却移除前台待办表和它的触发器。运行库用一条查询核实它们都在，不能逐列重查迁移。
+    assert not any("TABLE_INFO" in sql.upper() for sql in sql_trace)
+    probes = [sql for sql in sql_trace if "pending_foreground_recoveries" in sql]
+    assert len(probes) == (store_type is RuntimeRepository) and all("FROM sqlite_schema" in sql for sql in probes)
     assert not any(sql.lstrip().upper().startswith("INSERT INTO METADATA") for sql in sql_trace)
 
 
