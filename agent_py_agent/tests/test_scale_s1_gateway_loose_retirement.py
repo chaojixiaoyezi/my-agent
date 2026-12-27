@@ -157,9 +157,9 @@ def test_a_record_that_cannot_be_read_right_now_is_never_answered_as_forbidden(t
     """12-22 实测：刚提交的请求正从排队移到处理中，飞书里的人收到“鉴权失败，请重启”，答复再也没有送到。"""
     with kept_files.writable_process_scope(True):
         paths = gateway_paths_from_root(tmp_path / 'gateway')
-        access = _ResultAccessContext('request-a', 'alice', SimpleNamespace(can_access_all_users=False), 'feishu')
+        access = _ResultAccessContext('request-a', 'alice', SimpleNamespace(can_access_all_users=False))
         write_json_file_atomic((paths.terminal if moment == 'archived' else paths.inbox) / 'request-a.json',
-                               {'id': 'request-a', 'user_id': 'alice', 'metadata': {'channel': 'feishu'}})
+                               {'id': 'request-a', 'user_id': 'alice'})
         if moment == 'progress':
             def moved(*_args, **_kwargs):
                 raise FileNotFoundError(2, 'moved to processing')
