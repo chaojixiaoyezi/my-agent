@@ -24,7 +24,7 @@ from weakref import WeakValueDictionary
 
 from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
-from ..common.json_io import check_io_deadline, locked_json_path
+from ..common.json_io import LocalIOBudgetExpired, check_io_deadline, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
 from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 from ..io.sqlite_lease import SQLiteConnectionLease
@@ -801,7 +801,7 @@ def conversation_write_wait_ms(blocking: bool, deadline: float | None) -> int | 
         return None if blocking else 0
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise BlockingIOError("local IO resource budget expired")
+        raise LocalIOBudgetExpired("local IO resource budget expired")
     return int(remaining * 1000) if blocking else 0
 
 

@@ -186,9 +186,13 @@ def _encode_text(content: str, *, newline: str | None = None, errors: str = "str
     return content.encode("utf-8", errors)
 
 
+class LocalIOBudgetExpired(BlockingIOError):
+    """本片没时间再读写，原件本身没有报错。"""
+
+
 def check_io_deadline(deadline: float | None) -> None:
     if deadline is not None and time.monotonic() >= deadline:
-        raise BlockingIOError("local IO resource budget expired")
+        raise LocalIOBudgetExpired("local IO resource budget expired")
 
 
 # LLM: 保存显式归档根锚点和符号链接警告；同一回合的快照写入共用此结果，避免重复遍历目录链。
