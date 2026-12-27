@@ -47,50 +47,6 @@ from .host_message_context import HostMessageContextBinding
 from .store_index import _file_fingerprint, _look_at_file
 
 
-def _update_thread_file_atomic(
-    path: Path,
-    updater: Callable[[dict[str, Any]], dict[str, Any]],
-    *,
-    require_existing: bool = True,
-    durable: bool = False,
-) -> dict[str, Any]:
-    from ..user_space import kept_files
-    from .store_layout import ConversationStorage
-    from .store_threads import (
-        ThreadStore,
-        _drop_cached_thread,
-        _owner_kept_tx,
-    )
-
-    if kept_files.active_ref(path) is not None:
-        # 先拿原会话锁再开事务。会话写者按同一基准代次合入尚未落盘的展示字段和本次成员变化，
-        # 只发布一次；代次变了仍丢弃旧投影。事务回滚前不提前清掉待写字段。
-        threads = ThreadStore(ConversationStorage(path.parent.parent, initialize=False))
-
-        def apply(thread: ConversationThread) -> ConversationThread:
-            return ConversationThread.from_dict(updater(thread.to_dict()))
-
-        with locked_file_transition(path), _owner_kept_tx(path, durable=durable):
-            return threads.update_atomic(path.stem, apply, thread_locked=True).to_dict()
-
-    committed = False
-
-    @contextmanager
-    def on_commit():
-        nonlocal committed
-        yield
-        committed = True
-        _drop_cached_thread(path)
-
-    try:
-        return update_json_file_atomic(
-            path, updater, require_existing=require_existing, commit_scope=on_commit, durable=durable,
-        )
-    finally:
-        if not committed:
-            _drop_cached_thread(path)
-
-
 # LLM: 身份只来自 typed keyword；已有主根不能被新发言人覆盖，旧未知根不自动补认。
 # 函数用途: 在原 bind 锁内比较并冻结新主根身份，不建立第二份账。
 def _bind_actor_link(data, link, actor, thread):
@@ -925,6 +881,7 @@ class TaskStore:
         ],
         recent_messages_report: Callable[..., tuple[list[MessageLogEntry], list[dict[str, Any]]]],
         disable_task_progress_policies: Callable[..., tuple[str, ...]],
+        update_thread_atomic: Callable[..., ConversationThread],
         subagent_workspace: str | Path | None = None,
     ) -> None:
         self.storage = storage
@@ -933,6 +890,46 @@ class TaskStore:
         self._recent_messages_report = recent_messages_report
         self._disable_task_progress_policies = disable_task_progress_policies
         self._subagent_workspace = subagent_workspace
+        self._update_thread_atomic = update_thread_atomic
+
+    def _update_thread_file_atomic(
+        self,
+        path: Path,
+        updater: Callable[[dict[str, Any]], dict[str, Any]],
+        *,
+        require_existing: bool = True,
+        durable: bool = False,
+    ) -> dict[str, Any]:
+        from ..user_space import kept_files
+        from .store_threads import _drop_cached_thread, _owner_kept_tx
+
+        if kept_files.active_ref(path) is not None:
+            # 先拿原会话锁再开事务。会话写者按同一基准代次合入尚未落盘的展示字段和本次成员变化，
+            # 只发布一次；代次变了仍丢弃旧投影。事务回滚前不提前清掉待写字段。
+
+            def apply(thread: ConversationThread) -> ConversationThread:
+                return ConversationThread.from_dict(updater(thread.to_dict()))
+
+            with locked_file_transition(path), _owner_kept_tx(path, durable=durable):
+                return self._update_thread_atomic(path.stem, apply, thread_locked=True).to_dict()
+
+        committed = False
+
+        @contextmanager
+        def on_commit():
+            nonlocal committed
+            yield
+            committed = True
+            _drop_cached_thread(path)
+
+        try:
+            return update_json_file_atomic(
+                path, updater, require_existing=require_existing, commit_scope=on_commit, durable=durable,
+            )
+        finally:
+            if not committed:
+                _drop_cached_thread(path)
+
 
     # LLM: store_tasks 的持久化合同：返回停止、引导和完成共用的精确任务锁，不在此执行状态变更；修改须同步本领域调用方与存储回归。
     # 函数用途: 返回停止、引导和完成共用的精确任务锁，不在此执行状态变更。
@@ -1022,7 +1019,7 @@ class TaskStore:
                 return replace(latest, interrupted_task_ids=marks).to_dict()
             return replace(updated, interrupted_task_ids=marks).to_dict()
 
-        payload = _update_thread_file_atomic(
+        payload = self._update_thread_file_atomic(
             self.storage.thread_path(thread_id),
             updater,
             require_existing=True,
@@ -1051,7 +1048,7 @@ class TaskStore:
                 value for value in latest.interrupted_task_ids if value != task_id)).to_dict()
 
         try:
-            _update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+            self._update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
         except FileNotFoundError:
             return False
         return released
@@ -1090,7 +1087,7 @@ class TaskStore:
                     recent = task_history.recent(path, latest)
                     return replace(latest, task_ids=tuple(dict.fromkeys((*recent, *latest.active_task_ids))),
                                    task_history_version=1).to_dict()
-                return ConversationThread.from_dict(_update_thread_file_atomic(
+                return ConversationThread.from_dict(self._update_thread_file_atomic(
                     self.storage.thread_path(thread.thread_id), update, require_existing=True))
             thread = write(migrate)
         marked = frozenset(thread.interrupted_task_ids)
@@ -1195,7 +1192,7 @@ class TaskStore:
                            interrupted_task_ids=tuple(key for key in latest.interrupted_task_ids
                                                       if key != proof.task_id)).to_dict()
 
-        _update_thread_file_atomic(self.storage.thread_path(thread.thread_id), retire, durable=True)
+        self._update_thread_file_atomic(self.storage.thread_path(thread.thread_id), retire, durable=True)
         return "retired_active_task_ids" if removed else "unresolved_task_links"
 
     # LLM: 只由 heal_broken_links 经维护写入口调用：线程锁内重读给定链接，本线程且为 interrupted 才标记，缺失/坏账/其它状态摘除；
@@ -1225,7 +1222,7 @@ class TaskStore:
             changed = True
             return replace(latest, interrupted_task_ids=marks).to_dict()
 
-        _update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+        self._update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
         return changed
 
     # LLM: 先无锁读一次，只有读出坏账才进原 JSON 锁（非阻塞，忙就留到下个维护周期）复核并移动；字节保留在归档目录。
@@ -1282,7 +1279,7 @@ class TaskStore:
                     task_history.initialize(thread_path, replace(latest, task_ids=kept))
             return replace(latest, task_ids=kept).to_dict() if removed else data
 
-        _update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
+        self._update_thread_file_atomic(self.storage.thread_path(thread_id), updater, require_existing=True)
         if removed:
             _STORE_LOGGER.warning("TASK_LINK_GHOSTS_PRUNED thread=%s removed=%d", thread_id, removed)
         return removed
@@ -1441,7 +1438,7 @@ class TaskStore:
                 updated_at=max(latest.updated_at, current),
             ).to_dict()
 
-        payload = _update_thread_file_atomic(
+        payload = self._update_thread_file_atomic(
             self.storage.thread_path(thread_id),
             updater,
             require_existing=True,

@@ -182,8 +182,14 @@ def add_and_recent(thread_path, thread, task_id, link):
             and len(thread.task_ids) <= PAGE_SIZE and len(thread.active_task_ids) <= PAGE_SIZE
             and kept_files.owns_write(thread_path)):
         ids = tuple(dict.fromkeys((*thread.task_ids, *thread.active_task_ids, task_id)))
-        if len(ids) <= PAGE_SIZE and _read(history_root(thread_path), ('index.json',)) is None:
-            return ids, 0
+        if len(ids) <= PAGE_SIZE:
+            root = history_root(thread_path)
+            try:
+                root.lstat()
+            except FileNotFoundError:  # absent: 线程写锁内尚无分页目录，完整的第零版列表仍在会话行中
+                return ids, 0
+            if _read(root, ('index.json',)) is None:
+                return ids, 0
     manifest, member = _ensure_member(thread_path, thread, task_id)
     start = max(0, manifest["count"] - PAGE_SIZE)
     rows, _ = _page_rows(history_root(thread_path), manifest, start, PAGE_SIZE, False, False, {task_id: member})
