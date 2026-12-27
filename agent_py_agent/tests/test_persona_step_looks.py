@@ -84,6 +84,16 @@ def test_one_preparation(builder, monkeypatch, n):
         assert counts["ensure_private_dir"] == counts["resolve_access_path"] == 0
 
 
+def test_a_failed_read_is_not_kept_for_the_rest_of_the_step(builder, monkeypatch):
+    builder.home_paths.owner_agents_md.write_text("约定甲")
+    builder.prepare_stable_sections(_request())
+    with step_looks.one_step():
+        with monkeypatch.context() as broken:
+            broken.setattr(persona, "_read_persona_epoch_state", MagicMock(side_effect=OSError("disk")))
+            assert "约定甲" not in builder.prepare_stable_sections(_request()).dynamic
+        assert "约定甲" in builder.prepare_stable_sections(_request()).dynamic
+
+
 def test_snapshot_folder_link(builder):
     builder.prepare_stable_sections(_request())
     folder = builder.home_paths.owner_home_dir / "persona" / "thread_prefix"

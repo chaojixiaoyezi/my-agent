@@ -1181,7 +1181,11 @@ def _prepared_persona(builder, request, isolated):
         return read()
     # 稳定段和它的渲染输入共用同一次冻结。工具或模型返回后第一轮必须重新读。
     key = _thread_persona_context, repo.owner_home, repo, repo.agents_source, scope, builder.config.home_context_enabled
-    return step_looks.once(key, read)
+    prepared = step_looks.once(key, read)
+    if not prepared[0]:
+        # 空的固定段多半是这一次没读成，或者人格正在失效。不留到本步末，下一次照常现读。
+        step_looks.forget(key)
+    return prepared
 
 
 # LLM: 有线程且home启用时只走冻结快照；无线程仍逐轮现读，仅存安全渲染值，不存被拦原文。

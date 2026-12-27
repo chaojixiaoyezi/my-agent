@@ -31,7 +31,6 @@ from agent_py_agent.agent.artifacts.shell_protection import (
     shell_artifact_protection_note,
     snapshot_ready_artifacts,
 )
-from agent_py_agent.agent.common.json_io import append_private_jsonl_capped
 from agent_py_agent.agent.common.runtime_manifest import GATEWAY_ONLY_MALLOC_ENV_VARS
 from agent_py_agent.agent.concurrency.interrupt import is_interrupted
 from agent_py_agent.agent.contracts.gates.command_policy import (
@@ -1107,37 +1106,6 @@ def _background_command_argv(
     return strict_posix_shell_argv(command)
 
 
-# background_jobs 登记台账上限:后台任务每启一个登记一条,原裸 append 永不回收 → 长跑无界增长
-# (审计 #16)。有界 append 只留最近 N 条(纯观测/孤儿排查用,丢最旧可接受),磁盘恒定。
-_MAX_BACKGROUND_JOB_RECORD_COUNT = 1000
-
-
-# 函数用途: 把后台任务登记到 .background_jobs/registry.jsonl(供观测/孤儿排查;
-#   纯辅助,登记失败不影响进程已启动的事实)。
-def _record_background_job(
-    jobs_dir: Path,
-    pid: int,
-    command: str,
-    log_path: Path,
-    *,
-    session_id: str = "",
-    process_pid: int = 0,
-) -> None:
-    record = {
-        "pid": pid,
-        "command": command[:200],
-        "output_file": str(log_path),
-        "session_id": str(session_id or ""),
-        "process_pid": max(0, int(process_pid or 0)),
-    }
-    try:
-        append_private_jsonl_capped(
-            jobs_dir / "registry.jsonl", record, max_records=_MAX_BACKGROUND_JOB_RECORD_COUNT, segmented=True
-        )
-    except OSError:
-        pass
-
-
 # LLM: 模型与执行使用同一 Schema；持久进程走结构化 run_in_background，宿主凭据 HTTP 软提示走 web_fetch，不改执行策略。
 # 安全策略、后台归属和时间预算各自保持，修改时联测模型快照与真实执行入口。
 #   owner_sandbox_hint 只在 owner 隔离且开关 shell_sandbox_boundary_facts 打开时为真：多一条静态的沙箱边界提示（不含具体路径，
@@ -1730,9 +1698,7 @@ class ShellTool(BaseTool):
                                                                           egress_route=egress.route,
                                                                           netns_egress_plan=egress.effective_netns_plan()),
                                             **({"sandbox_factory": self.sandbox_factory} if self.sandbox_factory is not None else {}))
-            jobs_dir = self.workspace_root / ".background_jobs"
-            ensure_private_dir(jobs_dir)
-            # 日志与持久执行身份同属宿主权威目录，外部工作区不能使只读观察越过 owner 边界。
+            # 日志与持久执行身份同属宿主权威目录。工作区里的命令能把任何目录换成链接，宿主不往那里登记。
             log_dir = session_root / ".background_jobs"
             ensure_private_dir(log_dir)
             log_path = log_dir / f"job-{time.time_ns()}.log"
@@ -1795,7 +1761,6 @@ class ShellTool(BaseTool):
         egress.bind_process(hosted.process)
         try:
             record = process_registry.attach(hosted.record, hosted.process, hosted.store_root)
-            _record_background_job(jobs_dir, record.pid, command, log_path, session_id=record.session_id, process_pid=record.child_pid)
             return _background_start_outcome(tool_name=self.model_spec.name, record=record, log_path=log_path,
                                              listen_scope=listen_scope, lifetime_hours=lifetime_hours)
         except (OSError, RuntimeError, ValueError) as exc:

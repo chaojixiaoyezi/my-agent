@@ -541,7 +541,6 @@ def test_shell_background_wires_launcher_after_sandbox_and_keeps_scopes(tmp_path
     registry = ProcessRegistry()
     monkeypatch.setattr(registry, "attach", attach)
     monkeypatch.setattr(shell, "process_registry", registry)
-    monkeypatch.setattr(shell, "_record_background_job", Mock())
     monkeypatch.setattr(shell, "_background_start_outcome", lambda **kw: ToolHandlerOutcome("run_command", True, "fixture-handoff"))
     tool = shell.ShellTool(tmp_path, sandbox_factory=factory, launcher=launcher)
     monkeypatch.delenv("MY_AGENT_TOOL_DEADLINE_UNIX", raising=False)
