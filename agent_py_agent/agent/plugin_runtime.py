@@ -1041,7 +1041,9 @@ class DeclaredMCPClient(RegistryMCPClient):
             catalog_category=self.config.catalog_category,
         )
         proxy = _declared_proxy(proxy, self._declarations, self._source)
-        facade = DeclaredMCPProxyTool(self, proxy.remote_tool, proxy.model_spec, proxy.runtime_policy)
+        # 静态目录的 stdio 服务在首个执行动作才启动，和能力包共用进程工具的交付准备。
+        facade = DeclaredMCPProxyTool(self, proxy.remote_tool, proxy.model_spec,
+                                      replace(proxy.runtime_policy, process_launch=True))
         # 目录只向决策层提供候选参数声明，真实观察绑定要等连接代次确定。
         facade.observation_binding = proxy.observation_binding
         return facade

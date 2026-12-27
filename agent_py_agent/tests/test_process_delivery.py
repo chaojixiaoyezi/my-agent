@@ -17,8 +17,9 @@ from agent_py_agent.agent.gateway_parts.request_continuation import GatewayReque
 from agent_py_agent.agent.user_space import kept_files
 from agent_py_agent.agent.user_space.home_layout import task_workspace_path
 from agent_py_agent.tests.test_ask_flush import _Model
-from agent_py_agent.tests.test_decisive_gateway_stop_restart import _ask, _owner_agent, _reply, http
+from agent_py_agent.tests.test_decisive_gateway_stop_restart import _owner_agent, _reply, http
 from agent_py_agent.tests.test_gateway_restart_resume import _drive
+from agent_py_agent.tests.test_workspace_first_registration import _submit
 
 
 class _Shell(_Model):
@@ -35,7 +36,7 @@ class _Shell(_Model):
 
 
 def _run(agent, paths, owner, pool, monkeypatch, step):
-    rid, pending, _ = _ask(paths, agent, owner, f"用命令把 delivered 重定向到交付目录 a{step}.csv")
+    rid, pending, _ = _submit(paths, owner, f"用命令把 delivered 重定向到交付目录 a{step}.csv")
     person = request_worker._resolve_request_agent(agent, read_json_file(pending))
     day = datetime.now(timezone.utc).date().isoformat()
     output = task_workspace_path(person.home_paths.owner_home_dir,
@@ -78,6 +79,7 @@ def test_first_process_in_same_conversation(tmp_path, monkeypatch, owner):
         _run(agent, paths, owner, pool, monkeypatch, 1)
         _run(agent, paths, owner, pool, monkeypatch, 2)
 
+
 @pytest.mark.parametrize("owner", ["tui", "feishu"])
 def test_first_process_after_run_pack(tmp_path, monkeypatch, owner):
     from types import SimpleNamespace
@@ -116,3 +118,69 @@ def test_first_process_after_run_pack(tmp_path, monkeypatch, owner):
     assert (root / "output").is_dir() and dest.read_text() == "delivered"
     events = [json.loads(row) for row in (root / "work/timeline.jsonl").read_text().splitlines()]
     assert events[0]["task_id"] == env.task and events[1]["run_id"] == "continued"
+
+
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_host_process_receives_original_contract(tmp_path, kind):
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.agent_core.tool_only_execution import execute_tool_work
+    from agent_py_agent.tests.test_fc_owner_idle_calls import _make_owner_scheduler
+
+    _, agent, _, _, _ = _make_owner_scheduler(tmp_path, kind)
+    output = agent.home_paths.owner_home_dir / "tasks" / "2025-03-08" / "original" / "output"
+    params = RunParams(source="cli_run", request_id="host-run", run_id="host-run", task_id="host-run",
+                       root_user_prompt="把结果写入原交付位置",
+                       delivery_contract={"task_workspace": {"output_dir": str(output)}})
+    assert not output.exists()
+    path = output / "host.csv"
+    result, _ = execute_tool_work(agent, params, tool_name="run_command",
+                                  arguments={"command": "printf delivered > " + shlex.quote(str(path))})
+    assert result.result.ok and result.result.handler_executed, (result.result.error_code, result.result.output)
+    assert path.read_text() == "delivered"
+
+
+def test_process_runtime_declarations(tmp_path):
+    import sys
+
+    from agent_py_agent.agent.plugin_runtime import DeclaredMCPClient
+    from agent_py_agent.agent.tooling.controlled_exec import ControlledExecTool
+    from agent_py_agent.agent.tooling.mcp_client import MCPServerConfig, MCPToolInfo
+    from agent_py_agent.agent.tooling.pty_sessions import TerminalSessionTool
+    from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+
+    assert TerminalSessionTool.runtime_policy.starts_process({"action": "start", "command": "sh"})
+    assert not TerminalSessionTool.runtime_policy.starts_process({"action": "read", "session_id": "pty-01"})
+    assert ScriptsTool.runtime_policy.starts_process({"action": "run"})
+    assert not ScriptsTool.runtime_policy.starts_process({"action": "list"})
+    assert ControlledExecTool.runtime_policy.starts_process({"apply": True})
+    assert not ControlledExecTool.runtime_policy.starts_process({"apply": False})
+    assert not ControlledExecTool.runtime_policy.starts_process({"apply": 1})
+    server = MCPServerConfig("run-service", sys.executable)
+    tool = MCPToolInfo("create", "交付运行结果", {"type": "object", "properties": {}, "additionalProperties": False})
+    client = DeclaredMCPClient(server, (tool,), runtime_repo=None, root=tmp_path)
+    try:
+        assert client.tools[0].runtime_policy.starts_process({})
+    finally:
+        client.stop()
+
+
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_process_does_not_follow_delivery_link(tmp_path, kind):
+    from agent_py_agent.agent.agent_core.run_task_workspace_writer import prepare_process_output
+    from agent_py_agent.tests.test_tool_turn_workspace import _promote, _question
+
+    env = _question(tmp_path, kind)
+    root = Path(_promote(env).task_path)
+    outside = tmp_path / "unrelated"
+    outside.mkdir()
+    output = Path(env.params.delivery_contract["task_workspace"]["output_dir"])
+    assert not (root / "output").exists() and not output.exists()
+    (root / "output").symlink_to(outside, target_is_directory=True)
+    with pytest.raises((OSError, ValueError)):
+        prepare_process_output(env.agent, env.params)
+    (root / "output").unlink()
+    output.parent.mkdir(parents=True)
+    output.symlink_to(outside, target_is_directory=True)
+    with pytest.raises((OSError, ValueError)):
+        prepare_process_output(env.agent, env.params)
+    assert not list(outside.iterdir())
