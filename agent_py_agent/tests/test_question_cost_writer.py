@@ -26,13 +26,18 @@ def writers(monkeypatch):
         assert not worker.is_alive()
 
 
+def _populated_ledger(path, n):
+    ledger = cost_ledger.CostLedger(database=path)
+    with ledger._connect() as db, db:
+        db.executemany("INSERT INTO cost_totals VALUES(?, '', 1)", ((str(i),) for i in range(n)))
+    return ledger
+
+
 @pytest.mark.parametrize("n", (4500, 45000))
 @pytest.mark.parametrize("tenant", ("local/main", "providers/feishu/users/meter"))
 def test_one_checkout_per_writer_with_live_peer(tmp_path, monkeypatch, writers, n, tenant):
     path = tmp_path / "charges.db"
-    ledger = cost_ledger.CostLedger(database=path)
-    with ledger._connect() as db, db:
-        db.executemany("INSERT INTO cost_totals VALUES(?, '', 1)", ((str(i),) for i in range(n)))
+    ledger = _populated_ledger(path, n)
     opened, closed = [], []
     borrow = sqlite_pool.open_budgeted_sqlite
 
@@ -72,6 +77,44 @@ assert book.flush(timeout=5)
     wal = Path(f"{path}-wal")
     assert not wal.exists() or wal.stat().st_size == 0
     assert ledger.total_cost() == ledger.tenant_cost(tenant) == 15
+
+
+@pytest.mark.parametrize("n", (4500, 45000))
+@pytest.mark.parametrize("tenant", ("local/main", "providers/feishu/users/meter"))
+def test_replace_before_write_and_uncertain_commit(tmp_path, monkeypatch, writers, n, tenant):
+    path = tmp_path / "charges.db"
+    ledger = _populated_ledger(path, n)
+    ledger.record(2, tenant=tenant)
+    assert ledger.flush(timeout=5)
+    writers.append(ledger._writer)
+
+    replacement = tmp_path / "next.db"
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(replacement)) as target:
+        assert source.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+        source.backup(target)
+    replacement.replace(path)
+    ledger.record(3, tenant=tenant)
+    assert ledger.flush(timeout=5)
+    assert ledger._writer is writers[0]
+    assert ledger.total_cost() == ledger.tenant_cost(tenant) == 5
+    assert ledger.coverage()["process_persistence_errors"] == 0
+
+    persist = ledger._persist
+
+    def lost_confirmation(batch):
+        persist(batch)
+        raise sqlite3.OperationalError("已落账但提交回执丢失")
+
+    monkeypatch.setattr(ledger, "_persist", lost_confirmation)
+    ledger.record(7, tenant=tenant)
+    assert ledger.flush(timeout=5)
+    monkeypatch.setattr(ledger, "_persist", persist)
+    ledger.record(11, tenant=tenant)
+    assert ledger.flush(timeout=5)
+    assert ledger.total_cost() == ledger.tenant_cost(tenant) == 23
+    assert ledger.coverage()["process_persistence_errors"] == 1
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT sum(usd) FROM cost_totals WHERE tenant=? AND day<>''", (tenant,)).fetchone() == (23,)
 
 
 def test_recheck_parent_sidefiles_and_schema_between_batches(tmp_path, writers):

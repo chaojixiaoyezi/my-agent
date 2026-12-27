@@ -66,11 +66,15 @@ class _CostWriter(threading.Thread):
             if self.opened is not None:
                 connection, verify = self.opened
                 try:
-                    verify()
                     # 空闲退出时若是最后一个连接，让 SQLite 自己收掉日志。
-                    connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+                    if verify():
+                        connection.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
                 except (OSError, ValueError, sqlite3.Error) as error:  # keep: 不再动身份不明的日志，已交批次仍在。
                     logging.getLogger(__name__).warning("COST_WAL_RETAINED 批次已提交，请核对费用库及其目录：%s", error)
+
+    def close_database(self) -> None:
+        self.opened = None
+        self.resources.close()
 
 
 class CostLedger:
@@ -102,10 +106,11 @@ class CostLedger:
             with self._open() as (connection, _):
                 yield connection
             return
+        # 此时尚未写本批。换代后按原入口重新核验目录、旁件及库版本，再交给写入方。
+        if writer.opened is not None and not writer.opened[1]():
+            writer.close_database()
         if writer.opened is None:
             writer.opened = writer.resources.enter_context(self._open())
-        else:
-            writer.opened[1]()
         yield writer.opened[0]
 
     @contextmanager
@@ -150,13 +155,15 @@ class CostLedger:
                 # 持有 WAL 连接时 SQLite 不会回收这两个旁件。换掉其中任何一个都不能往旧描述符记账。
                 pinned = files()[2:] if wal else ()
 
-                def verify_batch():
+                def verify_batch() -> bool:
                     verify()
                     main, _, log, shm = files()
                     if main != opened or wal and (log, shm) != pinned:
-                        raise ValueError(f"费用库已换代：{path}")
+                        logging.getLogger(__name__).warning("COST_DATABASE_REPLACED 费用库文件已换代，释放旧连接：%s", path)
+                        return False
                     if connection.execute("PRAGMA user_version").fetchone()[0] != 1:
                         raise ValueError(f"费用库版本已改变：{path}")
+                    return True
 
                 yield connection, verify_batch
             finally:
@@ -181,8 +188,7 @@ class CostLedger:
             self._persist(batch)
         except (OSError, sqlite3.Error, ValueError, RuntimeError, OverflowError) as error:
             # 失败的批次只记一次缺口。下批按原入口重新打开，绝不重放上一批。
-            self._writer.opened = None
-            self._writer.resources.close()
+            self._writer.close_database()
             # absent: 只有 SQLite 原生错误有此字段，其余按原异常类型登记批次缺口。
             return getattr(error, "sqlite_errorname", None) or type(error).__name__
         return ""
