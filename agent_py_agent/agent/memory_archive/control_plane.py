@@ -318,7 +318,7 @@ def _verified_index(scope, task_id, candidate):
 
 
 # 函数用途: 直接读取本户指定任务的关联，不列会话、任务或日期目录。
-def _linked_index(scope, root, task_id):
+def _linked_index(scope, root, task_id, invalid):
     from ..common.opaque_id import validate_opaque_id
 
     try:
@@ -331,77 +331,24 @@ def _linked_index(scope, root, task_id):
             return None
         link = json.loads(raw)
         if isinstance(link, dict) and link.get("task_id") == task_id:
-            return _verified_index(scope, task_id, link.get("task_path"))
+            if not link.get("task_path"):
+                return None
+            if index := _verified_index(scope, task_id, link["task_path"]):
+                return index
     # keep: 单条关联损坏时只查该任务的位置投影，不能拿损坏的路径读工具记录。
     except (ValueError, OSError, RecursionError) as exc:
         logging.getLogger(__name__).warning("TOOL_INDEX_LINK_UNREADABLE task=%s error=%s", task_id, type(exc).__name__)
+    invalid.add(task_id)
     return None
 
 
-def _task_link_roots(scope, conversation_root=None):
+# 函数用途: 一批共用定位快照，仅点查未命中会话关联的任务，不启动旧工作区目录扫描。
+def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=None, invalid=None):
+    from ..user_space.home_indexes import task_ref_lookup_scope
     from ..user_space.managed_dispatch_recovery import (
         canonical_conversation_root,
         legacy_conversation_root,
     )
-
-    home = SimpleNamespace(home_dir=scope.owner_root, workspace_dir=scope.owner_root / "workspace")
-    return dict.fromkeys((conversation_root, canonical_conversation_root(home), legacy_conversation_root(home)))
-
-
-def tool_index_source_revision(scope):
-    """每户只看一次发布源、定位库和会话目录。只用代次安排复查，不据此认领任何调用。"""
-    import hashlib
-
-    from ..common.cache_freshness import cache_stat_signature, wal_stat_signature
-    from ..common.tool_output_paths import TOOL_OUTPUT_SEALED_MANIFEST_NAME
-
-    primary = tool_output_root(scope.owner_root)
-    wal = scope.projection.with_name(scope.projection.name + "-wal")
-    paths = (scope.source, scope.projection, wal, primary / TOOL_OUTPUT_SEALED_MANIFEST_NAME,
-             scope.owner_root / "runs", *(root / "tasks" for root in _task_link_roots(scope) if root is not None))
-    stamps = []
-    for path in paths:
-        try:
-            stamps.append((wal_stat_signature if path == wal else cache_stat_signature)(path.lstat()))
-        # absent: 尚未创建的发布源或定位库也有确定状态，首次出现时必须换代。
-        except FileNotFoundError:
-            stamps.append(None)
-    return hashlib.sha256(repr(stamps).encode("ascii")).hexdigest()
-
-
-def _bound_run_indexes(scope, missing, run_folders, indexes, invalid):
-    from ..user_space import packed_runs_present, read_packed_run_files
-
-    # 缺散件时整批共用一个月包快照筛出有状态的候选，不能每个空日期都打开一次库。
-    packed = packed_runs_present(scope.owner_root)
-    archived = {}
-    for task_id in missing:
-        for folder in run_folders(task_id):
-            check_tool_output_index_deadline()
-            state = folder / "work/state.json"
-            if not state.is_file():
-                if packed:
-                    archived[state] = task_id
-                continue
-            if (path := _verified_index(scope, task_id, str(folder))) is not None:
-                indexes[task_id] = path
-                break
-            invalid.add(task_id)
-    if archived:
-        for state in read_packed_run_files(archived):
-            check_tool_output_index_deadline()
-            task_id = archived[state]
-            if task_id not in indexes:
-                path = _verified_index(scope, task_id, str(state.parent.parent))
-                if path is None:
-                    invalid.add(task_id)
-                else:
-                    indexes[task_id] = path
-
-
-# 函数用途: 一批共用定位快照，仅点查未命中会话关联的任务，不启动旧工作区目录扫描。
-def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=None, run_folders=None, invalid=None):
-    from ..user_space.home_indexes import task_ref_lookup_scope
 
     indexes = {}
     invalid = set() if invalid is None else invalid
@@ -409,19 +356,22 @@ def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=Non
         return indexes
     try:
         scope = task_ref_lookup_scope(owner_home)
-        roots = _task_link_roots(scope, conversation_root)
+        home = SimpleNamespace(home_dir=scope.owner_root, workspace_dir=scope.owner_root / "workspace")
+        roots = dict.fromkeys((conversation_root, canonical_conversation_root(home), legacy_conversation_root(home)))
         for task_id in task_ids:
             check_tool_output_index_deadline()
             for root in roots:
-                if root is not None and (path := _linked_index(scope, root, task_id)) is not None:
+                if root is not None and (path := _linked_index(scope, root, task_id, invalid)) is not None:
                     indexes[task_id] = path
                     break
         missing = task_ids - indexes.keys()
         if not missing:
             return indexes
         candidates = read_refs(scope, missing)
+        if candidates is None:
+            return indexes
         # 到这里定位事务已经关闭，逐项核验状态、属主与索引文件不占用数据库快照。
-        for task_id, result in (candidates or {}).items():
+        for task_id, result in candidates.items():
             check_tool_output_index_deadline()
             if len(result["paths"]) == 1:
                 path = _verified_index(scope, task_id, result["paths"][0])
@@ -429,13 +379,10 @@ def bound_tool_indexes(owner_home, task_ids, *, read_refs, conversation_root=Non
                     indexes[task_id] = path
             if result["paths"] and task_id not in indexes:
                 invalid.add(task_id)
-        if run_folders is not None:
-            # 调度工具可在首次发布任务路径前收尾。原工作区和整目录月包都有同一份任务身份。
-            _bound_run_indexes(scope, missing - indexes.keys() - invalid, run_folders, indexes, invalid)
     # keep: 定位库不可读时保留已经核实的任务，未核实的轮次留在待办。
     except (OSError, ValueError, sqlite3.Error, RuntimeError) as exc:
         logging.getLogger(__name__).warning("TOOL_INDEX_LOCATOR_UNREADABLE error=%s", type(exc).__name__)
-        invalid.update(set(task_ids) - indexes.keys())
+        invalid.update(task_ids - indexes.keys())
     return indexes
 
 

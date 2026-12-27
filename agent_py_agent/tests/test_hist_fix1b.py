@@ -102,8 +102,10 @@ def test_partial_sources(tmp_path, provider):
         _publish(public, "")
         _publish(home.global_index_active_tasks_jsonl, json.dumps({
             "task_id": task, "owner_id": owner, "task_path": str(folder)}) + "\n")
-        settled = usage.run_owner_usage_maintenance(home, now=now + 2, max_rounds=1)
-        again = usage.run_owner_usage_maintenance(home, now=now + 3)
+        usage.run_owner_usage_maintenance(home, now=now + 899, max_rounds=1)
+        assert snapshot == _account(root, task)
+        settled = usage.run_owner_usage_maintenance(home, now=now + 900, max_rounds=1)
+        again = usage.run_owner_usage_maintenance(home, now=now + 901)
         states.append((start["partial"], snapshot, settled["partial"], _account(root, task), again["calls"]))
     print(provider, "轮次来源", costs, states)
     assert states == [(True, ("pending", 4, 4, 4), False, ("complete", 5, 5, 5), 0)] * 2
