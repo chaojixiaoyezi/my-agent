@@ -2366,61 +2366,87 @@ def _local_store_database_paths(
 _FAILED_ACTION_STATES = frozenset({'failed', 'collision', 'state_changed'})
 
 
-def _lane_failure(first, lane, report):
-    if lane in first or not isinstance(report, dict):
-        return
-    errors = report.get('errors') or report.get('isolated_errors') or report.get('discovery_errors')
-    if errors and isinstance(errors, (list, tuple)) and isinstance(errors[0], dict):
-        first[lane] = errors[0]
-    elif report.get('error_type'):
-        first[lane] = report
+@dataclass(frozen=True)
+class _LaneFailure:
+    """只在本片内统一首错，旧版仍读取原来的各域回执。"""
+
+    error_type: str
+    error: str
 
 
-def _retention_failures(retention, fields, errors):
+def _lane_failure(first, lane, errors):
+    # 已校验的存储回执必有 code。线程和子代理有 message，索引与归档有 reason，其余至多附相对路径。
+    if errors and lane not in first:
+        item = errors[0]
+        code = item['code']
+        if lane in ('thread_index', 'subagents'):
+            text = item.get('message', item.get('path', code))
+        elif lane == 'task_call_telemetry':
+            text = item.get('reason', item.get('record_code', code))
+        elif lane in ('global_indexes', 'runtime_history'):
+            text = item.get('reason', code)
+        else:
+            text = item.get('path', code)
+        first[lane] = _LaneFailure(item.get('error_type', code), text)
+
+
+def _retention_failures(retention, fields):
     first = {}
-    if fields['isolated_error_count']:
-        first['owner_retention'] = retention.isolated_errors[0].to_dict()
-    elif fields['apply_outcome'] == 'refused' and errors and isinstance(errors[0], dict):
-        first['owner_retention'] = errors[0]
+    errors = retention.isolated_errors or (retention.errors if fields['apply_outcome'] == 'refused' else ())
+    if errors:
+        first['owner_retention'] = _LaneFailure(errors[0].error_code, errors[0].message)
     if fields['failed_action_count']:
         by_path = {}
-        for error in errors:
-            by_path.setdefault(error['path'], error)
+        for error in retention.errors:
+            by_path.setdefault(error.path, error)
         for action in retention.actions:
             if action.status in _FAILED_ACTION_STATES and action.category not in first:
-                first[action.category] = by_path.get(str(action.path)) or {
-                    'error_type': action.status, 'message': action.reason}
+                error = by_path.get(str(action.path))
+                first[action.category] = (_LaneFailure(error.error_code, error.message) if error
+                                          else _LaneFailure(action.status, action.reason))
     return first
 
 
 def _publish_with_failures(path, payload, expected, current, first, effects):
     from ..contracts.diagnostics import redact_diagnostic_text
 
-    for name, report in effects.items():
-        if not isinstance(report, dict) or name == 'storage_maintenance':
+    for name, lane in (('local_store_events_maintenance', 'local_events'),
+                       ('derived_records_pruned', 'derived_records_pruned')):
+        if name not in effects:
             continue
-        lane = 'local_events' if name == 'local_store_events_maintenance' else name
-        _lane_failure(first, lane, report)
-        if name in ('local_store_events_maintenance', 'derived_records_pruned'):
-            for store in report.get('stores', ()):
-                _lane_failure(first, lane, store)
+        report = effects[name]
+        if report.get('discovery_errors'):
+            item = report['discovery_errors'][0]
+            first.setdefault(lane, _LaneFailure(item['error_type'], item['path']))
+            continue
+        for store in report.get('stores', (report,)):
+            if lane in first:
+                break
+            if lane == 'local_events' and store.get('errors'):
+                _lane_failure(first, lane, store['errors'])
+            elif 'error_type' in store:
+                text = store['reason'] if lane == 'local_events' else (
+                    store['error_message'] if 'error_message' in store else store['reason_code'])
+                first[lane] = _LaneFailure(store['error_type'], text)
+    for lane, field in (('run_closeout_backfill', 'reason'), ('asset_usage', 'reason'),
+                        ('local_store_fts_upgrade', 'status')):
+        report = effects.get(lane, {})
+        if 'error_type' in report:
+            first[lane] = _LaneFailure(report['error_type'], report[field])
+    if codes := effects.get('candidate_node_continuation', {}).get('errors'):
+        first['candidate_node_continuation'] = _LaneFailure(codes[0], codes[0])
+
     # 只留本户当天已报的通道名。沿用维护写者和代次围栏，续页不重放旧回执。
     day = int(current // DAY_SECONDS)
     prior = payload.get('reported_failures', {})
-    seen = set()
-    if isinstance(prior, dict) and prior.get('day') == day and isinstance(prior.get('lanes'), list):
-        seen.update(lane for lane in prior['lanes'] if isinstance(lane, str))
+    seen = set(prior['lanes']) if prior.get('day') == day else set()
     new = first.keys() - seen
     if new:
         payload['reported_failures'] = {'day': day, 'lanes': sorted(seen | new)}
     _publish_marker(path, payload, expected)
     for lane in sorted(new):
-        error = first[lane]
-        kind = error.get('error_type') or error.get('error_code') or error.get('code') or 'MAINTENANCE_LANE_FAILED'
-        detail = (error.get('error_message') or error.get('message') or error.get('detail')
-                  or error.get('error') or error.get('reason_code') or error.get('reason')
-                  or error.get('path') or error.get('next_action') or kind)
-        line = f'OWNER_MAINTENANCE_ERROR lane={lane} error_type={kind} error={detail}'
+        failure = first[lane]
+        line = f'OWNER_MAINTENANCE_ERROR lane={lane} error_type={failure.error_type} error={failure.error}'
         _logger.warning('%s', ' '.join(redact_diagnostic_text(line).split())[:300])
 
 
@@ -2458,7 +2484,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
     _record_pin_pacing(retention, payload, previous, config)
     _record_partial_progress(retention, payload, previous, current)
     _record_daily_review(state_path.parent.parent, payload)
-    first = _retention_failures(retention, fields, payload['load_errors'])
+    first = _retention_failures(retention, fields)
     for lane, error in (first_errors or {}).items():
         first.setdefault(lane, error)
     _publish_with_failures(state_path, payload, expected, current, first, effects)
@@ -3665,7 +3691,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             try:
                 source, next_cursor = owner_capacity_source_page(home, cursor)
             except (OSError, ValueError) as error:
-                first_errors.setdefault('owner_capacity', {'error_type': type(error).__name__, 'message': str(error)})
+                first_errors.setdefault('owner_capacity', _LaneFailure(type(error).__name__, str(error)))
                 state.update(capacity_maintenance_deferred=True, continuation_pending=True,
                              capacity_source_error={'type': type(error).__name__, 'errno': getattr(error, 'errno', None)})
                 return
@@ -3716,6 +3742,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         # 必要索引可在保全期间修复。候选账的清理义务由索引专用发表原样继承。
         report = _advance_candidate_read_index(home, None, config=config)
         if report is not None:
+            if 'error_type' in report:
+                first_errors['candidate_read_index'] = _LaneFailure(report['error_type'], report['message'])
             state['candidate_read_index'] = report
             state['continuation_pending'] |= report['pending']
 
@@ -3741,6 +3769,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
 
         prior = previous.get('storage_maintenance', {}).get('wake_ledger_pack', {})
         report = pack_wake_ledgers_slice(home, prior, now=float(now))
+        if 'detail' in report:
+            first_errors['wake_ledger_pack'] = _LaneFailure(report['reason'], report['detail'])
         state['wake_ledger_pack'] = report
         state['continuation_pending'] |= report['pending']
 
@@ -3954,6 +3984,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                         receipt.setdefault('deferred_reason', 'legacy_segment_policy_unavailable')
                     else:
                         advance_legacy_pack_without_unlink(request, receipt)
+            _lane_failure(first_errors, kind.kind, receipt.get('errors'))
             lane_reports[kind.kind] = {**{key: value for key, value in receipt.items() if key != 'cursor'},
                                        **pacing}
             # S0-5：积压年龄与推迟原因进入进程内维护健康账（只计量）。
@@ -4002,10 +4033,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
 
     # 函数用途: 同轮续页只排仍欠账的附属步骤。跨日、换策略或资格改变会重新核验。
     def advance_pending(state):
-        for lane, receipt in lane_reports.items():
-            _lane_failure(first_errors, lane, receipt)
         for error in state['errors']:
-            first_errors.setdefault(error['kind'], error)
+            first_errors.setdefault(error['kind'], _LaneFailure(error['error_type'], error['error_message']))
         creation = original.get('creation_root_retirement')
         if (not same_pass or not isinstance(creation, dict) or original.get('capacity_maintenance_deferred')
                 or original.get('capacity_source_cursor')
@@ -4018,7 +4047,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             prior = original.get(name)
             if not same_pass or not isinstance(prior, dict) or prior.get('pending') is not False:
                 advance(state)
-                _lane_failure(first_errors, name, state.get(name, {}))
 
     if not retention_safe:
         state = run_storage_maintenance_slice(original, {})
@@ -4114,7 +4142,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 'items': report['scanned_entries'], 'bytes': 0}
 
     def receipt_isolations(cursor, report):
-        _lane_failure(first_errors, 'gateway_terminal', report)
+        if errors := report['errors'] or report.get('isolated_errors'):
+            item = errors[0]
+            text = item['reason'] if 'reason' in item else item['next_action']
+            first_errors.setdefault('gateway_terminal', _LaneFailure(item['error_type'], text))
         previous = cursor.get('isolated_errors')
         by_path = {}
         for item in (*(previous if isinstance(previous, list) else ()), *report.get('isolated_errors', ())):
@@ -4190,7 +4221,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 report = archive_terminal_slice(paths, directory=phase, before=now - 7 * 86400,
                     max_entries=budget['items'], max_bytes=budget['bytes'], max_ms=max_ms,
                     deadline=budget['deadline'])
-            _lane_failure(first_errors, 'gateway_terminal', report)
+            if report['errors']:
+                # 该回执只附文件名，文件名可能含请求标识，日志保留原来的类型与所在阶段。
+                kind = report['errors'][0]['error_type']
+                first_errors.setdefault('gateway_terminal', _LaneFailure(kind, phase))
             position = {**cursor, **report}
             complete = report['complete'] and not report['errors']
             if complete and phase == 'input_receipts':

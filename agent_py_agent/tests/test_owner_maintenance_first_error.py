@@ -1,6 +1,9 @@
 """同户日维护与续片只报告当天本通道第一次实际失败。"""
 import json
 import logging
+import sys
+from collections import Counter
+from datetime import datetime, timezone
 
 import pytest
 
@@ -107,3 +110,117 @@ def test_lane_receipt_and_exception_on_continuation(home, caplog, monkeypatch, p
     assert all("lane=thread_index " in line for line in lines)
     assert "INDEX_INVALID" in lines[0] and "缺少表" in lines[0] and "第二条" not in lines[0]
     assert "OSError" in lines[1] and "无法打开索引" in lines[1]
+
+
+def test_daily_effects_use_the_first_error_of_each_source(home, caplog):
+    marker = home.owner_data_dir / "maintenance.json"
+    effects = {
+        "candidate_node_continuation": {"errors": ["CANDIDATE_READ_FAILED", "LATER"]},
+        "derived_records_pruned": {"stores": [
+            {"executed": True},
+            {"error_type": "OSError", "error_message": "无法核实引用", "reason": "error"},
+            {"error_type": "PermissionError", "reason_code": "LATER", "reason": "error"},
+        ]},
+        "local_store_events_maintenance": {"discovery_errors": [
+            {"source": "workspace_scan", "error_type": "PermissionError", "path": "workspaces", "errno": 13}]},
+        "run_closeout_backfill": {"error_type": "DatabaseError", "reason": "error"},
+        "asset_usage": {"error_type": "OSError", "reason": "asset_usage_unavailable"},
+        "local_store_fts_upgrade": {"error_type": "DatabaseError", "status": "unknown"},
+    }
+    with maintenance.locked_json_path(marker):
+        maintenance._write_maintenance_result(marker, MemoryRetentionReport(True, ()), {}, 200000, effects)
+    assert _warnings(caplog) == [
+        "OWNER_MAINTENANCE_ERROR lane=asset_usage error_type=OSError error=asset_usage_unavailable",
+        "OWNER_MAINTENANCE_ERROR lane=candidate_node_continuation error_type=CANDIDATE_READ_FAILED error=CANDIDATE_READ_FAILED",
+        "OWNER_MAINTENANCE_ERROR lane=derived_records_pruned error_type=OSError error=无法核实引用",
+        "OWNER_MAINTENANCE_ERROR lane=local_events error_type=PermissionError error=workspaces",
+        "OWNER_MAINTENANCE_ERROR lane=local_store_fts_upgrade error_type=DatabaseError error=unknown",
+        "OWNER_MAINTENANCE_ERROR lane=run_closeout_backfill error_type=DatabaseError error=error",
+    ]
+
+
+def test_storage_receipts_keep_original_fields_and_log_only_the_first_error(home, caplog):
+    marker = home.owner_data_dir / "maintenance.json"
+    errors = {
+        "runtime_history": {"code": "LEGACY_BLOB_UNLINK_GRACE_UNAVAILABLE", "error_type": "ValueError",
+                            "reason": "无法核实部署配置的旧工具结果删除宽限期"},
+        "session_task_payloads": {"code": "PermissionError", "path": "tasks/bad"},
+        "task_call_telemetry": {"code": "TELEMETRY_RECORD_SKIPPED", "record_code": "INVALID_JSON"},
+        "process_sessions": {"code": "process_session_unreadable"},
+    }
+    first = {}
+    for lane, entry in errors.items():
+        receipt = storage_lanes.validate_lane_receipt(
+            dict(cursor={}, complete=False, items=2, bytes=0, errors=[entry, {"code": "LATER"}]))
+        maintenance._lane_failure(first, lane, receipt["errors"])
+    previous = {"schema_version": "owner-maintenance.v1", "maintenance_epoch": 4}
+    marker.write_text(json.dumps(previous))
+    with maintenance.locked_json_path(marker):
+        maintenance._write_maintenance_result(marker, MemoryRetentionReport(True, ()), previous,
+                                              200000, {}, first_errors=first)
+    assert _warnings(caplog) == [
+        "OWNER_MAINTENANCE_ERROR lane=process_sessions error_type=process_session_unreadable error=process_session_unreadable",
+        "OWNER_MAINTENANCE_ERROR lane=runtime_history error_type=ValueError error=无法核实部署配置的旧工具结果删除宽限期",
+        "OWNER_MAINTENANCE_ERROR lane=session_task_payloads error_type=PermissionError error=tasks/bad",
+        "OWNER_MAINTENANCE_ERROR lane=task_call_telemetry error_type=TELEMETRY_RECORD_SKIPPED error=INVALID_JSON",
+    ]
+    saved = json.loads(marker.read_text())
+    assert saved["schema_version"] == previous["schema_version"]
+    assert saved["reported_failures"] == {"day": 2, "lanes": sorted(errors)}
+
+
+def test_daily_logging_300_owners_no_extra_io(tmp_path, caplog):
+    """每户从真实的保留回执写出三次，分别核首报、当日续片和次日。"""
+    base = ensure_my_agent_home(tmp_path / "home")
+    calls = Counter()
+    lines = Counter()
+    collecting = False
+
+    def count(frame, event, fn):
+        nonlocal collecting
+        if event in ("call", "return"):
+            if frame.f_code in (maintenance._retention_failures.__code__, maintenance._publish_with_failures.__code__):
+                collecting = event == "call"
+            elif frame.f_code == maintenance._publish_marker.__code__:
+                calls["writes"] += event == "call"
+                collecting = event == "return"
+            elif frame.f_code == maintenance._maintenance_marker.__code__:
+                calls["reads"] += event == "call"
+        elif event == "c_call" and frame.f_code == logging.StreamHandler.emit.__code__ and fn.__name__ == "write":
+            # pytest 的多个日志接收器各抄一份同一行。行数单列，只统计维护自身的额外读写。
+            return
+        elif collecting and event == "c_call" and fn.__name__ in (
+            "open", "stat", "lstat", "scandir", "listdir", "read", "write", "connect",
+            "execute", "executemany", "executescript", "commit", "fsync", "mkdir", "unlink", "rename", "replace",
+        ):
+            calls[fn.__name__] += 1
+
+    for index in range(300):
+        identity = OwnerIdentity.local_main() if index == 0 else OwnerIdentity.local_user(f"user{index}")
+        if index % 2:
+            identity = OwnerIdentity.provider_user("feishu", f"ou_{index}")
+        owner = home_paths_with_owner(base, ensure_owner_home(base.root, identity))
+        if index % 3 == 0:
+            work = owner.owner_tasks_dir / "2026-01-01" / "broken" / "work"
+            work.mkdir(parents=True)
+            (work / "state.json").write_text("{broken")
+        result = maintenance.apply_owner_retention(owner, now=datetime.fromtimestamp(200000, timezone.utc))
+        assert bool(result.isolated_errors) == (index % 3 == 0)
+        marker = owner.owner_data_dir / "maintenance.json"
+        for now in (200000, 200001, 200000 + DAY_SECONDS):
+            caplog.clear()
+            with maintenance.locked_json_path(marker):
+                previous = json.loads(marker.read_text()) if marker.exists() else {}
+                original = sys.getprofile()
+                sys.setprofile(count)
+                try:
+                    maintenance._write_maintenance_result(marker, result, previous, now, {})
+                finally:
+                    sys.setprofile(original)
+            warnings = _warnings(caplog)
+            assert len(warnings) == int(index % 3 == 0 and now != 200001)
+            lines[now] += len(warnings)
+        if index + 1 in (30, 300):
+            n = index + 1
+            assert calls == {"reads": 3 * n, "writes": 3 * n}
+            assert lines == {200000: n // 3, 200001: 0, 200000 + DAY_SECONDS: n // 3}
