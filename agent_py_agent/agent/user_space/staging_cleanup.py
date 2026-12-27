@@ -8,21 +8,32 @@ import re
 import sqlite3
 import stat
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 from ..common.cache_freshness import cache_stat_signature
 from ..common.cleanup_calendar import DAY_SECONDS
 from ..common.heartbeat import process_start_time
 from ..common.nofollow_fs import open_directory_beneath
-from ..runtime_db.operations import holder_is_alive
-from .directory_paging import directory_page
 
 _logger = logging.getLogger(__name__)
 _STAGING_PREFIX = ".staging-"
 _PROPOSALS = ("data", "skill_proposals")
 _RUNS = ("data", "workflow_runs")
 _REVIEW = "maintenance.staging:"
+
+
+@dataclass(frozen=True)
+class StagingAccess:
+    """只有维护入口组装本片依赖，两个创建暂存目录的写者无需导入整套维护服务。"""
+
+    store: ModuleType
+    page: Callable
+    holder_is_alive: Callable[[int, str], bool]
+    proposal_writer_active: Callable[[Path], bool]
 
 
 def staging_name() -> str:
@@ -87,7 +98,7 @@ def _stamp(fd):
     return list(cache_stat_signature(os.fstat(fd)))
 
 
-def _discover(root, parts, relative, saved, page, budget, found):
+def _discover(access, root, parts, relative, saved, page, budget, found):
     from ..workflows.models import safe_path_part
 
     with _directory(root, parts) as fd:
@@ -113,9 +124,9 @@ def _discover(root, parts, relative, saved, page, budget, found):
                 found.add(_key(child))
             return False
 
-        names, more, end = directory_page(root, parts, page.get("position", {}),
-                                          budget.max_entries - budget.entries,
-                                          deadline=budget.deadline, visit=consider)
+        names, more, end = access.page(root, parts, page.get("position", {}),
+                                       budget.max_entries - budget.entries,
+                                       deadline=budget.deadline, visit=consider)
         budget.charge(entries=max(1, more.get("last_scanned", len(names))))
         if signature != _stamp(fd):
             return "", {}
@@ -124,14 +135,12 @@ def _discover(root, parts, relative, saved, page, budget, found):
         return "", {"signature": signature, "position": more}
 
 
-def _retire(root, parts, relative, page, budget, cutoff, result):
-    from ..capability.skill_proposal_cache import proposal_writer_active
-
+def _retire(access, root, parts, relative, page, budget, cutoff, result):
     owner = _stage_owner(relative)
-    if owner and holder_is_alive(*owner):
+    if owner and access.holder_is_alive(*owner):
         return "", None
     with _directory(root, parts[:-1]) as parent, _directory(root, parts) as stage:
-        if relative[:-1] == _PROPOSALS and proposal_writer_active(root.joinpath(*parts[:-1])):
+        if relative[:-1] == _PROPOSALS and access.proposal_writer_active(root.joinpath(*parts[:-1])):
             return "", None
         signature = _stamp(stage)
         if page.get("signature") != signature:
@@ -153,8 +162,8 @@ def _retire(root, parts, relative, page, budget, cutoff, result):
             with _directory(root, folder) as fd:
                 if not os.path.samestat(os.fstat(stage), os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)):
                     return "", None
-                names, position, end = directory_page(root, folder, frame.get("position", {}), 1,
-                                                       deadline=budget.deadline)
+                names, position, end = access.page(root, folder, frame.get("position", {}), 1,
+                                                    deadline=budget.deadline)
                 budget.charge(entries=1)
                 if not deleting:
                     frame["position"] = position
@@ -189,15 +198,15 @@ def _retire(root, parts, relative, page, budget, cutoff, result):
         return "", {"signature": current, "frames": frames, "deleting": deleting}
 
 
-def _review(root, base, key, saved, page, budget, cutoff, result, found):
+def _review(access, root, base, key, saved, page, budget, cutoff, result, found):
     relative = tuple(key[len(_REVIEW):].split("/")[1:])
     if key != _key(relative):
         raise ValueError("STAGING_REVIEW_KEY_INVALID")
     parts = base + relative
     try:
         if _level(relative) == 3:
-            return _retire(root, parts, relative, page, budget, cutoff, result)
-        return _discover(root, parts, relative, saved, page, budget, found)
+            return _retire(access, root, parts, relative, page, budget, cutoff, result)
+        return _discover(access, root, parts, relative, saved, page, budget, found)
     except FileNotFoundError:
         # 运行可能尚无 artifacts。保留它的检查位置，建立首个步骤时最上层目录时间不会变。
         if _level(relative) == 1:
@@ -214,9 +223,14 @@ def _review(root, base, key, saved, page, budget, cutoff, result, found):
             return None, None
 
 
-def _advance(home, cursor, now, budget, result):
-    from . import kept_files
+def _record_failure(result, exc):
+    from ..contracts.diagnostics import redact_diagnostic_text
 
+    if "error_type" not in result:
+        result.update(error_type=type(exc).__name__, error_message=redact_diagnostic_text(str(exc))[:300])
+
+
+def _advance(access, home, cursor, now, budget, result):
     root, owner = Path(home.root), Path(home.owner_home_dir)
     base = owner.relative_to(root).parts
     if not isinstance(cursor, dict) or not isinstance(cursor.get("page", {}), dict):
@@ -227,11 +241,11 @@ def _advance(home, cursor, now, budget, result):
     limit = budget.max_entries - budget.entries
     rows = {}
     with _directory(root, base):
-        database = kept_files.db_path_for_root(owner, "user")
+        database = access.store.db_path_for_root(owner, "user")
         if database.is_symlink():
             raise ValueError("STAGING_OWNER_DB_SYMLINK")
     if database.is_file(follow_symlinks=False):
-        with kept_files.read_connection(owner, scope="user") as conn:
+        with access.store.read_connection(owner, scope="user") as conn:
             rows.update(conn.execute("SELECT key,value FROM metadata WHERE key>? AND key<? ORDER BY key LIMIT ?",
                                      (after, _REVIEW + "4", limit)))
     more = len(rows) == limit
@@ -247,9 +261,9 @@ def _advance(home, cursor, now, budget, result):
             break
         before = budget.entries
         try:
-            value, resume = _review(root, base, key, saved, page, budget, now - DAY_SECONDS, result, found)
+            value, resume = _review(access, root, base, key, saved, page, budget, now - DAY_SECONDS, result, found)
         except (OSError, ValueError) as exc:
-            _logger.warning("STAGING_REVIEW_KEPT key=%r error=%s", key, exc)
+            _record_failure(result, exc)
             result["kept"] += 1
             value, resume = saved, None
         if budget.entries == before:
@@ -264,7 +278,7 @@ def _advance(home, cursor, now, budget, result):
             break
         page, after = {}, key
     if found or updates or remove:
-        with kept_files.transaction(owner, scope="user", durable=False, wait_ms=0) as conn:
+        with access.store.transaction(owner, scope="user", durable=False, wait_ms=0) as conn:
             conn.executemany("INSERT OR IGNORE INTO metadata(key,value) VALUES(?,'')", ((key,) for key in found))
             conn.executemany("INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)", updates.items())
             conn.executemany("DELETE FROM metadata WHERE key=?", remove)
@@ -272,12 +286,12 @@ def _advance(home, cursor, now, budget, result):
         result.update(pending=True, cursor={"after": after, "page": page})
 
 
-def advance_staging_cleanup(home, prior, now, budget):
+def advance_staging_cleanup(access: StagingAccess, home, prior, now, budget):
     result = {"pending": False, "retired": 0, "kept": 0}
     try:
-        _advance(home, prior.get("cursor", {}), now, budget, result)
+        _advance(access, home, prior.get("cursor", {}), now, budget, result)
     except (OSError, sqlite3.Error, ValueError) as exc:
-        _logger.warning("STAGING_REVIEW_DEFERRED owner=%s error=%s", home.owner_id, exc)
+        _record_failure(result, exc)
         result.update(pending=True, cursor={} if isinstance(exc, ValueError) else prior.get("cursor", {}),
                       kept=result["kept"] + 1)
     result["scanned"] = budget.entries

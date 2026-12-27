@@ -1487,9 +1487,11 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
             effects['local_store_events_maintenance'] = _run_owner_event_slice(
                 home, now=current, config=config, cursor=local_cursor)
             local_events_ran = True
+        first_errors = {}
         effects['storage_maintenance'] = run_owner_storage_maintenance_slice(
             home, previous, retention, now=current, quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries,
             state_locked=True, config=config, include_global_indexes=include_global_indexes, daily_due=daily_due,
+            first_errors=first_errors,
             local_events_already_ran=local_events_ran,
             local_events_store_absent=_local_events_store_absent(effects.get('local_store_events_maintenance')))
         if projection is not None:
@@ -1497,7 +1499,8 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
         if daily_due:
             from ..assets.usage_store import run_owner_usage_maintenance_isolated
             effects['asset_usage'] = run_owner_usage_maintenance_isolated(home, now=current)
-        report = _write_maintenance_result(state_path, retention, previous, current, effects, config=config)
+        report = _write_maintenance_result(state_path, retention, previous, current, effects,
+                                           config=config, first_errors=first_errors)
         return replace(report, **signals)
 
 
@@ -2360,11 +2363,72 @@ def _local_store_database_paths(
     return paths, errors
 
 
+_FAILED_ACTION_STATES = frozenset({'failed', 'collision', 'state_changed'})
+
+
+def _lane_failure(first, lane, report):
+    if lane in first or not isinstance(report, dict):
+        return
+    errors = report.get('errors') or report.get('isolated_errors') or report.get('discovery_errors')
+    if errors and isinstance(errors, (list, tuple)) and isinstance(errors[0], dict):
+        first[lane] = errors[0]
+    elif report.get('error_type'):
+        first[lane] = report
+
+
+def _retention_failures(retention, fields, errors):
+    first = {}
+    if fields['isolated_error_count']:
+        first['owner_retention'] = retention.isolated_errors[0].to_dict()
+    elif fields['apply_outcome'] == 'refused' and errors and isinstance(errors[0], dict):
+        first['owner_retention'] = errors[0]
+    if fields['failed_action_count']:
+        by_path = {}
+        for error in errors:
+            by_path.setdefault(error['path'], error)
+        for action in retention.actions:
+            if action.status in _FAILED_ACTION_STATES and action.category not in first:
+                first[action.category] = by_path.get(str(action.path)) or {
+                    'error_type': action.status, 'message': action.reason}
+    return first
+
+
+def _publish_with_failures(path, payload, expected, current, first, effects):
+    from ..contracts.diagnostics import redact_diagnostic_text
+
+    for name, report in effects.items():
+        if not isinstance(report, dict) or name == 'storage_maintenance':
+            continue
+        lane = 'local_events' if name == 'local_store_events_maintenance' else name
+        _lane_failure(first, lane, report)
+        if name in ('local_store_events_maintenance', 'derived_records_pruned'):
+            for store in report.get('stores', ()):
+                _lane_failure(first, lane, store)
+    # 只留本户当天已报的通道名。沿用维护写者和代次围栏，续页不重放旧回执。
+    day = int(current // DAY_SECONDS)
+    prior = payload.get('reported_failures', {})
+    seen = set()
+    if isinstance(prior, dict) and prior.get('day') == day and isinstance(prior.get('lanes'), list):
+        seen.update(lane for lane in prior['lanes'] if isinstance(lane, str))
+    new = first.keys() - seen
+    if new:
+        payload['reported_failures'] = {'day': day, 'lanes': sorted(seen | new)}
+    _publish_marker(path, payload, expected)
+    for lane in sorted(new):
+        error = first[lane]
+        kind = error.get('error_type') or error.get('error_code') or error.get('code') or 'MAINTENANCE_LANE_FAILED'
+        detail = (error.get('error_message') or error.get('message') or error.get('detail')
+                  or error.get('error') or error.get('reason_code') or error.get('reason')
+                  or error.get('path') or error.get('next_action') or kind)
+        line = f'OWNER_MAINTENANCE_ERROR lane={lane} error_type={kind} error={detail}'
+        _logger.warning('%s', ' '.join(redact_diagnostic_text(line).split())[:300])
+
+
 # LLM: caller已持原maintenance锁；仍写原唯一schema/状态口径，不把局部成功变成新许可或第二账。
 # 函数用途: 用原保留回执和附加维护事实更新同一个maintenance.json。
 # LLM: R1先核header，未知扩展保真；partial只由已确认的领域回执派生，不能被日周期吞掉。
 # 函数用途: 在原状态写者内保存扩展、来源游标及下一拍责任。
-def _write_maintenance_result(state_path, retention, previous, current, effects, *, config=None):
+def _write_maintenance_result(state_path, retention, previous, current, effects, *, config=None, first_errors=None):
     from .home_retention import maintenance_fence, require_maintenance_fence
     from .owner_quota import refresh_owner_quota_host_rows
 
@@ -2394,7 +2458,10 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
     _record_pin_pacing(retention, payload, previous, config)
     _record_partial_progress(retention, payload, previous, current)
     _record_daily_review(state_path.parent.parent, payload)
-    _publish_marker(state_path, payload, expected)
+    first = _retention_failures(retention, fields, payload['load_errors'])
+    for lane, error in (first_errors or {}).items():
+        first.setdefault(lane, error)
+    _publish_with_failures(state_path, payload, expected, current, first, effects)
     _maybe_release_owner_pins(state_path.parent.parent, payload)
     # 维护状态在配额准入外写入；写完按当前内容核过data与root目录行并采纳新目录戳（锁忙或核验不过即留给准入核验）。
     refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
@@ -2497,7 +2564,7 @@ def _outcome_fields(retention: OwnerRetentionPlan, previous: dict[str, Any], cur
         "last_success_at": current if status == "success" else _timestamp(previous.get("last_success_at")),
         "action_count": len(retention.actions),
         "failed_action_count": sum(
-            action.status in {"failed", "collision", "state_changed"} for action in retention.actions
+            action.status in _FAILED_ACTION_STATES for action in retention.actions
         ),
         # status 有路径级错误就记 policy_unavailable，会把"其实执行了"掩盖掉；下面三个键说清执行事实。
         "apply_outcome": outcome,
@@ -3336,6 +3403,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     if pressure_due:
         quota_only = False
     auxiliary = {}
+    first_errors = {}
     applied = not pin_pending and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
     own_store = SimpleNamespace(load_errors=tuple(previous.get('load_errors') or ()),
                                 legal_hold=bool(previous.get('legal_hold', False)))
@@ -3366,6 +3434,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         )
         storage = run_owner_storage_maintenance_slice(
             home, previous, retention_stub, now=current,
+            first_errors=first_errors,
             quota_max_ms=raw_ms, quota_max_entries=raw_entries,
             state_locked=True, config=config,
             include_global_indexes=include_global_indexes,
@@ -3447,7 +3516,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         )
         _record_partial_progress(None, payload, previous, current, opaque_progress=opaque_progress)
         _record_daily_review(state_path.parent.parent, payload)
-        _publish_marker(state_path, payload, expected)
+        _publish_with_failures(state_path, payload, expected, current, first_errors, auxiliary)
         _maybe_release_owner_pins(state_path.parent.parent, payload)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
         # 续扫会写新的物理维护版本，原保留裁决仍属于其唯一 epoch。
@@ -3543,10 +3612,21 @@ def _lane_fence_reader(stack, path):
     return read
 
 
+def _advance_staging_cleanup(home, prior, now, budget):
+    from ..capability.skill_proposal_cache import proposal_writer_active
+    from ..runtime_db.operations import holder_is_alive
+    from . import kept_files
+    from .staging_cleanup import StagingAccess, advance_staging_cleanup
+
+    access = StagingAccess(kept_files, directory_page, holder_is_alive, proposal_writer_active)
+    return advance_staging_cleanup(access, home, prior, now, budget)
+
+
 def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                                         quota_max_ms=None, quota_max_entries=None, state_locked=False,
                                         config=None, include_global_indexes=False, local_events_already_ran: bool = False,
-                                        local_events_store_absent: bool = False, daily_due: bool = False):
+                                        local_events_store_absent: bool = False, daily_due: bool = False,
+                                        first_errors=None):
     from ..gateway_parts.owner_retention import seal_gateway_receipts_slice
     from ..gateway_parts.paths import gateway_paths_from_root
     from ..memory_store.retention_scan_budget import RetentionScanBudget
@@ -3576,6 +3656,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         validate_lane_receipt,
     )
 
+    if first_errors is None:
+        first_errors = {}
+
     def advance_creation_root_retirement(state):
         if retention.legal_hold or not state_locked:
             return
@@ -3593,6 +3676,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             try:
                 source, next_cursor = owner_capacity_source_page(home, cursor)
             except (OSError, ValueError) as error:
+                first_errors.setdefault('owner_capacity', {'error_type': type(error).__name__, 'message': str(error)})
                 state.update(capacity_maintenance_deferred=True, continuation_pending=True,
                              capacity_source_error={'type': type(error).__name__, 'errno': getattr(error, 'errno', None)})
                 return
@@ -3916,11 +4000,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
 
     staging = original.get('staging_cleanup', {})
     if state_locked and os.name == 'posix' and (staging.get('pending') or daily_due):
-        from .staging_cleanup import advance_staging_cleanup
-
         if own_store_safe or (retention_safe and _own_store_deletion_safe(retention, home)):
             started = time.monotonic()
-            staging = advance_staging_cleanup(home, staging, now, scan_limits)
+            staging = _advance_staging_cleanup(home, staging, now, scan_limits)
+            _lane_failure(first_errors, 'staging_cleanup', staging)
             lane_budget_seconds -= time.monotonic() - started
         else:
             staging = {'pending': False, 'deferred_reason': 'policy_unverified'}
@@ -3941,6 +4024,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
 
     # 函数用途: 同轮续页只排仍欠账的附属步骤。跨日、换策略或资格改变会重新核验。
     def advance_pending(state):
+        for lane, receipt in lane_reports.items():
+            _lane_failure(first_errors, lane, receipt)
+        for error in state['errors']:
+            first_errors.setdefault(error['kind'], error)
         if staging:
             state['staging_cleanup'] = staging
             state['continuation_pending'] |= staging['pending']
@@ -3956,6 +4043,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             prior = original.get(name)
             if not same_pass or not isinstance(prior, dict) or prior.get('pending') is not False:
                 advance(state)
+                _lane_failure(first_errors, name, state.get(name, {}))
 
     if not retention_safe:
         state = run_storage_maintenance_slice(original, {})
@@ -4010,6 +4098,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         with CoreStateIO.maintenance.writer(_maintenance_state_path(home.owner_home_dir), lock=locked_json_path):
             return run_owner_storage_maintenance_slice(home, previous, retention, now=now,
                 quota_max_ms=raw_ms, quota_max_entries=raw_entries, state_locked=True,
+                first_errors=first_errors,
                 config=config, include_global_indexes=include_global_indexes, daily_due=daily_due,
                 local_events_already_ran=local_events_already_ran,
                 local_events_store_absent=local_events_store_absent)
@@ -4050,6 +4139,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 'items': report['scanned_entries'], 'bytes': 0}
 
     def receipt_isolations(cursor, report):
+        _lane_failure(first_errors, 'gateway_terminal', report)
         previous = cursor.get('isolated_errors')
         by_path = {}
         for item in (*(previous if isinstance(previous, list) else ()), *report.get('isolated_errors', ())):
@@ -4125,6 +4215,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 report = archive_terminal_slice(paths, directory=phase, before=now - 7 * 86400,
                     max_entries=budget['items'], max_bytes=budget['bytes'], max_ms=max_ms,
                     deadline=budget['deadline'])
+            _lane_failure(first_errors, 'gateway_terminal', report)
             position = {**cursor, **report}
             complete = report['complete'] and not report['errors']
             if complete and phase == 'input_receipts':

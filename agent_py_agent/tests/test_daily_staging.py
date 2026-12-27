@@ -13,7 +13,11 @@ from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionSca
 from agent_py_agent.agent.user_space import owner_maintenance, staging_cleanup
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaEnforcer
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home, home_paths_with_owner
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    ensure_owner_home,
+    home_paths_with_owner,
+)
 from agent_py_agent.agent.workflows.run_artifacts import RunArtifactBatch, RunOutTarget
 
 pytestmark = pytest.mark.skipif(os.name != 'posix', reason='需使用目录描述符')
@@ -83,7 +87,7 @@ def _sweep(home, now, *, limit=128):
     for _ in range(256):
         budget = RetentionScanBudget.default()
         budget.max_entries = limit
-        report = staging_cleanup.advance_staging_cleanup(home, prior, now, budget)
+        report = owner_maintenance._advance_staging_cleanup(home, prior, now, budget)
         assert report['scanned'] <= limit
         assert not report['kept']
         if not report['pending']:
@@ -96,14 +100,14 @@ def test_directory_pages_only_for_changed_folders(home, monkeypatch):
     step, now = _step(home), time.time()
     step.mkdir(parents=True)
     pages = []
-    page = staging_cleanup.directory_page
+    page = owner_maintenance.directory_page
 
     def record(root, parts, *args, **kwargs):
         if not any(part.startswith('.staging-') for part in parts):
             pages.append(parts[-1])
         return page(root, parts, *args, **kwargs)
 
-    monkeypatch.setattr(staging_cleanup, 'directory_page', record)
+    monkeypatch.setattr(owner_maintenance, 'directory_page', record)
     start = 0
     for count in (1000, 10000):
         for i in range(start, count):
@@ -145,3 +149,19 @@ def test_legal_hold_preserves_staging(home):
     home.owner_retention_json.write_text(json.dumps({**policy, 'legal_hold': True}))
     _daily(home, time.time())
     assert stage.exists()
+
+
+def test_staging_access_failures_share_daily_warning(home, caplog, monkeypatch):
+    stages = [_abandoned(_step(home)), _abandoned(home.owner_skill_proposals_dir, skill=True)]
+    denied = []
+
+    def refuse(access, root, parts, relative, page, budget, cutoff, result):
+        denied.append(parts[-1])
+        raise PermissionError("无法检查暂存内容")
+
+    monkeypatch.setattr(staging_cleanup, '_retire', refuse)
+    _daily(home, time.time())
+    assert set(denied) == {path.name for path in stages}
+    assert all(path.exists() for path in stages)
+    lines = [r.message for r in caplog.records if "lane=staging_cleanup " in r.message]
+    assert len(lines) == 1 and "PermissionError" in lines[0] and "无法检查暂存内容" in lines[0]
