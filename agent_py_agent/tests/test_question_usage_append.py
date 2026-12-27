@@ -1,6 +1,7 @@
 """同一写事务里，结算增量和算总数用同一份累计，续读用第一行核对游标。"""
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -81,3 +82,50 @@ def test_snapshot_and_resume(tmp_path, provider, n):
         assert ledger.events_report(tid, after=latest) == ([third], [])
         assert ledger.summary(tid)["event_count"] == n + 3
         assert (len(totals), len(reads)) == (2, 1)
+
+
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+@pytest.mark.parametrize("n", [4500, 45000])
+def test_append_between_empty_page_and_end_check(tmp_path, provider, n):
+    root = _home(tmp_path / "home", provider).owner_home_dir
+    path = kept_files.db_path_for_root(root, "user")
+    thread = SimpleNamespace(thread_id="thread")
+    with kept_files.writable_process_scope(), sqlite_connection_scope(True):
+        with kept_files.transaction(root, scope="user") as db:
+            db.executemany("INSERT INTO model_usage_events VALUES(?,?,?,?,?,?,?,?)", _history("space", thread, n))
+        end = usage_index.query_thread_revision(root, "space", "thread")[2]
+        event = store_usage._thread_model_usage_event(_request(thread, "next", scope="group"))
+        key = usage_index.encode_scope_key(store_usage._model_usage_scope(event.to_dict()))
+        raw = usage_index.serialize_usage_event_line(event)
+        order = []
+
+        def read(offset):
+            return usage_index.collect_events_report_from_db(
+                root, "space", "thread", ledger_path=root / "space" / "thread.jsonl", after=offset)
+
+        with (closing(sqlite3.connect(path)) as peer, kept_files.working_on(root),
+              kept_files.readonly_probe_scope(root) as look):
+            db = look()
+
+            def append_at_tail(sql):
+                if "FROM model_usage_events" in sql:
+                    if "ORDER BY byte_offset DESC" in sql:
+                        with peer:
+                            peer.execute("INSERT INTO model_usage_events VALUES(?,?,?,?,?,?,?,?)",
+                                         ("space", "thread", end, "next", key, event.created_at, 0, usage_index.pack(raw)))
+                        order.append("commit")
+                    else:
+                        order.append("page")
+
+            db.set_trace_callback(append_at_tail)
+            try:
+                assert read(end) == ([], [])
+            finally:
+                db.set_trace_callback(None)
+            assert order == ["page", "commit"]
+            assert not db.in_transaction
+            assert read(end) == ([event], [])
+            with pytest.raises(ValueError, match="boundary"):
+                read(end + 1)
+            with pytest.raises(ValueError, match="exceeds"):
+                read(end + len(raw) + 1)

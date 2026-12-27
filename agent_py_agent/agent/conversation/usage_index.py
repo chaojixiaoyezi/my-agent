@@ -1127,7 +1127,8 @@ def collect_events_report_from_db(
     events: list[ThreadModelUsageEvent] = []
     errors: list[dict[str, Any]] = []
     fam_key = _family_cache_key(owner_root, space)
-    with kept_files.read_leaf(owner_root, "user") as conn:
+    # 只读探针借出的连接可能尚未开快照。空页和尾行须看同一版，否则刚追加的行会让旧尾游标看似断行。
+    with kept_files.read_leaf(owner_root, "user") as conn, one_read_snapshot(conn):
         try:
             _require_thread_source(conn, space, thread_id)
         except LegacyUsageConflict as exc:
