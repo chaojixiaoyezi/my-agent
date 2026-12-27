@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import locked_json_path
-from ..common.step_looks import remember_record, step_real_path
+from ..common.step_looks import entry, remember_record, require_owner_directory, step_real_path
 from ..concurrency.daemon_executor import job_result
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.subagent_completion import (
@@ -2278,17 +2278,22 @@ def _gateway_workspace_link_active(link: object) -> bool:
     return str(getattr(link, "status", "") or "").strip().lower() == "active"
 
 
-# LLM: 工作区继承只接受准确所有者本地任务链接里的已有目录，只解析一次符号链接，让下游边界共用同一规范路径。
-# 函数用途: 校验并规范化会话任务目录；路径不存在或不是目录时返回空。
+# 旧任务目录经常已经退役。先看完整路径，存在时才共用上级核对，部署根别名仍须排除户内换链。
 def _existing_gateway_workspace_path(value: object) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
     try:
-        path = step_real_path(Path(text).expanduser(), strict=True)
-    except OSError:
+        target = Path(text).expanduser()
+        info = entry(target)
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            return ""
+        path = step_real_path(target, strict=True)
+        if path != target:
+            require_owner_directory(target)
+    except OSError:  # absent: 缺失、不可达或换链的目录均不再作为可用工作区。
         return ""
-    return str(path) if path.is_dir() else ""
+    return str(path)
 
 
 # LLM: 此有界投影只暴露同一所有者及线程的规范已完成任务目录，供发现而非选择工作区或授权执行；
