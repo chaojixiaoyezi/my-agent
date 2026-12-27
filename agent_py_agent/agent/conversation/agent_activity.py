@@ -1671,8 +1671,8 @@ def close_task_creation_root(workspace, task_store, link) -> None:
             return
         if not retire_terminal_creation_root(workspace, task_store, link):
             persist_creation_root_retirement_intent(workspace, task_store, link)
+    # keep: CREATION_ROOT_RETIREMENT_DEFERRED 终态已成立，保留创建锁与提交前的退役定位供维护复核。
     except (OSError, sqlite3.Error, SubagentRunIndexUnavailable) as exc:
-        # keep: 终态已成立，保留创建锁与提交前的退役定位供维护复核。
         logging.getLogger(__name__).warning(
             "CREATION_ROOT_RETIREMENT_DEFERRED task=%s workspace=%s 终态已提交，保留原件待维护复核 %s",
             link.task_id, workspace, exc,
