@@ -13,7 +13,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from operator import attrgetter
 from typing import ClassVar, Literal
@@ -1107,6 +1107,7 @@ def _rejected_approval_execution(
 class _ParallelThreadContext:
     transient_values: tuple[tuple[str, object], ...]
     run_binding: RunScopeBinding | None
+    promoted: list[str] = field(default_factory=list, compare=False, repr=False)
 
 
 # LLM: 本装配点在该调用的 Compact 查询之后才读原快照、工作根和写边界；这些只是调度事实，不替代 ActionPolicy 授权。
@@ -1143,6 +1144,22 @@ def _effective_parallel_batch_limit(request: ToolRoundExecutionRequest) -> int:
 # 函数用途: 并发执行一段工具，保留中断回调与原线程身份桥。
 def _execute_parallel_segment_steps(request, calls, *, start_idx, bulkhead, park):
     context = _capture_parallel_thread_context(request.agent)
+    outcomes = yield from _dispatch_parallel_segment_steps(
+        request, calls, context, start_idx=start_idx, bulkhead=bulkhead, park=park,
+    )
+    # 只交回本次调用中工作线程确认的同一个新目录。换轮或各线程所见不一致时交给完整晋升复核。
+    if context.promoted:
+        before = dict(context.transient_values)
+        root = context.promoted[0]
+        if (all(item == root for item in context.promoted)
+                and "_current_run_params" in before
+                and request.agent._current_run_params is before["_current_run_params"]
+                and request.agent._current_run_task_workspace == before["_current_run_task_workspace"]):
+            request.agent._current_run_task_workspace = root
+    return outcomes
+
+
+def _dispatch_parallel_segment_steps(request, calls, context, *, start_idx, bulkhead, park):
     scheduler = scheduler_for_agent(request.agent)
     items = [_round_work_item(request, start_idx + offset, call, context, scheduler is not None, bulkhead=bulkhead)
              for offset, call in enumerate(calls)]
@@ -1279,9 +1296,16 @@ def _execute_parallel_call(
     def _invoke():
         if on_enter is not None:
             on_enter()
-        return request.execute_one(
+        result = request.execute_one(
             ToolCallExecuteParams(request.params, request.tool_rounds, idx, call,
                 model_call=_model_visible_call(request, idx, call)))
+        for name, prior in context.transient_values:
+            if name == "_current_run_task_workspace":
+                current = request.agent._current_run_task_workspace
+                if current and current != prior:
+                    context.promoted.append(current)
+                break
+        return result
 
     return run_with_parallel_thread_context(request.agent, context, _invoke)
 
