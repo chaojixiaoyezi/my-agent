@@ -82,7 +82,7 @@ from .capability.task_references import (
     task_skill_references,
 )
 from .collaboration import CollaborationStore
-from .common.step_looks import step_real_path
+from .common.step_looks import file_look, step_real_path
 from .common.step_looks import workspace_roots as _normalized_workspace_roots
 from .contracts.model_call_ledger import ModelCallLedger
 from .conversation import ConversationStore
@@ -498,12 +498,12 @@ def _live_agent_config(agent: object, fallback: AgentConfig) -> AgentConfig:
     raw_path = getattr(cfg, "config_path", None)
     if raw_path is not None and str(raw_path).strip():
         try:
-            if Path(raw_path).expanduser().is_file():
-                from .settings.live_switches import refresh_live_switches
+            from .settings.live_switches import refresh_step_config
 
-                refresh_live_switches(cfg)
-        except Exception:  # noqa: BLE001
-            pass
+            path = Path(raw_path).expanduser()
+            return file_look(path, (_live_agent_config, id(cfg)), lambda: refresh_step_config(cfg, path))
+        except (OSError, ValueError, RuntimeError) as error:  # keep: LIVE_CONFIG_REFRESH_FAILED 保留已应用的配置。
+            logging.getLogger(__name__).warning("LIVE_CONFIG_REFRESH_FAILED path=%s type=%s", raw_path, type(error).__name__)
     return cfg
 
 

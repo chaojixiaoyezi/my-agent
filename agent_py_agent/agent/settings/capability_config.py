@@ -596,10 +596,10 @@ def bundled_capability_config_path() -> Path:
 def resolve_capability_config_path(user_path: Path | None = None, *, root: str | Path | None = None) -> Path:
     user = Path(user_path) if user_path is not None else (
         default_capability_config_path(root) if root is not None else None)
-    if user is not None and user.exists():
+    if user is not None and _config_stat_key(user)[1] != -1:
         return user
     bundled = bundled_capability_config_path()
-    return bundled if bundled.exists() else (user if user is not None else bundled)
+    return bundled if _config_stat_key(bundled)[1] != -1 else (user if user is not None else bundled)
 
 
 # LLM: 只缓存成功解析的准确stat，RLock覆盖冷装载、容量64；交回可变字段副本，显式缺失仍抛错，不借默认开启能力。

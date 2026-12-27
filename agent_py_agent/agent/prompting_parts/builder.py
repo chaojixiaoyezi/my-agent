@@ -44,7 +44,7 @@ from .runtime_injection import (
 from .thread_persona import (
     RenderedPersonaSections,
     ThreadPersonaScope,
-    _read_persona_epoch,
+    _hot_persona_epoch_state,
     freeze_thread_persona,
 )
 
@@ -349,10 +349,16 @@ class PromptBuilder:
         memory_text = _memory_text([] if task_local else request.memories,
                                    MemoryContextOptions(_tools.memory_inspect_tool,
                                                         str(getattr(self.config, "timezone", "") or "")))
-        persona, updates = _thread_persona_context(self, request, task_local)
+        persona, updates = _prepared_persona(self, request, task_local)
         stable = request.stable_sections
         if stable is None:
             stable = self._stable_sections(request, persona)
+        elif request.thread_persona and stable.dynamic_parts:
+            # 上一步冻结的提示段可能已经撤权。仅换掉人格部分，正文与组件摘要必须同时更新。
+            parts = tuple((key, "\n".join(persona) if key == "dynamic.persona" else text)
+                          for key, text in stable.dynamic_parts)
+            if parts != stable.dynamic_parts:
+                stable = replace(stable, dynamic_parts=parts, dynamic="\n".join(text for _, text in parts if text))
         system_prompt, owner_scope, dynamic = stable.system_prompt, stable.owner_scope, stable.dynamic
         deployment_context = stable.deployment_context
         injection_fragments = request.inject if request.inject is not None else ()
@@ -412,7 +418,7 @@ class PromptBuilder:
     # 函数用途: 计算一次 run 可复用的稳定提示段。
     def prepare_stable_sections(self, request: PromptBuildRequest) -> StablePromptSections:
         task_local = _is_task_local_context(request.context_scope)
-        persona, _updates = _thread_persona_context(self, request, task_local)
+        persona, _updates = _prepared_persona(self, request, task_local)
         return self._stable_sections(request, persona)
 
     def _stable_sections(self, request: PromptBuildRequest, persona: list[str]) -> StablePromptSections:
@@ -1166,6 +1172,18 @@ def _persona_context_chunks(repository: PersonaRepository | None, *, builder: Pr
         return [value for value in sections.values() if value]
 
 
+def _prepared_persona(builder, request, isolated):
+    def read():
+        return _thread_persona_context(builder, request, isolated)
+
+    repo, scope = builder.persona_repository, request.thread_persona
+    if isolated or not isinstance(repo, PersonaRepository) or not isinstance(scope, ThreadPersonaScope):
+        return read()
+    # 稳定段和它的渲染输入共用同一次冻结。工具或模型返回后第一轮必须重新读。
+    key = _thread_persona_context, repo.owner_home, repo, repo.agents_source, scope, builder.config.home_context_enabled
+    return step_looks.once(key, read)
+
+
 # LLM: 有线程且home启用时只走冻结快照；无线程仍逐轮现读，仅存安全渲染值，不存被拦原文。
 # 函数用途: 取得稳定人格与本轮行变化，task_local/control_plane 保持原隔离，不读 owner 人格。
 def _thread_persona_context(builder: PromptBuilder, request: PromptBuildRequest, isolated: bool) -> tuple[list[str], str]:
@@ -1177,18 +1195,12 @@ def _thread_persona_context(builder: PromptBuilder, request: PromptBuildRequest,
         return builder.read_home_context(request.user_prompt), ""
     # LLM: 先读失效代次再渲染（2905）：清理迁移在两步之间推进代次时，冻结写入会在锁内核对里
     #   被拒，旧渲染不会写回快照；代次读取必须发生在渲染之前，不能事后补读。
-    epoch = _read_persona_epoch(repository.owner_home)
-    stamp = (repository.projection_stamp() if isinstance(repository, PersonaRepository)
-             and step_looks.looked_ago_ns() else None)
-    if stamp is None:
-        rendered = _owner_persona_projection(builder, repository, epoch)
-    else:
-        # 只复用已渲染的原件。冻结、撤权复核、迁移屏障和线程差分仍由下面的锁内流程逐次处理。
-        key = "persona projection", repository, scope, epoch, stamp
-        rendered = step_looks.once(key, lambda: _owner_persona_projection(builder, repository, epoch))
-        if rendered.unavailable_targets or rendered.agents_source_metadata is None:
-            step_looks.forget(key)
-    return freeze_thread_persona(repository.owner_home, scope, rendered, source_repository=repository.agents_source)
+    before = _hot_persona_epoch_state(repository.owner_home)
+    if before is None:
+        return [], ""
+    rendered = _owner_persona_projection(builder, repository, before.epoch)
+    return freeze_thread_persona(repository.owner_home, scope, rendered, source_repository=repository.agents_source,
+                                 before_render=before)
 
 
 def _owner_persona_projection(builder, repository, epoch):

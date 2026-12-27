@@ -35,6 +35,7 @@ from ..user_space.persona_templates import (
     factory_agents_seed_for_sha256,
 )
 from .agents_source_contract import AgentsContractError, AgentsSourceSnapshot
+from .agents_source_files import loaded_default_identity
 from .agents_source_limits import enforce_agents_write_limit
 from .agents_source_read_lock import source_read_boundary
 from .persona_snapshot_transaction import (
@@ -249,7 +250,9 @@ def _load_agents_source_document(repository):
         if result.content is None:
             return PersonaDocumentSnapshot("agents", "", PersonaLoadDiagnostic("agents", "security", detail=snapshot.failure_code),
                                            agents_source=snapshot)
-        metadata = repository.agents_source.activation_metadata(snapshot)
+        identity = loaded_default_identity(repository.owner_home / "AGENTS.md", snapshot)
+        metadata = ({"snapshot": snapshot.to_dict(), "identity": identity, "checked_urls": []}
+                    if identity else repository.agents_source.activation_metadata(snapshot))
     except AgentsContractError as error:
         return PersonaDocumentSnapshot("agents", "", PersonaLoadDiagnostic("agents", "security", detail=error.code))
     raw = result.content
@@ -379,37 +382,6 @@ class PersonaRepository:
 
     def snapshot(self) -> dict[str, PersonaDocumentSnapshot]:
         return {target: self.load(target) for target in ("agents", "soul", "user")}
-
-    # 函数用途: 给同一步的线程渲染核对原件。显式来源、管理员底稿或刚写过的文档仍逐次加载。
-    def projection_stamp(self) -> tuple | None:
-        from .agents_source_repository import AgentsSourceRepository
-
-        source = self.agents_source
-        if (not isinstance(source, AgentsSourceRepository) or source.owner_home != self.owner_home
-                or source.default_path != self.paths["agents"] or source.config_path != self.versions_path.parent / "agents_source.json"):
-            return None
-        governance, _ = _get_managed_governance()
-        if governance(self.owner_home) is not None:
-            return None
-        try:
-            if resolve_access_path(self.owner_home) != self.owner_home:
-                return None
-            stamps = []
-            for path in self.paths.values():
-                if path.parent != self.owner_home:
-                    return None
-                info = path.lstat()
-                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                        or not cache_entry_trustworthy(max(info.st_mtime_ns, info.st_ctime_ns))):
-                    return None
-                stamps.append((str(path), cache_stat_signature(info)))
-        except (OSError, ValueError, RuntimeError):  # absent: 无法核实原件时交还原加载流程给出准确诊断。
-            return None
-        factory = _agents_factory_cache_stamp(self)
-        if factory is None or not (factory == ("no_persona_dir",)
-                                   or (factory[0] == "default_path" and factory[2] == ("missing",))):
-            return None
-        return source, self._explicit_prompt_max_chars, factory, tuple(stamps)
 
     # LLM: 只汇总既有安全加载诊断，不暴露正文或私有路径。
     # 函数用途: 返回运行时人格来源健康状态。

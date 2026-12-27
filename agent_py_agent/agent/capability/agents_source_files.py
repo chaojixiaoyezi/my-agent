@@ -73,9 +73,15 @@ def _stable_source_stamp(path: Path):
 
 
 # 函数用途: 默认来源完成正文读取后，每条路径只记本步最后一次读取的身份、摘要及文件代次，不保存正文。
-def note_default_source(path: Path, identity: str, digest: str) -> None:
+def note_default_source(path: Path, identity: str, snapshot) -> None:
     if os.name == "posix" and step_looks.looked_ago_ns():
-        step_looks.look_again(("default source", str(path)), lambda: (identity, digest, _stable_source_stamp(path)))
+        step_looks.look_again(("default source", str(path)), lambda: (identity, snapshot, _stable_source_stamp(path)))
+
+
+def loaded_default_identity(path: Path, snapshot) -> str:
+    """仅交接本次受锁保护的加载结果，反序列化或先前冻结的快照不能凭摘要认领。"""
+    previous = step_looks.once(("default source", str(path)), lambda: None)
+    return previous[0] if previous is not None and previous[1] is snapshot else ""
 
 
 # 函数用途: 当前权限已重核；只有原件和完整目录身份仍与本步读取一致时才能复用原摘要。各级目录要现查，记住的那份看不出上级刚被换掉。
@@ -85,7 +91,7 @@ def checked_default_source(path: Path) -> tuple[str, str] | None:
     previous = step_looks.once(("default source", str(path)), lambda: None)
     if previous is None:
         return None
-    identity, digest, stamp = previous
+    identity, snapshot, stamp = previous
     if stamp is None or _stable_source_stamp(path) != stamp:
         return None
     chain = _directory_identities(path.parent, fresh=True)
@@ -93,7 +99,7 @@ def checked_default_source(path: Path) -> tuple[str, str] | None:
         return None
     if (os.geteuid() == os.getuid() and os.getegid() == os.getgid()
             and os.access(path.parent, os.R_OK | os.X_OK) and os.access(path, os.R_OK)):
-        return identity, digest
+        return identity, snapshot.content_sha256
     return None
 
 
