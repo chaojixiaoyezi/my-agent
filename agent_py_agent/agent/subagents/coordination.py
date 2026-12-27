@@ -63,33 +63,32 @@ def _guard_path(workspace: str | Path) -> Path:
     if os.name == "nt" or os.path.realpath is not _DEFAULT_OS_REALPATH:
         return (Path(workspace) / ".create-subagents.guard").resolve()
     # 收口一次要问七八遍同一把锁在哪；锁本身照旧每次真的去取。
-    return step_looks.once(("creation guard", os.fspath(workspace)), lambda: _look_up_guard_path(os.fspath(workspace)))
+    raw = os.fspath(workspace)
+    key = ("creation guard", raw)
+    path, confirmed = step_looks.once(key, lambda: _look_up_guard_path(raw))
+    # 目录缺席时只是临时拼写。同一步中祖先目录或链接出现后，必须重新解析整条路径。
+    if not confirmed:
+        step_looks.forget(key)
+    return path
 
 
-def _look_up_guard_path(raw_key: str) -> Path:
+def _look_up_guard_path(raw_key: str) -> tuple[Path, bool]:
     tag = _workspace_dir_tag(raw_key)
     if tag not in ("missing", "non_dir"):
         with _CREATION_GENERATIONS_LOCK:
             cached = _GUARD_PATHS.get(raw_key)
             if cached is not None and cached[0] == tag:
                 _GUARD_PATHS.move_to_end(raw_key)
-                return cached[1]
-    workspace = Path(raw_key)
-    # 从没派过子代理时项目目录本身可能还没建。先解析它，缺席时下面的锁也不可能是链接。
-    if tag == "missing":
-        resolved_parent = resolve_access_path(workspace)
-        try:
-            resolved_parent.lstat()
-        except FileNotFoundError:  # absent: 这个工作区还没有目录，随后仍按原协议核对根锁与代次
-            return resolved_parent / ".create-subagents.guard"
-    resolved = resolve_access_path(workspace / ".create-subagents.guard")
-    if tag not in ("missing", "non_dir") and _workspace_dir_tag(str(resolved.parent)) == tag:
+                return cached[1], True
+    resolved = resolve_access_path(Path(raw_key) / ".create-subagents.guard")
+    confirmed = tag not in ("missing", "non_dir") and _workspace_dir_tag(str(resolved.parent)) == tag
+    if confirmed:
         with _CREATION_GENERATIONS_LOCK:
             _GUARD_PATHS[raw_key] = (tag, resolved)
             _GUARD_PATHS.move_to_end(raw_key)
             while len(_GUARD_PATHS) > _CREATION_GENERATION_MAX_ENTRIES:
                 _GUARD_PATHS.popitem(last=False)
-    return resolved
+    return resolved, confirmed
 
 
 def _root_guard_path_at(project: Path, root_id: str) -> Path:
