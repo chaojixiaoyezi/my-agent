@@ -2320,9 +2320,6 @@ def _check_legacy_owner(owner, row):
 
 def _pack_legacy(owner, db, name, now, period, max_bytes):
     task_id, kind = _name_kind(name)
-    prior = db.execute('SELECT stamp FROM legacy WHERE name=?', (name,)).fetchone()
-    if prior and prior[0] == _encode(_source_stamp(owner, name)):
-        return 'retained'
     source = _loose(
         owner, name, _MAX_BODY if kind == 'rounds' else _OWNER_INDEX_MAX_DOCUMENT_BYTES, for_packing=True
     )
@@ -2388,7 +2385,7 @@ def _remove_covered(owner, db, receipt, now, unlink):
         os.close(fd)
 
 
-def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink):
+def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink, remaining, deadline):
     result = _slice_receipt()
     saved = db.execute("SELECT value FROM progress WHERE key='legacy'").fetchone()
     previous = json.loads(saved[0]) if saved else None
@@ -2398,7 +2395,28 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink):
         if 'file' in state:
             names = [state['file']['name']]
         else:
-            names, scan, done = directory_page(owner, _LEGACY, state.get('scan', {}), 1)
+            # 同页沿用目录句柄和已提交的封段回执。第一个待打包的原件仍独占本笔事务。
+            names = []
+
+            def check(fd, name):
+                if not (_META.fullmatch(name) or _ROUNDS.fullmatch(name)):
+                    return
+                prior = db.execute('SELECT stamp FROM legacy WHERE name=?', (name,)).fetchone()
+                if prior:
+                    try:
+                        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    except OSError:
+                        # keep: 不能确认的原件由原封段入口区分缺失和读取故障。
+                        names.append(name)
+                        return
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and prior[0] == _encode(_stamp(info)):
+                        result['retained'] += 1
+                        return
+                names.append(name)
+
+            page, scan, done = directory_page(owner, _LEGACY, state.get('scan', {}), remaining,
+                                              visit=check, deadline=deadline, should_yield=lambda: bool(names))
+            result['scanned'] = len(page)
             state = {'scan': scan, 'directory_done': done}
         if names and (_META.fullmatch(names[0]) or _ROUNDS.fullmatch(names[0])):
             name = names[0]
@@ -2418,7 +2436,7 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink):
         if state.get('directory_done') and 'file' not in state:
             state = {'phase': 'unlink'}
             # 已到目录末尾且本笔未处理新条目时，复用本笔确认到期回执或正常结清。
-            advance_unlink = not names and unlink is not None
+            advance_unlink = not names and not result['scanned'] and unlink is not None
     if advance_unlink:
         # 后台线程只封段。删原件必须交还仍在执行的当次调用及其写门。
         if unlink is None:
@@ -2450,7 +2468,7 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink):
             state['after'] = name
     if state != previous:
         db.execute("INSERT OR REPLACE INTO progress VALUES ('legacy',?)", (json.dumps(state),))
-    result['scanned'] = 1
+    result['scanned'] = max(1, result['scanned'])
     return result
 
 
@@ -2516,11 +2534,12 @@ def _compact_legacy_slice(
                 with _pack_db(owner, write=True, timeout=max(0, deadline - time.monotonic())) as db:
                     if result['scanned']:
                         check_deadline()
-                    entry = _advance_legacy(owner, db, current, unlink_grace_seconds, period, max_bytes, unlink)
+                    entry = _advance_legacy(owner, db, current, unlink_grace_seconds, period, max_bytes, unlink,
+                                            max_entries - result['scanned'], deadline)
             if entry.get('needs_unlink'):
                 return entry
             _merge_slice(result, entry)
-            if result['complete'] or entry['errors']:
+            if unlink is None or result['complete'] or entry['errors'] or result['scanned'] >= max_entries:
                 break
         except TimeoutError:
             break
@@ -2658,7 +2677,6 @@ def compact_legacy_task_calls_slice(
     operation = partial(
         _compact_legacy_slice,
         owner,
-        max_entries=1,
         max_ms=max_ms,
         period=period,
         max_bytes=max_bytes,
@@ -2667,7 +2685,7 @@ def compact_legacy_task_calls_slice(
         deadline=deadline,
     )
     while result['scanned'] < max_entries and time.monotonic() < until:
-        item = _slice_workers.acquire(owner, options, operation)
+        item = _slice_workers.acquire(owner, options, partial(operation, max_entries=max_entries - result['scanned']))
         if item is None:
             result['pending'] = True
             break
@@ -2682,6 +2700,9 @@ def compact_legacy_task_calls_slice(
             raise
         if not _slice_workers.consume(owner, item):
             continue
+        if issued is not options and entry['scanned']:
+            # 上拍已查过的目录项不再消耗本拍的遍历额度，只收取一笔回执。各项结果仍全数上报。
+            entry['scanned'] = 1
         if entry.get('needs_unlink'):
             # 删除与原件复核在调用线程内完成，不把旧授权交给线程池或留到返回之后。
             entry = _compact_legacy_slice(
