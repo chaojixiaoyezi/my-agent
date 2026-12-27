@@ -119,9 +119,9 @@ def _discard_attempt(path: Path, transition) -> None:
         if path.with_suffix(".json.lock").lstat().st_size == 0:
             try:
                 path.lstat()
-            except FileNotFoundError:  # absent: 尝试账确已清掉
+            except FileNotFoundError:  # absent: 尝试账确已清掉，可以随此次解锁退掉空锁
                 transition.finished()
-    except OSError as exc:  # keep: 不因清锁影响唤醒结算
+    except OSError as exc:  # keep: 无法核实原件或锁时留下锁，不影响已完成的唤醒结算
         logging.getLogger(__name__).warning("WAKE_ATTEMPT_LOCK_KEPT path=%s reason=%s", path, exc)
 
 

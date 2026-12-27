@@ -100,7 +100,7 @@ def _clear_folder(home: Path, parts: tuple[str, ...], *, children: frozenset[str
     """只在打开的记录目录里操作。先列完再删，避免删一项让目录流漏掉下一项。"""
     try:
         directory = open_directory_beneath(home, parts, require_dir_fd=True)
-    except FileNotFoundError:  # absent: 这一户没用过这类记录
+    except FileNotFoundError:  # absent: 这一户没有这类记录目录，清锁无需新建
         return 0
     except (NoFollowPathError, NotADirectoryError) as exc:  # keep: 被换成链接或文件的目录不进
         _LOGGER.warning("OLDER_LOCK_DIRECTORY_SKIPPED path=%s reason=%s", home.joinpath(*parts), exc)

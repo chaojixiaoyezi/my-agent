@@ -3742,7 +3742,7 @@ def retire_empty_lock_at(place: int | None, name: str, inode: int | None = None)
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             try:
                 os.stat(name[:-5], dir_fd=place, follow_symlinks=False)
-            except FileNotFoundError:  # absent: 只有原名已空才能收锁
+            except FileNotFoundError:  # absent: 原件已经移走，接着核对锁文件的身份
                 pass
             else:
                 return False
