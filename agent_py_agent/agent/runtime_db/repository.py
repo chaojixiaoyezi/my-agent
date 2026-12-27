@@ -939,14 +939,7 @@ def _active_turn_effect_recovery_report(
     return report
 
 
-def _runtime_text(raw: bytes) -> str:
-    """默认解码失败只给无错误码的 OperationalError。明确标记坏记录，让现有代次门负责复核和抢救。"""
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError as error:
-        damaged = sqlite3.DatabaseError(f"运行记录文本不是 UTF-8，坏字节位置 {error.start}")
-        damaged.sqlite_errorcode, damaged.sqlite_errorname = sqlite3.SQLITE_CORRUPT, "SQLITE_CORRUPT"
-        raise damaged from error
+TEXT_DECODE_ERROR = "RUNTIME_TEXT_DECODE"
 
 
 # LLM: RuntimeRepository 是 owner runtime.db 的唯一写入口；新增状态前必须区分
@@ -989,10 +982,14 @@ class RuntimeRepository(
                     raise
                 self._init_runtime_schema()
 
-    def _runtime_connect(self) -> sqlite3.Connection:
-        conn = super()._runtime_connect()
-        conn.text_factory = _runtime_text
-        return conn
+    def _observe_runtime_db_error(self, error: BaseException, identity) -> None:
+        # CPython sqlite3 默认解码失败没有结果码或 cause。只认驱动这一种诊断，先去掉其附带的原文。
+        if (type(error) is sqlite3.OperationalError and not hasattr(error, "sqlite_errorcode")
+                and len(error.args) == 1 and isinstance(error.args[0], str)
+                and error.args[0].startswith("Could not decode to UTF-8 column '")):
+            error.args = ("运行库文本无法按 UTF-8 解码，需复核原库",)
+            error.sqlite_errorcode, error.sqlite_errorname = sqlite3.SQLITE_CORRUPT, TEXT_DECODE_ERROR
+        super()._observe_runtime_db_error(error, identity)
 
     # 函数用途: 在可写库安装时补齐同线程任务索引。只读旧库仍按原字段核对交接。
     def _install_runtime_schema(self, conn) -> bool:
