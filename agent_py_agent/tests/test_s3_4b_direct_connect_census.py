@@ -48,6 +48,7 @@ _REGISTERED = {
     ("agent/gateway_parts/history_ledger.py", "connect"): (1, "scoped_connection 工厂"),
     ("agent/owner_snapshot_cache.py", "connect"): (1, "scoped_connection 工厂"),
     ("agent/local_storage/schema.py", "_connect"): (2, "scoped_connection 工厂（常规连接与只读回退分支）"),
+    ("agent/local_storage/schema.py", "connect"): (1, "guarded_runtime_connect 内：后台把日志折进检索库"),
     ("agent/common/runtime_manifest.py", "_static_manifest"): (1, ":memory: 读 SQLite 版本"),
     ("agent/common/native_repairs.py", "loaded_sqlite_source_id"): (1, ":memory: 读 SQLite 源码标识"),
     ("agent/subagents/services/persistence/run_index.py", "_no_runs_yet"): (1, ":memory: 空工作区只读空索引，不落盘不共用"),

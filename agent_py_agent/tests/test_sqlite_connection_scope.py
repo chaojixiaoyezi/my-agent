@@ -266,7 +266,8 @@ def test_pragmas_set_only_on_new_connection(store, monkeypatch):
         first_lease_end = len(statements)
         for _ in range(3):
             _read_pragmas(store)
-    # 每笔写排队时把等待切成两毫秒一轮，排到了马上还原，这一对紧挨着 BEGIN；别的地方不再设置。
+    # 忙等 30 秒在打开连接时就给了，不再单独设置。每笔写排队时把等待切成两毫秒一轮，排到了马上还原成打开时的
+    # 30 秒，这一对紧挨着 BEGIN；别的地方不再设置。
     begins = [index for index, sql in enumerate(statements) if sql == "BEGIN IMMEDIATE"]
     turns = {index + step for index in begins for step in (-1, 1)}
     assert not any(sql.startswith("PRAGMA busy_timeout=") for index, sql in enumerate(statements)
@@ -275,7 +276,7 @@ def test_pragmas_set_only_on_new_connection(store, monkeypatch):
         # LocalStore 在 connect 时设置超时，已是 WAL 的库不应再次尝试切换。
         assert "PRAGMA journal_mode=WAL" not in statements
     else:
-        assert statements.count("PRAGMA busy_timeout=30000") == 1 + len(begins)
+        assert statements.count("PRAGMA busy_timeout=30000") == len(begins) > 0
         assert statements.count("PRAGMA journal_mode=WAL") == 1
     assert statements.count("PRAGMA foreign_keys=ON") == 1
 

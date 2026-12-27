@@ -293,13 +293,24 @@ def test_o11_idle_lane_never_sleeps_past_earliest_repair_retry(history_lane):
     assert isinstance(wait, LaneIdle) and wait.due_seconds == gateway_loops._LOCK_SIDECAR_SLICE_PAUSE_SECONDS
 
 
-def test_o11_due_repair_blocked_by_parallelism_keeps_base_cadence(history_lane):
+def test_o11_due_repair_waits_for_a_slot_and_the_next_finished_one_wakes_the_lane(history_lane, monkeypatch):
+    """四个工位都在忙就不必每半秒回来看一次：谁先做完谁叫醒这条循环，排队的那条马上能领。"""
     _sweep_due_in(history_lane, 10.0)
     request_context._HISTORY_REPAIR_QUEUE[("root", "t1")] = (object(), 0, 0.0, "")
-    request_context._HISTORY_REPAIR_RUNNING.update(
-        ("root", f"busy{number}") for number in range(request_context._HISTORY_REPAIR_PARALLELISM))
+    busy = [("root", f"busy{number}") for number in range(request_context._HISTORY_REPAIR_PARALLELISM)]
+    request_context._HISTORY_REPAIR_RUNNING.update(busy)
     wait = history_lane._history_repair_lane_step()
-    assert not isinstance(wait, LaneIdle) and wait == gateway_loops._LOCK_SIDECAR_SLICE_PAUSE_SECONDS
+    assert isinstance(wait, LaneIdle) and 5.0 < wait.due_seconds <= 10.0
+    monkeypatch.setattr(request_context, "_catch_up_history_index", lambda store, thread_id: {
+        "legacy_complete": True, "repairs_remaining": False, "index_ready": True, "repair_error": False})
+    due_when_woken = []
+    unregister = request_context.register_history_repair_waker(
+        lambda: due_when_woken.append(request_context.gateway_history_repair_due_seconds()))
+    try:
+        request_context._maintain_history_repair((busy[0], object(), 0))
+    finally:
+        unregister()
+    assert due_when_woken == [0.0]
 
 
 def test_o11_empty_queue_without_recheck_has_no_due_bound(history_lane):
