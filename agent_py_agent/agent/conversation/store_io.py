@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common import nofollow_fs as fs
-from ..common.json_io import _flock_descriptor, jsonl_lines, read_jsonl_text_lines
+from ..common.json_io import _flock_descriptor, jsonl_lines, read_jsonl_text_lines, read_private_text
 from ..common.settled_files import settled_answer
 from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import _regular_identity, _verify_sidefiles
@@ -374,7 +374,7 @@ def read_json_object_report(
         raw_text = (
             kept_files.read(path).decode("utf-8")
             if kept_read_active(path)
-            else path.read_text(encoding="utf-8")
+            else read_private_text(path)
         )
         payload = json.loads(raw_text)
         if not isinstance(payload, dict):

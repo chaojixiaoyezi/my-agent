@@ -33,6 +33,8 @@ from .nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
     open_private_lock_at_path_tightened,
+    open_private_regular,
+    open_verified_nofollow_directory,
     read_bytes_beneath,
 )
 from .value_parsing import decode_json_document
@@ -57,7 +59,7 @@ _CASE_INSENSITIVE_DEVS: dict[int, bool] = {}
 
 
 def _read_raw_file_bytes(path: str | os.PathLike[str]) -> bytes:
-    descriptor = os.open(path, os.O_RDONLY | _O_BINARY)
+    descriptor = open_private_regular(path)
     try:
         size = int(os.fstat(descriptor).st_size)
         if size > 0:
@@ -76,6 +78,11 @@ def _read_raw_file_bytes(path: str | os.PathLike[str]) -> bytes:
         os.close(descriptor)
 
 
+def read_private_text(path: Path) -> str:
+    with os.fdopen(open_private_regular(path), "r", encoding="utf-8") as source:
+        return source.read()
+
+
 def _write_all_bytes(descriptor: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
@@ -85,15 +92,76 @@ def _write_all_bytes(descriptor: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _open_private_stage_fd(tmp: Path, *, ensure_parent: Callable[[Path], None] | None) -> int:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY
+@contextmanager
+def _private_parent(path: Path, ensure_parent: Callable | None = None):
+    if os.name == "nt":
+        if ensure_parent is not None and not path.parent.exists():
+            ensure_parent(path.parent, canonical_root=path.absolute().anchor)
+        yield None
+        return
     try:
-        return os.open(tmp, flags, 0o600)
-    except FileNotFoundError:
+        parent = open_verified_nofollow_directory(path.parent)
+    except FileNotFoundError:  # absent: 只在原写入口允许建目录时沿无链接父链补齐。
         if ensure_parent is None:
             raise
-        ensure_parent(tmp.parent)
-        return os.open(tmp, flags, 0o600)
+        ensure_parent(path.parent, canonical_root=path.absolute().anchor)
+        parent = open_verified_nofollow_directory(path.parent)
+    try:
+        yield parent
+    finally:
+        os.close(parent)
+
+
+def _same_stage(parent, tmp, original) -> bool:
+    try:
+        named = os.stat(tmp.name if parent is not None else tmp, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:  # absent: 舞台文件被移走，不能继续发布或清理。
+        return False
+    return named.st_nlink == 1 and stat.S_ISREG(named.st_mode) and os.path.samestat(original, named)
+
+
+def _publish_private_bytes(path, data, *, ensure_parent, durable, replace_once=False, deadline=None, observe=None):
+    """同一父句柄覆盖创建、改名、失败清理和目录同步。临时名换过就不再触碰。"""
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    with _private_parent(path, ensure_parent) as parent:
+        name = tmp.name if parent is not None else tmp
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_BINARY
+        fd = os.open(name, flags, 0o600, dir_fd=parent)
+        published = False
+        initial = None
+        try:
+            initial = os.fstat(fd)
+            if not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1:
+                raise NoFollowPathError(f"私有暂存文件已变化 {tmp}")
+            if stat.S_IMODE(initial.st_mode) != 0o600 or os.name == "nt":
+                _ensure_private_stage_mode(fd, tmp)
+            check_io_deadline(deadline)
+            _write_all_bytes(fd, data)
+            if durable:
+                os.fsync(fd)
+            if parent is None:
+                os.close(fd)
+                fd = -1
+            before = os.fstat(fd) if observe is not None else None
+            if not _same_stage(parent, tmp, initial):
+                raise NoFollowPathError(f"暂存名称不再指向本次写入的文件 {tmp}")
+            _replace_with_retry(tmp, path, keep_mode=False, replace_once=replace_once, deadline=deadline,
+                                directory_fd=parent)
+            published = True
+            if before is not None:
+                after = os.fstat(fd)
+                if (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size):
+                    step_looks.remember_record(verified_json_commit, path, (cache_stat_signature(after), observe))
+            if durable and parent is not None:
+                os.fsync(parent)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if not published and initial is not None and _same_stage(parent, tmp, initial):
+                try:
+                    os.unlink(name, dir_fd=parent)
+                except FileNotFoundError:  # absent: 不再补删同名后来者。
+                    pass
 
 
 def _ensure_private_stage_mode(fd: int, path: Path) -> None:
@@ -471,29 +539,9 @@ def write_private_text_file_atomic_unlocked(
         data = (_encode_text(content, newline="", errors="surrogateescape") if preserve_bytes else _encode_text(content))
         kept.write(path, data, durable=durable)
         return
-    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    replaced = False
-    try:
-        data = (_encode_text(content, newline="", errors="surrogateescape") if preserve_bytes
-                else _encode_text(content))
-        fd = _open_private_stage_fd(tmp, ensure_parent=ensure_private_dir if ensure_parent_private else None)
-        try:
-            _ensure_private_stage_mode(fd, tmp)
-            _write_all_bytes(fd, data)
-            if durable:
-                os.fsync(fd)
-        finally:
-            os.close(fd)
-        if replace_once:
-            _replace_with_retry(tmp, path, keep_mode=False, replace_once=True)
-        else:
-            _replace_with_retry(tmp, path, keep_mode=False)
-        replaced = True
-        if durable:
-            _sync_parent_directory(path)
-    finally:
-        if not replaced:
-            _unlink_tmp_file(tmp)
+    data = _encode_text(content, newline="", errors="surrogateescape") if preserve_bytes else _encode_text(content)
+    _publish_private_bytes(path, data, ensure_parent=ensure_private_dir if ensure_parent_private else None,
+                           durable=durable, replace_once=replace_once)
 
 
 # LLM: 只有目标已是单链接普通文件、权限已收紧到0600且字节与待写正文完全相同才算“未变”；链接、宽权限、
@@ -608,24 +656,8 @@ def write_private_bytes_file_atomic_unlocked(
     if kept.active_ref(path) is not None:
         kept.write(path, data, durable=durable)
         return
-    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    replaced = False
-    try:
-        fd = _open_private_stage_fd(tmp, ensure_parent=ensure_private_dir if ensure_parent_private else None)
-        try:
-            _ensure_private_stage_mode(fd, tmp)
-            _write_all_bytes(fd, data)
-            if durable:
-                os.fsync(fd)
-        finally:
-            os.close(fd)
-        _replace_with_retry(tmp, path, keep_mode=False)
-        replaced = True
-        if durable:
-            _sync_parent_directory(path)
-    finally:
-        if not replaced:
-            _unlink_tmp_file(tmp)
+    _publish_private_bytes(path, data, ensure_parent=ensure_private_dir if ensure_parent_private else None,
+                           durable=durable)
 
 
 def write_private_bytes_file_atomic(
@@ -736,46 +768,15 @@ def write_private_json_file_atomic_no_newline_unlocked(
         if durable and commit_barrier is not None:
             commit_barrier(path)
         return
-    content = serialize_private_json_no_newline(payload, sort_keys=sort_keys) if deadline is not None else None
+    content = serialize_private_json_no_newline(payload, sort_keys=sort_keys)
     check_io_deadline(deadline)
-    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    replaced = False
-    ensure_fn = ensure_durable_private_dir if durable else ensure_private_dir
-    try:
-        fd = _open_private_stage_fd(tmp, ensure_parent=ensure_fn)
-        try:
-            _ensure_private_stage_mode(fd, tmp)
-            check_io_deadline(deadline)
-            if content is None:
-                content = serialize_private_json_no_newline(payload, sort_keys=sort_keys)
-            _write_all_bytes(fd, _encode_text(content))
-            if durable:
-                os.fsync(fd)
-            elif (os.name == "posix" and deadline is None and not replace_once
-                    and step_looks.known_record(observe_json_commit, path)):
-                # 只认本次写入的描述符，不能把晚到替换者的路径指纹配给旧正文。
-                before = os.fstat(fd)
-                _replace_with_retry(tmp, path, keep_mode=False)
-                replaced = True
-                after = os.fstat(fd)
-                if (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size):
-                    step_looks.remember_record(verified_json_commit, path, (cache_stat_signature(after), content))
-                return
-        finally:
-            os.close(fd)
-        check_io_deadline(deadline)
-        options = {} if deadline is None else {"deadline": deadline}
-        if replace_once:
-            options["replace_once"] = True
-        _replace_with_retry(tmp, path, keep_mode=False, **options)
-        replaced = True
-        if durable:
-            _sync_parent_directory(path)
-            if commit_barrier is not None:
-                commit_barrier(path)
-    finally:
-        if not replaced:
-            _unlink_tmp_file(tmp)
+    observe = (os.name == "posix" and not durable and deadline is None and not replace_once
+               and step_looks.known_record(observe_json_commit, path))
+    _publish_private_bytes(path, _encode_text(content), durable=durable, deadline=deadline, replace_once=replace_once,
+                           ensure_parent=ensure_durable_private_dir if durable else ensure_private_dir,
+                           observe=content if observe else None)
+    if durable and commit_barrier is not None:
+        commit_barrier(path)
 
 
 # LLM: JSON 对象格式（indent=2、可选 sort_keys、尾换行、父目录自动创建），权限走私有：
@@ -817,12 +818,7 @@ def append_private_text_unlocked(path: Path, content: str, *, deadline: float | 
 
 # 函数用途: 锁内私有追加的共用叶；newline="" 时按 content 的 UTF-8 字节原样落盘（不做平台换行转换）。
 def _append_private_unlocked(path: Path, content: str, *, deadline: float | None, newline: str | None) -> None:
-    flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_BINARY", 0)  # absent: only Windows has O_BINARY, elsewhere bytes are written as they are
-    try:
-        descriptor = os.open(path, flags)
-    except FileNotFoundError:  # absent: the first line creates the file, private from birth; a missing folder stays an error
-        _ensure_private_file(path)
-        descriptor = os.open(path, flags)
+    descriptor = open_private_regular(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
     try:
         if os.name == "nt":
             _tighten_private_file(path)
@@ -849,16 +845,11 @@ def append_private_jsonl_records_unlocked(
     check_io_deadline(deadline)
     blob = "".join(json.dumps(record, ensure_ascii=False, sort_keys=sort_keys) + "\n" for record in records)
     check_io_deadline(deadline)
-    # 尾部完整时一次打开就写完；没有文件、是链接、有半行时走下面原来的路。写用追加模式，不按先前看到的大小定位。
+    # 验证和追加共用同一描述符；只有缺席或半行才进入封尾流程。
     if os.name != "nt":
         try:
-            # absent: only Windows has O_BINARY, elsewhere bytes are written as they are
-            descriptor = os.open(path, os.O_RDWR | os.O_APPEND | _O_NOFOLLOW | getattr(os, "O_BINARY", 0))
-        except FileNotFoundError:  # absent: the general way below creates the file
-            descriptor = -1
-        except OSError as exc:
-            if exc.errno not in {errno.ELOOP, errno.EINVAL} or not path.is_symlink():
-                raise
+            descriptor = open_private_regular(path, os.O_RDWR | os.O_APPEND)
+        except FileNotFoundError:  # absent: 通用追加入口负责首次创建。
             descriptor = -1
         if descriptor >= 0:
             try:
@@ -866,7 +857,7 @@ def append_private_jsonl_records_unlocked(
                 size = int(info.st_size)
                 if not size or os.pread(descriptor, 1, size - 1) == b"\n":
                     if stat.S_IMODE(info.st_mode) & 0o077:
-                        _tighten_private_file(path)
+                        os.fchmod(descriptor, 0o600)
                     data = _encode_text(blob, newline="")
                     check_io_deadline(deadline)
                     _write_all_bytes(descriptor, data)
@@ -883,13 +874,9 @@ def append_private_jsonl_records_unlocked(
 # 函数用途: 与 store_messages._seal_torn_jsonl_tail 同算法封住崩溃残尾；按大小预记偏移的调用方须先封再量。
 def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int, Path | None, int], None] | None = None) -> str:
     try:
-        handle = os.fdopen(os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)), "r+b", buffering=0)
-    except FileNotFoundError:
+        handle = os.fdopen(open_private_regular(path, os.O_RDWR), "r+b", buffering=0)
+    except FileNotFoundError:  # absent: 首次追加没有残尾。
         return ""
-    except OSError as exc:
-        if exc.errno in {errno.ELOOP, errno.EINVAL} and path.is_symlink():
-            return ""
-        raise
     with handle:
         size = os.fstat(handle.fileno()).st_size
         handle.seek(max(size - 1, 0))
@@ -911,7 +898,7 @@ def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int
             sidecar = path.with_name(f".{path.name}.torn-{time.time_ns() // 1_000_000}")
             if before_repair is not None:
                 before_repair(end, sidecar, len(tail))
-            with os.fdopen(os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600), "wb") as kept:
+            with os.fdopen(open_private_regular(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as kept:
                 kept.write(tail)
                 kept.flush()
                 os.fsync(kept.fileno())
@@ -1564,7 +1551,8 @@ def terminal_json_path(path: Path, *, blocking: bool = True, retire_empty_lock: 
                     lock_path = path.with_name(path.name + ".lock")
                     if os.path.lexists(lock_path) and not _kept_files().exists(path):
                         try:
-                            lock_path.unlink()
+                            with _private_parent(lock_path) as parent:
+                                os.unlink(lock_path.name if parent is not None else lock_path, dir_fd=parent)
                         except FileNotFoundError:  # absent: legacy lock sidecar already removed
                             pass
             return
@@ -1572,18 +1560,20 @@ def terminal_json_path(path: Path, *, blocking: bool = True, retire_empty_lock: 
             yield lambda: requested.append(True)
             if requested:
                 lock_path = path.with_name(path.name + ".lock")
-                if retire_empty_lock:
-                    # 只在源写入全部结束后退役当前空锁。等候者取到旧 inode 后仍须按原协议核名。
-                    info = os.fstat(descriptor)
-                    if (stat.S_ISREG(info.st_mode) and not info.st_size and info.st_nlink == 1
-                            and _descriptor_matches_lock_path(descriptor, lock_path)):
-                        lock_path.unlink()
-                else:
-                    try:
-                        path.lstat()
-                    except FileNotFoundError:
-                        if _descriptor_matches_lock_path(descriptor, lock_path):
-                            lock_path.unlink()
+                with _private_parent(path) as parent:
+                    if retire_empty_lock:
+                        info = os.fstat(descriptor)
+                        if not stat.S_ISREG(info.st_mode) or info.st_size or info.st_nlink != 1:
+                            return
+                    else:
+                        try:
+                            os.stat(path.name if parent is not None else path, dir_fd=parent, follow_symlinks=False)
+                        except FileNotFoundError:  # absent: 旧收尾合同仅在原件已移走后退役锁。
+                            pass
+                        else:
+                            return
+                    if _descriptor_matches_lock_path(descriptor, lock_path, directory_fd=parent):
+                        os.unlink(lock_path.name if parent is not None else lock_path, dir_fd=parent)
 
 
 # LLM: 取锁重试循环独立成函数（压平临界区的嵌套）：每轮"打开→取锁→核对身份"；身份不符说明锁文件
@@ -1729,7 +1719,7 @@ def _sync_parent_directory(path: Path) -> None:
     if os.name == "nt":
         return
     parent_str = os.path.abspath(os.fspath(path.parent))
-    descriptor = os.open(parent_str, os.O_RDONLY | _O_DIRECTORY)
+    descriptor = open_verified_nofollow_directory(parent_str)
     try:
         os.fsync(descriptor)
     finally:
@@ -1754,7 +1744,7 @@ def ensure_durable_private_dir(directory: Path, *, canonical_root: Path | None =
 #   replace_once只缩小原资源重试，不建deadline或签权；None且默认False仍八次原sleep，联验guidance原预算及私有写清理。
 # 函数用途: 原子替换临时文件；显式单次或原deadline遇PermissionError立即抛原对象，默认仍八次重试。
 def _replace_with_retry(tmp: Path, path: Path, *, keep_mode: bool = True, deadline: float | None = None,
-                        replace_once: bool = False) -> None:
+                        replace_once: bool = False, directory_fd: int | None = None) -> None:
     check_io_deadline(deadline)
     if keep_mode:
         _keep_target_mode(tmp, path)
@@ -1762,7 +1752,10 @@ def _replace_with_retry(tmp: Path, path: Path, *, keep_mode: bool = True, deadli
     for attempt in range(8):
         check_io_deadline(deadline)
         try:
-            tmp.replace(path)
+            if directory_fd is None:
+                tmp.replace(path)
+            else:
+                os.replace(tmp.name, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             step_looks.forget_file(path)
             return
         except PermissionError as exc:
