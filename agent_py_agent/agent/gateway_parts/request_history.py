@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..backends.reply_diagnostics import public_user_reply_diagnostic
+from ..common.step_looks import known_record
 from ..concurrency.retry import jittered_backoff
 from ..conversation.channels import (
     LOCAL_CHAT_CHANNEL,
@@ -208,6 +209,7 @@ def persist_gateway_assistant_result(
     verification = getattr(result, "operation_verification", None)
     delivery_projection = project_user_reply(str(getattr(result, "response", "") or ""), finalized=True)
     channel_delivery = delivery_projection.to_dict()
+    identifiers = gateway_identifier_redactions(context, conversation, result=result)
     # 整条最终回复走整条消息出口：对外通道脱敏过宿主绝对路径时末尾附一次说明（之后投递服务不会再附）。
     public_content = redact_structured_identifiers(
         project_message_paths_for_channel(
@@ -215,7 +217,7 @@ def persist_gateway_assistant_result(
             gateway_conversation_channel(context, conversation),
             preserve_host_paths=gateway_request_preserves_host_paths(context.request),
         ),
-        gateway_identifier_redactions(context, conversation, result=result),
+        identifiers,
         channel=gateway_conversation_channel(context, conversation),
         preserve_host_paths=gateway_request_preserves_host_paths(context.request),
     )
@@ -238,7 +240,7 @@ def persist_gateway_assistant_result(
                     gateway_conversation_channel(context, conversation),
                     preserve_host_paths=gateway_request_preserves_host_paths(context.request),
                 ),
-                gateway_identifier_redactions(context, conversation, result=result),
+                identifiers,
                 channel=gateway_conversation_channel(context, conversation),
                 preserve_host_paths=gateway_request_preserves_host_paths(context.request),
             )
@@ -251,7 +253,7 @@ def persist_gateway_assistant_result(
             raise _unavailable_reply_error(context, conversation, result, "任务只返回了运行时内部信号，没有生成可交付给用户的回复")
         else:
             persist_gateway_partial_result(context, conversation, result, end_reason="error", gateway_status="failed")
-            _persist_gateway_assistant_commentaries(context, conversation, result)
+            _persist_gateway_assistant_commentaries(context, conversation, result, identifiers)
             raise _unavailable_reply_error(context, conversation, result, "模型没有生成可安全交付的自然回复")
     # 先判定模型正文可公开，再附宿主说明；不可把内部信号拼成正常回复或篡改模型原始历史。
     if supply_prefix and public_content and outcome["status"] == "done":
@@ -272,6 +274,7 @@ def persist_gateway_assistant_result(
         context,
         conversation,
         result,
+        identifiers,
     )
     if not commentaries_persisted:
         result.conversation_persist_degraded = True
@@ -418,11 +421,11 @@ def _persist_gateway_assistant_commentaries(
     context: request_context.GatewayAskRunContext,
     conversation: request_context.GatewayConversationContext,
     result: object,
+    identifiers: tuple[tuple[object, str], ...],
 ) -> bool:
     raw_messages = getattr(result, "assistant_commentary_messages", None)
     if not isinstance(raw_messages, (list, tuple)):
         return True
-    identifiers = gateway_identifier_redactions(context, conversation, result=result)
     channel = gateway_conversation_channel(context, conversation)
     all_persisted = True
     for index, raw in enumerate(raw_messages, start=1):
@@ -529,9 +532,11 @@ def gateway_identifier_redactions(
     store = getattr(context.agent, "conversation_store", None)
     if store is not None and conversation.thread_id:
         # 与本轮模型上下文同一有界候选集；准确请求/目标/工作区引用已从结构字段保留。
-        links, _load_errors, _warnings, _coverage = store.tasks.context_report(
-            conversation.thread_id, required_task_ids=tuple(dict.fromkeys(required_task_ids)),
-        )
+        required = tuple(dict.fromkeys(required_task_ids))
+        key = (store, conversation.thread_id, required)
+        links = known_record(gateway_identifier_redactions, key) if result is None else None
+        if links is None:
+            links = store.tasks.context_report(conversation.thread_id, required_task_ids=required)[0]
         for link in links:
             task_id = str(getattr(link, "task_id", "") or "").strip()
             if not task_id:

@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import locked_json_path
-from ..common.step_looks import step_real_path
+from ..common.step_looks import remember_record, step_real_path
 from ..concurrency.daemon_executor import job_result
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.subagent_completion import (
@@ -718,6 +718,7 @@ def _gateway_task_links(store, thread_id, load_errors, *, required_task_ids=()):
             if warning not in load_errors.warnings:
                 load_errors.warnings.append(warning)
         load_errors.task_link_reports[key] = (list(links), list(errors))
+        remember_record(request_history.gateway_identifier_redactions, (store, thread_id, required), tuple(links))
         return list(links), list(errors)
     return links, errors
 
