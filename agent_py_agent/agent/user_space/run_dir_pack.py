@@ -27,7 +27,7 @@ from pathlib import Path
 
 from ..common import step_looks
 from ..common.bounded_read import read_at_most
-from ..common.nofollow_fs import open_directory_beneath
+from ..common.nofollow_fs import open_directory_beneath, open_private_regular, publish_exclusive
 from ..common.tool_output_paths import RunPackReadError, check_tool_output_index_deadline
 
 # 运行工作区在热路径上导入本模块（run_workspace）：owner_state、月段与 SQLite 模块只在真要读写包时才导入。
@@ -408,7 +408,8 @@ class RunFileSource:
         self.read_found = False
         try:
             if owner_root is None:
-                data = self.path.read_bytes()
+                with os.fdopen(open_private_regular(self.path), "rb") as source:
+                    data = source.read()
             else:
                 from ..common.nofollow_fs import read_bytes_snapshot_beneath
                 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES
@@ -890,21 +891,60 @@ def _remove_leftover(parent, name, stack, rel=""):
 # ---- 续作恢复 ----
 
 
-def _write_tree(temporary, unit, members):
-    """按整目录清单搭一棵与原目录相同的树：目录权限，正文的原字节、权限、mtime。"""
-    for rel in sorted(unit["dirs"], key=lambda value: (value.count("/") + 1 if value else 0, value)):
-        os.mkdir(temporary.joinpath(*rel.split("/")) if rel else temporary, int(unit["dirs"][rel], 8))
-    for rel, read in sorted(members.items()):
-        if read is None:
-            continue
-        payload, mtime_ns, mode = read
-        target = temporary.joinpath(*rel.split("/"))
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
-        with os.fdopen(descriptor, "wb") as handle:
+def _restore_member(parent, name, member):
+    """复原只补缺，先在目的目录写完并刷盘；同名并发写入者保留。"""
+    try:
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:  # absent: 只发布缺少的成员。
+        pass
+    else:
+        return
+    payload, mtime_ns, mode = member
+    temporary = f".{name}.restore-{os.getpid()}-{time.time_ns()}"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
+    with os.fdopen(fd, "wb") as handle:
+        original = os.fstat(fd)
+        try:
             handle.write(payload)
             handle.flush()
-            os.fsync(handle.fileno())
-        os.utime(target, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
+            os.utime(fd, ns=(mtime_ns, mtime_ns))
+            os.fsync(fd)
+            current = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
+            if current.st_nlink != 1 or not os.path.samestat(original, current):
+                raise OSError(f"恢复运行时暂存文件已变化 {temporary}")
+            try:
+                publish_exclusive(temporary, name, directory=parent)
+            except FileExistsError:  # keep: 另一激活者已写好，不替换它的内容。
+                pass
+            else:
+                return
+        finally:
+            try:
+                current = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:  # absent: 已经发表或移走，不再删除。
+                pass
+            else:
+                if os.path.samestat(original, current):
+                    os.unlink(temporary, dir_fd=parent)
+
+
+def _write_tree(owner, parts, unit, members):
+    """按原清单建目录、恢复正文。只从原户根向下打开，不接受路径中的链接。"""
+    for rel in sorted(unit["dirs"], key=lambda value: (value.count("/") + 1 if value else 0, value)):
+        target = (*parts, *rel.split("/")) if rel else parts
+        os.close(open_directory_beneath(owner, target, create=True, mode=int(unit["dirs"][rel], 8),
+                                        require_dir_fd=True))
+    for rel in sorted(members, key=lambda value: (value != "work/state.json", value)):
+        if members[rel] is None:
+            continue
+        *folders, name = rel.split("/")
+        if name in {"", ".", ".."}:
+            raise ValueError(f"打包运行成员缺少文件名 {rel}")
+        parent = open_directory_beneath(owner, (*parts, *folders), require_dir_fd=True)
+        try:
+            _restore_member(parent, name, members[rel])
+        finally:
+            os.close(parent)
 
 
 def restore_packed_run(root: str | Path) -> bool:
@@ -935,42 +975,26 @@ def restore_packed_run(root: str | Path) -> bool:
         # 原处什么都没有：整棵树先在回收站里按原样搭好，再一次 rename 回原处。死在半路时原处仍是空的，
         # 下次激活重新放回，暂存由运行页清扫；原处从不出现缺正文的 work/。
         _, day, key = relative.split("/")
-        os.close(open_directory_beneath(owner, _STAGING, create=True, require_dir_fd=True))
-        temporary = owner.joinpath(*_STAGING, f"{_RESTORE_PREFIX}{day}.{key}.{time.time_ns()}")
-        _write_tree(temporary, unit, members)
-        base.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.rename(temporary, base)
-        except OSError:
-            if not os.path.lexists(base):
-                raise
-            # 同时有别人在原处建了目录：暂存留给清扫，下面只补缺的正文。
-        else:
-            return True
-    for rel in sorted(unit["dirs"], key=lambda value: value.count("/")):
-        target = base.joinpath(*rel.split("/")) if rel else base
-        target.mkdir(mode=int(unit["dirs"][rel], 8), parents=True, exist_ok=True)
-    order = ["work/state.json", *sorted(rel for rel in members if rel != "work/state.json")]
-    for rel in order:
-        if rel not in members or members[rel] is None:
-            continue
-        payload, mtime_ns, mode = members[rel]
-        target = base.joinpath(*rel.split("/"))
-        if os.path.lexists(target):
-            continue
-        temporary = target.with_name(f".{target.name}.restore-{os.getpid()}-{time.time_ns()}")
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.utime(temporary, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
-            os.link(temporary, target)  # 不覆盖并发出现的同名文件
-        except FileExistsError:  # keep: the file another activation wrote first stays; this packed copy is dropped
-            pass
-        finally:
-            os.unlink(temporary)
+        with ExitStack() as stack:
+            staging = open_directory_beneath(owner, _STAGING, create=True, require_dir_fd=True)
+            stack.callback(os.close, staging)
+            name = f"{_RESTORE_PREFIX}{day}.{key}.{time.time_ns()}"
+            os.mkdir(name, int(unit["dirs"][""], 8), dir_fd=staging)
+            original = os.stat(name, dir_fd=staging, follow_symlinks=False)
+            _write_tree(owner, (*_STAGING, name), unit, members)
+            destination = open_directory_beneath(owner, ("runs", day), create=True, require_dir_fd=True)
+            stack.callback(os.close, destination)
+            if not os.path.samestat(original, os.stat(name, dir_fd=staging, follow_symlinks=False)):
+                raise OSError(f"恢复运行时暂存目录已变化 {name}")
+            try:
+                os.rename(name, key, src_dir_fd=staging, dst_dir_fd=destination)
+            except OSError:
+                if not os.path.lexists(base):
+                    raise
+                # 同时有别人在原处建了目录，暂存留给清扫，下面只补缺的正文。
+            else:
+                return True
+    _write_tree(owner, tuple(relative.split("/")), unit, members)
     return True
 
 
