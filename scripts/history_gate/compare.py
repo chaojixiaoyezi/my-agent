@@ -8,6 +8,11 @@ from collections import Counter
 from pathlib import Path
 from typing import TextIO
 
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.history_gate.counter import QUESTIONS
+
 
 # 函数用途: 在各自阶段内累加每个位置和线程的合成计数，不读取路径或运行状态。
 def _tally(profile: dict) -> tuple[int, Counter]:
@@ -15,12 +20,13 @@ def _tally(profile: dict) -> tuple[int, Counter]:
     if type(size) is not int or size <= 0:
         raise ValueError(f"conversations 应为正整数，收到 {size!r}")
     phases = profile["counts"]
-    if set(phases) != {"idle", "plain", "tool", "terminal"}:
-        raise ValueError(f"counts 应包含 idle、plain、tool、terminal 四个阶段，收到 {list(phases)!r}")
+    legacy = {"idle", "plain", "tool", "terminal"}
+    if set(phases) not in (legacy, legacy | {"first", "tools5"}):
+        raise ValueError(f"提问或空闲采样窗口不全，收到 {list(phases)!r}")
     result = Counter()
     # 旧的离线四窗口输入仍独立可用。实测的飞书和预热明细不能只给一边。
     phases = dict(phases)
-    if "feishu" in profile or "warm" in profile:
+    if "first" in phases or "feishu" in profile or "warm" in profile:
         phases.update(feishu=profile["feishu"], warm=profile["warm"])
     for phase, rows in phases.items():
         if not rows:
@@ -48,7 +54,7 @@ def write_comparison(one: dict, ten: dict, max_extra_calls: int, out: TextIO) ->
     writer = csv.writer(out, delimiter="\t", lineterminator="\n")
     writer.writerow(("阶段", "位置", "范围", "线程", "1×", "10×", "增量", "超额"))
     exceeded = False
-    phases = ("idle", "plain", "tool", "terminal", "feishu", "warm")
+    phases = ("idle", *QUESTIONS, "warm")
 
     # 函数用途: 同一窗口先看真实总量，再看增量最大的调用位置及各线程的明细。
     def order(key):

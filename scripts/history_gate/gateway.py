@@ -1,4 +1,4 @@
-"""私有前台 Gateway。只给假模型准备下一次工具调用，用本地套接字传递 HTTP。"""
+"""私有前台 Gateway。假模型每轮只发出一个工具调用，用本地套接字传递 HTTP。"""
 
 from __future__ import annotations
 
@@ -63,7 +63,8 @@ def _serve(fd: int) -> None:
         )
 
         home = context.agent.home_paths
-        (home.owner_home_dir / "notes.txt").write_text("合成文档\n", encoding="utf-8")
+        for name in READ_FILES:
+            (home.owner_home_dir / name).write_text("合成文档\n", encoding="utf-8")
         if not model_profiles_path(home).exists():
             report = import_legacy_owner_configuration(home, agent_values={"model_backend": "echo"},
                                                        capability_values={}, environ={}, expected_generation=None)
@@ -103,6 +104,10 @@ def _serve(fd: int) -> None:
     EchoBackend.generate = generate
     gateway_process._run_gateway_service_loop = serve
     runpy.run_module("agent_py_agent", run_name="__main__")
+
+
+# 连续读取不同文件，每次只交给模型一个调用，避免相同参数被判作重复操作。
+READ_FILES = ("notes.txt", "notes2.txt", "notes3.txt", "notes4.txt", "notes5.txt")
 
 
 class Client:
@@ -166,7 +171,7 @@ class Client:
         ))
 
     # 函数用途: 将普通或带工具的请求送入真实队列，精确等待原请求终态。
-    def ask(self, tool=None, *, user="local-agent"):
+    def ask(self, tools=(), *, user="local-agent"):
         from agent_py_agent.agent.gateway_parts.request_client import (
             GatewayAskParams,
             submit_gateway_ask,
@@ -176,14 +181,15 @@ class Client:
         params = GatewayAskParams(prompt="请确认", chat_session_id="history", channel_user_id=user,
                                   canonical_user_id=user, channel="chat" if user == "local-agent" else "feishu",
                                   channel_chat_type="p2p", channel_chat_id=user)
-        calls = [{"id": "call_" + uuid.uuid4().hex, "name": tool[0], "input": tool[1]}] if tool else []
+        calls = [{"id": "call_" + uuid.uuid4().hex, "name": name, "input": arguments}
+                 for name, arguments in tools]
         rid, _, _ = submit_gateway_ask(self.paths, params=params, submit_request=lambda body: self.post(body, calls))
         return wait_for_gateway_response(self.paths, rid, 60)
 
 
 # 函数用途: 直接启动运行时 Python 并只回收此处拥有的前台进程，端口始终为零。
 @contextmanager
-def gateway(root: Path, preload=None):
+def gateway(root: Path, preload=None, *, log_name="gateway.log"):
     from agent_py_agent.agent.common.home_paths import home_paths
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.status_rendering import wait_for_gateway_readiness
@@ -200,7 +206,7 @@ def gateway(root: Path, preload=None):
     env = dict(os.environ)
     if preload:
         env.update(preload)
-    log_path = root / "gateway.log"
+    log_path = root / log_name
     a, b = socket.socketpair()
     with a, b, log_path.open("wb") as log:
         command = [sys.executable, "-I", "-B", "-u", __file__, sys.path[0], str(b.fileno()),

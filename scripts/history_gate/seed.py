@@ -36,14 +36,22 @@ def answered(response, calls):
 # 函数用途: 核实工具真正成功，不能只相信模型给出的结束文字。
 def check_tools(owner, expected):
     index = owner / "blobs/tool_outputs/index.jsonl"
-    actual = {}
+    actual = {rid: [] for rid in expected}
+    turns = set()
+    calls = set()
     with index.open(encoding="utf-8") as lines:
         for line in lines:
             entry = json.loads(line)
-            if entry["request_id"] in expected and entry["ok"]:
-                actual[entry["request_id"]] = entry["tool"]
+            rid = entry["request_id"]
+            if rid not in expected:
+                continue
+            if not entry["ok"] or entry["turn_id"] in turns or entry["call_id"] in calls:
+                raise RuntimeError(f"请求 {rid} 的工具失败、重复或未逐轮执行，见 {index}")
+            turns.add(entry["turn_id"])
+            calls.add(entry["call_id"])
+            actual[rid].append(entry["tool"])
     if actual != expected:
-        raise RuntimeError(f"工具缺少成功回执 {expected.items() - actual.items()}，见 {index}")
+        raise RuntimeError(f"工具成功回执应为 {expected}，实有 {actual}，见 {index}")
 
 
 # 函数用途: 运行真实的普通、工具、终端、飞书及控制操作，停机后才允许读模板。
@@ -66,12 +74,12 @@ def seed(root):
         # 只记首问建出的目录，后续工具的产物和个人配置都不复制。
         workspace = owner / "workspace/runtime/workspaces" / _workspace_scope_id(owner)
         layout = {p.relative_to(workspace) for p in workspace.glob("**/")}
-        expected = {answered(client.ask(tool), 1): tool[0] for tool in tools}
+        expected = {answered(client.ask([tool]), 1): [tool[0]] for tool in tools}
         answered(client.terminal(), 0)
         client.control("/new")
         # 让子代理在飞书种子问答期间启动，避免刚创建就停止而进入两分钟退出核实。
-        helper = client.ask(("create_subagents", {"items": [{"goal": "核对内容"}, {"goal": "核对日期"}]}))
-        expected[helper["id"]] = "create_subagents"
+        helper = client.ask([("create_subagents", {"items": [{"goal": "核对内容"}, {"goal": "核对日期"}]})])
+        expected[helper["id"]] = ["create_subagents"]
         for user in people():
             answered(client.ask(user=user), 0)
         client.control("/stop")
