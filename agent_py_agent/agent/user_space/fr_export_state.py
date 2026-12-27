@@ -222,15 +222,14 @@ def run_units(db, root, owner, after, *, tools_only=False):
 
 def task_pairs(db, root, owner, after):
     from ..conversation import task_history
-    from ..conversation.models import TASK_LINK_PACK_ORIGIN
 
     records, members = (SegmentStore(root / ARCHIVE, db, scope=owner, stream=kind)
                         for kind in (tasks.TASK_RECORD_STREAM, tasks.TASK_MEMBER_STREAM))
     for key in _keys(records, after):
         revision = _latest(records, key)
         link = load_strict_json(read_segment(records, key, revision)[0])
-        # 调度建链也带同一打包标记，但没有前台晋升绑定的任务路径。
-        if link.get('pack_origin') != TASK_LINK_PACK_ORIGIN or not link.get('task_path'):
+        # 没有打包标记的是旧版自己写的，旧版要靠它列出和读回跑过的任务。本版调度建的有标记、没有任务路径，不导回。
+        if link.get('pack_origin') and not link.get('task_path'):
             continue
         task, thread = link['task_id'], link['thread_id']
         path = root / key
