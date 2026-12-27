@@ -25,7 +25,9 @@ from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
     jsonl_lines,
     locked_json_path,
+    observe_json_commit,
     terminal_json_path,
+    verified_json_commit,
     workspace_pin_owner,
     workspace_pin_publication,
     write_private_json_file_atomic_no_newline_unlocked,
@@ -305,7 +307,8 @@ def update_task_link_file(
         return updater(data)
 
     try:
-        return update_json_file_atomic(path, update, require_existing=True, blocking=blocking)
+        return update_json_file_atomic(path, update, require_existing=True, blocking=blocking,
+                                       commit_scope=lambda: observe_json_commit(path))
     except FileNotFoundError:
         if started or not (_restore_packed_link(path, blocking=blocking) or os.path.lexists(path)):
             raise
@@ -340,8 +343,10 @@ def _read_task_link(
     resolved_path = path if isinstance(path, Path) else Path(path)
     key = str(resolved_path)
     gone = False
+    committed = None
     try:
-        before_fp = _look_at_file(resolved_path)
+        committed = verified_json_commit(resolved_path)
+        before_fp = committed[0][1:] if committed else _look_at_file(resolved_path)
     except OSError as error:  # absent: 原件不在就去打包件里找；其它错误由下面真正读它的那一步报出来
         before_fp, gone = None, isinstance(error, FileNotFoundError)
     cache = _TASK_LINK_CACHE
@@ -361,7 +366,10 @@ def _read_task_link(
                 return _clone_cached_task_link(cached_link), None
     try:
         try:
-            text = _packed_link_text(resolved_path, packed) if gone else resolved_path.read_text(encoding="utf-8")
+            if committed is not None:
+                text = committed[1]
+            else:
+                text = _packed_link_text(resolved_path, packed) if gone else resolved_path.read_text(encoding="utf-8")
         except FileNotFoundError:
             if gone:
                 raise
@@ -376,7 +384,7 @@ def _read_task_link(
         link = ThreadTaskLink.from_dict(payload)
         if link.task_id != task_id:
             raise ValueError("conversation task link identity does not match requested task")
-        after_fp = _file_fingerprint(resolved_path)
+        after_fp = before_fp if committed else _file_fingerprint(resolved_path)
         if before_fp is not None and after_fp == before_fp:
             if isinstance(cache, ShardedByteBudgetCache):
                 entry_bytes = after_fp[1] + len(key) + _TASK_LINK_CACHE_ENTRY_OVERHEAD_BYTES
@@ -1342,7 +1350,8 @@ class TaskStore:
                     pack_origin=pack_origin,
                 ), host_channel_actor, thread), host_message_context).to_dict()
 
-            payload = update_json_file_atomic(path, write, durable=lambda: created and not pack_origin)
+            payload = update_json_file_atomic(path, write, durable=lambda: created and not pack_origin,
+                                              commit_scope=lambda: observe_json_commit(path))
             link = ThreadTaskLink.from_dict(payload)
             indexed_thread = self.update_thread_index(
                 thread.thread_id,

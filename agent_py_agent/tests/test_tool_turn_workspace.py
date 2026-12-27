@@ -381,3 +381,52 @@ def test_retire_only_own_empty_sidecar(tmp_path, kind):
     with terminal_json_path(path, retire_empty_lock=True) as retire:
         retire()
     assert not lock.exists() and path.read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_committed_link_rechecked_on_same_step_replacement(tmp_path, monkeypatch, kind):
+    import os
+
+    from agent_py_agent.agent.common import json_io, step_looks
+    from agent_py_agent.agent.conversation.store_tasks import update_task_link_file
+
+    for size in (1024, 10240):
+        env = _question(tmp_path / str(size), kind, size)
+        _promote(env)
+        path = env.store.storage.task_path(env.task)
+
+        def read_link():
+            return env.store.tasks.load(env.task)
+
+        with step_looks.one_step():
+            update_task_link_file(path, lambda data: dict(data, goal="原件"))
+            with _count_owner_fs_calls(path) as calls:
+                assert read_link().goal == "原件"
+            if os.name == "posix":
+                assert json_io.verified_json_commit(path) is not None
+                assert not calls
+            prior = path.stat()
+            other = path.with_name("replacement")
+            other.write_text(path.read_text().replace("原件", "新件"))
+            os.utime(other, ns=(prior.st_atime_ns, prior.st_mtime_ns))
+            other.replace(path)
+            assert json_io.verified_json_commit(path) is None
+            with _count_owner_fs_calls(path) as changed:
+                assert read_link().goal == "新件"
+            assert changed == [f"open:{path}"]
+
+        replace_file = json_io._replace_with_retry
+
+        def race(tmp, target, **options):
+            replace_file(tmp, target, **options)
+            if target == path:
+                other.write_text(path.read_text().replace("提交", "换代"))
+                other.replace(path)
+
+        with monkeypatch.context() as patch, step_looks.one_step():
+            patch.setattr(json_io, "_replace_with_retry", race)
+            update_task_link_file(path, lambda data: dict(data, goal="提交"))
+            assert json_io.verified_json_commit(path) is None
+            assert read_link().goal == "换代"
+        assert json_io.verified_json_commit(path) is None
+        assert _complete(env)

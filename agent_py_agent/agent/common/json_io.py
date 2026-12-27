@@ -695,6 +695,30 @@ def _kept_payload_mtime_ns(family_name: str, payload: object) -> int | None:
     return int(completed_at * 1_000_000_000)
 
 
+@contextmanager
+def observe_json_commit(path: Path):
+    """只为同一步要立即读回的私有散件留一份实际写入的文本，不替代读改写的原锁。"""
+    step_looks.remember_record(observe_json_commit, path, True)
+    try:
+        yield
+    finally:
+        step_looks.forget_records(observe_json_commit)
+
+
+def verified_json_commit(path: Path) -> tuple[tuple[int, ...], str] | None:
+    prior = step_looks.known_record(verified_json_commit, path)
+    if prior is None:
+        return None
+    stamp, text = prior
+    try:
+        info = path.lstat()
+    except FileNotFoundError:  # absent: 原件已被打包或删除，按原读取协议重新确认
+        return None
+    if stat.S_ISREG(info.st_mode) and cache_stat_signature(info) == stamp:
+        return stamp, text
+    return None
+
+
 # LLM: 调用方须持原JSON锁；C固定preview可显式一次replace，False保旧重试及keyword形状，原deadline/codec/权限/清理不变。
 # 函数用途: 原子替换无尾换行私有JSON，固定C事务失败不sleep或重投；普通调用仍保原策略。
 def write_private_json_file_atomic_no_newline_unlocked(
@@ -722,10 +746,21 @@ def write_private_json_file_atomic_no_newline_unlocked(
         try:
             _ensure_private_stage_mode(fd, tmp)
             check_io_deadline(deadline)
-            _write_all_bytes(fd, _encode_text(content if deadline is not None
-                                              else serialize_private_json_no_newline(payload, sort_keys=sort_keys)))
+            if content is None:
+                content = serialize_private_json_no_newline(payload, sort_keys=sort_keys)
+            _write_all_bytes(fd, _encode_text(content))
             if durable:
                 os.fsync(fd)
+            elif (os.name == "posix" and deadline is None and not replace_once
+                    and step_looks.known_record(observe_json_commit, path)):
+                # 只认本次写入的描述符，不能把晚到替换者的路径指纹配给旧正文。
+                before = os.fstat(fd)
+                _replace_with_retry(tmp, path, keep_mode=False)
+                replaced = True
+                after = os.fstat(fd)
+                if (before.st_mtime_ns, before.st_size) == (after.st_mtime_ns, after.st_size):
+                    step_looks.remember_record(verified_json_commit, path, (cache_stat_signature(after), content))
+                return
         finally:
             os.close(fd)
         check_io_deadline(deadline)
