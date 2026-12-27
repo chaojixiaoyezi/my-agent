@@ -6,7 +6,10 @@ from __future__ import annotations
 """
 
 import hashlib
+import json
+import stat
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from ..path_access_policy import resolve_access_path
@@ -28,21 +31,120 @@ def promote_conversation_task_for_run(agent: object, params: object):
     # LLM: 只从外层 RunParams 同步到本轮投影，不接受模型内容或反向修改权威身份。
     # 函数用途: 在同一活动回合事务内登记任务并刷新循环参数中的绑定。
     def promote():
-        link = promote_current_conversation_task(agent)
-        authoritative = getattr(getattr(agent, "_current_run_params", None), "task_attributes", None)
-        projection = getattr(params, "task_attributes", None)
-        if link is not None and isinstance(authoritative, dict) and isinstance(projection, dict) and projection is not authoritative:
-            projection.clear()
-            projection.update(authoritative)
-        if link is not None:
-            current = getattr(agent, "_current_run_params", None)
-            contract = getattr(current, "delivery_contract", None)
-            if isinstance(contract, dict):
-                object.__setattr__(params, "delivery_contract", contract)
-        return link
+        return _promote_and_project(agent, params)
 
+    # absent: 非活动回合不带网关提供的停止门。
     transition = getattr(params, "active_turn_transition_callback", None)
     return transition("task_promotion", promote) if callable(transition) else promote()
+
+
+def _project_binding(current, params):
+    authoritative = current.task_attributes
+    projection = params.task_attributes
+    if isinstance(authoritative, dict) and isinstance(projection, dict) and projection is not authoritative:
+        projection.clear()
+        projection.update(authoritative)
+    if isinstance(current.delivery_contract, dict):
+        object.__setattr__(params, "delivery_contract", current.delivery_contract)
+
+
+def _promote_and_project(agent, params):
+    from ..agent_core.runtime.loop_models import RunParams
+    from ..runtime_context import current_subagent_run_id
+
+    link = promote_current_conversation_task(agent)
+    if link is None:
+        return None
+    current = agent._current_run_params
+    _project_binding(current, params)
+    if (isinstance(current, RunParams) and not current_subagent_run_id(agent) and link.task_path
+            and current.task_attributes.get(CONVERSATION_TASK_TURN_ACTIVE_ATTR) is True):
+        store = agent.conversation_store
+        versions = _work_versions(store, link.task_id, link.task_path)
+        # 先取代次再核对，不能把并发终止以后的版本记为本次晋升的证明。
+        if not _active_binding(store, link.task_id, link.thread_id, link.task_path):
+            return None
+        current.work_tool_binding = _WorkToolBinding(
+            _work_execution(agent, current), link.task_path, _work_contract(agent, current), versions,
+        )
+    return link
+
+
+@dataclass(frozen=True)
+class _WorkToolBinding:
+    execution: tuple
+    task_path: str
+    contract: str
+    versions: tuple
+
+
+def _work_execution(agent, current):
+    from ..runtime_context import current_subagent_run_id
+
+    home = agent.home_paths
+    attrs = current.task_attributes
+    return (id(agent), id(current), id(agent.conversation_store), str(agent.conversation_store.storage.root),
+            home.owner_id, str(home.owner_home_dir), current_subagent_run_id(agent),
+            current.run_id, current.request_id, current.task_id, current.attempt_id, current.context_scope,
+            attrs.get("conversation_thread_id"), attrs.get("conversation_task_id"),
+            id(current.conversation_task_binding_callback), id(current.active_turn_transition_callback))
+
+
+def _work_contract(agent, current):
+    attrs = current.task_attributes
+    value = (current.delivery_contract, agent._current_run_task_workspace, attrs.get("run_workspace"),
+             attrs.get(CONVERSATION_EXECUTION_CWD_ATTR), attrs.get(CONVERSATION_WORKSPACE_TASK_ID_ATTR),
+             attrs.get(CONVERSATION_TASK_TURN_ACTIVE_ATTR), attrs.get("conversation_task_completed"))
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _work_versions(store, task_id, task_path):
+    work = Path(task_path) / "work"
+    versions = []
+    for path in (store.storage.task_path(task_id), work / "run_workspace.json", work / "state.json"):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"任务身份文件类型已变化，工具未启动，请核对原件 {path}")
+        versions.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(versions)
+
+
+def _active_binding(store, task_id, thread_id, task_path):
+    link = store.tasks.load(task_id)
+    return (link is not None and link.status == "active" and link.thread_id == thread_id
+            and link.task_path == task_path and not link.superseded_by_task_id)
+
+
+def promote_work_tool(agent, params):
+    """每个工具仍过原活动回合门。回执只证明本轮已经发表身份，不授予访问权。"""
+    # absent: 独立工具可能没有会话运行参数，第一次晋升也没有回执。
+    current = getattr(agent, "_current_run_params", None)
+    if not isinstance(getattr(current, "work_tool_binding", None), _WorkToolBinding):
+        return promote_conversation_task_for_run(agent, params)
+
+    def verify():
+        binding = current.work_tool_binding
+        attrs = current.task_attributes
+        if current is not agent._current_run_params or not isinstance(attrs, dict):
+            return None
+        if _work_execution(agent, current) != binding.execution:
+            return _promote_and_project(agent, params)
+        if attrs.get("conversation_task_completed"):
+            return None
+        task_id = attrs["conversation_task_id"]
+        store = agent.conversation_store
+        versions = _work_versions(store, task_id, binding.task_path)
+        if versions != binding.versions:
+            if not _active_binding(store, task_id, attrs["conversation_thread_id"], binding.task_path):
+                return None
+            return _promote_and_project(agent, params)
+        if _work_contract(agent, current) != binding.contract:
+            return _promote_and_project(agent, params)
+        _project_binding(current, params)
+        return True
+
+    transition = params.active_turn_transition_callback
+    return transition("task_promotion", verify) if callable(transition) else verify()
 
 
 # LLM: A thread's latest workspace projection is not a live-task capability. The first work tool

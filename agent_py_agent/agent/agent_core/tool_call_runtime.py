@@ -542,7 +542,7 @@ def _promote_conversation_task_for_work_tool(
     )
 
     try:
-        promoted = task_promotion.promote_conversation_task_for_run(runtime_request.agent, runtime_request.request.params)
+        promoted = task_promotion.promote_work_tool(runtime_request.agent, runtime_request.request.params)
     except (InterruptedError, KeyboardInterrupt, ToolCancelled):
         return ToolHandlerOutcome(
             tool_name or "conversation_task_binding",
