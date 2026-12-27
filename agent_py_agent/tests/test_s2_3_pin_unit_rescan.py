@@ -1256,6 +1256,80 @@ def test_unexpected_error_retires_the_planning_projection(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("count", [1_000, 10_000])
+def test_pin_unit_retains_only_facts_and_counts_each_generation_once(tmp_path, clock, count):
+    home, _ = _owner(tmp_path)
+    path = _threads_dir(home)
+    path.mkdir(parents=True, exist_ok=True)
+    for index in range(count):
+        _thread(home, f"row{index}", refs=(f"ref-{index}", "公用", "a\0b"), atomic=False)
+    errors = []
+    for _ in range(count):
+        pins, complete = scan.current_retention_pins(home, (), errors, now=NOW, scan_budget=budgets.RetentionScanBudget(
+            128, 8 * 1024 * 1024, float("inf")))
+        assert not errors
+        if complete:
+            break
+    assert complete
+    snapshot = _projection(home)
+    units = [u for u in snapshot.units.values() if u.kind == "thread"]
+    assert len(units) == count
+    assert sum(isinstance(u.pins, scan._RetentionPins) for u in units) == 0
+    assert len(snapshot.pacing_files) == 0
+    assert {"公用", "a\0b", "ref-0", f"ref-{count - 1}"} <= pins.ids
+    assert pins.ids.isdisjoint({"a", "b", "公", "ref-", "ref-000"})
+    assert len(set(pins.ids)) == len(pins.ids)
+    before = snapshot.pacing(False)
+    pins2, complete = scan.current_retention_pins(home, (), errors, now=NOW, scan_budget=budgets.RetentionScanBudget(
+        count * 4, 8 * 1024 * 1024, float("inf")))
+    assert complete and not errors and pins2 is pins
+    assert snapshot.pacing(False) == before
+
+
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("change", ["change", "add", "remove", "damage"])
+def test_changed_pin_source_before_or_after_publication(tmp_path, clock, change, after):
+    home, _ = _owner(tmp_path)
+    directory = _threads_dir(home)
+    directory.mkdir(parents=True, exist_ok=True)
+    for index in range(1_000):
+        _thread(home, f"row{index}", refs=(f"ref-{index}",), atomic=False)
+    errors = []
+
+    def advance():
+        return scan.current_retention_pins(home, (), errors, now=NOW, scan_budget=budgets.RetentionScanBudget(
+            128, 8 * 1024 * 1024, float("inf")))
+
+    for _ in range(256):
+        first, complete = advance()
+        assert not errors
+        snapshot = _projection(home)
+        if complete == after and len(snapshot.units) > 100:
+            break
+    assert complete == after
+    affected = next(u.primary[0] for u in snapshot.units.values() if u.kind == "thread" and u.pins is not None)
+    old = f"ref-{affected.stem[3:]}"
+    if change == "damage":
+        affected.write_text("{")
+    elif change == "remove":
+        affected.unlink()
+    else:
+        _thread(home, "added" if change == "add" else affected.stem, refs=("new-id", "data/kept.bin"))
+    for _ in range(256):
+        pins, complete = advance()
+        if complete or errors:
+            break
+    if change == "damage":
+        assert not complete and errors and not pins.complete_for(affected, [])
+        return
+    assert complete and not errors
+    assert ("new-id" in pins.ids) == (change in {"add", "change"})
+    assert (old in pins.ids) == (change == "add")
+    assert pins.paths.overlaps(home.owner_home_dir / "data/kept.bin") == (change in {"add", "change"})
+    if after:
+        assert old in first.ids and "new-id" not in first.ids
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
 def test_candidate_pin_index_reads_each_branch_once_and_reopens_only_changes(tmp_path, count):
     from agent_py_agent.agent.memory_store.candidate_ledger import PlannedIndex
     from agent_py_agent.agent.memory_store.candidate_pin_index import CandidatePinIndex

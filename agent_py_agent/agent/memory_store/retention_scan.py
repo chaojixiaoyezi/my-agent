@@ -9,6 +9,7 @@ import hashlib
 import heapq
 import io
 import json
+import marshal
 import math
 import os
 import re
@@ -17,9 +18,10 @@ import sqlite3
 import stat
 import threading
 import time as time
+import zlib
 from bisect import bisect_left
-from collections import Counter, OrderedDict
-from collections.abc import MutableSet
+from collections import Counter, OrderedDict, UserDict
+from collections.abc import MutableSet, Set
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -141,7 +143,7 @@ _PIN_SLOT_QUANTUM_SLICE_COUNT = 16
 
 # LLM: 单元只缓存自己来源的贡献；代次变化只让本单元失效重读，绝不据旧贡献断言无新引用。
 # 类用途: 引用投影里可独立重读的一组来源（正式记忆、候选、任务、线程、Curator运行/状态/依赖、目录成员）。
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class _PinUnit:
     key: tuple
     kind: str
@@ -156,16 +158,58 @@ class _PinUnit:
     seen: bool = True
 
 
-# LLM: 已发布视图只读不改；路径投影按集合合并预计算键，计数仅用于成员判定，不支持在合并结果上逐个移除。
-# 函数用途: 把有效单元的引用贡献合并成一份新的发布视图。
+@dataclass(frozen=True, slots=True, eq=False)
+class _PinLeaf:
+    """目录清单里的文件共享父路径。用完整路径做相等比较，原 Path 也能直接查询。"""
+    parent: Path
+    name: str
+    def __fspath__(self):
+        return str(self.parent / self.name)
+    __str__ = __fspath__
+    def __hash__(self):
+        return hash(self.parent / self.name)
+    def __eq__(self, other):
+        return self is other or self.parent / self.name == (Path(other) if isinstance(other, _PinLeaf) else other)
+    def __getattr__(self, name):
+        return getattr(self.parent / self.name, name)
+
+
+class _PinSources(UserDict):
+    """路径仍是原键，代次六元组和摘要一起存放，按需还原当前一项。"""
+    def __getitem__(self, key):
+        return marshal.loads(self.data[key], allow_code=False)
+    def __setitem__(self, key, value):
+        self.data[key] = marshal.dumps(value, 2)
+
+
+class _PinIds(Set):
+    """按集合原有的哈希分桶，桶内保留完整 UTF-8。FF 不会出现在编码内，故匹配两端不会误中子串。"""
+    _from_iterable = staticmethod(set)
+    def __init__(self, size):
+        self.buckets = [b"\xff"] * max(1, size)
+        self.count = 0
+    def __len__(self):
+        return self.count
+    def __iter__(self):
+        return (raw.decode("utf-8", "surrogatepass") for bucket in self.buckets for raw in bucket.split(b"\xff")[1:-1])
+    def __contains__(self, value):
+        return isinstance(value, str) and (b"\xff" + value.encode("utf-8", "surrogatepass") + b"\xff"
+                                          in self.buckets[hash(value) % len(self.buckets)])
+    def update(self, values):
+        for value in values:
+            if value not in self:
+                self.buckets[hash(value) % len(self.buckets)] += value.encode("utf-8", "surrogatepass") + b"\xff"
+                self.count += 1
+
+
 def _merge_pins(home, contributions):
-    pins = _RetentionPins(home)
-    merged = pins.paths
+    contributions = tuple(contributions)
+    size = sum(len(c) if isinstance(c, bytes) else len(c.ids) for c in contributions)
+    pins = _RetentionPins(home, ids=_PinIds(size // 512))
     for item in contributions:
-        merged.values |= item.paths.values
-        merged.exact |= item.paths.exact
-        merged.ancestors.update(item.paths.ancestors)
-        pins.ids |= item.ids
+        ids, paths = marshal.loads(zlib.decompress(item), allow_code=False) if isinstance(item, bytes) else (item.ids, item.paths)
+        pins.paths.update(paths)
+        pins.ids.update(ids)
     return pins
 
 
@@ -1160,7 +1204,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def __init__(self, context):
         super().__init__(context.home, context.conversation_roots, context.now, current_retention_pins,
                          config=context.config)
+        self.sources = _PinSources()
         self.thread_directories = {root / "threads" for root in self.roots}
+        self.checkpoint = Path(context.home.owner_compact_dir) / "conversations"
         self.requested_roots = context.conversation_roots if context.requested_roots is None else context.requested_roots
         # Published by replacement, never patched in place. This immutable set
         # is a routing hint only; sharing requires a fresh, complete commit below.
@@ -1190,8 +1236,6 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.metadata_checks = {}
         self.verified_leaves = set()
         self.source_children = {}
-        self.source_directories = {}
-        self.source_leaves = {}
         self.task_state_parents = set()
         self.retry_units = set()
         self.inventory_discovered = False
@@ -1213,7 +1257,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self._change_unreported = False
         self.validated = 0
         self.pacing_invalidations = OrderedDict()
-        self.pacing_settled = set()
+        self.pacing_settled = 0
         self.pacing_directories = {}
         self.pacing_members = 0
         self.pacing_files = {}
@@ -1261,7 +1305,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     # 关闭表示该周期已退休；断开context回边和临时正文，返回给调用者的pins集合不清空。
                     self.context = None
                     self.value = self.pending = None
-                    self.sources.clear()
+                    self.sources.data.clear()
                     self.contents["files"].clear()
                     self.contents["bytes"] = 0
                     for key in ("digest_bytes", "verified", "recheck"):
@@ -1272,7 +1316,6 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     self.candidate_errors.clear()
                     self.post_scopes.clear()
                     self.pacing_invalidations.clear()
-                    self.pacing_settled.clear()
                     self.pacing_directories.clear()
                     self.pacing_files.clear()
                     self.removed_roots.clear()
@@ -1284,8 +1327,6 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     self.metadata_checks.clear()
                     self.verified_leaves.clear()
                     self.source_children.clear()
-                    self.source_directories.clear()
-                    self.source_leaves.clear()
                     self.task_state_parents.clear()
                     self.retry_units.clear()
                     self.thread_directories.clear()
@@ -1403,17 +1444,13 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             raise _PinReadChanged(11, "pin source changed while reading", str(path))
         if path not in self.sources:
             self.source_children.setdefault(path.parent, set()).add(path)
-            index = self.source_directories if stamp is not None and stat.S_ISDIR(stamp[2]) else self.source_leaves
-            index[path] = None
         self.sources[path] = observed
-        if self.reading_unit is not None:
+        if self.reading_unit is not None and path not in self.reading_unit.paths:
             self.reading_unit.paths.add(path)
-            self.source_units.setdefault(path, set()).add(self.reading_unit.key)
+            self.source_units[path] = (*self.source_units.get(path, ()), self.reading_unit.key)
 
     def _forget_source(self, path):
         self.sources.pop(path, None)
-        self.source_directories.pop(path, None)
-        self.source_leaves.pop(path, None)
         self.task_state_parents.discard(path)
         self.post_scopes.pop(path, None)
         self.metadata_checks.pop(path, None)
@@ -1429,6 +1466,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         for key in self.source_units.pop(path, ()):
             unit = self.units.get(key)
             if unit is not None:
+                if isinstance(unit.paths, tuple):
+                    unit.paths = set(unit.paths)
                 unit.paths.discard(path)
         siblings = self.source_children.get(path.parent)
         if siblings is not None:
@@ -1697,7 +1736,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                         raise ValueError("pin source contains non-object rows")
                     records += 1
                     self._remember_file_record(path, observed_stamp[0], records)
+                    del line
                     yield row
+                    del row
             del pending[:start]
         if pending and (strict_lines or pending.strip()):
             try:
@@ -1801,9 +1842,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             self.post_scopes[path] = "settled"
 
     def _remember_scope(self, path, scope):
+        if scope == "settled" and self.post_scopes.get(path) != scope:
+            self.pacing_settled += 1
         self.post_scopes[path] = scope
-        if scope == "settled":
-            self.pacing_settled.add(path)
 
     def _remember_directory_position(self, path, verifying, seen, *, complete=False):
         key = (path, verifying)
@@ -1815,16 +1856,20 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
 
     def _remember_file_position(self, path, verifying, stamp, offset, *, complete=False):
         key = (path, verifying)
-        original, previous, finished, decoded = self.pacing_files.get(key, (stamp, 0, False, 0))
+        unit = self.reading_unit
+        settled = (unit and (unit.read_now is not None or unit.failures)) or path in self.post_scopes
+        original, previous, finished, decoded = self.pacing_files.get(key, (stamp, 0, settled, 0))
         # 重读前缀、转入沉降后的重验和自产追加均不能增加已观察来源的扫描水位。
         if original == stamp and not finished:
             high_water = max(previous, offset)
             self.pacing_files[key] = (stamp, high_water, complete, decoded)
             self.pacing_file_bytes += high_water - previous
+        if complete:
+            self.pacing_files.pop(key, None)
 
     def _remember_file_record(self, path, stamp, position):
         key = (path, False)
-        original, offset, finished, decoded = self.pacing_files[key]
+        original, offset, finished, decoded = self.pacing_files.get(key, (None, 0, True, 0))
         # 一次读取的多片 JSONL 可持续消费缓冲记录。重读原位置或新代次不抬高本次水位。
         if original == stamp and position > decoded:
             self.pacing_files[key] = (original, offset, finished, position)
@@ -1966,7 +2011,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         # 上一执行批末尾登记、尚未经提交扫接受的自产回收容器与退休账追加：先同步判定，存疑即让依赖单元重读。
         self._accept_trash_additions()
         # 单元失效会遗忘其来源：按快照迭代并跳过已遗忘路径；全局前奏来源失配仍整份重启。
-        for path in tuple(chain(self.source_directories, self.source_leaves)):
+        for path in sorted(self.sources, key=lambda p: not ((stamp := self.sources[p][0]) and stat.S_ISDIR(stamp[2]))):
             if path not in self.sources:
                 continue
             stamp, _digest = self.sources[path]
@@ -2075,7 +2120,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         if not keys:
             return False
         if member is not None and member != path:
-            keys |= self.source_units.get(member, set())
+            keys.update(self.source_units.get(member, ()))
         for key in keys:
             unit = self.units.get(key)
             if unit is not None:
@@ -2085,6 +2130,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     # LLM: 失败只丢弃本单元来源，旧贡献保留到重读成功；连续三次尝试失败转热，热单元不再整份重读。
     # 函数用途: 记录单元的一次失败尝试并设置stale/hot状态。
     def _fail_unit(self, unit, *, attempt, paths=(), invalidation=None):
+        self.pacing_files.clear()
         unit.observed = tuple(dict.fromkeys((*unit.observed, *unit.paths, *paths)))
         self._drop_sources(unit)
         if attempt:
@@ -2117,20 +2163,21 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         return {
             "generation": self.token,
             "validated": self.validated,
-            "progress": (self.validated + len(self.pacing_settled) + self.pacing_members
+            "progress": (self.validated + self.pacing_settled + self.pacing_members
                          + self.pacing_file_bytes + self.pacing_file_records),
             "stale_source": source if unresolved else "",
             "stale_code": "MEMORY_RETENTION_PIN_SOURCE_CHANGED" if source and unresolved else "",
         }
 
     def _drop_sources(self, unit):
+        self.assembled = None  # 每次失效、重读和退休必经此处，无需另存整份单元签名。
         for path in tuple(unit.paths):
             owners = self.source_units.get(path)
             if owners is not None and len(owners) > 1:
-                owners.discard(unit.key)
+                self.source_units[path] = tuple(key for key in owners if key != unit.key)
             else:
                 self._forget_source(path)
-        unit.paths.clear()
+        unit.paths = set()
 
     # LLM: 本执行已核实删除的来源不再监视；其最后一致贡献保留到投影被替换，不提前缩小保护。
     # 函数用途: 把来源已被确认删除的单元移出单元表。
@@ -2190,6 +2237,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         if unit.read_now is None:
             self.validated += 1
         self.pacing_invalidations.pop(unit.key, None)
+        # 普通单元只存实际发现的引用。任务子树和整理依赖有额外事实，保留对应对象。
+        if unit.kind != "curator_deps" and not pins.completed_task_children:
+            unit.paths = unit.primary if unit.paths == set(unit.primary) else tuple(unit.paths)
+            pins = zlib.compress(marshal.dumps((tuple(pins.ids), tuple(pins.paths.values)), 2), 1)
         unit.pins, unit.extra, unit.state, unit.read_now = pins, extra, "read", self.now
 
     # LLM: 热单元只按元数据探测：全部监视路径静默满阈值才清零失败并回到正常重读；探测本身不改贡献。
@@ -2228,6 +2279,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         return any(unit.state == "stale" and (unit.kind != "curator_deps" or ready) for unit in self.units.values())
 
     def _unresolved(self):
+        if not self.published and not self.last_change and not self.retry_units:  # 首读只剩当前单元及并列的整理依赖
+            return (0 if self.reading_unit is None else 1 + (self.reading_unit.kind == "curator_state")), 0
         states = [unit.state for unit in self.units.values()]
         return states.count("stale"), states.count("hot")
 
@@ -2458,7 +2511,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         previous = (journal, stamp)
         holders = [deps.pins]
         for result in (self.value, self.pending[0] if self.pending else None,
-                       self.assembled[2] if self.assembled else None):
+                       self.assembled):
             if result is not None:
                 holders.append(result[0])
         for pins in holders:
@@ -2519,18 +2572,14 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         candidates = self.units.get(("candidates",))
         actions, errors = candidates.extra if candidates is not None and candidates.state in resolved else ((), ())
         self.candidate_actions, self.candidate_errors = list(actions), list(errors)
-        signature = tuple((key, unit.pins, unit.state) for key, unit in self.units.items())
-        memo = self.assembled
-        if (memo is not None and memo[1] == len(self.retired) and len(memo[0]) == len(signature)
-                and all(old[0] == new[0] and old[1] is new[1] and old[2] == new[2]
-                        for old, new in zip(memo[0], signature))):
-            return memo[2]
+        if self.assembled is not None:
+            return self.assembled
         pins = _merge_pins(Path(self.home.owner_home_dir), chain(
             (unit.pins for unit in self.units.values() if unit.pins is not None), self.retired))
         complete = all(unit.state in resolved for unit in self.units.values() if unit.kind != "curator_deps")
         pins.complete = complete
         for unit in self.units.values():
-            if unit.pins is not None and unit.state == "valid":
+            if isinstance(unit.pins, _RetentionPins) and unit.state == "valid":
                 pins.completed_task_children.update(unit.pins.completed_task_children)
         pins.held_task_ids = frozenset(self.context.policy.legal_hold_task_ids)
         state, deps = self.units.get(("curator_state",)), self.units.get(("curator_deps",))
@@ -2543,7 +2592,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         else:
             pins.curator_complete = False
         result = (pins, complete)
-        self.assembled = (signature, len(self.retired), result)
+        self.assembled = result
         return result
 
     # LLM: 只复制上次发布已证实或仍热的单元；随时钟或外部状态变化的单元强制重读，新投影仍自行核验与提交扫后才发布。
@@ -2572,14 +2621,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     continue
                 if path not in self.sources:
                     self.source_children.setdefault(path.parent, set()).add(path)
-                    index = (self.source_directories if observed[0] is not None and stat.S_ISDIR(observed[0][2])
-                             else self.source_leaves)
-                    index[path] = None
                     self.sources[path] = observed
                     if seed.post_scopes.get(path) == "settled":
                         self.post_scopes[path] = "settled"
                 copy.paths.add(path)
-                self.source_units.setdefault(path, set()).add(key)
+                self.source_units[path] = (*self.source_units.get(path, ()), key)
         self.last_change = seed.last_change
         self.pacing_invalidations.update(
             (key, source) for key, source in seed.pacing_invalidations.items()
@@ -3068,7 +3114,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if len(members) >= _PIN_DIRECTORY_SYNC_LIST_MEMBERS:
                     yield 1
                 if member is not None:
-                    members.append((member, directory))
+                    members.append((member if directory else _PinLeaf(path, member.name), directory))
         yield 1
         return tuple(members)
 
@@ -3248,12 +3294,13 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             yield from pins.collect_steps(row, path)
             yield 1
             if thread.compact_checkpoint_id:
-                checkpoint = Path(self.home.owner_compact_dir) / "conversations" / f"{thread.thread_id}.jsonl"
+                checkpoint = _PinLeaf(self.checkpoint, f"{thread.thread_id}.jsonl")
                 pins.paths.add(checkpoint.resolve(strict=False))
                 for item in self._rows(checkpoint, required=True):
                     if item is not None:
                         yield from pins.collect_steps(item, checkpoint)
                     yield int(item is not None)
+                    del item
 
     def _curator_run_unit(self, pins, path):
         for row in self._rows(path, required=True):
@@ -4838,7 +4885,7 @@ def _run_scratch_actions(context, excluded, protection):
 def scratch_tree_pinned(pins, root, members, errors, *, task_root, state):
     identities = {task_root.name, str(state.get("task_id") or ""), str(state.get("run_id") or "")}
     identities.discard("")
-    return bool(identities.intersection(pins.ids) or pins.protects(root, errors)
+    return bool(not pins.ids.isdisjoint(identities) or pins.protects(root, errors)
                 or completed_task_run_pinned(state, pins.ids)
                 or any(pins.protects(root / relative, errors) for relative, _identity in members))
 
@@ -4876,7 +4923,7 @@ def task_children_generation(task_root: Path) -> tuple[int, ...] | None:
 
 def completed_task_children_allow(pins, task_root, held=()) -> bool:
     evidence = pins.completed_task_children.get(task_root)
-    return evidence is not None and evidence[1].isdisjoint(pins.ids) and evidence[1].isdisjoint(held)
+    return evidence is not None and pins.ids.isdisjoint(evidence[1]) and evidence[1].isdisjoint(held)
 
 
 def completed_task_tree_protected(state: dict, pinned_ids) -> bool:
@@ -6634,38 +6681,37 @@ class _PinPaths(MutableSet):
 
     def __init__(self, values=()):
         self.values = set()
-        self.exact = set()
         self.ancestors = Counter()
         self.update(values)
 
     def __contains__(self, value):
-        return value in self.values
+        return str(value) in self.values
 
     def __iter__(self):
-        return iter(self.values)
+        return map(Path, self.values)
 
     def __len__(self):
         return len(self.values)
 
     def add(self, value):
-        from .retention import _path_and_ancestor_keys, _path_keys
+        from .retention import _path_and_ancestor_keys
 
+        value = str(value)
         if value in self.values:
             return
         self.values.add(value)
-        self.exact.update(_path_keys(value))
-        self.ancestors.update(_path_and_ancestor_keys((value,)))
+        self.ancestors.update(_path_and_ancestor_keys((Path(value).parent,)))
 
     def discard(self, value):
+        value = str(value)
         if value in self.values:
             self.values.remove(value)
             self._forget(value)
 
     def _forget(self, value):
-        from .retention import _path_and_ancestor_keys, _path_keys
+        from .retention import _path_and_ancestor_keys
 
-        self.exact.difference_update(_path_keys(value))
-        for key in _path_and_ancestor_keys((value,)):
+        for key in _path_and_ancestor_keys((Path(value).parent,)):
             self.ancestors[key] -= 1
             if not self.ancestors[key]:
                 del self.ancestors[key]
@@ -6673,7 +6719,7 @@ class _PinPaths(MutableSet):
     def pop(self):
         value = self.values.pop()
         self._forget(value)
-        return value
+        return Path(value)
 
     def update(self, values=(), extra_values=()):
         for items in (values, extra_values):
@@ -6682,14 +6728,13 @@ class _PinPaths(MutableSet):
 
     def clear(self):
         self.values.clear()
-        self.exact.clear()
         self.ancestors.clear()
 
     def overlaps(self, path):
         from .retention import _path_and_ancestor_keys, _path_keys
 
         return (any(key in self.ancestors for key in _path_keys(path))
-                or bool(_path_and_ancestor_keys((path,)) & self.exact))
+                or bool(_path_and_ancestor_keys((path,)) & self.values))
 
 
 @dataclass
