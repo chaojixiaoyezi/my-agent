@@ -266,3 +266,28 @@ def test_skill_roots_use_one_catalog(owner, monkeypatch, n):
         public = service._skill_roots(owner, enabled)[-1]
         assert public.path == builtin
         assert "SKILL_PATH_ESCAPE" in {error.code for error in skills._discover_root(public)[1]}
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_lock_folder_reused_but_creation_and_lock_verify_live(owner, n, monkeypatch):
+    from agent_py_agent.agent.common import json_io
+    from agent_py_agent.agent.common import nofollow_fs as fs
+
+    folder = owner / "runs"
+    target = folder / "lock"
+    target.touch()
+    calls = _count_lookups(monkeypatch)
+    with sqlite_wakeup(), target.open("rb") as held:
+        info = looks.entry(folder)
+        for _ in range(n):
+            assert json_io._path_lock_key(target)[:2] == (info.st_dev, info.st_ino)
+        assert calls[str(folder)] == 1
+        for _ in range(n):
+            assert fs.split_existing_anchor(folder / "new", resolve_parent=True) == (folder, ("new",))
+        assert calls[str(folder)] == n + 1
+        folder.rename(owner / "saved")
+        folder.symlink_to(owner / "absent")
+        assert not json_io._descriptor_matches_lock_path(held.fileno(), target)
+        with pytest.raises(fs.NoFollowPathError):
+            fs.ensure_private_dir(folder / "new")
+        assert not (owner / "absent").exists()
