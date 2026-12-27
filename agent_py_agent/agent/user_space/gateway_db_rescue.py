@@ -83,7 +83,7 @@ def open_gateway_records(root: Path) -> None:
     # 同目录保留着原件时文件号不会复用。归档只在提交后开始，搬到一半重启也能接上余下的文件。
     aside = db.with_name(f"{db.name}.damaged-{pending.stat().st_ino}")
     if not _has_sidecar(aside):
-        from .gateway_rescue_facts import restore_facts
+        from ..gateway_rescue_facts import restore_facts
 
         counts = _RescueCounts()
         # 正文先入库，随后才能用本次恢复出的 processing 身份核对收尾记录。所有表一道耐久提交。
@@ -211,8 +211,8 @@ def _put_back_kept(root, target, records, counts):
 
 def _readable_rows(aside: Path, counts: _RescueCounts) -> Iterator[tuple[str, tuple]]:
     """先取业务正文，再取不能从正文重建的各表记录。"""
+    from ..gateway_rescue_facts import fact_rows
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
-    from .gateway_rescue_facts import fact_rows
     from .kept_file_families import FAMILIES
 
     try:

@@ -6,9 +6,9 @@ import math
 import re
 from contextlib import closing
 
-from ..io.sqlite_salvage import primary_batches, read_batch, rowid_batches, selected_columns
-from ..runtime_errors import DataCorruptionError
-from . import kept_files
+from .io.sqlite_salvage import primary_batches, read_batch, rowid_batches, selected_columns
+from .runtime_errors import DataCorruptionError
+from .user_space import kept_files
 
 
 def _id(value):
@@ -36,7 +36,7 @@ def _request(root, family, rid):
 
 
 def _closeout(root, row):
-    from ..gateway_parts.terminal_closeout_intent import validate_closeout_record
+    from .gateway_parts.terminal_closeout_intent import validate_closeout_record
 
     rid, attempt, body, mtime = row
     if not (_id(rid) and _id(attempt) and isinstance(body, bytes) and type(mtime) is int and mtime >= 0):
@@ -59,7 +59,7 @@ def _history(root, row):
 
 
 def _reservation(root, row):
-    from ..gateway_parts.inbox_fairness import GATEWAY_INTAKE_MAX_BYTES, _matches_reservation
+    from .gateway_parts.inbox_fairness import GATEWAY_INTAKE_MAX_BYTES, _matches_reservation
 
     rid, owner, source, created, size = row
     if not (_id(rid) and isinstance(owner, str) and source in ("request", "receipt") and _time(created)
@@ -96,13 +96,13 @@ def _activity(_root, row):
 
 
 def _revision(_root, row):
-    from ..owner_activity_index import _DEADLINES
+    from .owner_activity_index import _DEADLINES
 
     return all(map(_id, row[:3])) and row[3] in _DEADLINES and type(row[4]) is int and 0 <= row[4] < 2**63 - 1
 
 
 def _cohort(_root, row):
-    from ..gateway_parts.runtime_file_retention import is_gateway_terminal_segment_key
+    from .gateway_parts.runtime_file_retention import is_gateway_terminal_segment_key
 
     # 终态还在段里的由原队列重建。原件已收走、只剩流待处理的阶段不能从终态推导。
     name, completed, stream_only = row
@@ -116,7 +116,7 @@ def _delivery_meta(root, row):
     if not isinstance(key, str) or not isinstance(value, str):
         return False
     if key == "host_settle_cursor":
-        from ..adapter.host_delivery_settlement import _decode_kept_shared_cursor
+        from .adapter.host_delivery_settlement import _decode_kept_shared_cursor
 
         return _decode_kept_shared_cursor(value)[0] is not None
     if key.startswith("retained_pending:") and value == "receipt_key_present":
@@ -141,7 +141,7 @@ def _ingress_meta(_root, row):
 
 
 def _reserved_auth(root, row):
-    from ..adapter.ingress import GatewayIngressStore
+    from .adapter.ingress import GatewayIngressStore
 
     key, channel, uid, created = row
     if not (_id(key) and _id(channel) and isinstance(uid, str) and uid and _time(created)):
@@ -179,18 +179,18 @@ _FACTS = {
 def _install(target, table):
     # 只为有存量的可选模块安装其原有结构，绝不搬用旧覆盖戳或宣称索引已经完整。
     if table in ("gw_owner_activity", "gw_deadline_revisions"):
-        from ..owner_activity_index import _create_activity_schema
+        from .owner_activity_index import _create_activity_schema
 
         _create_activity_schema(target, "gw_owner_activity", "gw_deadline_revisions", "gw_owner_activity")
         return
     if table.startswith("gw_orphan_"):
-        from ..owner_activity_index import _GW_ORPHAN_JOURNAL_SCHEMA as ddl
+        from .owner_activity_index import _GW_ORPHAN_JOURNAL_SCHEMA as ddl
     elif table.startswith("gw_ingress_"):
-        from ..adapter.ingress_index import _GW_INGRESS_DDL as ddl
+        from .adapter.ingress_index import _GW_INGRESS_DDL as ddl
     elif table == "ch_delivery_meta":
-        from ..runtime_db.schema import CH_DELIVERY_SQL as ddl
+        from .runtime_db.schema import CH_DELIVERY_SQL as ddl
     elif table == "gw_seg_cohort":
-        from ..gateway_parts.runtime_file_retention import _GW_SEG_SCHEMA as ddl
+        from .gateway_parts.runtime_file_retention import _GW_SEG_SCHEMA as ddl
     else:
         return
     for statement in ddl:

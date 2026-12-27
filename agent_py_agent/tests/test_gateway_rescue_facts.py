@@ -92,8 +92,8 @@ def test_queue_sequence_and_reserved_quota_survive_but_projections_are_rebuilt(o
 
 
 def test_kept_independent_work_survives_without_trusting_old_coverage(opened):
-    from agent_py_agent.agent.adapter.ingress import GatewayIngressStore
     from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore
+    from agent_py_agent.agent.adapter.ingress import GatewayIngressStore
     from agent_py_agent.agent.gateway_parts.runtime_file_retention import _ensure_gw_seg_ready
     from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex, _write_orphan_marks
 
@@ -235,8 +235,16 @@ def test_rescue_distinguishes_refusals_from_unverified_pages(opened, caplog, mon
 def test_first_adapter_read_rebuilds_from_bodies_without_resending_retained_reply(opened):
     import time
 
-    from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply, _record_key
-    from agent_py_agent.agent.adapter.ingress import INGRESS_PENDING_AUTH, GatewayIngressRecord, GatewayIngressStore
+    from agent_py_agent.agent.adapter.delivery import (
+        GatewayReplyDeliveryStore,
+        PendingGatewayReply,
+        _record_key,
+    )
+    from agent_py_agent.agent.adapter.ingress import (
+        INGRESS_PENDING_AUTH,
+        GatewayIngressRecord,
+        GatewayIngressStore,
+    )
 
     root = opened.root
     spool = root / "channel-delivery"
