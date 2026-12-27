@@ -6,6 +6,7 @@ import logging
 import os
 import stat
 import time
+import uuid
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
@@ -33,6 +34,7 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
     open_readonly_file_beneath,
+    publish_exclusive,
     read_bytes_beneath,
     read_bytes_snapshot_beneath,
     read_tail_snapshot_beneath,
@@ -174,50 +176,77 @@ def remove_unmodified_run_workspace(
             or birth.root != Path(root) or birth.owner != Path(owner_home)):
         return kept
     birth.pending = False
-    removed = 0
     target = birth.root
     try:
-        owner = birth.owner.resolve(strict=True)
-        parts = target.relative_to(owner).parts
-        if len(parts) != 3 or parts[0] not in ("tasks", "runs") or target.resolve(strict=True) != target:
+        parts = target.relative_to(birth.owner).parts
+        if len(parts) != 3 or parts[0] not in ("tasks", "runs") or ".." in parts:
             return kept
-        parent = open_directory_beneath(owner, parts[:-1], require_dir_fd=True)
-        try:
-            if not os.path.samestat(os.stat(target.name, dir_fd=parent, follow_symlinks=False), birth.directory):
+        with ExitStack() as stack:
+            parent = open_directory_beneath(birth.owner, parts[:-1], require_dir_fd=True)
+            stack.callback(os.close, parent)
+            current = _openat_directory(parent, target.name)
+            stack.callback(os.close, current)
+            if (not os.path.samestat(os.fstat(current), birth.directory)
+                    or not _unchanged_empty_run(current, birth)):
                 return kept
-            # 唯一可撤销的是本次独占 mkdir 的两层空目录。即便文件内容与初值完全相同，也没有删除凭据。
+            # 不逐件删除。先用同一父目录句柄独占改名，再看一次原目录，后来者可以安全占用原名。
+            private = f".withdraw-{uuid.uuid4().hex}"
+            publish_exclusive(target.name, private, directory=parent)
+            return _withdraw_empty_run(parent, current, private, birth)
+    except (OSError, RuntimeError, ValueError) as exc:  # keep: 未取得可核验的私名就不清理。
+        logging.getLogger(__name__).warning("未撤销运行目录 task=%s run=%s path=%s: %s", task_id, run_id, target, exc)
+        return kept
+
+
+def _unchanged_empty_run(current: int, birth: _DirectoryBirth) -> bool:
+    with os.scandir(current) as entries:
+        first = next(entries, None)
+        if birth.work is None:
+            return first is None
+        if first is None or first.name != "work" or next(entries, None) is not None:
+            return False
+    work = _openat_directory(current, "work")
+    try:
+        if cache_stat_signature(os.fstat(work)) != cache_stat_signature(birth.work):
+            return False
+        with os.scandir(work) as contents:
+            return next(contents, None) is None
+    finally:
+        os.close(work)
+
+
+def _withdraw_empty_run(parent: int, current: int, private: str, birth: _DirectoryBirth) -> WorkspaceCleanup:
+    removed = 0
+    location = birth.root.with_name(private)
+    reason = "目录内容已变化"
+    try:
+        if not os.path.samestat(os.stat(private, dir_fd=parent, follow_symlinks=False), birth.directory):
+            raise FileExistsError("私名不再指向本次创建的目录")
+        if _unchanged_empty_run(current, birth):
             if birth.work is not None:
-                current = open_directory_beneath(owner, parts, require_dir_fd=True)
-                try:
-                    if not os.path.samestat(os.fstat(current), birth.directory):
-                        return kept
-                    with os.scandir(current) as entries:
-                        first = next(entries, None)
-                        if first is None or first.name != "work" or next(entries, None) is not None:
-                            return kept
-                    info = os.stat("work", dir_fd=current, follow_symlinks=False)
-                    if cache_stat_signature(info) != cache_stat_signature(birth.work):
-                        return kept
-                    os.rmdir("work", dir_fd=current)
-                    removed += 1
-                finally:
-                    os.close(current)
-            if not os.path.samestat(os.stat(target.name, dir_fd=parent, follow_symlinks=False), birth.directory):
-                raise FileExistsError(f"清理时原目录被替换 {target}")
-            os.rmdir(target.name, dir_fd=parent)
-            removed += 1
-        finally:
-            os.close(parent)
-    # keep: 删除过子目录之后的失败须与未动原件区分。交付过的目录只走原留存流程。
-    except (OSError, RuntimeError, ValueError) as exc:
-        if not removed:
-            return kept
-        logging.getLogger(__name__).warning(
-            "RUN_WORKSPACE_PARTIAL_CLEANUP task=%s run=%s files=0 directories=%d failed_kind=directory path=%s: %s",
-            task_id, run_id, removed, target, exc,
-        )
-        return WorkspaceCleanup("partial", directories=removed, failed_kind="directory")
-    return WorkspaceCleanup("removed", directories=removed)
+                os.rmdir("work", dir_fd=current)
+                removed += 1
+            if not os.path.samestat(os.stat(private, dir_fd=parent, follow_symlinks=False), birth.directory):
+                raise FileExistsError("原目录在撤销过程中被替换")
+            os.rmdir(private, dir_fd=parent)
+            return WorkspaceCleanup("removed", directories=removed + 1)
+    except (OSError, ValueError) as exc:  # keep: 只恢复名字，任何后来写入的内容必须原样保留。
+        reason = str(exc)
+    try:
+        if not os.path.samestat(os.stat(private, dir_fd=parent, follow_symlinks=False), birth.directory):
+            raise FileExistsError("私名不再指向本次创建的目录，停止恢复")
+        publish_exclusive(private, birth.root.name, directory=parent)
+        location = birth.root
+    except OSError as exc:  # keep: 不得覆盖已占用的原名，保留完整目录并告知准确位置。
+        reason = f"{reason}，原名未恢复 {exc}"
+    if not removed and location == birth.root:
+        return WorkspaceCleanup("kept")
+    code = "RUN_WORKSPACE_PARTIAL_CLEANUP" if removed else "RUN_WORKSPACE_RELOCATED"
+    logging.getLogger(__name__).warning(
+        "%s task=%s run=%s files=0 directories=%d failed_kind=directory path=%s: %s",
+        code, birth.task_id, birth.run_id, removed, location, reason,
+    )
+    return WorkspaceCleanup("partial" if removed else "relocated", directories=removed, failed_kind="directory")
 
 
 # LLM: 这是 standalone 主运行工作区的唯一终态写入口；只接受结构化运行结果和精确
