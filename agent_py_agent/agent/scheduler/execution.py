@@ -449,7 +449,8 @@ def _execute_pre_script_tool(agent, params, arguments, authority):
     name = "scripts"
     cancellation = CancellationToken(_external_check=is_interrupted)
     with (sqlite_connection_scope(True),
-          host_turn_scope(agent, params.root_user_prompt, params, reason="host_tool_work", tool_rounds=1) as turn):
+          host_turn_scope(agent, params.root_user_prompt, params, reason="host_tool_work", tool_rounds=1,
+                          conversation=False) as turn):
         try:
             return _pre_script_host_call(agent, params, arguments, turn, name, cancellation, authority)
         except (InterruptedError, *UNSETTLED_HOST_ERRORS):
@@ -466,7 +467,7 @@ def _execute_pre_script_tool(agent, params, arguments, authority):
 # 函数用途: 在已绑定的宿主执行轮里调用一次 scripts run 并记账；返回 (是否成功, 结构化结果)。
 def _pre_script_host_call(agent, params, arguments, turn, name, cancellation, authority):
     from ..agent_core._tool_loop_service import _record_tool_call
-    from ..agent_core.tool_call_runtime import ToolCallRuntimeRequest, execute_traced_tool_call
+    from ..agent_core.tool_call_runtime import ScheduledScriptDispatch, ToolCallRuntimeRequest, execute_traced_tool_call
     from ..agent_core.tool_loop.round_execution import ToolCallExecuteParams, ToolCallRecordParams
     from ..agent_core.tool_only_execution import _tool_only_params
     from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
@@ -486,7 +487,7 @@ def _pre_script_host_call(agent, params, arguments, turn, name, cancellation, au
                            "error_message": "固定脚本工具当前不可用，先跑脚本未运行。"}
         tool = copy(runtime.handler)
         # 只给这次宿主复制的处理器，不能由工具参数、运行来源或同轮模型调用继承。
-        tool.pre_script_authority = authority
+        dispatch = ScheduledScriptDispatch(tool, bound, snapshot, partial(setattr, tool, "pre_script_authority", authority))
         # 先跑脚本的结果只交给本轮；不能按当前会话另发资产通知。
         tool.im_notifier = None
         scope.enter_context(bind_asset_im_notifier(tool.owner_home, lambda _notice: "suppressed"))
@@ -501,9 +502,10 @@ def _pre_script_host_call(agent, params, arguments, turn, name, cancellation, au
         release_idle_scope_connections()
         with sqlite_connection_scope(False):
             execution = execute_traced_tool_call(ToolCallRuntimeRequest(
-                agent, ToolCallExecuteParams(loop, 1, 1, call, actor="host"), call, outputs.append))
+                agent, ToolCallExecuteParams(loop, 1, 1, call, actor="host"), call, outputs.append),
+                scheduled_script=dispatch)
         _record_tool_call(agent, ToolCallRecordParams(loop, 1, 1, execution.call, execution.result,
-                                                      execution_states=execution.states, actor="host"))
+                                                      execution_states=execution.states, actor="host"), live_prompt=False)
         if is_interrupted():
             raise InterruptedError("先跑脚本已中断")
         # 脚本失败是交给模型的结果，不是这轮宿主执行失败；记成失败会让紧接着的模型轮无法在同一任务上开新执行轮。
@@ -651,7 +653,7 @@ def observe_pre_script(agent, service, claim, kwargs) -> dict[str, object]:
                 partial(_run_with_claim_interrupts, _claim_interrupt_names(kwargs), early,
                         partial(_execute_pre_script_tool, agent, params, arguments,
                                 partial(_pre_script_authority, agent, service, replace(claim, run=dict(run))))),
-                run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt))
+                run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt, conversation=False))
             result = external_result(future)
         if isinstance(result, dict) and result.get("status") == "skipped":
             return {**result, "status": "skipped"}

@@ -775,7 +775,7 @@ def _sanitize_or_block_credential_run_out(
 def load_script(owner_home, script_id, *, workspace_root=None):
     folder = safe_path(owner_home, 'scripts', script_id)
     try:
-        asset = ScriptStore(owner_home, workspace_root=workspace_root).get_script(script_id)
+        asset = ScriptStore(owner_home, workspace_root=workspace_root, for_execution=True).get_script(script_id)
     except ValueError as exc:
         if str(exc) == '脚本代码文件缺失':
             raise _EntrypointMissing(str(exc)) from exc

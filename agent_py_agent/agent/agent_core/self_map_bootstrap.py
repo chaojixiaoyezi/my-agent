@@ -173,7 +173,7 @@ def bind_scheduled_script_runtime(agent, tool, params, boundary, snapshot):
         raise ValueError("固定脚本的本轮权限范围无法确认，未执行。请核对当前用户和运行。")
     tool.workspace_root = boundary.get("execution_cwd") or agent.effective_workspace_root
     tool.workspace_root_provider = None
-    tool.store = tool._store()
+    tool.store = tool._store(for_execution=True)
 
     def options():
         if agent._current_run_params is not params or owner_home != agent.home_paths.owner_home_dir:
