@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -22,6 +23,7 @@ from ..path_access_policy import (
     PathAccessDecision,
     PathAccessPolicy,
     agent_home_root_for_owner,
+    opened_where_allowed,
 )
 from ..path_recovery_hints import suggest_workspace_typo_target
 from ..user_space.owner_quota import (
@@ -187,6 +189,25 @@ def _reconcile_owner_quota_inline(owner_root: Path) -> bool:
     return False
 
 
+# LLM: 判过可以读，到真正打开，中间这一瞬，名字可能被换成指向别人文件的链接；只看名字的判断管不住这一瞬，所以打开以后再核对一次。
+#   不符合时按"读取期间变了"拒绝；再读一次，走正常判断，得到确切的拒绝原因。只管从它直接打开的文件，由它拼出来的路径要重新判。
+# 类用途: resolve_path 判过可以读的位置；从它打开的文件保证也在允许读的地方。
+class ReadablePath(type(Path())):
+    allowed: Callable[[Path], PathAccessDecision] | None = None
+
+    def open(self, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
+        handle = super().open(mode, buffering, encoding, errors, newline)
+        trusted = False
+        try:
+            trusted = self.allowed is None or opened_where_allowed(handle.fileno(), self, self.allowed)
+        finally:
+            if not trusted:
+                handle.close()
+        if not trusted:
+            raise OSError("文件在读取期间发生变化，请重新读取最新版本")
+        return handle
+
+
 # LLM: 工作区和已授权外部根由 registry 注入；路径决定共用 PathAccessPolicy，语法观察只读宿主开关，不从模型参数生成权限。
 # 类用途: 为内置读写工具提供路径解析、权限核对、诊断配置和输出路径展示。
 class FileSystemTool(BaseTool):
@@ -292,7 +313,10 @@ class FileSystemTool(BaseTool):
         except (OSError, RuntimeError, ValueError) as exc:
             raise ValueError("路径解析失败，请检查路径是否有效。") from exc
         if decision.allowed:
-            return candidate
+            readable = ReadablePath(candidate)
+            readable.allowed = partial(self.path_access_policy.check_with_external_roots,
+                                       granted_external_roots=self.granted_external_roots)
+            return readable
         hint = self._verified_typo_hint(raw_text, candidate)
         message = decision.message or "路径访问被拒绝。"
         raise PathAccessError(f"{message} {hint}".strip(), decision.code)

@@ -688,6 +688,16 @@ _directory_real_path = directory_real_path
 def descriptor_is_at(descriptor: int, path: str | os.PathLike[str]) -> bool:
     return _HAS_PROC_SELF_FD and directory_real_path(descriptor) == os.fsencode(path)
 
+# LLM: 系统报得出真实位置时只信它：就是判过的那一处，或者那一处同样允许读。报不出时（没有 /proc，或者刚被删掉、顶替）按名字再看一次，
+#   名字上此刻必须还是手上这个文件，而且仍然允许。
+# 函数用途: 判过名字、打开以后，核对手上这个文件确实在允许读的地方。
+def opened_where_allowed(descriptor: int, path: Path, allowed: Callable[[Path], PathAccessDecision]) -> bool:
+    actual = directory_real_path(descriptor)
+    if actual is not None:
+        return actual == os.fsencode(path) or allowed(Path(os.fsdecode(actual))).allowed
+    return os.path.samestat(os.lstat(path), os.fstat(descriptor)) and allowed(path).allowed
+
+
 # absent: only Linux has O_PATH; it opens the name alone, so nothing is read and no lock of an open database is touched
 NAME_ONLY = getattr(os, "O_PATH", 0) if _HAS_PROC_SELF_FD else 0
 
