@@ -6,7 +6,9 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.runtime_db.history_retention import prune_llm_call_records_step
-from agent_py_agent.agent.runtime_db.operation_index_maintenance import install_operation_created_index
+from agent_py_agent.agent.runtime_db.operation_index_maintenance import (
+    install_operation_created_index,
+)
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import ensure_model_record_schema
 

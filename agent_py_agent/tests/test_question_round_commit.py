@@ -8,7 +8,11 @@ import pytest
 
 from agent_py_agent.agent.agent_core.model import llm_metrics
 from agent_py_agent.agent.common.packed_body import unpack
-from agent_py_agent.agent.contracts.model_call_ledger import ModelCallLedger, ModelCallLedgerOptions, ModelCallStartedParams
+from agent_py_agent.agent.contracts.model_call_ledger import (
+    ModelCallLedger,
+    ModelCallLedgerOptions,
+    ModelCallStartedParams,
+)
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.observability import task_call_inspector, waiting_rounds
 from agent_py_agent.agent.user_space import kept_files
