@@ -514,7 +514,8 @@ def test_c1_progressive_start_poll(monkeypatch):
 
     ticks = iter([None, None, 1])
     sleeps = []
-    supervisor = SimpleNamespace(_is_gateway_healthy=lambda **kw: False, _gateway_pid=None, _log_error=lambda _: None)
+    supervisor = SimpleNamespace(_is_gateway_healthy=lambda **kw: False, _gateway_pid=None, _log_error=lambda _: None,
+                                 _stop_requested=False, gateway_is_still_starting=lambda: False)
     process = SimpleNamespace(poll=lambda: next(ticks))
     monkeypatch.setattr(module.time, "sleep", sleeps.append)
     assert module._wait_for_gateway_start(supervisor, process) is None

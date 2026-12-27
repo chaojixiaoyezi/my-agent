@@ -279,11 +279,13 @@ def _wait_for_gateway_ready(paths, agent, timeout: float = 30.0) -> tuple[int, b
     supervisor = GatewaySupervisor(agent.config.config_path, agent=agent)
     supervisor._paths = paths
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline or supervisor.gateway_is_still_starting():
+    while time.monotonic() < deadline:
         if supervisor._is_gateway_healthy():
             report = get_running_pid_report(paths.pid, cleanup_stale=False)
             if report.pid is not None and report.load_error is None:
                 return report.pid, True
+        if supervisor.gateway_is_still_starting():
+            deadline = time.monotonic() + timeout  # 还在转旧数据；转完到开门还有一小段，时限从它最后一次说“还在启动”算起
         time.sleep(1.0)
     return None
 
