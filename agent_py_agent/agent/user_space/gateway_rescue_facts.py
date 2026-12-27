@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import math
 import re
 from contextlib import closing
@@ -10,8 +9,6 @@ from contextlib import closing
 from ..io.sqlite_salvage import primary_batches, read_batch, rowid_batches, selected_columns
 from ..runtime_errors import DataCorruptionError
 from . import kept_files
-
-_LOGGER = logging.getLogger(__name__)
 
 
 def _id(value):
@@ -109,6 +106,8 @@ def _cohort(_root, row):
 
     # 终态还在段里的由原队列重建。原件已收走、只剩流待处理的阶段不能从终态推导。
     name, completed, stream_only = row
+    if stream_only == 0:
+        return None
     return stream_only == 1 and _time(completed) and is_gateway_terminal_segment_key("requests/terminal", name)
 
 
@@ -123,6 +122,8 @@ def _delivery_meta(root, row):
     if key.startswith("retained_pending:") and value == "receipt_key_present":
         stem = key.removeprefix("retained_pending:")
         return _id(stem) and _body(root, "gateway_channel_delivery_pending", stem + ".json") is not None
+    if key.startswith(("indexed_pending", "unreadable_pending:")):
+        return None
     return False
 
 
@@ -134,6 +135,8 @@ def _ingress_meta(_root, row):
         pair = json.loads(value)
         return (isinstance(pair, list) and len(pair) == 2 and _time(pair[0]) and isinstance(pair[1], str)
                 and re.fullmatch(r"[0-9a-f]{64}", pair[1]) is not None)
+    if key == "auth_coverage" or key.startswith(("unindexed:", "indexed_changes")):
+        return None
     return key.startswith("auth_cursor:") and bool(key.removeprefix("auth_cursor:"))
 
 
@@ -145,7 +148,9 @@ def _reserved_auth(root, row):
         return False
     raw = _body(root, "gateway_channel_ingress_record", key + ".json")
     # 和旧库接管一致，只有原件存在但暂时解不出的名额须保留。其余由入站记录重新计算。
-    return raw is not None and isinstance(GatewayIngressStore._stored_record(raw, key), str)
+    if raw is None:
+        return False
+    return True if isinstance(GatewayIngressStore._stored_record(raw, key), str) else None
 
 
 def _quarantine(root, row):
@@ -192,12 +197,12 @@ def _install(target, table):
         target.execute(statement)
 
 
-def fact_rows(src, batch_rows):
+def fact_rows(src, batch_rows, counts):
     for table in _FACTS:
         info, damage = read_batch(src, "SELECT ncol,wr FROM pragma_table_list WHERE schema='main' AND name=? AND type='table'",
                                   (table,))
         if damage:
-            _LOGGER.warning("GATEWAY_DATABASE_TABLE_UNREADABLE table=%s reason=%.180s", table, damage)
+            counts.unreadable(table, damage)
         if not info:
             continue
         width, without = info[0]
@@ -213,17 +218,18 @@ def fact_rows(src, batch_rows):
         with closing(batches):
             for batch, damage in batches:
                 if damage:
-                    _LOGGER.warning("GATEWAY_DATABASE_TABLE_UNREADABLE table=%s reason=%.180s", table, damage)
+                    counts.unreadable(table, damage)
                 for row in batch:
+                    counts.seen += 1
                     yield table, row if without else row[1:]
 
 
-def restore_facts(root, target, table, rows):
+def restore_facts(root, target, table, rows, counts):
     columns, check = _FACTS[table]
     _install(target, table)
     width = len(columns.split(","))
     insert = f"INSERT OR IGNORE INTO {table}({columns}) VALUES({','.join('?' * width)})"
-    added = refused = 0
+    added = 0
     for row in rows:
         try:
             valid = len(row) == width and check(root, row)
@@ -233,12 +239,15 @@ def restore_facts(root, target, table, rows):
         if valid and table == "gw_deadline_revisions":
             valid = target.execute("SELECT 1 FROM gw_owner_activity WHERE provider=? AND owner_kind=? AND owner_id=?",
                                    row[:3]).fetchone() is not None
-        if valid:
-            added += target.execute(insert, row).rowcount
+        if valid is None:  # 旧覆盖戳和可重建的定位行不参与导入，也不是坏记录。
+            counts.derived += 1
+        elif not valid:
+            counts.refused[f"{table}.invalid_record"] += 1
+        elif target.execute(insert, row).rowcount:
+            added += 1
         else:
-            refused += 1
+            counts.refused[f"{table}.key_present"] += 1
     if table == "gw_orphan_changes" and added:
         target.execute("INSERT INTO gw_orphan_meta SELECT 1,max(seq) FROM gw_orphan_changes WHERE 1 "
                        "ON CONFLICT(id) DO UPDATE SET seq=max(seq,excluded.seq)")
-    _LOGGER.info("GATEWAY_DATABASE_FACTS table=%s records_back=%d refused=%d", table, added, refused)
-    return added
+    counts.back += added

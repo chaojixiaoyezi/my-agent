@@ -201,5 +201,32 @@ def test_only_needed_kept_columns_cross_into_python(opened, monkeypatch, n):
         return conn
 
     monkeypatch.setattr(sqlite3, "connect", traced)
-    assert sum(1 for _ in gateway_db_rescue._readable_rows(path)) == n
+    assert sum(1 for _ in gateway_db_rescue._readable_rows(path, gateway_db_rescue._RescueCounts())) == n
     assert scalars == n * 5
+
+
+def test_rescue_distinguishes_refusals_from_unverified_pages(opened, caplog, monkeypatch):
+    from agent_py_agent.agent.io import sqlite_salvage
+
+    root = opened.root
+    with kept_files.transaction(root) as conn:
+        conn.executemany("INSERT INTO kept_files(family,key,body,mtime_ns,revision,pending) VALUES (?,?,?,1,1,?)", (
+            ("not_a_known_family", "unknown.json", b"{}", 0),
+            ("gateway_request_done", "bad-type.json", "bad storage", 0),
+            ("gateway_request_done", "broken.json", b"{", 0),
+            ("gateway_input_receipt", "state.json", b"{}", 99),
+        ))
+        conn.execute("INSERT INTO gateway_history_waiting(request_id) VALUES ('../invalid')")
+        conn.execute("INSERT INTO gateway_closeout_intents VALUES ('different','attempt',?,123)", (b'{}',))
+    monkeypatch.setattr(sqlite_salvage, "_page_edges", lambda conn, schema, table: None)
+    _break_elsewhere(opened)
+    line, = [r.getMessage() for r in caplog.records if r.getMessage().startswith("GATEWAY_DATABASE_RESCUED ")]
+    with kept_files.read_connection(root) as conn:
+        restored = conn.execute("SELECT count(*) FROM kept_files").fetchone()[0]
+        assert not conn.execute("SELECT 1 FROM gateway_closeout_intents").fetchone()
+    assert 0 < restored < 4500
+    assert f"records_back={restored} " in line and f"records_seen={restored + 6} " in line
+    assert "records_refused=6 " in line and "unreadable_rows=unknown" in line and "未核实" in line
+    for reason in ("kept_files.unknown_family", "kept_files.invalid_type", "kept_files.invalid_content",
+                   "kept_files.invalid_pending", "gateway_history_waiting.invalid_record", "gateway_closeout_intents.invalid_record"):
+        assert reason + "=1" in line

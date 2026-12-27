@@ -277,7 +277,7 @@ def test_one_bad_page_needs_no_per_row_queries(tmp_path, monkeypatch, count):
         seen.clear()
     _wipe_a_middle_leaf(db, "kept_files")
     seen.clear()
-    copied = sum(1 for _ in gateway_db_rescue._readable_rows(db))
+    copied = sum(1 for _ in gateway_db_rescue._readable_rows(db, gateway_db_rescue._RescueCounts()))
     assert count - 250 < copied < count
     assert len(seen) < 2 * 64 + 10  # 最宽的 64 位行号空洞也只倍增、二分各一趟
 

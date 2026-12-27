@@ -9,10 +9,11 @@ import json
 import logging
 import os
 import sqlite3
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing
-from dataclasses import replace
-from itertools import groupby
+from dataclasses import dataclass, field, replace
+from itertools import batched, groupby
 from operator import itemgetter
 from pathlib import Path
 
@@ -26,6 +27,34 @@ _LOGGER = logging.getLogger(__name__)
 #: SQLite 用这两种主码说“文件坏了”和“这不是数据库”；忙、满、没权限、读盘出错都不算坏。
 _DAMAGE_CODES = frozenset((sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB))
 _SIDECARS = ("-wal", "-shm", "-journal")
+
+
+@dataclass
+class _RescueCounts:
+    seen: int = 0
+    back: int = 0
+    derived: int = 0
+    refused: Counter[str] = field(default_factory=Counter)
+    read_errors: Counter[str] = field(default_factory=Counter)
+    first_error: str = ""
+
+    def unreadable(self, table, error):
+        # 多次探到同一处、跳过的区间里夹着好页都可能发生。只数读错次数，不换算成丢失行数。
+        self.read_errors[table] += 1
+        if not self.first_error:
+            self.first_error = str(error)
+
+    def log(self, aside):
+        reasons = ",".join(f"{key}={n}" for key, n in sorted(self.refused.items()) if n)
+        places = ",".join(f"{table}={n}" for table, n in sorted(self.read_errors.items()))
+        _LOGGER.error(
+            "GATEWAY_DATABASE_RESCUED kept_as=%s records_back=%d records_seen=%d records_refused=%d "
+            "refused_by_reason=%s derived_skipped=%d read_errors=%d read_errors_by_table=%s "
+            "unreadable_rows=%s first_error=%.180s 仅统计读到的记录，跳过的区间未核实",
+            aside, self.back, self.seen, self.refused.total(), reasons or "-", self.derived,
+            self.read_errors.total(), places or "-", "unknown" if self.read_errors else "none_detected",
+            self.first_error or "-",
+        )
 
 
 def open_gateway_records(root: Path) -> None:
@@ -56,16 +85,16 @@ def open_gateway_records(root: Path) -> None:
     if not _has_sidecar(aside):
         from .gateway_rescue_facts import restore_facts
 
-        back = 0
+        counts = _RescueCounts()
         # 正文先入库，随后才能用本次恢复出的 processing 身份核对收尾记录。所有表一道耐久提交。
-        with kept_files.transaction(root, durable=True) as target, closing(_readable_rows(pending)) as rows:
+        with kept_files.transaction(root, durable=True) as target, closing(_readable_rows(pending, counts)) as rows:
             for table, group in groupby(rows, key=itemgetter(0)):
                 records = (row for _, row in group)
                 if table == "kept_files":
-                    back += _put_back_kept(root, records)
+                    _put_back_kept(root, target, records, counts)
                 else:
-                    back += restore_facts(root, target, table, records)
-        _LOGGER.error("GATEWAY_DATABASE_RESCUED kept_as=%s records_back=%d", aside, back)
+                    restore_facts(root, target, table, records, counts)
+        counts.log(aside)
     _move_together(pending, aside)
 
 
@@ -143,25 +172,31 @@ def _state_families(pending):
             for family in families_for_scope("gateway")}
 
 
-def _put_back_kept(root, records):
+def _put_back_kept(root, target, records, counts):
+    from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
+    from .kept_file_families import FAMILIES
+
     families = {state: _state_families(state) for state in (0, 1, 2)}
-    back = 0
+    families[None] = FAMILIES  # 升级前还没有待核列的旧表，沿用接管时的正文检查。
     for state, group in groupby(records, key=itemgetter(4)):
         bodies = (row[:4] for row in group)
-        if state is None:  # 升级前还没有待核列的旧表，沿用接管时的正文检查。
-            back += kept_files.put_back_rows(root, bodies)
-        else:
-            back += kept_files.put_back_rows(root, bodies, families=families[state])
-    return back
+        for batch in batched(bodies, RETENTION_SCAN_SLICE_ENTRIES):
+            added = kept_files.put_back_rows(root, batch, families=families[state])
+            counts.back += added
+            if added < len(batch):
+                # 只有部分接回的批次才回查目标主键，已有的新版本优先，缺键则是接管入口拒收了正文。
+                missing = sum(target.execute("SELECT 1 FROM kept_files WHERE family=? AND key=?", row[:2]).fetchone() is None
+                              for row in batch)
+                counts.refused["kept_files.invalid_content"] += missing
+                counts.refused["kept_files.key_present"] += len(batch) - added - missing
 
 
-def _readable_rows(aside: Path) -> Iterator[tuple[str, tuple]]:
+def _readable_rows(aside: Path, counts: _RescueCounts) -> Iterator[tuple[str, tuple]]:
     """先取业务正文，再取不能从正文重建的各表记录。"""
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
     from .gateway_rescue_facts import fact_rows
+    from .kept_file_families import FAMILIES
 
-    seen = lost = 0
-    reason = ""
     try:
         with closing(sqlite3.connect(f"{aside.as_uri()}?mode=ro", uri=True, isolation_level=None)) as conn:
             conn.text_factory = bytes.decode
@@ -169,20 +204,36 @@ def _readable_rows(aside: Path) -> Iterator[tuple[str, tuple]]:
             # 新库自己分配 revision，旧值即使解码失败也不影响正文和原待核决定。
             for batch, damage in rowid_batches(conn, "main", "kept_files", RETENTION_SCAN_SLICE_ENTRIES,
                                                positions=(0, 1, 2, 3, 5)):
-                reason = reason or damage
+                if damage:
+                    counts.unreadable("kept_files", damage)
                 for row in batch:
-                    seen += 1
+                    counts.seen += 1
                     if (len(row) < 5 or not isinstance(row[1], str) or not isinstance(row[2], str)
                             or not isinstance(row[3], bytes) or type(row[4]) is not int):
-                        lost += 1
+                        counts.refused["kept_files.invalid_type"] += 1
+                        continue
+                    family = FAMILIES.get(row[1])
+                    if family is None or family.scope != "gateway":
+                        counts.refused["kept_files.unknown_family"] += 1
+                        continue
+                    if not _valid_key(family, row[2]):
+                        counts.refused["kept_files.invalid_key"] += 1
                         continue
                     if len(row) == 6 and (type(row[5]) is not int or row[5] not in (0, 1, 2)):
-                        lost += 1
+                        counts.refused["kept_files.invalid_pending"] += 1
                         continue
                     yield "kept_files", row[1:] if len(row) == 6 else (*row[1:], None)
-            yield from fact_rows(conn, RETENTION_SCAN_SLICE_ENTRIES)
+            yield from fact_rows(conn, RETENTION_SCAN_SLICE_ENTRIES, counts)
     except (sqlite3.Error, UnicodeDecodeError) as error:
         require_damage(error)
-        reason = str(error)
-    _LOGGER.error("GATEWAY_DATABASE_READ kept_as=%s records_seen=%d records_unreadable=%d reason=%.250s",
-                  aside, seen, lost, reason or "-")
+        counts.unreadable("database", error)
+
+
+def _valid_key(family, key):
+    if "\x00" in key:
+        return False
+    try:
+        *directory, name = family.materialize_relative_path(key)
+    except ValueError:  # keep: 无法归属到登记路径的键留在坏件，计入 invalid_key
+        return False
+    return family.matches_name(name) and family.match_dir_parts(tuple(directory)) is not None
