@@ -7,7 +7,6 @@ import pytest
 from agent_py_agent.tests._old_release_trees import child, release_1208
 from agent_py_agent.tests.test_tool_turn_workspace import _prepare, _promote
 
-
 _OLD = """
 from datetime import datetime, timedelta, timezone
 from agent_py_agent.agent.core import SimpleAgent

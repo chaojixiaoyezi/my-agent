@@ -18,8 +18,8 @@ from agent_py_agent.agent.user_space import kept_files, run_workspace
 from agent_py_agent.tests.test_ask_flush import _Model
 from agent_py_agent.tests.test_decisive_gateway_stop_restart import _owner_agent, _reply, http
 from agent_py_agent.tests.test_gateway_restart_resume import _drive
-from agent_py_agent.tests.test_workspace_first_registration import _submit
 from agent_py_agent.tests.test_tool_turn_workspace import _complete, _promote, _question
+from agent_py_agent.tests.test_workspace_first_registration import _submit
 
 
 @pytest.mark.parametrize("kind", ["main", "user"])

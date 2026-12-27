@@ -16,8 +16,8 @@ from ..common import step_looks
 from ..common.cache_freshness import cache_stat_signature
 from ..common.json_io import (
     _sync_parent_directory,
-    ensure_durable_private_dir,
     append_private_jsonl_records_unlocked,
+    ensure_durable_private_dir,
     locked_json_path,
     private_text_file_matches,
     terminal_json_path,

@@ -28,7 +28,6 @@ from .authority import (
     CONVERSATION_WORKSPACE_TASK_ID_ATTR,
 )
 
-
 _LOGGER = logging.getLogger(__name__)
 _BIND_ERRORS = (ValueError, OSError, sqlite3.Error, DataCorruptionError)
 
@@ -131,7 +130,6 @@ def _work_versions(store, task_id, task_path):
 def _current_workspace(agent, current, task_id, task_path):
     """接收新代次前核对原件，防止把换了主人的工作区重新激活成旧执行。"""
     from ..common.nofollow_fs import read_bytes_beneath
-
     from ..user_space.run_workspace import read_workspace_state_bytes
 
     owner = Path(agent.home_paths.owner_home_dir)
