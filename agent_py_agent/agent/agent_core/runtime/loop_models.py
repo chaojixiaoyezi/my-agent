@@ -82,8 +82,6 @@ class RunParams:
     # Gateway/direct 宿主回调发布本消息实际选择的 task/run/attempt；不是 prompt 或持久任务属性，
     # 沿 dataclasses.replace 续轮保留，发布失败必须在模型/工具开始前收口；callable 接口仍确认原 Store 的任务晋升。
     conversation_task_binding_callback: object = None
-    # 本次调用的晋升回执不含链接正文、目录权限或工具结果；换参数或续跑必须重新确认。
-    work_tool_binding: object = field(default=None, init=False, repr=False, compare=False, metadata={"host_only": True})
     # The conversation layer supplies one immutable, already-bounded completed transcript seed.
     # Native protocol maps it to provider messages; text protocol renders it once.
     conversation_history_seed: object = None
@@ -122,6 +120,14 @@ class RunParams:
     business_context: BusinessExecutionContext | None = field(
         default=None, kw_only=True, repr=False, metadata={"host_only": True}
     )
+
+    # 回执只属于当前对象，不能成为构造参数、恢复字段或打包内容。新对象在首次晋升前没有回执。
+    work_tool_binding = None
+
+    def __getstate__(self):
+        state = vars(self).copy()
+        state.pop("work_tool_binding", None)
+        return state
 
     def __post_init__(self) -> None:
         if self.workspace_ref is not None and type(self.workspace_ref) is not WorkspaceRef:
