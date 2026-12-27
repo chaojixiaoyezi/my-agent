@@ -77,3 +77,42 @@ def test_first_process_in_same_conversation(tmp_path, monkeypatch, owner):
         ensure_gateway_folders(paths)
         _run(agent, paths, owner, pool, monkeypatch, 1)
         _run(agent, paths, owner, pool, monkeypatch, 2)
+
+@pytest.mark.parametrize("owner", ["tui", "feishu"])
+def test_first_process_after_run_pack(tmp_path, monkeypatch, owner):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.agent_core.tool_only_execution import execute_tool_work
+    from agent_py_agent.agent.conversation.authority import CONVERSATION_WORKSPACE_TASK_ID_ATTR
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.tests.test_fr_monitor_run_pack import _maintain, _toy_env
+    from agent_py_agent.tests.test_tool_turn_workspace import _complete, _prepare, _promote
+
+    ctx, target, wiring = _toy_env(tmp_path, monkeypatch, "local" if owner == "tui" else "feishu")
+    wiring.finish(ctx)
+    host = SimpleNamespace(home_paths=target.home, conversation_store=target.store, config=SimpleNamespace(),
+                           root=target.root / "workspace", subagent_run_ids_for_request=lambda task_id: ())
+    env = _prepare(host, target.thread, 1024)
+    root = Path(_promote(env).task_path)
+    dest = Path(env.params.delivery_contract["task_workspace"]["output_dir"]) / "after.csv"
+    assert _complete(env) and _maintain(target)["packed_runs"] == 1
+    assert not root.exists() and not dest.parent.exists()
+    config = AgentConfig(my_agent_home=str(ctx.home), model_backend="echo", enable_plugins=False,
+                         my_agent_owner_provider="local" if owner == "tui" else "feishu",
+                         my_agent_owner_kind="main" if owner == "tui" else "user",
+                         my_agent_owner_id=target.owner_id)
+    agent = SimpleAgent(config, target.root / "workspace")
+    assert agent.home_paths.owner_home_dir == env.owner
+    agent.conversation_store = target.store
+    params = RunParams(source="cli_run", request_id="continued", run_id="continued", task_id=env.task,
+                       root_user_prompt="继续上次工作", task_attributes={
+                           "conversation_thread_id": env.thread, CONVERSATION_WORKSPACE_TASK_ID_ATTR: env.task,
+                           "run_workspace": env.attrs["run_workspace"]})
+    receipt, output = execute_tool_work(agent, params, tool_name="run_command", arguments={
+        "command": "printf delivered > " + shlex.quote(str(dest))})
+    assert receipt.result.ok and receipt.result.handler_executed, (receipt.result.error_code, output)
+    assert (root / "output").is_dir() and dest.read_text() == "delivered"
+    events = [json.loads(row) for row in (root / "work/timeline.jsonl").read_text().splitlines()]
+    assert events[0]["task_id"] == env.task and events[1]["run_id"] == "continued"
