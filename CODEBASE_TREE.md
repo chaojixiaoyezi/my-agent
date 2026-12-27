@@ -1152,7 +1152,7 @@ agent_py_agent/
 - `agent_py_agent/agent/settings/deployment_policy.py`、`agent_py_agent/agent/settings/model_credentials.py`：宿主部署守卫策略（`deployment_policy.json`）与模型凭据分离加载，移除 `config.py` 对 `cli` 的反向导入（`sol-3`）。
 - `agent_py_agent/agent/memory_store/generation_manifest.py`、`agent_py_agent/agent/memory_store/read_index.py`、`agent_py_agent/agent/memory_store/reference_pins.py`：Memory 代际清单（`memory_generation.json`）、可丢弃 SQLite FTS5 派生读索引与跨代引用 pin 契约（`sol-4` / `sol-5`）。
 - `agent_py_agent/agent/local_storage/owner_read_index.py`：Owner 级分块摘要验证与增量读索引（含 5 字段写后前缀摘要见证与大 span 可序列化 SHA-256 跨进程续跑，`sol-8`）。
-- `agent_py_agent/agent/conversation/display_archive_maintenance.py`、`agent_py_agent/tests/test_display_archive_maintenance.py`：展示流与归档日志有界维护与总扫描目录上限单测（保护活动 writer 与 0600 权限，`sol-10`）。
+- `agent_py_agent/agent/conversation/display_archive_maintenance.py`、`agent_py_agent/tests/test_issues_w13_display_archive_lane.py` 负责按日回收会话展示原文和分片清理旧目录，验证保留引用与用户隔离。
 - `agent_py_agent/agent/subagents/services/persistence/locator_hygiene.py`：子代理定位器卫生检查与孤儿归档（`sol-11`）。
 - `agent_py_agent/agent/conversation/background_process_owner.py`：TUI 后台进程观察面板按当前会话/owner 严格过滤与 3 处“后台进程观察刷新失败”根因修复（`sol-14`）。
 
@@ -3966,7 +3966,7 @@ agent_py_agent/
 |   |   |-- background_transcript.py  # 后台 main/child 的有界 typed 过程事件环与共用工具审批 sink
 |   |   |-- background_history.py     # 后台完整展示块快照，随 canonical final 保存并用于恢复重基
 |   |   |-- display_checkpoint.py     # canonical逐块公开过程校验/写入、恢复未知占位与显示去重
-|   |   |-- display_archive.py        # 不可变显示原文、无路径引用与有界页文件，不进入模型上下文
+|   |   |-- display_archive.py        # 公开原文按 UTC 日追加，按引用定位分页，兼读旧目录
 |   |   |-- auxiliary_model_call.py   # 会话辅助模型调用的统一账、退避、并发闸；独立压缩用量持久结算
 |   |   |-- decision_service.py       # 可选决策阶段预算、设置/身份复核和建议返回，不执行业务动作
 |   |   |-- decision_policy.py        # 有界连接/点位冷却与同进程设置取消通知，不拥有 worker 或持久状态
@@ -5311,7 +5311,7 @@ docs/
 - `cli/chat_parts/tui_complete_detail.py`、`tui_display_archive.py`：Ctrl+E 完整浏览的有界分页和异步读取，长行不因终端宽度丢字。
 - `cli/chat_parts/tui_reading.py`：阅读锚点与内部页交换的纯显示计算，展开/收起保留当前消息位置。
 - `agent/conversation/history_order.py`：复用 canonical 行次序与显示检查点，恢复插话位置，不写模型历史。
-- `agent/conversation/display_archive.py`、`agent/gateway_parts/display_archive_service.py`：完整原文以 owner 私有不可变页保存，前端只有引用；跨 owner、无关会话或任意磁盘路径均拒绝。
+- `agent/conversation/display_archive.py`、`agent/gateway_parts/display_archive_service.py` 将公开原文追加到个人会话库的 `display_days/YYYY-MM-DD.pages`。前端只持引用，读取时核对用户和会话归属，拒绝传入磁盘路径。
 - `agent/agent_core/tool_loop/display_archive.py`：在工具显示投影裁剪之前存真实执行快照；不读取当前文件重建历史，也不改变 LLM 工具输入。
 
 - `agent_py_agent/cli/chat_parts/tui_clipboard.py`：串行投影显式选区，最新代次回执与退出清理，不读取或持久化系统剪贴板；本机复制命令与 tmux 缓冲子进程 helper 也在此处，均有两秒超时。
