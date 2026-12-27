@@ -1239,17 +1239,19 @@ def _count_event_prefix(conn, limit: int) -> int:
 # 函数用途: 选出不在最新保护窗口内（或已过按龄上限）、严格过期且至多max_delete条的事件ID。
 def _select_prunable_event_ids(conn, before: float, keep_last: int, max_delete: int,
                                age_before: float | None = None) -> set[str]:
-    # 窄事件唯一索引可覆盖计数，避免排序保护窗口沿含大 payload 的表页回扫。
-    # 按条数只需要知道最多可删除多少行，真正的删除顺序仍由 seq 连续前缀决定。
-    observed = _count_event_prefix(conn, keep_last + max_delete)
-    surplus = max(0, observed - keep_last)
-    quota = min(surplus, max_delete) if age_before is None else max_delete
+    # 按龄已过期的整批不受保护条数约束。遇到第一条只能按数量删除的记录才核实基数。
+    surplus = None
     selected = set()
     for offset, (event_id, created_at) in enumerate(conn.execute(
-        "SELECT event_id, created_at FROM events ORDER BY seq ASC LIMIT ?", (quota,),
+        "SELECT event_id, created_at FROM events ORDER BY seq ASC LIMIT ?", (max_delete,),
     )):
-        if (offset >= surplus or created_at >= before) and (age_before is None or created_at >= age_before):
-            break
+        if age_before is None or created_at >= age_before:
+            if created_at >= before:
+                break
+            if surplus is None:
+                surplus = _count_event_prefix(conn, keep_last + max_delete) - keep_last
+            if offset >= surplus:
+                break
         selected.add(event_id)
     return selected
 

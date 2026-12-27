@@ -771,6 +771,9 @@ def _verify_segment_window(conn, segment: Path, manifest: dict, identity: str, c
         position = segment_cursor(cursor, segment, info, identity)
         line = position.pop("line", None)
         offset = position["offset"]
+        # 段尾仍活可以直接保留。尾行可能回滚，缺失时仍须逐行证明，绝不据此删除。
+        if not offset and line is None and _first_live_row(conn, [manifest["last_event_id"]]) is not None:
+            return "live", position, 0
         rows = []
         if line is not None and "event_id" in line:
             if _first_live_row(conn, [line["event_id"]]) is not None:
@@ -814,7 +817,10 @@ def _verify_segment_window(conn, segment: Path, manifest: dict, identity: str, c
     except EventSegmentCorrupt as error:
         error.scanned_bytes = scanned
         raise
-    live_at = _first_live_row(conn, [event_id for event_id, _size in rows])
+    checked = int(line is not None and "event_id" in line)
+    live_at = _first_live_row(conn, [event_id for event_id, _size in rows[checked:]])
+    if live_at is not None:
+        live_at += checked
     proven = rows if live_at is None else rows[:live_at]
     if proven:
         if position["offset"] == 0:
