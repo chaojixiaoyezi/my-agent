@@ -555,8 +555,7 @@ def record_model_call_telemetry(
             return
         row, options = inspector._checked_round(task_id, data)
         body = waiting_rounds.round_body(redact_sensitive_value(row), options)
-    except (AttributeError, KeyError, ValueError, TypeError, RecursionError, OverflowError, OSError, sqlite3.Error) as exc:
-        # keep: 明细不参与用量和业务终态，坏的一条不能阻断调用记账。
+    except (AttributeError, KeyError, ValueError, TypeError, RecursionError, OverflowError, OSError, sqlite3.Error) as exc:  # keep: 坏明细不阻断调用记账。
         _LOG.warning("TASK_ROUND_NOT_RECORDED 请核对任务绑定和明细格式：%s", type(exc).__name__)
         return
 
