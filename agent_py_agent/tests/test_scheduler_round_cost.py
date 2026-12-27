@@ -248,6 +248,11 @@ def test_planner_sees_only_free_lanes(tmp_path, kind, monkeypatch):
                 return opening(root, scope)
 
             try:
+                # 直接调用和嵌套规划都只排除这一次指定的会话，无需先建立文件观察作用域。
+                assert scheduler.ready_thread_ids(
+                    now=1010, limit=4, active_threads={job["thread_id"]},
+                ) == (other.thread_id,)
+                assert set(scheduler.ready_thread_ids(now=1010, limit=4)) == {job["thread_id"], other.thread_id}
                 with monkeypatch.context() as patch, one_step():
                     patch.setattr(runtime, "_wake_waits_this_tick", observe)
                     patch.setattr(supervisor, "_owner_planner_signature", signature)

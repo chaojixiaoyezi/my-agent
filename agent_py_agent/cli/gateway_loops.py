@@ -6142,7 +6142,6 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         deadline: float,
     ) -> list[str] | None:
         """退避返回 None；空列表表示本段没有可提交车道。仅规划期激活 SQLite 作用域。"""
-        from ..agent.conversation.runtime import planning_busy_threads
         from ..agent.io.sqlite_pool import nonblocking_sqlite_checkout
 
         owner_slots = max(0, owner_limit - len(active_threads))
@@ -6186,17 +6185,19 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     partial = True
                 finally:
                     _log_slow_prepare_operations(scheduler)
-                with planning_busy_threads(scheduler, active_threads):
-                    try:
-                        ready = scheduler.ready_thread_ids(
-                            now=planned_at,
-                            limit=owner_limit + len(active_threads) + len(retries),
-                            deadline=deadline,
-                        )
-                    except ObservationIndexIncomplete:
-                        # 同一原就绪查询取一个工位即可在读观察前返回已有 wake，所有准入门保持原样。
-                        partial = True
-                        ready = scheduler.ready_thread_ids(now=planned_at, limit=1, deadline=deadline)
+                try:
+                    ready = scheduler.ready_thread_ids(
+                        now=planned_at,
+                        limit=owner_limit + len(active_threads) + len(retries),
+                        deadline=deadline,
+                        active_threads=active_threads,
+                    )
+                except ObservationIndexIncomplete:
+                    # 同一原就绪查询取一个工位即可在读观察前返回已有 wake，所有准入门保持原样。
+                    partial = True
+                    ready = scheduler.ready_thread_ids(
+                        now=planned_at, limit=1, deadline=deadline, active_threads=active_threads,
+                    )
                 # 用同一批准入结果决定提交和退避；不能为了算延迟再读模型、指纹或输入代次。
                 pending = [tid for tid in ready if tid not in active_threads
                            and self._thread_lane_can_retry(scheduler, label, tid, retries)]

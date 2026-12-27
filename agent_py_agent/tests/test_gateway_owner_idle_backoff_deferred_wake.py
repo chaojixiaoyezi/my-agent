@@ -419,11 +419,11 @@ def test_runnable_wake_still_returns_zero_delay_even_behind_deferred_wake(
         original_ready = case.scheduler.ready_thread_ids
         calls = {"count": 0}
 
-        def partial_then_limited(*, now=None, limit=0, deadline=None):
+        def partial_then_limited(*, now=None, limit=0, deadline=None, active_threads=()):
             calls["count"] += 1
             if calls["count"] == 1:
                 raise ObservationIndexIncomplete("sync in progress")
-            return original_ready(now=now, limit=limit, deadline=deadline)
+            return original_ready(now=now, limit=limit, deadline=deadline, active_threads=active_threads)
 
         monkeypatch.setattr(case.scheduler, "ready_thread_ids", partial_then_limited)
         case.supervisor._submit_ready_thread_ticks()
