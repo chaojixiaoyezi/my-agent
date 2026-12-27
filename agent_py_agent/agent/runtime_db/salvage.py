@@ -21,6 +21,7 @@ from ..common.startup_checkpoint import startup_checkpoint
 from ..contracts.optimization_contracts import StoreSchemaNewerError
 from ..io import sqlite_probe
 from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_salvage import _place_in_order, primary_batches
 from ..io.sqlite_salvage import quote as _quote
 from ..io.sqlite_salvage import read_batch, require_damage, rowid_batches, stream_batches
 from ..io.sqlite_scope import sqlite_connection_scope
@@ -143,23 +144,6 @@ def _row_order(conn, table):
     return tuple(f"c{row[0]}" for row in sorted(columns, key=lambda row: row[5]) if row[5])
 
 
-def _place_in_order(value):
-    """按 SQLite 排序的规矩比大小：空值最小，然后是数字、文字、二进制；坏页里同一列可能冒出不同类型。"""
-    return (0, 0) if value is None else (1, value) if isinstance(value, int | float) else (2, value) if isinstance(value, str) else (3, value)
-
-
-# LLM: 被截断的库里，坏页会交出行号倒回去的行（多半是 0）。拿它当下一批的起点，就又从头读一遍，永远读不完，
-#   这个人的库、甚至整个网关就一直起不来（12-26 GitHub 上量到）。
-# 函数用途: 只留下一直往前走的那几行；从倒回去的那行起都是坏页里的，不要。
-def _still_going_on(batch, width, last, backwards):
-    for number, row in enumerate(batch):
-        place = tuple(map(_place_in_order, row[:width]))
-        if last is not None and (place >= last if backwards else place <= last):
-            return batch[:number]
-        last = place
-    return batch
-
-
 def _source_records(table, width, way="NOT INDEXED"):
     # 结果列名也会被 Python 解码，按位置起名，不必拼入坏掉的列名。
     aliases = ",".join(f"c{i}" for i in range(width))
@@ -202,31 +186,13 @@ def _without_rowid(conn, table, width, keys, batch_rows):
     marks = ",".join("?" * len(keys))
     edges = {}
 
-    def read(columns, order, limit):
-        unread = " AND ".join(f"({','.join(keys)}) {sign} ({marks})" for sign in edges) or "1"
-        batch, damaged = read_batch(
-            conn, f"{source} SELECT {columns} FROM records WHERE {unread} "
-            f"ORDER BY {','.join(f'{key} {order}' for key in keys)} LIMIT ?",
-            (*(value for edge in edges.values() for value in edge), limit))
-        last = tuple(map(_place_in_order, edges[beyond])) if beyond in edges else None
-        good = _still_going_on(batch, len(keys), last, order == "DESC")
-        return good, damaged or ("rows out of order" if len(good) < len(batch) else "")
-
-    whole = f"{','.join(keys)},*"
-    for order, beyond in (("ASC", ">"), ("DESC", "<")):
-        while True:
-            batch, damaged = read(whole, order, batch_rows)
-            if damaged and not batch:
-                batch, damaged = read(whole, order, 1)
-            if batch:
-                yield [row[len(keys):] for row in batch]
-            elif damaged:
-                batch, _ = read(",".join(keys), order, 1)
-            else:
-                return
-            if not batch:
-                break
-            edges[beyond] = tuple(batch[-1][:len(keys)])
+    damaged = False
+    for batch, error in primary_batches(conn, source, keys, batch_rows, edges):
+        damaged |= bool(error)
+        if batch:
+            yield batch
+    if not damaged:
+        return
 
     def fetch(group):
         # 每批一起按主键取，只有碰到坏页的那一批才对半分开。
