@@ -78,7 +78,7 @@ def note_default_source(path: Path, identity: str, digest: str) -> None:
         step_looks.look_again(("default source", str(path)), lambda: (identity, digest, _stable_source_stamp(path)))
 
 
-# 函数用途: 当前权限已重核；只有原件和完整目录身份仍与本步读取一致时才能复用原摘要。
+# 函数用途: 当前权限已重核；只有原件和完整目录身份仍与本步读取一致时才能复用原摘要。各级目录要现查，记住的那份看不出上级刚被换掉。
 def checked_default_source(path: Path) -> tuple[str, str] | None:
     if os.name != "posix" or not step_looks.looked_ago_ns():
         return None
@@ -88,7 +88,7 @@ def checked_default_source(path: Path) -> tuple[str, str] | None:
     identity, digest, stamp = previous
     if stamp is None or _stable_source_stamp(path) != stamp:
         return None
-    chain = _directory_identities(path.parent)
+    chain = _directory_identities(path.parent, fresh=True)
     if chain is None or _identity_digest([*chain, stamp[:2]]) != identity:
         return None
     if (os.geteuid() == os.getuid() and os.getegid() == os.getgid()
@@ -100,7 +100,8 @@ def checked_default_source(path: Path) -> tuple[str, str] | None:
 # LLM: 从根逐段nofollow打开；create排他创建，expected_parent绑定预先冻结父FD，核验后仍以该同一目录FD开叶子。
 # 函数用途: 把绝对来源路径变成已核验FD及整条身份链，调用方不再普通open。
 @contextmanager
-def source_descriptor(path: Path, *, writable: bool = False, create: bool = False, expected_parent: int | None = None):
+def source_descriptor(path: Path, *, writable: bool = False, create: bool = False, expected_parent: int | None = None,
+                      fresh: bool = False):
     parent = descriptor = None
     parts = path.parts[1:-1]
     try:
@@ -111,7 +112,7 @@ def source_descriptor(path: Path, *, writable: bool = False, create: bool = Fals
                 # 叶子缺失时直接返回，存在时仍由同一父句柄在打开前后核对。
                 observed = None if writable else os.stat(path.name, dir_fd=parent, follow_symlinks=False)
                 descriptor = _openat_file(parent, path.name, _source_open_flags(writable, False), 0o600, observed=observed)
-            chain = _ancestor_chain_identities(path, parent, fresh=create or writable or expected_parent is not None)
+            chain = _ancestor_chain_identities(path, parent, fresh=fresh or create or writable or expected_parent is not None)
             if chain is None:
                 _close_source_descriptors(descriptor, parent)
                 parent = descriptor = None
@@ -181,7 +182,7 @@ def read_descriptor(descriptor: int, limit: int) -> bytes:
 # LLM: 配置记录的身份来自受信首次读取；配置来源每次读都核整条链，不能同字节换inode绕过。
 # 函数用途: 读取本地来源或控制件，拒绝父目录/叶子的替换。
 def read_source_bytes(path: Path, *, limit=AGENTS_SOURCE_MAX_BYTES, expected_identity=""):
-    with source_descriptor(path) as (descriptor, identity):
+    with source_descriptor(path, fresh=bool(expected_identity)) as (descriptor, identity):
         if expected_identity and identity != expected_identity:
             raise AgentsContractError("AGENTS_SOURCE_IDENTITY_CHANGED", "locator")
         return read_descriptor(descriptor, limit), identity
