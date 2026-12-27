@@ -7,6 +7,7 @@ import os
 import stat
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
@@ -101,6 +102,7 @@ class EnsureRunWorkspaceRequest:
     # 这一轮的代理把任务链接写在哪个会话库（相对 owner_home 的路径，如 workspace/runtime/workspaces/<scope>/
     # conversations）。本版新建的运行记进 run_workspace.json，运行目录页按它精确找链接，不必逐个工作区探。
     task_link_store: str = ""
+    on_initial_state: Callable[[Path, Callable], None] | None = None
 
 
 # LLM: 该请求只携带 host 已裁决的结构化终态与精确 workspace 身份，不能放入模型正文或推断字段。
@@ -1066,11 +1068,14 @@ def _activate_task_state(
     incoming = _task_state_payload(request)
     if new_link:
         incoming["current_step"] = "RUNNING"
-    with locked_json_path(path):
+    publish = request.on_initial_state if new_link else None
+    with (terminal_json_path(path, retire_empty_lock=True) if publish else locked_json_path(path)) as retire:
         if empty_workspace_state(path, missing_ok=True):
             with workspace_pin_publication(path):
                 # 冻结身份已经落盘，初态可重建，不让每句话再等一次同步。
                 write_private_json_file_atomic_unlocked(path, incoming, durable=False)
+            if publish:
+                publish(path, retire)
             return
         current = _read_json_object(path)
         if not current:

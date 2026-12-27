@@ -16,6 +16,8 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ..common import step_looks
+from ..common.cache_freshness import cache_stat_signature
 from ..common.cancellation import ToolCancelled
 from ..path_access_policy import resolve_access_path
 from ..runtime_errors import DataCorruptionError
@@ -100,7 +102,7 @@ def _remember_work_tool_binding(agent, current, link):
         versions = _work_versions(store, link.task_id, link.task_path)
         # 先取代次再核原件。并发变化只影响下一工具能否省略重复晋升。
         if (_active_binding(store, link.task_id, link.thread_id, link.task_path)
-                and _current_workspace(agent, current, link.task_id, link.task_path)):
+                and _current_workspace(agent, current, link.task_id, link.task_path, versions[-1])):
             current.work_tool_binding = _WorkToolBinding(
                 _work_execution(agent, current), link.task_path, _work_contract(agent, current), versions,
             )
@@ -145,11 +147,11 @@ def _work_versions(store, task_id, task_path):
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"任务身份文件类型已变化，不能复用回执 {path}")
-        versions.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        versions.append(cache_stat_signature(info))
     return tuple(versions)
 
 
-def _current_workspace(agent, current, task_id, task_path):
+def _current_workspace(agent, current, task_id, task_path, state_version):
     """接收新代次前核对原件，防止把换了主人的工作区重新激活成旧执行。"""
     from ..common.nofollow_fs import read_bytes_beneath
     from ..user_space.run_workspace import read_workspace_state_bytes
@@ -158,7 +160,9 @@ def _current_workspace(agent, current, task_id, task_path):
     work = Path(task_path) / "work"
     raw = read_bytes_beneath(owner, (*work.relative_to(owner).parts, "run_workspace.json"))
     identity = json.loads(raw) if raw else None
-    state = json.loads(read_workspace_state_bytes(owner, work / "state.json"))
+    path = work / "state.json"
+    initial = step_looks.known_record(read_workspace_state_bytes, (owner, path, state_version))
+    state = json.loads(initial if initial is not None else read_workspace_state_bytes(owner, path))
     if not isinstance(identity, dict) or not isinstance(state, dict):
         raise ValueError(f"工作区记录缺失或格式不符，不能复用回执 {work}")
     return (identity.get("owner_home") == str(owner) and identity.get("owner_id") == agent.home_paths.owner_id
@@ -377,6 +381,26 @@ def _materialize_promoted_workspace(
         # task.yaml),绝不另建新目录——否则「同 cwd 新执行代数」承诺被打破,
         # 每轮续跑散落新目录(问题5 影子任务的目录分裂源)。
         _set_current_task_workspace(agent, attrs, inherited)
+    # absent: 独立运行可以没有会话库。
+    store = getattr(agent, "conversation_store", None)
+
+    def synchronize(locked_state=None):
+        from .store_tasks import sync_task_workspace_status
+
+        latest = store.tasks.load(link.task_id)
+        if (latest is None or latest.thread_id != link.thread_id or latest.status != "active"
+                or latest.task_path != link.task_path):
+            return None
+        sync_task_workspace_status(latest, time.time(), owner_home=str(agent.home_paths.owner_home_dir),
+                                   locked_state=locked_state)
+        return latest
+
+    initial = []
+    if birth is not None and store is not None:
+        def publish(path, retire):
+            initial.append(synchronize((path, retire)))
+
+        birth = replace(birth, request=replace(birth.request, on_initial_state=publish))
     try:
         from ..agent_core.run_task_workspace_writer import materialize_promoted_task_workspace
 
@@ -396,18 +420,10 @@ def _materialize_promoted_workspace(
             attrs,
             Path(os.path.abspath(Path(workspace).expanduser())),
         )
-    store = getattr(agent, "conversation_store", None)
     if store is None:
         return link
     if link.task_path == str(workspace):
-        from .store_tasks import sync_task_workspace_status
-
-        latest = store.tasks.load(link.task_id)
-        if (latest is None or latest.thread_id != link.thread_id or latest.status != "active"
-                or latest.task_path != link.task_path):
-            return None
-        sync_task_workspace_status(latest, time.time(), owner_home=str(agent.home_paths.owner_home_dir))
-        return latest
+        return initial[0] if initial else synchronize()
     try:
         return store.tasks.bind(
             {

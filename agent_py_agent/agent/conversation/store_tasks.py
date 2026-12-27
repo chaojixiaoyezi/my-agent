@@ -21,6 +21,7 @@ from typing import Any
 
 from ..common import step_looks
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
+from ..common.cache_freshness import cache_stat_signature
 from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
     jsonl_lines,
@@ -228,36 +229,48 @@ def _clone_cached_task_link(link: ThreadTaskLink) -> ThreadTaskLink:
 #   OSError（不当缺失）。没有打包件时原样抛 FileNotFoundError，缺失合同不变。packed 为调用方一次批量读的结果。
 # 函数用途: 原件缺失时取同一路径最近发表的打包记录正文。
 def _packed_link_text(path: Path, packed: dict | None = None) -> str:
-    found = packed.get(path) if packed else None
-    if isinstance(found, OSError):
-        raise OSError(found.errno, found.strerror, str(path)) from found
-    if found is None:
+    if packed is None:
         from ..user_space import read_packed_task_files
 
-        found = read_packed_task_files((path,)).get(path)
+        packed = read_packed_task_files((path,))
+    found = packed.get(path)
+    if isinstance(found, OSError):
+        raise OSError(found.errno, found.strerror, str(path)) from found
     if found is None:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
     return found.data.decode("utf-8")
 
 
-# 函数用途: 一批任务记录里原件缺失的，一次读出本户打包件；打包件读不了时每个缺原件的路径都带上这个读错，
-#   逐条读取原样报错，不再逐条重读。
-def _packed_links(paths) -> dict:
+# 上下文窗口可能重叠。步内只保留每个文件的一份读回结果，锁内读改写和完整列表不借用它。
+def _read_task_links(storage, task_ids, *, window=False):
+    share = window and step_looks.in_step()
+    rows = []
     missing = []
-    for path in paths:
-        try:
-            if not _record_written(path):
+    for identifier in task_ids:
+        path = storage.task_path(identifier)
+        task_id = str(identifier)
+        row = step_looks.file_look(path, (_read_task_link, task_id), list) if share else []
+        if not row:
+            answer = _read_task_link(path, task_id, batch=True)
+            if answer == (None, None):
                 missing.append(path)
-        except OSError:  # keep: 无法核实散件，交给逐条读取报告原始错误
-            continue
-    if not missing:
-        return {}
-    from ..user_space import read_packed_task_files
+            else:
+                row.append(answer)
+        rows.append((task_id, path, row))
+    if missing:
+        from ..user_space import read_packed_task_files
 
-    try:
-        return read_packed_task_files(missing)
-    except OSError as exc:
-        return dict.fromkeys(missing, exc)
+        try:
+            packed = read_packed_task_files(tuple(missing), streams={})
+        except OSError as exc:
+            packed = dict.fromkeys(missing, exc)
+    for task_id, path, row in rows:
+        if not row:
+            row.append(_read_task_link(path, task_id, batch=True, packed=packed))
+        link, error = row[0]
+        if share:
+            link, error = (_clone_cached_task_link(link), None) if link else (None, copy.deepcopy(error))
+        yield task_id, link, error
 
 
 # LLM: 幽灵判定只认“原件和打包件都没有”；打包件读不了时照原错抛出（忙为 EAGAIN），这一轮不剔除任何成员。
@@ -339,16 +352,19 @@ def _read_task_link(
     *,
     context: str = "conversation.task_link.read",
     packed: dict | None = None,
+    batch: bool = False,
 ) -> tuple[ThreadTaskLink | None, dict[str, Any] | None]:
     resolved_path = path if isinstance(path, Path) else Path(path)
     key = str(resolved_path)
-    gone = False
-    committed = None
-    try:
-        committed = verified_json_commit(resolved_path)
-        before_fp = committed[0][1:] if committed else _look_at_file(resolved_path)
-    except OSError as error:  # absent: 原件不在就去打包件里找；其它错误由下面真正读它的那一步报出来
-        before_fp, gone = None, isinstance(error, FileNotFoundError)
+    # 批读的第二遍只解析第一遍缺失的记录；外部传入的打包候选仍让现存原件优先。
+    gone = batch and packed is not None
+    committed = before_fp = None
+    if not gone:
+        try:
+            committed = verified_json_commit(resolved_path)
+            before_fp = committed[0][1:] if committed else _look_at_file(resolved_path)
+        except OSError as error:  # absent: 原件不在就去打包件里找；其它错误由下面真正读它的那一步报出来
+            gone = isinstance(error, FileNotFoundError)
     cache = _TASK_LINK_CACHE
     if before_fp is not None:
         if isinstance(cache, ShardedByteBudgetCache):
@@ -366,15 +382,12 @@ def _read_task_link(
                 return _clone_cached_task_link(cached_link), None
     try:
         try:
-            if committed is not None:
-                text = committed[1]
-            else:
-                text = _packed_link_text(resolved_path, packed) if gone else read_private_text(resolved_path)
-        except FileNotFoundError:
-            if gone:
-                raise
-            text = _packed_link_text(resolved_path, packed)
-        if not text and not gone:
+            text = "" if gone else committed[1] if committed else read_private_text(resolved_path)
+        except FileNotFoundError:  # absent: 查看与打开之间原件刚被打包，仍与其余缺件一起取。
+            text = ""
+        if not text:
+            if batch and packed is None:
+                return None, None
             # 空散件不能遮住已结算的原件，打包内容也不能按空散件的指纹缓存。
             text = _packed_link_text(resolved_path, packed)
             before_fp = None
@@ -384,7 +397,7 @@ def _read_task_link(
         link = ThreadTaskLink.from_dict(payload)
         if link.task_id != task_id:
             raise ValueError("conversation task link identity does not match requested task")
-        after_fp = before_fp if committed else _file_fingerprint(resolved_path)
+        after_fp = before_fp if committed or before_fp is None else _file_fingerprint(resolved_path)
         if before_fp is not None and after_fp == before_fp:
             if isinstance(cache, ShardedByteBudgetCache):
                 entry_bytes = after_fp[1] + len(key) + _TASK_LINK_CACHE_ENTRY_OVERHEAD_BYTES
@@ -424,6 +437,7 @@ def sync_task_workspace_status(
     *,
     owner_home: str,
     waiting_for_children: bool = False,
+    locked_state: tuple[Path, Callable] | None = None,
 ) -> None:
     task_path = str(link.task_path or "").strip()
     owner_path = str(owner_home or "").strip()
@@ -436,20 +450,19 @@ def sync_task_workspace_status(
         # 只缩短规范 runs 目录的解析。内核逐段拒绝链接，旧目录、别名和不支持的平台照常完整校验。
         direct = (task_root.parent.parent == owner / "runs" and str(link.work_kind).strip().lower() != "audit"
                   and step_looks.directory_without_links(state_path.parent))
-        if direct:
-            try:
-                state_mode = state_path.lstat().st_mode
-            except FileNotFoundError:  # absent: 缺失状态只允许按冻结身份修复
-                state_mode = 0
-            if stat.S_ISLNK(state_mode):
-                raise ValueError("task workspace state path cannot use symbolic links")
-        else:
+        if not direct:
             task_root = validated_durable_work_path(owner_path, task_path, str(link.work_kind or ""))
             unresolved = task_root / "work" / "state.json"
             if unresolved.is_symlink() or unresolved.parent.is_symlink():
                 raise ValueError("task workspace state path cannot use symbolic links")
             state_path = resolve_access_path(unresolved)
             state_path.relative_to(task_root)
+        try:
+            state_info = state_path.lstat()
+        except FileNotFoundError:  # absent: 缺失状态只允许按冻结身份修复
+            state_info = None
+        if state_info and stat.S_ISLNK(state_info.st_mode):
+            raise ValueError("task workspace state path cannot use symbolic links")
     except ValueError as exc:
         _STORE_LOGGER.warning(
             "task workspace state path rejected(task=%s): %s",
@@ -497,14 +510,17 @@ def sync_task_workspace_status(
         return updated
 
     try:
-        if not (stat.S_ISREG(state_mode) if direct else state_path.is_file()):
+        if state_info is None or not stat.S_ISREG(state_info.st_mode):
             from ..user_space.run_workspace import repair_empty_workspace_state
 
             if (link.status.lower() not in THREAD_TASK_LINK_INACTIVE_STATUSES
                     or not repair_empty_workspace_state(state_path, Path(owner_path),
                                                         task_id=link.task_id, status=projected_status)):
                 return
-        with terminal_json_path(state_path, retire_empty_lock=True) as retire:
+        if locked_state and locked_state[0] != state_path:
+            raise ValueError(f"初态锁路径与任务目录不符 {locked_state[0]} / {state_path}")
+        with (nullcontext(locked_state[1]) if locked_state else terminal_json_path(
+                state_path, retire_empty_lock=True)) as retire:
             from ..user_space.run_workspace import read_workspace_state_bytes
 
             raw = read_workspace_state_bytes(owner, state_path)
@@ -516,6 +532,10 @@ def sync_task_workspace_status(
                 return
             updated = updater(existing)
             require_schema_generation(updated)
+            if locked_state and state_info and updated is existing:
+                # 首绑回执还会重取代次。只交接刚在原锁下核对过的初态。
+                step_looks.remember_record(read_workspace_state_bytes,
+                                           (owner, state_path, cache_stat_signature(state_info)), raw)
             if updated is not existing:
                 _mark_gateway_request_started()
                 managed = direct or workspace_pin_owner(state_path) == resolve_access_path(owner)
@@ -1629,9 +1649,7 @@ class TaskStore:
                                            *((thread.workspace_task_id,) if thread.workspace_task_id else ()),
                                            *thread.active_task_ids, *recent)))
             links, errors = [], []
-            packed = _packed_links([self.storage.task_path(identifier) for identifier in selected])
-            for identifier in selected:
-                link, error = _read_task_link(self.storage.task_path(identifier), identifier, packed=packed)
+            for identifier, link, error in _read_task_links(self.storage, selected, window=True):
                 if link is not None and link.thread_id != thread_id:
                     error = runtime_error_report(DataCorruptionError('task link belongs to another thread'),
                                                  context='conversation.task_context.scope')
@@ -1701,10 +1719,7 @@ class TaskStore:
     ) -> tuple[list[ThreadTaskLink], list[dict[str, Any]]]:
         links: list[ThreadTaskLink] = []
         load_errors: list[dict[str, Any]] = []
-        # 单条读口已在缺件时精确查包，无需先为批量读取逐件查看一次。
-        packed = _packed_links([self.storage.task_path(task_id) for task_id in task_ids]) if len(task_ids) > 1 else None
-        for task_id in task_ids:
-            link, error = _read_task_link(self.storage.task_path(task_id), str(task_id), packed=packed)
+        for _, link, error in _read_task_links(self.storage, task_ids):
             if link is not None:
                 links.append(link)
             if error is not None:

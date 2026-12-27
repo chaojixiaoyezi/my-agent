@@ -2,6 +2,7 @@
 # 模块用途: 为会话目录绑定提供唯一目录校验及只读项目上下文，检查不创建目录或锁。
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 
@@ -26,9 +27,8 @@ def normalize_workspace_directory(value: str | Path, *, must_exist: bool = True)
         path = candidate if checked else real_path(candidate, strict=must_exist)
         if not must_exist:
             # 即使叶尚不存在，已有祖先也必须真是目录；不能把文件子路径或悬空链接当待创建目录。
-            ancestor = next((item for item in (candidate, *candidate.parents)
-                if item.exists() or item.is_symlink()), None)
-            if ancestor is None or not ancestor.resolve(strict=True).is_dir():
+            ancestor = next((item for item in (candidate, *candidate.parents) if os.path.lexists(item)), None)
+            if ancestor is None or not real_path(ancestor, strict=True).is_dir():
                 raise WorkspaceDirectoryError("工作目录的现存祖先必须是目录")
         if (not checked and (must_exist or path.exists()) and not path.is_dir()) or not inheritable_resolved_work_root(path):
             raise WorkspaceDirectoryError("工作目录必须是现存且可继承的具体目录")

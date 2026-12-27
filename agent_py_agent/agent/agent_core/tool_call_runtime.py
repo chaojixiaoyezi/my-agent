@@ -557,7 +557,7 @@ def _promote_conversation_task_for_work_tool(
         policy=runtime.runtime_policy,
         workspace_root=(
             Path(handler_root).expanduser().resolve(strict=False)
-            if handler_root
+            if handler_root and (runtime.runtime_policy.writes_files or runtime.runtime_policy.executes_commands)
             else None
         ),
     )

@@ -781,14 +781,23 @@ def _pack_verification_facts(agent: object, ctx: FinalizeContext) -> dict[str, o
 # LLM: Channel attachments come only from ready artifact-registry records for declared output targets.
 # 函数用途: 从本轮结构化工具记录提取可发送产物，不遍历 output/，也不从模型正文猜路径。
 def _structured_delivery_artifacts(ctx: FinalizeContext, *, agent=None) -> list[dict[str, object]]:
-    roots, exact_paths = _declared_delivery_targets(ctx.task_attributes, getattr(ctx, "delivery_contract", None))
+    from .child_delivery_artifacts import completed_child_artifact_refs
+    child_refs, records = [], []
+
+    def collect_refs():
+        child_refs.extend(completed_child_artifact_refs(agent, ctx))
+        records.extend(row for row in ctx.archive_tool_calls or ()
+                       if isinstance(row, dict) and row.get("artifact_registry_refs"))
+        return child_refs or records
+
+    # absent: 旧运行可只从工作区声明交付位置。无声明不查子代，无候选不解析目标。
+    roots, exact_paths = _declared_delivery_targets(ctx.task_attributes, getattr(ctx, "delivery_contract", None),
+                                                    needed=collect_refs)
     if not roots and not exact_paths:
         return []
     selected: dict[tuple[str, str], list[dict[str, object]]] = {}
     run_id, task_id, attempt_id = (str(getattr(ctx, key, '') or '') for key in ('run_id', 'task_id', 'attempt_id'))
     owner = str(getattr(getattr(agent, 'home_paths', None), 'owner_id', '') or '')
-    from .child_delivery_artifacts import completed_child_artifact_refs
-    child_refs = completed_child_artifact_refs(agent, ctx)
 
     def diagnostic(code):
         attrs = ctx.task_attributes
@@ -799,12 +808,9 @@ def _structured_delivery_artifacts(ctx: FinalizeContext, *, agent=None) -> list[
                     'effect_outcome': 'not_started', 'run_id': run_id,
                     'next_action': '沿原产物ID和版本核对当前登记；不要盲重写、采用未登记字节或用旧版补交。'})
 
-    for record in ctx.archive_tool_calls or []:
-        if not isinstance(record, dict):
-            continue
+    for record in records:
         if attempt_id and record.get('attempt_id') and record['attempt_id'] != attempt_id:
-            if record.get('artifact_registry_refs'):
-                diagnostic('DELIVERY_ARTIFACT_ATTEMPT_MISMATCH')
+            diagnostic('DELIVERY_ARTIFACT_ATTEMPT_MISMATCH')
             continue
         refs = record.get("artifact_registry_refs")
         if not isinstance(refs, list):
@@ -934,7 +940,9 @@ def _verified_reply_binding(agent, ctx, record, evidence):
     return {**binding, 'operation_id': operation_id}
 
 
-def _declared_delivery_targets(task_attributes: object, contract: object = None) -> tuple[tuple[Path, ...], frozenset[Path]]:
+def _declared_delivery_targets(
+    task_attributes: object, contract: object = None, *, needed=None,
+) -> tuple[tuple[Path, ...], frozenset[Path]]:
     attrs = task_attributes if isinstance(task_attributes, dict) else {}
     workspace = attrs.get("run_workspace") if isinstance(attrs.get("run_workspace"), dict) else {}
     roots: list[Path] = []
@@ -962,6 +970,8 @@ def _declared_delivery_targets(task_attributes: object, contract: object = None)
     text = str(workspace.get("user_requested_output_path") or "").strip()
     if text:
         exact.append(Path(text).expanduser())
+    if (roots or exact) and needed is not None and not needed():
+        return (), frozenset()
     return resolve_access_paths(roots), frozenset(resolve_access_paths(exact))
 
 
