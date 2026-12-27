@@ -527,7 +527,8 @@ def test_external_grant_calls(homes, monkeypatch):
             owner_alias = home.root.parent / "owner-alias"
             owner_alias.symlink_to(owner, target_is_directory=True)
             assert granted_external_work_roots({"allowed_write_roots": [owner_alias, saved]}, owner_alias) == (saved,)
-    _bounded("墙外授权目录", totals, 40)
+    # Linux 逐级打开目录，次数随测试目录的层数多一两次。
+    _bounded("墙外授权目录", totals, 48)
 
 
 # 函数用途: 真实加载后激活同一份文档，覆盖同一步原位等长改写和坏权限文件，不用时间作通过条件。

@@ -20,6 +20,7 @@ from .capability_config import (
     default_capability_config_path,
     load_capability_config,
     load_capability_config_report,
+    user_config_present,
 )
 from .capability_config_models import CapabilityConfigReloadResult, CapabilityConfigSnapshot
 from .config_diagnostics import ConfigParseDiagnostic
@@ -213,7 +214,7 @@ def _read_capability_config(
 ) -> tuple[CapabilityConfig | None, CapabilityConfigSnapshot | None, bool | None]:
     selected_user = None
     try:
-        selected_user = _config_stat_key(user_path)[1] != -1
+        selected_user = user_config_present(user_path)
         snapshot = load_capability_config_snapshot(user_path) if selected_user else None
         loaded = snapshot.config if snapshot is not None else load_capability_config(bundled_capability_config_path())
     except (OSError, TypeError, ValueError):
