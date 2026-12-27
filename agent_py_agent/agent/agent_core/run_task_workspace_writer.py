@@ -9,6 +9,7 @@ import logging
 import os
 import secrets
 import stat
+import time
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -42,7 +43,6 @@ from ..user_space.run_workspace import (
     ensure_run_workspace,
     finish_run_workspace,
     first_run_root,
-    run_workspace_paths,
 )
 from ..user_space.task_title import concise_task_title
 from ._runtime_params import ArchiveRunParams
@@ -907,9 +907,11 @@ def plan_new_workspace(agent, params, goal: str, task_id: str) -> _NewWorkspace 
             or durable_task_id(params) != task_id or _existing_workspace_paths(params.task_attributes) is not None):
         return None
     request = _run_workspace_location(agent, params, goal)
-    root = run_workspace_paths(request).root
-    if (not request.task_link_store or root.parent.parent != Path(request.owner_home) / "runs"
-            or root.name != owner_run_storage_key(task_id) or os.path.lexists(root)):
+    # 首绑只接受规范主目录。已有同名对象交给原激活入口裁决，不在只读规划阶段寻找后缀。
+    if not request.task_link_store or request.template != str(Path("runs") / "{date}" / owner_run_storage_key(task_id)):
+        return None
+    root = first_run_root(Path(request.owner_home), task_id, time.time())
+    if os.path.lexists(root):
         return None
     return _NewWorkspace(request, root)
 

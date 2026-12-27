@@ -60,7 +60,9 @@ def _complete(env):
 def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
     from collections import Counter
 
+    from agent_py_agent.agent.agent_core import run_task_workspace_writer
     from agent_py_agent.agent.common import json_io
+    from agent_py_agent.agent.user_space import run_workspace
 
     totals = []
     for size in (1024, 10240):
@@ -68,6 +70,13 @@ def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
         restores, bindings, transitions, published = [], [], [], []
         task_path = env.store.storage.task_path(env.task)
         writes = Counter()
+        searched = []
+        matches = run_workspace._workspace_matches_request
+
+        def observe_candidate(root, request):
+            searched.append(root)
+            return matches(root, request)
+
         link_revisions = []
         publish = json_io._replace_with_retry
 
@@ -101,6 +110,7 @@ def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
 
         env.params.active_turn_transition_callback = transition
         with monkeypatch.context() as patch:
+            patch.setattr(run_workspace, "_workspace_matches_request", observe_candidate)
             patch.setattr(env.store.tasks, "bind", record_bind)
             patch.setattr(json_io, "_replace_with_retry", recorded)
             patch.setattr(user_space, "restore_packed_run", record_restore)
@@ -109,6 +119,9 @@ def test_first_and_later_cost_with_paged_history(tmp_path, monkeypatch, kind):
                 link = _promote(env)
             root = Path(link.task_path)
             assert root.parent.parent == env.owner / "runs"
+            unselected = replace(env.params, task_attributes={"conversation_thread_id": env.thread})
+            assert run_task_workspace_writer.plan_new_workspace(env.agent, unselected, "另一次激活", env.task) is None
+            assert not searched
             assert not Path(env.params.delivery_contract["task_workspace"]["output_dir"]).exists()
             work = root / "work"
             assert not (work / "task.yaml").exists()
