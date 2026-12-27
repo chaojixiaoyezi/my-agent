@@ -5,12 +5,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import stat
 import time
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
+from itertools import batched, chain
 from pathlib import Path
 
 from ..common import json_io
@@ -19,6 +21,8 @@ from ..common.startup_checkpoint import startup_checkpoint
 from ..contracts.optimization_contracts import StoreSchemaNewerError
 from ..io import sqlite_probe
 from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_salvage import quote as _quote
+from ..io.sqlite_salvage import read_batch, require_damage, rowid_batches, stream_batches
 from ..io.sqlite_scope import sqlite_connection_scope
 from .operations import (
     AGENT_RUN_TERMINAL_STATUSES,
@@ -46,11 +50,6 @@ from .schema import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-# 这些是运行环境的问题，不是库坏了：读不成不能当成数据丢了。
-_ENVIRONMENT_CODES = frozenset({
-    sqlite3.SQLITE_PERM, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_READONLY,
-    sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN,
-})
 # 执行轮做过什么只记在这两张表里。
 _EFFECT_TABLES = frozenset({"tool_operations", "resource_mutations"})
 
@@ -84,11 +83,6 @@ class RuntimeSalvageReceipt:
         return asdict(self)
 
 
-def _quote(name: str) -> str:
-    """引用从 SQLite schema 取得的标识符，不把库内名称拼成可执行片段。"""
-    return '"' + name.replace('"', '""') + '"'
-
-
 def _rows(conn, sql, parameters=()):
     """完整取回当前有界查询并关闭游标，避免 DETACH 时仍持有读语句。"""
     with closing(conn.execute(sql, parameters)) as cursor:
@@ -107,31 +101,35 @@ def _tables(conn, schema):
 
 
 def _columns(conn, table):
-    target = [row[1] for row in _rows(conn, f"PRAGMA main.table_info({_quote(table)})")]
-    source = {row[1] for row in _rows(conn, f"PRAGMA src.table_info({_quote(table)})")}
-    return [column for column in target if column in source]
+    """返回目标列名对应的源列位置。旧表有增删或换序时仍只取同名列，列名损坏但布局相同才按位置接。"""
+    target = _rows(conn, f"PRAGMA main.table_info({_quote(table)})")
+    source = _rows(conn, f"PRAGMA src.table_info({_quote(table)})")
+    names = {row[1]: row[2] for row in target}
+    if len(target) == len(source) and all(
+        old[1] == new[1] or (old[1] not in names and old[2:] == new[2:]) for old, new in zip(source, target)
+    ):
+        columns = {row[1]: row[0] for row in target}
+    else:
+        columns = {row[1]: row[0] for row in source if row[1] in names}
+    return columns, len(source), [names[name] for name in columns]
+
+
+def _storage_matches(kinds, values):
+    # 别表的页盖上来时，SQLite 也能拆出一行，甚至会在写入时把数字转成文本。先按规范列核对原值。
+    storage = {"INTEGER": "'integer'", "REAL": "'integer','real'", "TEXT": "'text'", "BLOB": "'blob'"}
+    return " AND ".join(f"typeof({value}) IN ('null',{storage[kind]})"
+                        for kind, value in zip(kinds, values, strict=True) if kind in storage) or "1"
+
+
+def _batch_insert(table, columns, kinds):
+    names = ",".join(map(_quote, columns))
+    values = [f"?{n + 1}" for n in range(len(columns))]
+    return (f"INSERT OR IGNORE INTO main.{_quote(table)}({names}) SELECT {','.join(values)} "
+            f"WHERE {_storage_matches(kinds, values)}")
 
 
 def _count(conn, schema, table):
     return int(_rows(conn, f"SELECT count(*) FROM {schema}.{_quote(table)}")[0][0])
-
-
-def _require_damage(error):
-    if sqlite_error_details(error).get("sqlite_primary_code") in _ENVIRONMENT_CODES:
-        raise error
-
-
-def _read_batch(conn, sql, parameters):
-    """读一批；坏页之前已经读出的行照样交回，第二项是读坏的原因。"""
-    batch = []
-    try:
-        with closing(conn.execute(sql, parameters)) as cursor:
-            for row in cursor:
-                batch.append(row)
-    except sqlite3.DatabaseError as failure:
-        _require_damage(failure)
-        return batch, str(failure)
-    return batch, ""
 
 
 def _row_order(conn, table):
@@ -142,7 +140,7 @@ def _row_order(conn, table):
     if not kind[0][0]:
         return ("rowid",)
     columns = _rows(conn, f"PRAGMA src.table_info({_quote(table)})")
-    return tuple(_quote(row[1]) for row in sorted(columns, key=lambda row: row[5]) if row[5])
+    return tuple(f"c{row[0]}" for row in sorted(columns, key=lambda row: row[5]) if row[5])
 
 
 def _place_in_order(value):
@@ -162,102 +160,208 @@ def _still_going_on(batch, width, last, backwards):
     return batch
 
 
-def _copy_readable_rows(conn, table):
-    """坏一行只丢那一行，坏一页只丢那一页：从头读到坏页，再从尾倒着读到坏页，两段都留下。先读完一批再写，坏页的读错不落在写事务里。"""
-    from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
+def _source_records(table, width, way="NOT INDEXED"):
+    # 结果列名也会被 Python 解码，按位置起名，不必拼入坏掉的列名。
+    aliases = ",".join(f"c{i}" for i in range(width))
+    return f"WITH records({aliases}) AS (SELECT * FROM src.{_quote(table)} {way})"
 
-    keys = _row_order(conn, table)
-    if not keys:
-        return 0
-    names = ",".join(map(_quote, _columns(conn, table)))
-    insert = f"INSERT OR IGNORE INTO main.{_quote(table)}({names}) VALUES({','.join('?' * (names.count(',') + 1))})"
+
+def _keys_from_indexes(conn, table, width, keys, batch_rows):
+    """WITHOUT ROWID 的各个二级索引都带完整主键；先只读索引，不让一次回表失败挡住往后的键。"""
+    for _, index, _, origin, partial in _rows(conn, f"PRAGMA src.index_list({_quote(table)})"):
+        if origin == "pk":
+            continue
+        where = ""
+        if partial:
+            # 条件只取自刚安装的规范目标库，不执行坏库里的 SQL。
+            ddl = _rows(conn, "SELECT sql FROM main.sqlite_master WHERE type='index' AND name=? AND tbl_name=?", (index, table))
+            if not ddl:
+                continue
+            parts = re.split(r"\bWHERE\b", ddl[0][0], maxsplit=1, flags=re.I)
+            if len(parts) != 2:
+                continue
+            where = "WHERE " + parts[1]
+        columns, _ = read_batch(conn, f"PRAGMA src.index_xinfo({_quote(index)})")
+        source = _source_records(table, width, f"INDEXED BY {_quote(index)} {where}")
+        for backwards in (False, True):
+            order = ",".join(f"c{row[1]} {'DESC' if bool(row[3]) != backwards else 'ASC'}"
+                             for row in columns if row[1] >= 0)
+            query = f"{source} SELECT {','.join(keys)} FROM records ORDER BY {order}"
+            with closing(stream_batches(conn, query, (), batch_rows)) as batches:
+                for batch, damage in batches:
+                    yield from batch
+                    if damage:
+                        break
+                else:
+                    break
+
+
+def _without_rowid(conn, table, width, keys, batch_rows):
+    """仍从主键两端取行，再经二级索引找两处坏页中间的主键。"""
+    source = _source_records(table, width)
     marks = ",".join("?" * len(keys))
-    before, edges = conn.total_changes, {}
+    edges = {}
 
     def read(columns, order, limit):
         unread = " AND ".join(f"({','.join(keys)}) {sign} ({marks})" for sign in edges) or "1"
-        batch, damaged = _read_batch(
-            conn, f"SELECT {columns} FROM src.{_quote(table)} NOT INDEXED WHERE {unread} "
+        batch, damaged = read_batch(
+            conn, f"{source} SELECT {columns} FROM records WHERE {unread} "
             f"ORDER BY {','.join(f'{key} {order}' for key in keys)} LIMIT ?",
             (*(value for edge in edges.values() for value in edge), limit))
         last = tuple(map(_place_in_order, edges[beyond])) if beyond in edges else None
         good = _still_going_on(batch, len(keys), last, order == "DESC")
         return good, damaged or ("rows out of order" if len(good) < len(batch) else "")
 
-    whole = f"{','.join(keys)},{names}"
+    whole = f"{','.join(keys)},*"
     for order, beyond in (("ASC", ">"), ("DESC", "<")):
         while True:
-            batch, damaged = read(whole, order, RETENTION_SCAN_SLICE_ENTRIES)
+            batch, damaged = read(whole, order, batch_rows)
             if damaged and not batch:
-                # sqlite3 模块取到一行时已经在走下一行，下一行坏了，手里这一行也交不出来：单独再读它一次。
                 batch, damaged = read(whole, order, 1)
             if batch:
-                with closing(conn.executemany(insert, (row[len(keys):] for row in batch))):
-                    pass
-                conn.commit()
+                yield [row[len(keys):] for row in batch]
             elif damaged:
-                # 行号还读得到，坏的只是这一行的正文（后半截在被截掉的那一段里），跨过它接着读；行号也读不到才是整页坏了。
                 batch, _ = read(",".join(keys), order, 1)
+            else:
+                return
             if not batch:
                 break
             edges[beyond] = tuple(batch[-1][:len(keys)])
-    return conn.total_changes - before
+
+    def fetch(group):
+        # 每批一起按主键取，只有碰到坏页的那一批才对半分开。
+        values = ",".join([f"({marks})"] * len(group))
+        query = f"{source} SELECT * FROM records WHERE ({','.join(keys)}) IN (VALUES {values})"
+        rows, damage = read_batch(conn, query, tuple(chain.from_iterable(group)))
+        if damage and len(group) > 1:
+            middle = len(group) // 2
+            yield from fetch(group[:middle])
+            yield from fetch(group[middle:])
+        elif rows:
+            yield rows
+
+    lower = tuple(map(_place_in_order, edges[">"])) if ">" in edges else None
+    upper = tuple(map(_place_in_order, edges["<"])) if "<" in edges else None
+
+    def between(key):
+        place = tuple(map(_place_in_order, key))
+        return (lower is None or place > lower) and (upper is None or place < upper)
+
+    with closing(_keys_from_indexes(conn, table, width, keys, batch_rows)) as numbers:
+        for group in batched(filter(between, numbers), batch_rows):
+            yield from fetch(group)
+
+
+@contextmanager
+def _strict_records(conn):
+    # 目录和列名可以看替代字符；损坏的业务键或正文不能以另一个人的身份或另一条操作写回。
+    original = conn.text_factory
+    conn.text_factory = bytes.decode
+    try:
+        yield
+    finally:
+        conn.text_factory = original
+
+
+def _readable_batches(conn, table, width, keys, batch_rows):
+    if keys != ("rowid",):
+        yield from _without_rowid(conn, table, width, keys, batch_rows)
+        return
+    with closing(rowid_batches(conn, "src", table, batch_rows)) as batches:
+        for batch, _ in batches:
+            if batch:
+                yield [row[1:] for row in batch]
+
+
+def _copy_readable_rows(conn, table):
+    from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
+
+    keys = _row_order(conn, table)
+    columns, width, kinds = _columns(conn, table)
+    if not keys or not columns:
+        return 0
+    insert = _batch_insert(table, columns, kinds)
+    copied = 0
+    with _strict_records(conn), closing(_readable_batches(conn, table, width, keys, RETENTION_SCAN_SLICE_ENTRIES)) as batches:
+        for batch in batches:
+            rows = (tuple(row[i] for i in columns.values()) for row in batch)
+            with closing(conn.executemany(insert, rows)) as cursor:
+                copied += cursor.rowcount
+            conn.commit()
+    return copied
 
 
 def _copy_table(conn, table):
-    """每表独立提交；指纹由规范安装器拥有，不计入源候选行或实际复制行。整表读不通时留下读得出的行，error 如实写明。"""
+    """每表独立提交；指纹由规范安装器拥有。整表读不通时留下读得出的行，error 如实写明。"""
     result = {"source_rows": None, "copied": 0, "error": ""}
     if table == "metadata":
-        # 起始时刻跟着原来的记录走；安装器给新库写的那一个不能冒充。
         _execute(conn, "DELETE FROM main.metadata WHERE key=?", (RECORDS_SINCE_KEY,))
     try:
         result["source_rows"] = _count(conn, "src", table)
-        columns = _columns(conn, table)
-        if not columns:
-            raise sqlite3.DatabaseError("源表与规范表没有共同列")
+        columns, width, kinds = _columns(conn, table)
+        if not columns or (table == "metadata" and "key" not in columns):
+            raise sqlite3.DatabaseError("源表与规范表没有共同列或缺少元数据主键")
         names = ",".join(map(_quote, columns))
-        verb = "INSERT OR IGNORE" if table == "metadata" else "INSERT"
-        condition = " WHERE key != ?" if table == "metadata" else ""
-        parameters = ("sqlite_schema_fingerprint",) if table == "metadata" else ()
-        fingerprint_rows = (_rows(conn, "SELECT count(*) FROM src.metadata WHERE key=?", parameters)[0][0]
-                            if table == "metadata" else 0)
-        result["source_rows"] -= fingerprint_rows
-        copied = _execute(conn, f"{verb} INTO main.{_quote(table)}({names}) "
-                          f"SELECT {names} FROM src.{_quote(table)}{condition}", parameters)
+        source = _source_records(table, width)
+        # INSERT SELECT 会原样传递非法 UTF-8。仅让文本经过 Python 的严格解码，遇错转逐行抢救。
+        conn.create_function("checked_text", 1, str)
+        selected = ",".join(f"CASE WHEN typeof(c{i})='text' THEN checked_text(c{i}) ELSE c{i} END" for i in columns.values())
+
+        def misplaced():
+            result["error"] = "源记录的存储类型与规范列不符，已跳过错位记录"
+            return 0
+
+        conn.create_function("misplaced", 0, misplaced)
+        matches = _storage_matches(kinds, [f"c{i}" for i in columns.values()])
+        verb, condition, parameters = "INSERT", f" WHERE CASE WHEN {matches} THEN 1 ELSE misplaced() END", ()
+        if table == "metadata":
+            key = f"c{columns['key']}"
+            verb, condition, parameters = "INSERT OR IGNORE", condition + f" AND {key} != ?", ("sqlite_schema_fingerprint",)
+            result["source_rows"] -= _rows(conn, f"{source} SELECT count(*) FROM records WHERE {key}=?", parameters)[0][0]
+        copied = _execute(conn, f"{verb} INTO main.{_quote(table)}({names}) {source} "
+                          f"SELECT {selected} FROM records{condition}", parameters)
         conn.commit()
         result["copied"] = copied
-    except sqlite3.DatabaseError as error:
+    except (sqlite3.Error, UnicodeDecodeError) as error:
         conn.rollback()
-        _require_damage(error)
+        require_damage(error)
         result["error"] = str(error)
-        result["copied"] = _copy_readable_rows(conn, table)
+        try:
+            result["copied"] = _copy_readable_rows(conn, table)
+        except (sqlite3.Error, UnicodeDecodeError) as failure:
+            conn.rollback()
+            require_damage(failure)
+            result["error"] += f"; {failure}"
+            result["copied"] = _count(conn, "main", table) - (table == "metadata")
     return result
 
 
 def _copy_events(conn, batch_rows):
-    """只按序号前进；首个错误后停止读取，也保留坏批次中已经读出的前缀。"""
+    """事件同样跨过坏页，保留实际序号和首次读错，源水位另由 _restore_watermark 接续。"""
     copied, last_seq, error = 0, 0, ""
     try:
-        columns = _columns(conn, "runtime_events")
+        columns, _, kinds = _columns(conn, "runtime_events")
         if "seq" not in columns:
             raise sqlite3.DatabaseError("源事件表缺少 seq 列")
-        names = ",".join(map(_quote, columns))
-        placeholders = ",".join("?" for _ in columns)
-        while True:
-            startup_checkpoint(paced=True)
-            batch, error = _read_batch(
-                conn, f"SELECT {names} FROM src.runtime_events WHERE seq > ? ORDER BY seq LIMIT ?", (last_seq, batch_rows))
-            if batch:
-                with closing(conn.executemany(f"INSERT INTO main.runtime_events({names}) VALUES({placeholders})", batch)):
-                    pass
-                conn.commit()
-                copied += len(batch)
-                last_seq = int(batch[-1][columns.index("seq")])
-            if error or len(batch) < batch_rows:
-                break
-    except sqlite3.DatabaseError as failure:
+        insert = _batch_insert("runtime_events", columns, kinds)
+        with _strict_records(conn), closing(rowid_batches(conn, "src", "runtime_events", batch_rows, start=1)) as batches:
+            for batch, damage in batches:
+                startup_checkpoint(paced=True)
+                error = error or damage
+                if batch:
+                    rows = (tuple(row[i + 1] for i in columns.values()) for row in batch)
+                    with closing(conn.executemany(insert, rows)) as cursor:
+                        added = cursor.rowcount
+                    conn.commit()
+                    copied += added
+                    if added != len(batch):
+                        error = error or "源事件违反目标表约束"
+                        last_seq = _rows(conn, "SELECT coalesce(max(seq),0) FROM main.runtime_events")[0][0]
+                    else:
+                        last_seq = batch[-1][0]
+    except (sqlite3.Error, UnicodeDecodeError) as failure:
         conn.rollback()
-        _require_damage(failure)
+        require_damage(failure)
         error = error or str(failure)
     return copied, last_seq, error
 
@@ -275,7 +379,9 @@ def _restore_watermark(conn, last_seq):
             if type(rows[0][0]) is not int or rows[0][0] < 0:
                 raise ValueError("源事件水位不是非负整数")
             watermark = max(watermark, rows[0][0])
-    except (sqlite3.DatabaseError, ValueError) as failure:
+    except (sqlite3.Error, ValueError) as failure:
+        if isinstance(failure, sqlite3.Error):
+            require_damage(failure)
         error = str(failure)
     if not _execute(conn, "UPDATE main.sqlite_sequence SET seq=max(seq, ?) WHERE name='runtime_events'", (watermark,)):
         _execute(conn, "INSERT INTO main.sqlite_sequence(name,seq) VALUES('runtime_events',?)", (watermark,))
@@ -318,8 +424,8 @@ def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = N
                 _execute(conn, "ATTACH DATABASE ? AS src", ((read_from or source).as_uri() + "?mode=ro",))
                 attached = True
                 source_tables = set(_tables(conn, "src"))
-            except sqlite3.DatabaseError as error:
-                _require_damage(error)
+            except (sqlite3.Error, UnicodeDecodeError) as error:
+                require_damage(error)
                 for table in _tables(conn, "main"):
                     tables[table] = {"source_rows": None, "copied": 0, "error": str(error)}
                 events_error = str(error)
@@ -340,6 +446,7 @@ def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = N
         try:
             integrity = str(_rows(conn, "PRAGMA integrity_check")[0][0])
         except sqlite3.DatabaseError as error:
+            require_damage(error)
             integrity = str(error)
     ok = integrity == "ok" and bool(tables) and all(not row["error"] and row["copied"] == row["source_rows"] for row in tables.values())
     return RuntimeSalvageReceipt(str(source), str(target), tables, events_copied, events_last_seq, events_error, integrity, ok)
@@ -407,6 +514,13 @@ def _verify_source(db):
         with _recovery_connection(db) as conn:
             verdict = _rows(conn, "PRAGMA quick_check(1)")
             if verdict == [("ok",)]:
+                # 已收到损坏报告才到这里。quick_check 不查 UTF-8；不能把同一条坏记录一次次判回健康。
+                with _strict_records(conn):
+                    tables = _rows(conn, "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+                    for table, in tables:
+                        with closing(conn.execute(f"SELECT * FROM {_quote(table)} NOT INDEXED")) as rows:
+                            for _ in rows:
+                                pass
                 return True
     except UnicodeDecodeError:  # keep: SQLite 的报错里都带着坏字节，这就是目录页坏了，交给抢救
         return False
@@ -418,9 +532,13 @@ def _verify_source(db):
 
 def _source_facts(db):
     with _recovery_connection(db) as conn:
-        require_runtime_schema_generation(conn)
-        generation = _rows(conn, "SELECT value FROM metadata WHERE key='schema_generation'")
-        watermark = _rows(conn, "SELECT seq FROM sqlite_sequence WHERE name='runtime_events'")
+        try:
+            require_runtime_schema_generation(conn)
+            generation = _rows(conn, "SELECT value FROM metadata WHERE key='schema_generation'")
+            watermark = _rows(conn, "SELECT seq FROM sqlite_sequence WHERE name='runtime_events'")
+        except sqlite3.Error as error:
+            require_damage(error)
+            raise ValueError(f"源库代际或事件水位不可读：{error}") from error
         if len(watermark) != 1 or type(watermark[0][0]) is not int or watermark[0][0] < 0:
             raise ValueError("runtime_db_event_watermark_unverified")
         return {"generation": generation[0][0] if generation else None, "watermark": watermark[0][0]}
@@ -523,6 +641,10 @@ def _accept_readable_part(db, state, reason):
         require_runtime_schema_generation(conn)
         if _rows(conn, "PRAGMA integrity_check") != [("ok",)]:
             raise ValueError("runtime_db_candidate_integrity_unverified")
+        # 目录损坏可能使整张表从源清单消失。离线回执只列共有表，接管时仍须保护缺失的操作账。
+        for table in _tables(conn, "main"):
+            if table not in state["receipt"]["tables"]:
+                lost[table] = "0/?"
         if lost:
             _mark_lost_records(conn, lost, now)
             for key, value in ((RECORDS_SINCE_KEY, repr(now)), (RECORDS_LOST_KEY, state["backup"])):
