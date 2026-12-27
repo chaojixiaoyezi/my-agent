@@ -420,11 +420,11 @@ def _sync_gateway_wal(
     """已交还写权，仍独占本连接。返回是否要在归还连接后交后台回填。"""
     wal = Path(f"{path}-wal")
     try:
-        if full is None:
-            frames = sqlite_pool.committed_wal_frames(conn)
-            if (frames is not None and frames < 1000
-                    and 32 + frames * (_gateway_page_size(conn) + 24) < SQLITE_JOURNAL_SIZE_LIMIT_BYTES):
-                return False
+        # FULL 已在提交时同步。小日志不另开文件认领帧，后续 NORMAL 最早会在本代第千帧再同步一次。
+        frames = sqlite_pool.committed_wal_frames(conn)
+        if (frames is not None and frames < 1000
+                and 32 + frames * (_gateway_page_size(conn) + 24) < SQLITE_JOURNAL_SIZE_LIMIT_BYTES):
+            return False
         try:
             info = os.stat(wal, follow_symlinks=False)
         except FileNotFoundError:  # absent: 关库时 SQLite 已收完并移除日志。

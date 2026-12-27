@@ -472,7 +472,6 @@ def _commit_runtime_token_turn(
             "cumulative_tokens": full["cumulative_tokens"],
             "created_at": full["created_at"],
         }
-        _upsert_runtime_token_summary(conn, root_key, session_id, summary)
     original_count = summary["turn_count"]
     row = conn.execute(
         "SELECT payload FROM tok_turns WHERE root_key = ? AND session_id = ? ORDER BY ordinal DESC LIMIT 1",
@@ -490,7 +489,7 @@ def _commit_runtime_token_turn(
         turn_total = turn["turn_total"]
     else:
         turn_total = int(previous[0])
-    if summary["turn_count"] != original_count:
+    if not ready or summary["turn_count"] != original_count:
         _upsert_runtime_token_summary(conn, root_key, session_id, summary)
     return turn_total, _token_projection(summary, latest)
 
