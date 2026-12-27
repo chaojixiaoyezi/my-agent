@@ -1782,8 +1782,10 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         link_current = ThreadTaskLink.from_dict(data)
         if not link_current.thread_id or link_current.task_id != task_id:
             raise DataCorruptionError(f"conversation task link identity is invalid: {task_id}")
-        if closing and (link_current.thread_id != request["thread_id"] or link_current.superseded_by_task_id):
-            return data
+        if closing and (link_current.thread_id != request["thread_id"] or link_current.superseded_by_task_id
+                        or link_current.status.strip().lower() != expected_status):
+            # 即使旧件的空白、键顺序不同，也不能在失去执行权后借规范化重写。
+            raise _UnconfirmedTaskEnd
         if (
             expected_status
             and str(link_current.status or "").strip().lower() != expected_status
@@ -1840,6 +1842,8 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
     else:
         try:
             payload = update_task_link_file(path, updater)
+        except _UnconfirmedTaskEnd:  # keep: 锁内发现会话或执行代次已变，原件保持逐字节不动
+            return None
         except FileNotFoundError as exc:
             # absent: 精确活动链接已不存在，不能仅凭会话成员新建终态。
             if closing and (exc.filename == str(path) or exc.args == (path,)) and _task_link_absent(path):
