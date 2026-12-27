@@ -11,31 +11,15 @@ from ..common.nofollow_fs import (
     open_directory_beneath,
 )
 from ..common.nofollow_fs import (
-    directory_real_path as _directory_real_path,
+    directory_real_path as _directory_real_path,  # noqa: F401 目录核验的统一导出
 )
 from ._agents_contract_fields import AgentsContractError
 
 _HELD = threading.local()
-_DEFAULT_OPEN_DIRECTORY_BENEATH = open_directory_beneath
-_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
 
 
 def _open_nofollow_home(home) -> int:
     target = Path(home)
-    o_dir = getattr(os, 'O_DIRECTORY', 0)
-    o_nofollow = getattr(os, 'O_NOFOLLOW', 0)
-    if (open_directory_beneath is _DEFAULT_OPEN_DIRECTORY_BENEATH
-            and target.is_absolute() and os.path.normpath(str(target)) == str(target)
-            and _OPEN_BY_DIR_FD and o_dir and o_nofollow):
-        flags = os.O_RDONLY | o_dir | o_nofollow | getattr(os, 'O_CLOEXEC', 0)
-        try:
-            descriptor = os.open(target, flags)
-        except OSError:
-            descriptor = -1
-        if descriptor >= 0:
-            if _directory_real_path(descriptor) == os.fsencode(str(target)):
-                return descriptor
-            os.close(descriptor)
     return open_directory_beneath(target.anchor, target.parts[1:], require_dir_fd=True)
 
 
