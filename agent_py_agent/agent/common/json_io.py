@@ -1736,14 +1736,14 @@ def _sync_parent_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def ensure_durable_private_dir(directory: Path) -> None:
+def ensure_durable_private_dir(directory: Path, *, canonical_root: Path | None = None) -> None:
     """确保新建目录链逐层同步，既有目录沿原私有约定。"""
     missing = []
     current = directory
     while not current.exists() and not current.is_symlink() and current != current.parent:
         missing.append(current)
         current = current.parent
-    ensure_private_dir(directory)
+    ensure_private_dir(directory, canonical_root=canonical_root)
     for created in reversed(missing):
         _sync_parent_directory(created)
 

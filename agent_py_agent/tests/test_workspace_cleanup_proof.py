@@ -118,3 +118,35 @@ def test_replaced_empty_subdirectory_stays(tmp_path, kind):
         paths.work_dir.mkdir(mode=0o700)
         assert cleanup().status == "kept"
     assert original.is_dir() and paths.work_dir.is_dir()
+
+
+@pytest.mark.parametrize("kind", ["main", "user"])
+@pytest.mark.parametrize("size", [1024, 10240])
+def test_first_date_uses_owner_and_rejects_redirects(tmp_path, monkeypatch, kind, size):
+    from agent_py_agent.agent.user_space import run_workspace
+
+    env = _question(tmp_path, kind, size)
+    date_root = env.owner / "runs" / "2025-05-06"
+    root = date_root / env.task
+    checks = []
+    resolve = run_workspace.resolve_access_path
+
+    def record(value):
+        checks.append(value)
+        return resolve(value)
+
+    monkeypatch.setattr(run_workspace, "resolve_access_path", record)
+    with pending_run_directory(root, owner=env.owner, task_id=env.task, run_id=env.task):
+        assert (root / "work").is_dir()
+        if os.name != "nt":
+            assert checks == []
+    assert not root.exists()
+    date_root.rmdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    date_root.symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises((ValueError, OSError)), pending_run_directory(
+        root, owner=env.owner, task_id=env.task, run_id=env.task,
+    ):
+        pytest.fail("不能在替换后的目录创建")
+    assert not list(elsewhere.iterdir())

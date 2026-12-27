@@ -344,9 +344,10 @@ def pending_run_directory(root: Path, *, owner: Path, task_id: str, run_id: str)
     """凭据不跨创建作用域，交出目录、异常退出或跨进程后不能再用。"""
     if not task_id or not run_id or root.parent.parent not in (owner / "runs", owner / "tasks"):
         raise ValueError(f"缺少准确运行编号或本人任务根，未创建 {root}")
-    if ".." in root.parts or root.name in ("", ".") or resolve_access_path(root) != root:
+    if not root.is_absolute() or ".." in root.parts or (os.name == "nt" and resolve_access_path(root) != root):
         raise ValueError(f"新运行路径含别名，未创建目录，请核对宿主目录 {root}")
-    ensure_durable_private_dir(root.parent)
+    # 按当前户根逐段创建并拒绝链接，未建日目录时不必先从卷根逐段解析不存在的叶子。
+    ensure_durable_private_dir(root.parent, canonical_root=owner)
     birth = None
     try:
         with ExitStack() as stack:
