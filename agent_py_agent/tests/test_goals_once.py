@@ -6,6 +6,7 @@ import logging
 from collections import Counter
 from pathlib import Path
 
+from agent_py_agent.agent.conversation import store_io
 from agent_py_agent.agent.conversation.models import ThreadGoal, ThreadTaskLink
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.request_context import (
@@ -175,7 +176,12 @@ def _install_goal_and_task_counters(monkeypatch, store, goal_path: Path):
     orig_read_text = Path.read_text
     orig_read_bytes = Path.read_bytes
     orig_open = Path.open
+    orig_private = store_io.read_private_text
     orig_task_load = store.tasks.load
+
+    def counted_private(path):
+        counters["goal_reads"] += path == goal_path
+        return orig_private(path)
 
     def counted_read_text(self, *args, **kwargs):
         nonlocal in_path_read
@@ -212,6 +218,7 @@ def _install_goal_and_task_counters(monkeypatch, store, goal_path: Path):
     monkeypatch.setattr(Path, "read_text", counted_read_text)
     monkeypatch.setattr(Path, "read_bytes", counted_read_bytes)
     monkeypatch.setattr(Path, "open", counted_open)
+    monkeypatch.setattr(store_io, "read_private_text", counted_private)
     monkeypatch.setattr(store.tasks, "load", counted_task_load)
     return counters, task_loads
 

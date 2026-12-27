@@ -782,20 +782,24 @@ def test_p5d_remove_subtracts_from_disk_even_if_not_in_memory(tmp_path) -> None:
 # ------------------------------------------------ W1 / X1b：写失败与拿锁失败
 
 
+# 函数用途: 只让向量缓存的临时文件换名失败，如同磁盘写满。
+def _fail_cache_replace(monkeypatch) -> None:
+    real_replace = os.replace
+
+    def failing_replace(source, target, **folders):
+        name = os.path.basename(source)
+        if TEXT_CACHE_FILE in name and name.endswith(".tmp"):  # 私有写的临时文件名带前导点
+            raise OSError(28, "No space left on device")
+        return real_replace(source, target, **folders)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+
+
 def test_w1_primary_write_failure_records_error(tmp_path, monkeypatch) -> None:
     """拿到锁但 rename 失败（如磁盘满）时必须留下 last_write_error（W1）。"""
-    from pathlib import Path as _Path
-
     path = tmp_path / TEXT_CACHE_FILE
     cache = TextVectorCache(path)
-    real_replace = _Path.replace
-
-    def failing_replace(self, target):
-        if TEXT_CACHE_FILE in self.name and self.name.endswith(".tmp"):  # 私有写的临时文件名带前导点
-            raise OSError(28, "No space left on device")
-        return real_replace(self, target)
-
-    monkeypatch.setattr(_Path, "replace", failing_replace)
+    _fail_cache_replace(monkeypatch)
     cache.put({text_cache_key("fp", "团建活动定在周五下午"): [0.0, 1.0]})
     assert cache.last_write_error is not None  # 修复点：写失败可见
     assert not path.exists()
@@ -806,18 +810,9 @@ def test_w1_write_failure_reaches_jsonl_health(tmp_path, monkeypatch) -> None:
 
     这条是 MY8 的杀手：只把 `last_write_error` 留在缓存对象里、不报给健康状态，测试要变红。
     """
-    from pathlib import Path as _Path
-
     mem = JsonlMemory(tmp_path / "mem.jsonl", embedder=LocalHashingEmbedder(dim=128))
     _seed(mem, ["团建活动定在周五下午"])
-    real_replace = _Path.replace
-
-    def failing_replace(self, target):
-        if TEXT_CACHE_FILE in self.name and self.name.endswith(".tmp"):  # 私有写的临时文件名带前导点
-            raise OSError(28, "No space left on device")
-        return real_replace(self, target)
-
-    monkeypatch.setattr(_Path, "replace", failing_replace)
+    _fail_cache_replace(monkeypatch)
     mem.search_scoped("团建", top_k=3, predicate=_all)  # 检索会回写缓存 → 触发写失败
 
     status = mem._semantic_status

@@ -142,7 +142,7 @@ def test_task_round_append_redacts_only_the_new_row(tmp_path, monkeypatch):
 def test_task_round_creation_interrupted_before_metadata_recovers(tmp_path, monkeypatch):
     inspector = TaskCallInspector(tmp_path, owner_id="local/main")
 
-    def fail_first(owner, db, row, raw, updated, now, period, max_bytes):
+    def fail_first(owner, db, row, raw, updated, now, period, max_bytes, **prior):
         assert db.execute("SELECT count(*) FROM rounds WHERE task_id=?", (row["task_id"],)).fetchone()[0] == 1
         raise OSError("interrupted before metadata")
 

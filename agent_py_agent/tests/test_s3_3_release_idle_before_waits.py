@@ -204,7 +204,7 @@ def test_parallel_segment_without_scheduler_releases_idle_connections_while_wait
 
     monkeypatch.setattr(round_execution, "scheduler_for_agent", lambda agent: None)
     monkeypatch.setattr(round_execution, "wait_input_reply_enabled", lambda request: False)
-    monkeypatch.setattr(round_execution, "_capture_parallel_thread_context", lambda agent: None)
+    monkeypatch.setattr(round_execution, "_capture_parallel_thread_context", lambda agent: SimpleNamespace(promoted=[]))
     monkeypatch.setattr(round_execution, "_round_work_item", work_item)
     with sqlite_connection_scope(True):
         _cache_one(tmp_path / "parallel.db")

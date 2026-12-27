@@ -78,7 +78,7 @@ def _measure(root, count, page):
 @pytest.mark.parametrize("page", (4096, 8192))
 def test_gateway_syncs_at_old_frame_boundary_without_copying(tmp_path, count, page):
     with CounterFile(tmp_path, compile_counter(tmp_path)) as counter:
-        with counter.phase("plain"):
+        with counter.phase("plain.1"):
             subprocess.run([sys.executable, "-m", "agent_py_agent.tests.test_question_wal_sync",
                             str(tmp_path), str(count), str(page)], env={**os.environ, **counter.env}, check=True)
         counter.rows()

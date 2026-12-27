@@ -487,27 +487,23 @@ def _commit(repo, store):
 
 
 def _coarse_ctime(monkeypatch, path, fraction):
-    # 只固定目标文件的 ctime。原子替换、打开的描述符、文件正文和其它指纹均走真实路径。
+    # 只固定目标文件的 ctime，按路径、按父句柄和按描述符看到的都一样。原子替换、文件正文和其它指纹均走真实路径。
     real_stat, real_fstat = os.stat, os.fstat
     coarse = int(time.time()) * 1_000_000_000 + fraction
 
     def fixed(st):
+        try:
+            target = real_stat(path)
+        except FileNotFoundError:
+            return st
+        if (st.st_dev, st.st_ino) != (target.st_dev, target.st_ino):
+            return st
         return os.stat_result(st, {
             "st_atime_ns": st.st_atime_ns, "st_mtime_ns": st.st_mtime_ns, "st_ctime_ns": coarse,
         })
 
-    def stat(name, *args, **kwargs):
-        result = real_stat(name, *args, **kwargs)
-        return fixed(result) if name == path or name == str(path) else result
-
-    def fstat(fd):
-        result = real_fstat(fd)
-        if path.exists() and result.st_ino == real_stat(path).st_ino:
-            return fixed(result)
-        return result
-
-    monkeypatch.setattr(os, "stat", stat)
-    monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "stat", lambda name, *args, **kwargs: fixed(real_stat(name, *args, **kwargs)))
+    monkeypatch.setattr(os, "fstat", lambda fd: fixed(real_fstat(fd)))
 
 
 def test_tick_dispatch_advances_clock_before_claim(ledger, monkeypatch):

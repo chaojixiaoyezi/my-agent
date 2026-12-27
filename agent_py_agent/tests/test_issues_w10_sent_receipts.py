@@ -289,11 +289,11 @@ def test_pending_lock_is_removed_only_while_owned_after_receipt_unlink(tmp_path,
     receipt = next((store.root / "sent").glob("*.json"))
     pending = store.root / "pending" / receipt.name
     lock = pending.with_suffix(".json.lock")
-    unlink = Path.unlink
+    unlink = os.unlink
     observed = []
 
-    def checked_unlink(path, *args, **kwargs):
-        if path == lock:
+    def checked_unlink(path, **folder):
+        if Path(path).name == lock.name:
             assert not receipt.exists() and not pending.exists()
 
             def contender():
@@ -308,9 +308,9 @@ def test_pending_lock_is_removed_only_while_owned_after_receipt_unlink(tmp_path,
             thread.join(10)
             assert not thread.is_alive()
             assert observed == ["owned"]
-        return unlink(path, *args, **kwargs)
+        return unlink(path, **folder)
 
-    monkeypatch.setattr(Path, "unlink", checked_unlink)
+    monkeypatch.setattr(os, "unlink", checked_unlink)
     clock.now += 8 * 24 * 60 * 60
     assert store.maintain_sent_receipts(now=clock.now)["deleted"] == 1
     assert observed == ["owned"] and not lock.exists()
@@ -547,14 +547,14 @@ def test_post_retirement_sidecar_error_reports_committed_receipt_deletion(tmp_pa
     store, _, _ = _delivered(tmp_path / 'reply', 1, clock, monkeypatch)
     path = next((store.root / 'sent').glob('*.json'))
     pending_lock = (store.root / 'pending' / path.name).with_suffix('.json.lock')
-    original = Path.unlink
+    original = os.unlink
 
-    def fail_sidecar(candidate, *args, **kwargs):
-        if candidate == pending_lock:
+    def fail_sidecar(candidate, **folder):
+        if Path(candidate).name == pending_lock.name:
             raise error_type(13, 'simulated sidecar unlink denied')
-        return original(candidate, *args, **kwargs)
+        return original(candidate, **folder)
 
-    monkeypatch.setattr(Path, 'unlink', fail_sidecar)
+    monkeypatch.setattr(os, 'unlink', fail_sidecar)
     clock.now += 8 * 24 * 60 * 60
     report = store.maintain_sent_receipts(now=clock.now, force=True)
     assert report['deleted'] == 1

@@ -52,7 +52,7 @@ def _exercise(path, owner, n):
 @pytest.mark.parametrize("owner", ("local/main", "providers/feishu/users/reading"))
 def test_resume_after_overlap(tmp_path, owner, n):
     with CounterFile(tmp_path, compile_counter(tmp_path)) as counter:
-        with counter.phase("plain"):
+        with counter.phase("plain.1"):
             subprocess.run([sys.executable, "-m", "agent_py_agent.tests.test_question_parked_reads",
                             str(tmp_path / owner / "runtime.db"), owner, str(n)],
                            check=True, env={**os.environ, **counter.env})

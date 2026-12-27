@@ -14,6 +14,7 @@ common/json_io.write_json_file_atomic 的 temp+os.replace),但两条关键路径
 from __future__ import annotations
 
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -163,15 +164,16 @@ def test_h8_atomic_no_partial_on_replace_failure(tmp_path: Path, monkeypatch):
     _write_json_file(target, {"version": 1, "state": "good"})
     before = target.read_text(encoding="utf-8")
 
-    real_replace = Path.replace
+    real_replace = os.replace
 
-    def boom(self: Path, dst):
+    def boom(source, dst, **folders):
         # 只针对本目录的 .tmp → 目标 的 replace 抛错,模拟崩溃/磁盘满。
-        if self.name.startswith(".") and self.name.endswith(".tmp"):
+        name = Path(source).name
+        if name.startswith(".") and name.endswith(".tmp"):
             raise OSError("simulated crash during replace")
-        return real_replace(self, dst)
+        return real_replace(source, dst, **folders)
 
-    monkeypatch.setattr(Path, "replace", boom)
+    monkeypatch.setattr(os, "replace", boom)
 
     with pytest.raises(OSError):
         _write_json_file(target, {"version": 2, "state": "interrupted"})

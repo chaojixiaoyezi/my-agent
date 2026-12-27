@@ -63,7 +63,7 @@ def _run(root, count, owner):
 @pytest.mark.parametrize("owner", ["local/main", "feishu/people/reader"])
 def test_single_request_journal(tmp_path, count, owner):
     with CounterFile(tmp_path, compile_counter(tmp_path)) as counter:
-        with counter.phase("plain"):
+        with counter.phase("plain.1"):
             subprocess.run([sys.executable, "-m", "agent_py_agent.tests.test_question_gateway_journal",
                             str(tmp_path / "gateway"), str(count), owner], env={**os.environ, **counter.env}, check=True)
         counter.rows()

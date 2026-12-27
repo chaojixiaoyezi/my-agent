@@ -73,7 +73,7 @@ _TRACE = _RenameTrace()
 def _rename_trace_hook(event: str, args: tuple) -> None:
     if event != "os.rename" or not _TRACE.active:
         return
-    _TRACE.events.append((str(args[0]), str(args[1])))
+    _TRACE.events.append((os.path.basename(args[0]), os.path.basename(args[1])))
 
 
 sys.addaudithook(_rename_trace_hook)
@@ -277,18 +277,16 @@ def test_each_snapshot_file_replaced_once_per_turn(tmp_path: Path) -> None:
 
     base = Path(result.json_path).parent
     targets = {
-        str(Path(result.json_path)): 0,
-        str(Path(result.markdown_path)): 0,
-        str(base / "latest_context_bundle.json"): 0,
-        str(base / "latest_context_bundle.md"): 0,
+        Path(result.json_path).name: 0,
+        Path(result.markdown_path).name: 0,
+        "latest_context_bundle.json": 0,
+        "latest_context_bundle.md": 0,
     }
     for _src, dst in _TRACE.events:
         if dst in targets:
             targets[dst] += 1
     assert targets == dict.fromkeys(targets, 1)
-    snapshot_dir = f"{base}{os.sep}"
-    dir_events = [pair for pair in _TRACE.events if pair[1].startswith(snapshot_dir)]
-    assert len(dir_events) == 4
+    assert {path.name for path in base.iterdir() if not path.name.endswith(".lock")} == set(targets)
 
 
 def test_latest_copies_do_not_read_back_written_files(tmp_path: Path, monkeypatch) -> None:

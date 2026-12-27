@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import os
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.memory_archive import agent_run_workspace as run_workspace
+from agent_py_agent.agent.memory_archive import tail_lines
 from agent_py_agent.agent.memory_archive.task_workspace import payloads as task_workspace
 
 BLOCK = 8192
@@ -65,21 +67,23 @@ class _MeteredReader:
 # LLM: Forbid opening sibling owner paths and forbid text-mode reads of the requested timeline.
 # 函数用途: 为一次调用安装真实 IO 测量及路径边界断言。
 def _meter(monkeypatch, expected_path):
-    original_open = Path.open
+    original_open = tail_lines.open_private_regular
     reads, opens = [], []
 
     # LLM: Record the exact caller-supplied path; no fallback or cross-owner search is authorized.
-    # 函数用途: 只允许目标时间线的二进制读取，并返回测量包装器。
-    def tracked_open(path, mode="r", *args, **kwargs):
+    # 函数用途: 只允许打开目标时间线。追加走另一个入口，不计在内。
+    def tracked_open(path):
         assert path == expected_path, f"unexpected timeline path: {path}"
-        # Append callers legitimately write after dedup; meter reads, not their unchanged append path.
-        if mode in {"a", "ab"}:
-            return original_open(path, mode, *args, **kwargs)
         opens.append(path)
-        assert mode == "rb", "timeline read must be binary and bounded, not read_text"
-        return _MeteredReader(original_open(path, mode, *args, **kwargs), reads)
+        return original_open(path)
 
-    monkeypatch.setattr(Path, "open", tracked_open)
+    # 函数用途: 只接受二进制读取，并返回测量包装器。
+    def metered(descriptor, mode, **options):
+        assert mode == "rb", "timeline read must be binary and bounded, not read_text"
+        return _MeteredReader(os.fdopen(descriptor, mode, **options), reads)
+
+    monkeypatch.setattr(tail_lines, "open_private_regular", tracked_open)
+    monkeypatch.setattr(tail_lines, "os", SimpleNamespace(fdopen=metered))
     return reads, opens
 
 
@@ -195,7 +199,7 @@ def test_io_errors_and_invalid_utf8(workspace, tmp_path, monkeypatch):
     def denied_open(*args, **kwargs):
         raise PermissionError("denied")
 
-    monkeypatch.setattr(Path, "open", denied_open)
+    monkeypatch.setattr(tail_lines, "open_private_regular", denied_open)
     assert workspace._last_event_signature(path) is None
 
 

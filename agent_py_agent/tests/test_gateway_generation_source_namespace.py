@@ -52,7 +52,7 @@ def test_multiline_chunk_producer_appends_separate_json_records(paths):
     assert [json.loads(line)["text"] for line in chunk.read_bytes().splitlines()] == ["合成一", "合成二"]
 
 
-def test_original_uuid_writer_zero_byte_stage_keeps_old_canonical_raw(paths, monkeypatch):
+def test_unfinished_serialization_leaves_only_old_canonical_raw(paths, monkeypatch):
     from agent_py_agent.agent.user_space import kept_files
 
     paths.processing.mkdir(parents=True)
@@ -71,8 +71,7 @@ def test_original_uuid_writer_zero_byte_stage_keeps_old_canonical_raw(paths, mon
     with kept_files.writable_process_scope(False):
         with writing(lambda: json_io.write_private_json_file_atomic_no_newline_unlocked(
                 path, {'id': 'legacy.request-1', 'status': 'pending', 'updated': True}), entered, resume):
-            stages = list(path.parent.glob('.*.tmp'))
-            assert len(stages) == 1 and stages[0].stat().st_size == 0
+            assert not list(path.parent.glob('.*.tmp'))  # 正文先算好才建临时文件，算到一半时目录里只有原件
             assert path.read_bytes() == old
         assert json.loads(path.read_bytes())["updated"] is True
 

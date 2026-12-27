@@ -699,10 +699,10 @@ def test_item3a_json_io_atomic_write_skips_chmod_and_post_replace_unlink(
     assert counts["unlink"] == 0, f"expected 0 post-replace ENOENT unlinks, got {counts}"
 
     # Failure path must still unlink the temporary file so no .tmp leaks.
-    def fail_replace(self, destination):
+    def fail_replace(source, destination, **folders):
         raise PermissionError("synthetic replace failure")
 
-    monkeypatch.setattr(Path, "replace", fail_replace)
+    monkeypatch.setattr(os, "replace", fail_replace)
     with pytest.raises(PermissionError):
         json_io.write_private_text_file_atomic_unlocked(target_text, "failed", replace_once=True)
     assert counts["unlink"] == 1

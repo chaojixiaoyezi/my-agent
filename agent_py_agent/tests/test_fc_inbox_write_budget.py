@@ -17,7 +17,8 @@ def test_inbox_return_and_requeue_share_configured_wait(tmp_path, monkeypatch, c
     assert kept_files.exists(path)
     asked, real = [], kept_files._gateway_transaction
     monkeypatch.setattr(kept_files, "_gateway_transaction",
-                        lambda path, durability, wait_ms: asked.append(wait_ms) or real(path, durability, wait_ms))
+                        lambda path, durability, wait_ms, single: (
+                            asked.append(wait_ms) or real(path, durability, wait_ms, single)))
     with kept_files.read_connection(paths.root) as conn:
         original = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     with io.gateway_request_deadline_scope(0, http=True):

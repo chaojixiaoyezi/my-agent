@@ -56,7 +56,7 @@ def test_cross_python_upgrade_preserves_data_and_switches_current_atomically(tmp
 
     # LLM: 透传所有真实替换，只在current发表前后检查旧/新链接，不制造成功回执。
     # 函数用途: 证明链接不是先删后建，而是通过一次真实原子替换切换版本。
-    def observe_replace(source, target):
+    def observe_replace(source, target, **folder):
         if Path(target) == prefix / "current":
             assert (prefix / "current").resolve() == old
             assert Path(source).is_symlink()
@@ -64,7 +64,7 @@ def test_cross_python_upgrade_preserves_data_and_switches_current_atomically(tmp
             replace(source, target)
             switches.append((prefix / "current").resolve())
         else:
-            replace(source, target)
+            replace(source, target, **folder)
 
     monkeypatch.setattr(installer.os, "replace", observe_replace)
     result = installer.install(_bundle(tmp_path / "new", "new.runtime", python_dir=python_dir), prefix)
@@ -91,10 +91,10 @@ def test_python314_upgrade_failed_switch_keeps_old_current_and_data(tmp_path, mo
 
     # LLM: 只拦current替换，不阻断launcher或配置的既有写路径。
     # 函数用途: 模拟升级的最后发表步骤失败。
-    def fail_switch(source, target):
+    def fail_switch(source, target, **folder):
         if Path(target) == prefix / "current":
             raise OSError("current publication failed")
-        return replace(source, target)
+        return replace(source, target, **folder)
 
     monkeypatch.setattr(installer.os, "replace", fail_switch)
     with pytest.raises(OSError, match="current publication failed"):

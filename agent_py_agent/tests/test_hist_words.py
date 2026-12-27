@@ -136,7 +136,7 @@ def _reads(index, folder, library):
     from scripts.history_gate.counter import CounterFile
 
     with CounterFile(folder, library) as counter:
-        with counter.phase("plain"):
+        with counter.phase("plain.1"):
             subprocess.run([sys.executable, "-m", "agent_py_agent.tests.test_hist_words", str(index.store.path)],
                            env={**os.environ, **counter.env}, check=True)
         counter.rows()

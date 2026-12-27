@@ -694,12 +694,13 @@ def test_recursive_creation_records_delegation_scope_once_in_authority_transacti
     parent = manager.create_run(goal="父任务", thought="", plan=[])
     with repo._runtime_connection() as conn:
         conn.execute("CREATE TABLE scope_write_trace(scope_json TEXT)")
-        conn.execute("""
-            CREATE TRIGGER trace_scope_write AFTER UPDATE OF granted_scope_json ON delegations
-            BEGIN
-                INSERT INTO scope_write_trace VALUES (NEW.granted_scope_json);
-            END;
-        """)
+        for name, event in (("insert", "INSERT"), ("update", "UPDATE OF granted_scope_json")):
+            conn.execute(f"""
+                CREATE TRIGGER trace_scope_{name} AFTER {event} ON delegations
+                BEGIN
+                    INSERT INTO scope_write_trace VALUES (NEW.granted_scope_json);
+                END;
+            """)
         conn.commit()
     prepared = HierarchyScheduleRequest(
         parent_run_id=parent.id,

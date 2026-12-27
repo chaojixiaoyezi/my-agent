@@ -124,7 +124,7 @@ def test_maintenance_result_preserves_unknown_fields_and_partial(tmp_path, monke
     path = tmp_path / 'maintenance.json'
     previous = {'schema_generation': 1, 'future': {'pins': ['keep']}}
     path.write_text(json.dumps(previous))
-    retention = SimpleNamespace(load_errors=[], legal_hold=False)
+    retention = SimpleNamespace(load_errors=[], isolated_errors=[], legal_hold=False)
     effects = {'storage_maintenance': {'partial': True, 'cursors': {'long_term': {'offset': 2}}}}
     with locked_json_path(path):
         maintenance._write_maintenance_result(path, retention, previous, 100.0, effects)

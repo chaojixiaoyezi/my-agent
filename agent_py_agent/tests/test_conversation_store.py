@@ -2257,16 +2257,18 @@ def test_thread_record_cache_drops_permission_failures(thread_record_cache_case,
     case.store.threads.require(case.thread.thread_id)
     before = case.path.stat()
     os.utime(case.path, ns=(before.st_atime_ns, before.st_mtime_ns + 1))
-    original = Path.read_text
+    from agent_py_agent.agent.conversation import store_io
+
+    original = store_io.read_private_text
 
     # LLM: 只拒绝目标文件的真实读取，存在性检查和其它文件仍沿原路径；不模拟JSON错误信封。
     # 函数用途: 精确注入可重复的PermissionError，不依赖测试执行者的系统属主权限。
-    def denied(path, *args, **kwargs):
+    def denied(path):
         if path == case.path:
             raise PermissionError('cache read denied')
-        return original(path, *args, **kwargs)
+        return original(path)
 
-    monkeypatch.setattr(Path, 'read_text', denied)
+    monkeypatch.setattr(store_io, 'read_private_text', denied)
     for _ in range(2):
         thread, error = case.store.threads.load_report(case.thread.thread_id)
         assert thread is None and error['context'] == 'conversation.thread.read'

@@ -190,21 +190,24 @@ def test_unreadable_epoch_state_never_serves_a_snapshot_owing_invalidation(tmp_p
     assert retired not in text and "current-hot-rule" in text
 
 
-# LLM: Astra A1 故障注入：快照文件在缓存外的下一次存在性/打开检查（跟随链接的 os.stat 或 os.open）报一次 EIO；
-#   lstat 与其它文件照常。旧实现经 Path.exists 把它折成“缺失”，新实现经同一描述符打开时原样抛出。
-# 函数用途: 只对指定快照文件注入一次存在性检查 EIO，返回命中记录。
+# LLM: Astra A1 故障注入：快照文件在缓存外的存在性/打开检查（跟随链接的 os.stat 或 os.open，按全路径或按目录句柄加文件名）
+#   在注入期间一直报 EIO；lstat 与其它文件照常。只报一次不行：直接打开失败后会经目录句柄再开一次，那次成功就是真读到了。
+# 函数用途: 只对指定快照文件注入读盘 EIO，返回命中记录。
 def _fail_next_snapshot_probe(monkeypatch, path: Path) -> list[str]:
     hits: list[str] = []
     real_stat, real_open = os.stat, os.open
 
+    def is_snapshot(target, folder):
+        return not isinstance(target, int) and os.fspath(target) == (os.fspath(path) if folder is None else path.name)
+
     def failing_stat(target, *args, **kwargs):
-        if not hits and kwargs.get("follow_symlinks", True) and os.fspath(target) == os.fspath(path):
+        if kwargs.get("follow_symlinks", True) and is_snapshot(target, kwargs.get("dir_fd")):
             hits.append("stat")
             raise OSError(errno.EIO, "injected EIO on snapshot existence check")
         return real_stat(target, *args, **kwargs)
 
     def failing_open(target, *args, **kwargs):
-        if not hits and not isinstance(target, int) and os.fspath(target) == os.fspath(path):
+        if is_snapshot(target, kwargs.get("dir_fd")):
             hits.append("open")
             raise OSError(errno.EIO, "injected EIO on snapshot open")
         return real_open(target, *args, **kwargs)
@@ -229,7 +232,7 @@ def test_snapshot_probe_eio_keeps_full_invalidation_barrier(tmp_path, monkeypatc
         hits = _fail_next_snapshot_probe(patch, snapshot)
         with pytest.raises(OSError) as raised:
             expire_thread_personas_containing(home, [retired])
-    assert raised.value.errno == errno.EIO and len(hits) == 1
+    assert raised.value.errno == errno.EIO and hits
     state = tp._read_persona_epoch_state(home)
     assert state.barrier_active and state.completed_epoch < state.epoch
     assert snapshot.exists()
@@ -258,7 +261,7 @@ def test_snapshot_probe_eio_keeps_user_refresh_barrier(tmp_path, monkeypatch):
         hits = _fail_next_snapshot_probe(patch, _snapshot(home, "thread-uio"))
         with pytest.raises(OSError) as raised:
             expire_thread_user_persona_prefixes(home)
-    assert raised.value.errno == errno.EIO and len(hits) == 1
+    assert raised.value.errno == errno.EIO and hits
     assert tp._read_persona_epoch_state(home).barrier_active
 
     for attempt in range(2):

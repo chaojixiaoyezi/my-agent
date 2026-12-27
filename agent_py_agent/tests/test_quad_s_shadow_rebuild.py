@@ -403,9 +403,9 @@ def test_q13_publish_rename_order_preserved_and_offline_precondition_documented(
     real_replace = rebuild.os.replace
 
     # 函数用途: 记录 _publish 中的换名顺序。
-    def _spy_replace(src: Path, dst: Path) -> None:
+    def _spy_replace(src: Path, dst: Path, **folders) -> None:
         replaces.append((Path(src), Path(dst)))
-        real_replace(src, dst)
+        real_replace(src, dst, **folders)
 
     monkeypatch.setattr(rebuild.os, "replace", _spy_replace)
     result = store.shadow_rebuild_to_incremental(prune_first=False, disk_free_fn=_enough_space)

@@ -955,11 +955,11 @@ def test_single_publish_rename_failure_keeps_journal_and_resumes(damaged, monkey
     replace = salvage.os.replace
     failures = []
 
-    def fail_once(source, destination):
+    def fail_once(source, destination, **folder):
         if Path(destination) == damaged and not failures:
             failures.append(True)
             raise PermissionError("single rename failure")
-        return replace(source, destination)
+        return replace(source, destination, **folder)
 
     monkeypatch.setattr(salvage.os, "replace", fail_once)
     result = salvage.recover_runtime_database(damaged, expected_identity=identity)
@@ -1164,10 +1164,10 @@ def test_resume_does_not_overwrite_same_inode_new_generation(damaged, monkeypatc
     identity = runtime_db_identity(damaged)
     replace = salvage.os.replace
 
-    def fail_publish(source, destination):
+    def fail_publish(source, destination, **folder):
         if Path(destination) == damaged:
             raise PermissionError("single publication boundary")
-        return replace(source, destination)
+        return replace(source, destination, **folder)
 
     monkeypatch.setattr(salvage.os, "replace", fail_publish)
     first = salvage.recover_runtime_database(damaged, expected_identity=identity)

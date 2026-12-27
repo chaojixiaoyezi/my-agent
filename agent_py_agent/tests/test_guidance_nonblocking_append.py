@@ -1,4 +1,5 @@
 """真实回执、队列和投影的文件争用，及失败后的幂等修复。"""
+import os
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -79,18 +80,18 @@ def test_serialization_expiry_cannot_commit_guidance_after_original_budget(messa
 def test_bounded_replace_permission_error_is_same_object_without_internal_sleep(message, monkeypatch):
     store, payload = message
     target = store.storage.guidance_input_index_path('input')
-    original_replace = Path.replace
+    original_replace = os.replace
     error = PermissionError('synthetic projection failure')
     attempts = []
 
-    def replace(path, destination):
-        if destination == target:
+    def replace(path, destination, **folders):
+        if Path(destination).name == target.name:
             attempts.append(path)
             raise error
-        return original_replace(path, destination)
+        return original_replace(path, destination, **folders)
 
     with monkeypatch.context() as m:
-        m.setattr(Path, 'replace', replace)
+        m.setattr(os, 'replace', replace)
         with pytest.raises(PermissionError) as caught:
             store.guidance.append_once(payload, dedupe_key='key', blocking=False, deadline=time.monotonic() + 60)
     assert caught.value is error and len(attempts) == 1
