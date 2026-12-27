@@ -113,21 +113,16 @@ def test_maintenance_slice_rotates_without_starving_later_kind():
 
 # LLM: 原maintenance.json是唯一状态权威；结果字段变化不能丢掉未理解的扩展或续作游标。
 # 函数用途: 验证旧写者更新维护结果时保留未知字段及partial责任。
-def test_maintenance_result_preserves_unknown_fields_and_partial(tmp_path, monkeypatch):
-    import json
-    from types import SimpleNamespace
-
+def test_maintenance_result_preserves_unknown_fields_and_partial(tmp_path):
     from agent_py_agent.agent.common.json_io import locked_json_path
 
-    monkeypatch.setattr(maintenance, '_outcome_fields', lambda *args: {
-        'status': 'success', 'apply_outcome': 'applied', 'isolated_error_count': 0, 'failed_action_count': 0})
     path = tmp_path / 'maintenance.json'
     previous = {'schema_generation': 1, 'future': {'pins': ['keep']}}
     path.write_text(json.dumps(previous))
-    retention = SimpleNamespace(load_errors=[], isolated_errors=[], legal_hold=False)
+    plan = retention.OwnerRetentionPlan(applied=True, actions=())
     effects = {'storage_maintenance': {'partial': True, 'cursors': {'long_term': {'offset': 2}}}}
     with locked_json_path(path):
-        maintenance._write_maintenance_result(path, retention, previous, 100.0, effects)
+        maintenance._write_maintenance_result(path, plan, previous, 100.0, effects)
     record = json.loads(path.read_text())
     assert record['future'] == {'pins': ['keep']}
     assert record['maintenance_partial'] is True

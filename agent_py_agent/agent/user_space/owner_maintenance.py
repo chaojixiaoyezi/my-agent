@@ -2498,7 +2498,6 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
 
 
 _PIN_READING_LANES = frozenset({
-    "display_archives",
     "tool_outputs",
     "subagents",
     "asset_auxiliary",
@@ -2723,7 +2722,7 @@ def _canonical_owner_home(home) -> bool:
 
 # LLM: S2-2：只给 LANE_OWN_STORE_PROOF_KINDS 用。这些通道从本库事实证明可删、自读策略、从不读 pin，
 #   所以不受 pin 覆盖未完成（scan_partial）、路径级错误或候选账本错误的连坐；只要求 legal hold 已知为否。
-#   本闸门另外要求策略里没有任何按任务的 legal hold：这两条通道还不按任务排除行，有就整条不删（S2-6 细化）；
+#   全局证明不完整时，策略中只要有按任务的法律保留，就不放行这些通道。
 #   并要求 home 的 owner 身份规范——它读的是该 home 下的策略，身份对不上就不知道读的是谁的策略。
 # 函数用途: 判断"本库自证"通道在全局闸门不放行时，这一拍能否删除。
 def _own_store_deletion_safe(retention, home) -> bool:

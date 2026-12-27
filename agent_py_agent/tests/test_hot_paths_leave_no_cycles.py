@@ -17,7 +17,6 @@ import pytest
 
 from agent_py_agent.agent.conversation.display_archive import (
     archive_display_rows,
-    display_archive_dir,
 )
 from agent_py_agent.agent.gateway_parts import http_lanes
 from agent_py_agent.agent.memory_archive import tokens
@@ -52,12 +51,11 @@ def test_display_pages_are_freed_by_reference_counting_and_keep_their_bytes(tmp_
         lambda: references.extend(archive_display_rows(agent, thread_id=thread.thread_id, rows=rows) for _ in range(5)))
     assert left == []
 
-    directory = display_archive_dir(agent.conversation_store.storage.root / "display_archives", references[0]["archive_id"])
-    for name in ("0.json", "manifest.json"):
-        written = (directory / name).read_text(encoding="utf-8")
+    path, = (agent.conversation_store.storage.root / "display_days").iterdir()
+    for written in path.read_text(encoding="utf-8").splitlines():
         previous = io.StringIO()
         json.dump(json.loads(written), previous, ensure_ascii=False, separators=(",", ":"))
-        assert written == previous.getvalue(), "旧版写出的字节与现在相同，旧版照常读"
+        assert written == previous.getvalue(), "每一行都与紧凑 JSON 编码逐字相同"
 
 
 @pytest.mark.parametrize("message", [

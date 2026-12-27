@@ -1432,6 +1432,7 @@ def _openat_file(
             before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
+    # absent: Windows 没有这两个标志，调用方在那边走便携路径的链接预检
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     descriptor = None
     if before is not None:

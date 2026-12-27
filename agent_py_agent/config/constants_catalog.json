@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2238,
+  "count": 2234,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5609,7 +5609,7 @@
       "value": 2000,
       "unit": "字符",
       "category": "其它",
-      "description": "展示归档：单行最多 2000 字符，超长行截断显示。"
+      "description": "展示归档：每段最多 2000 字符，超长行拆段。"
     },
     {
       "name": "_MAX_DISPLAY_ARCHIVE_BUNDLE_BYTES",
@@ -5626,38 +5626,6 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "展示归档单页最大 256000 字节：控制分页存储体积。"
-    },
-    {
-      "name": "_DISPLAY_ARCHIVE_DAY_SECONDS",
-      "file": "agent_py_agent/agent/conversation/display_archive_maintenance.py",
-      "value": 86400,
-      "unit": "秒",
-      "category": "其它",
-      "description": "展示归档维护将保留天数换算为秒所用的每日秒数。"
-    },
-    {
-      "name": "_DISPLAY_ARCHIVE_MIN_SCAN_BUDGET_ENTRIES",
-      "file": "agent_py_agent/agent/conversation/display_archive_maintenance.py",
-      "value": 64,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "小批维护至少允许枚举64项，避免少量未到期归档挡住本批有效工作。"
-    },
-    {
-      "name": "_DISPLAY_ARCHIVE_PROBE_BUDGET_ENTRIES",
-      "file": "agent_py_agent/agent/conversation/display_archive_maintenance.py",
-      "value": 512,
-      "unit": "条",
-      "category": "上限预算",
-      "description": "只读探测须能判空全部256个空桶，但仍对无关条目设硬上限。"
-    },
-    {
-      "name": "_DISPLAY_ARCHIVE_SCAN_MULTIPLIER_ENTRIES",
-      "file": "agent_py_agent/agent/conversation/display_archive_maintenance.py",
-      "value": 16,
-      "unit": "条",
-      "category": "其它",
-      "description": "每个处理名额最多枚举16个目录项，跳过与非UUID名称同样消耗扫描预算。"
     },
     {
       "name": "_GOAL_READ_HISTORY_COUNT",

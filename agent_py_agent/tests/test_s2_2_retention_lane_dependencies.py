@@ -1,12 +1,4 @@
-"""S2-2：保留闸门按通道声明依赖，pin 覆盖未完成不再连坐 runtime_history 与 local_events。
-
-锁定：
-- 声明表只含两条"本库自证"通道；它们的模块不读 pin，也不看 scan_partial。
-- pin 覆盖未完成、非路径级错误或候选账本读不出时，这两条通道照常以删除入口运行；其余删除通道仍只跑投影。
-- legal hold、策略缺失/无效/读不了、策略里有按任务的 legal hold、owner 身份与目录不符时，这两条通道也只跑投影（即不删）。
-- 影子比对：同一份库，旧闸门放行（全局安全）与新闸门放行（全局否决、按声明放行）交给通道的请求相同，
-  跑到完成后删除结果逐行相同。
-"""
+"""S2-2：引用扫描未完成时，能用本库事实判定的通道仍可清理，法律保留和策略错误仍阻止删除。"""
 from __future__ import annotations
 
 import inspect
@@ -59,7 +51,7 @@ def _run_slice(monkeypatch, home, retention, *, include_global_indexes=True):
 
 
 def test_declared_lanes_never_read_pin_coverage():
-    assert {"runtime_history", "local_events"} == _OWN
+    assert _OWN.isdisjoint(maintenance._PIN_READING_LANES)
     for module in (history_retention, local_maintenance):
         source = inspect.getsource(module)
         for marker in ("current_retention_pins", "ReferencePinSnapshot", "scan_partial", "pin_snapshot"):

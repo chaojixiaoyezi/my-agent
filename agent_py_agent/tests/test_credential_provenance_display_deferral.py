@@ -132,7 +132,7 @@ def _visible_marker_ports(display, marker):
         port for port, rows in (("checkpoint", display.messages), ("replay", display.replay), ("live", display.live))
         if marker in repr(rows)
     ]
-    if any("display_archives" in path.parts for path in display.files):
+    if any({"display_days", "display_archives"}.intersection(path.parts) for path in display.files):
         ports.append("archive")
     if display.files:
         ports.append("disk")

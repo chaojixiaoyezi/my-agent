@@ -160,7 +160,7 @@ def test_zero_tool_credential_provenance_turn_releases_deferred_thinking_archive
 
     after = _inspect_disk_and_replay(tmp_path, store, agent, thread.thread_id, marker.encode())
     assert len(after.checkpoints) == 1
-    assert any("display_archives" in path.parts for path in after.files)
+    assert any({"display_days", "display_archives"}.intersection(path.parts) for path in after.files)
     thinking_event = next(ev for ev in after.replay if ev["kind"] == "thinking_completed")
     archive = read_display_archive_page(store, thinking_event["payload"]["display_archive_ref"], 0)
     assert archive["rows"] and all(row["text"] == marker for row in archive["rows"])
