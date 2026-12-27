@@ -134,9 +134,7 @@ def write_run_task_workspace_if_needed(agent, params: ArchiveRunParams) -> str:
     if existing is None and _unpromoted_conversation_turn(params):
         return ""
     if existing is not None:
-        existing.root.mkdir(parents=True, exist_ok=True)
-        existing.output_dir.mkdir(parents=True, exist_ok=True)
-        existing.work_dir.mkdir(parents=True, exist_ok=True)
+        # 旧目录即使已经打包也只做定位，归档不得反向建出空的 work 或 output。
         register_saved_run_task_ref(agent, _SavedWorkspaceRef(existing.root, existing.work_dir), _root_task_params(params))
         return str(existing.root)
     result = ensure_run_workspace(_run_workspace_request(agent, params, params.user_prompt))
@@ -825,7 +823,12 @@ def _main_task_delivery_output_dir(agent, params) -> Path | None:
 
     validate_workspace_directory(output, owner_home=owner, is_admin=False,
         home_root=getattr(home, "root", None), initializing=True)
-    ensure_private_dir(output, canonical_root=owner)
+    # 这里只冻结交付位置，仍要拒绝途中的链接。输出文件的写者按原权限检查建目录。
+    try:
+        descriptor = open_directory_beneath(owner, output.relative_to(owner).parts)
+    except FileNotFoundError:  # absent: 交付尚未开始，首个缺失分量下没有现存目录
+        return output
+    os.close(descriptor)
     return output
 
 

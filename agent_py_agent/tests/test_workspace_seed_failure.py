@@ -19,7 +19,7 @@ from agent_py_agent.tests.test_artifact_locator_flush import _OWNERS
 
 
 @pytest.mark.parametrize("owner", _OWNERS)
-@pytest.mark.parametrize("refused", ["task.yaml", "blackboard.md", "messages.jsonl", "findings.jsonl", "manifest.json"])
+@pytest.mark.parametrize("refused", ["task.yaml", "state.json"])
 def test_refused_publish_before_running(tmp_path, monkeypatch, owner, refused):
     home = tmp_path / "owners" / owner
     request = workspace.EnsureRunWorkspaceRequest(
@@ -55,7 +55,7 @@ def test_refused_publish_before_running(tmp_path, monkeypatch, owner, refused):
     assert restored.root == root
     assert restored.delivery_contract == request.delivery_contract
     assert [json.loads(line)["run_id"] for line in restored.timeline_jsonl.read_text().splitlines()] == ["run"]
-    assert all(path.exists() for path in (restored.collab_blackboard_md, restored.collab_messages_jsonl,
+    assert all(not path.exists() for path in (restored.collab_blackboard_md, restored.collab_messages_jsonl,
                                          restored.collab_findings_jsonl, restored.artifact_manifest_json))
     assert home_runtime_query.home_task_workspace_payload(paths, "task")["status"] == "RUNNING"
     assert syncs.count(restored.work_dir.stat().st_ino) == int(os.name != "nt")
@@ -71,7 +71,9 @@ def test_reused_manifest_waits_for_identity(tmp_path, monkeypatch, owner):
     paths = workspace.ensure_run_workspace(first)
     manifest = paths.artifact_manifest_json
     entries = [{"artifact_id": "before"}]
-    manifest.write_text(json.dumps({**json.loads(manifest.read_bytes()), "artifacts": entries}))
+    # 模拟此前已登记了条目的存量清单，续作不得因拒写提前接管。
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps({**workspace._artifact_manifest_payload(first), "artifacts": entries}))
     tracked = (paths.workspace_json, paths.state_json, manifest)
     original = [path.read_bytes() for path in tracked]
     publish = json_io._replace_with_retry

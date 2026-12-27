@@ -230,7 +230,7 @@ def _segment_rows(env):
 def test_settled_new_runs_leave_no_loose_files_and_every_reader_answers_the_same(env):
     runs = [_run(env, n) for n in range(10)]
     before = {root: _bodies(root) for _, root in runs}
-    assert all(len(_files(root)) == 16 for _, root in runs)  # 8 份正文 + 8 把锁
+    assert all(len(_files(root)) == 8 for _, root in runs)  # 身份、状态、任务卡、收尾时间线各有一把锁
     answers = _readers(env, runs)
     receipt = _maintain(env)
     # 每个运行目录原处 0 个文件（628096103 上每个还剩 8 份正文 + 2 把共享锁）；回收站暂存也清空。
@@ -249,7 +249,7 @@ def test_settled_new_runs_leave_no_loose_files_and_every_reader_answers_the_same
             rel: data for rel, (data, _, _) in bodies.items()}
     # 再维护一次：没有可做的，什么都不变。
     rows = _segment_rows(env)
-    assert len(rows) == len({key for key, _ in rows}) == 10 * 9  # 每运行 8 份正文 + 1 份整目录清单
+    assert len(rows) == len({key for key, _ in rows}) == 10 * 5  # 每运行 4 份正文 + 1 份整目录清单
     assert _page(env)["packed_runs"] == 0 and _segment_rows(env) == rows
 
 
@@ -272,6 +272,7 @@ def test_old_young_open_held_and_child_runs_stay_as_they_are(env):
     payload["child_run_ids"] = ["child_run_0001"]
     state_path.write_text(json.dumps(payload))
     extra = _run(env, 8)
+    (extra[1] / "output").mkdir(mode=0o700)
     (extra[1] / "output" / "report.md").write_text("synthetic report\n")
     open_run = _run(env, 10, finish=False)
     stays = (old, resumable, blocked, guided, scheduled, parent, extra, open_run)
@@ -343,7 +344,7 @@ def test_a_crash_at_each_step_is_finished_by_the_next_pass(env, monkeypatch, ste
     assert _files(env.root / "trash" / "run_pack") == []
     assert _readers(env, runs) == answers
     rows = _segment_rows(env)
-    assert len(rows) == len({key for key, _ in rows}) == 3 * 9
+    assert len(rows) == len({key for key, _ in rows}) == 3 * 5
 
 
 def test_reactivating_a_packed_run_puts_it_back_first(env):
@@ -366,6 +367,9 @@ def test_a_crash_while_putting_a_run_back_leaves_nothing_in_place(env, monkeypat
     from agent_py_agent.agent.user_space import run_dir_pack
 
     task, root = _run(env, 32)
+    from agent_py_agent.tests.test_fr_monitor_run_files import _legacy_collaboration_files
+
+    _legacy_collaboration_files(root / "work")
     before = _bodies(root)
     day = root.parent.name
     _maintain(env)

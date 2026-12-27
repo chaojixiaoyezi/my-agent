@@ -149,11 +149,12 @@ def test_settled_real_runs_retire_or_pack_by_their_workspace_link_and_survive_ro
     deliverable.mkdir(mode=0o700, parents=True, exist_ok=True)
     (deliverable / "report.md").write_text("synthetic report\n")
     layout_a, bodies_b, locks_b = _layout(a), _bodies(b), _locks(b)
-    assert len(locks_b) == 8
+    assert len(locks_b) == 4
+    assert not (b / "work/collab").exists()
     answers = _readers(env, [(run_a, a)])
-    # 宽限之后的下一次日常维护：a 整目录打包，b 退 6 把锁（state.json、timeline.jsonl 两把留下）。
+    # 宽限之后的下一次日常维护：a 整目录打包，b 退 2 把锁（state.json、timeline.jsonl 两把留下）。
     receipt = _maintain(env, now=NOW + timedelta(days=1))
-    assert receipt["packed_runs"] == 1 and receipt["retired"] == 6 and not a.exists(), receipt
+    assert receipt["packed_runs"] == 1 and receipt["retired"] == 2 and not a.exists(), receipt
     assert _bodies(b) == bodies_b
     assert _locks(b) == ["work/state.json.lock", "work/timeline.jsonl.lock"]
     assert {root: _bodies(root) for root in old_roots} == old_before

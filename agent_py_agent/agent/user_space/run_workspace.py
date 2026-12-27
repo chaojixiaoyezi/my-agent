@@ -18,7 +18,6 @@ from ..common.json_io import (
     workspace_pin_publication,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
-    write_private_text_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
@@ -291,8 +290,7 @@ def _finished_state_payload(
     return updated
 
 
-# LLM: 运行工作区各目录缺失按 0700 新建（pdp）；task.yaml 与 work/ 投影走私有写（0600/0700）。
-# 函数用途: 建好一个运行工作区的目录骨架并写入任务与状态文件。
+# 运行归档只创建身份所需目录，正文由各自的私有写入口建立父目录。
 def activate_run_workspace(
     root: str | Path,
     request: EnsureRunWorkspaceRequest,
@@ -314,19 +312,7 @@ def activate_run_workspace(
     restore_packed_run(paths.root)
     previous_identity = _activation_identity(paths.workspace_json)
     same_activation = _same_run_activation(previous_identity, request)
-    for directory in (
-        paths.root,
-        paths.work_dir,
-        paths.output_dir,
-        paths.runtime_dir,
-        paths.agents_dir,
-        paths.logs_dir,
-        paths.collab_dir,
-        paths.collab_evidence_packets_dir,
-        paths.artifacts_dir,
-        paths.summaries_dir,
-    ):
-        ensure_private_dir(directory)
+    ensure_private_dir(paths.work_dir)
     # work/ 下的运行投影走私有写（0600/0700），存量宽权限文件下次写入即收紧；内容逐字节不变。
     # 同一任务的交付合同首写冻结；重试不得因配置或日期变化改交付落点。
     with locked_json_path(paths.workspace_json):
@@ -362,12 +348,9 @@ def activate_run_workspace(
     paths = replace(paths, delivery_contract=payload.get("delivery_contract"))
     # 首次拒写后，默认选址仍能核对同一份身份和已冻结的合同。
     _write_task_yaml(paths.task_yaml, request)
-    # 状态一经发表即可被查询。先完成所有首次激活的依赖，拒写时不能留下 RUNNING。
-    _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
-    _write_seed_file(paths.collab_messages_jsonl, "")
-    _write_seed_file(paths.collab_findings_jsonl, "")
-    # 续作时只有身份发表成功，才把留有旧条目的清单交给新运行。
-    _activate_artifact_manifest(paths.artifact_manifest_json, request)
+    # 旧清单里的条目仍归续作，首次登记前无需建立空清单。
+    if paths.artifact_manifest_json.exists():
+        _activate_artifact_manifest(paths.artifact_manifest_json, request)
     if repeated is not None:
         initial = _activate_task_state(paths.state_json, request, repeated=repeated)
     else:
@@ -836,14 +819,6 @@ def _yaml_escape(value: object) -> str:
     return str(value or "").replace('"', '\\"')
 
 
-# LLM: 种子文件走私有写（0600/0700）；内容与旧实现逐字节一致。
-# 函数用途: 写一个种子文件（不存在时创建）。
-def _write_seed_file(path: Path, content: str) -> None:
-    if not path.exists():
-        # 任务协作种子文件属宿主运行数据：私有原子写（0600/0700）；内容逐字节不变。
-        write_private_text_file_atomic(path, content, durable=False)
-
-
 # LLM: 只在原叶锁内比较；严格 FD 快照核父链、普通单链接、文件身份和代次，宽权限或平台不支持时仍走原私有耐久写。
 # 函数用途: 核对磁盘是否已是这份投影的规范字节（仅复用原更新时间）。
 def _matching_projection(owner: Path, path: Path, payload: dict, stamp: object) -> BinaryFileSnapshot | None:
@@ -958,7 +933,7 @@ def _activate_artifact_manifest(path: Path, request: EnsureRunWorkspaceRequest) 
 
     incoming = _artifact_manifest_payload(request)
     # 断电后只剩空文件时没有要保住的产物记录，和没建过一样重写。
-    if not path.exists() or not path.stat().st_size:
+    if not path.stat().st_size:
         write_private_json_file_atomic(path, incoming, durable=False)
         return
     current = _read_json_object(path)

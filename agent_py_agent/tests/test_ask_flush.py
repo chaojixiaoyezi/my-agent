@@ -431,13 +431,15 @@ def test_workspace_cut_preserves_contract_and_recovers_seeds(tmp_path, monkeypat
     assert 0 < len(calls) <= 2
     updated = replace(request, delivery_contract={"task_workspace": {"output_dir": str(home / "changed")}})
     old = paths.workspace_json.read_bytes()
-    seeds = [paths.state_json, paths.artifact_manifest_json, paths.task_yaml, paths.collab_blackboard_md,
-             paths.collab_messages_jsonl, paths.collab_findings_jsonl]
-    for path in seeds:
-        path.unlink()
+    seeds = [paths.state_json, paths.artifact_manifest_json, paths.task_yaml]
+    paths.state_json.unlink()
+    paths.task_yaml.unlink()
+    paths.artifact_manifest_json.parent.mkdir(parents=True)
+    paths.artifact_manifest_json.write_bytes(b"")
     restored = workspace.activate_run_workspace(root, updated)
     assert restored.delivery_contract == contract
     assert all(path.is_file() for path in seeds)
+    assert not paths.collab_dir.exists()
     assert workspace._read_json_object(paths.state_json)["primary_run_id"] == request.run_id
     assert workspace._read_json_object(paths.artifact_manifest_json)["artifacts"] == []
     for broken in (b"", b'{"task_id":', b'{"task_id":"\xe4'):
@@ -538,7 +540,7 @@ def test_paged_history_work_and_unpublished_tail(tmp_path, monkeypatch):
 
     syncs = _sync_count(monkeypatch)
     monkeypatch.setattr(task_history, "read_bytes_beneath", counted)
-    for size in (200, 2000):
+    for size in (1024, 10240):
         path = tmp_path / "threads" / f"thread-{size}.json"
         ids = tuple(f"done-{n}" for n in range(size))
         thread = ConversationThread(thread_id=path.stem, canonical_user_id="user", task_ids=ids)
@@ -662,11 +664,13 @@ def _step_with_history(root, owner, size, calls):
     calls.clear()
     with _count_owner_fs_calls(person) as events:
         store.tasks.bind({"thread_id": thread.thread_id, "task_id": "open", "goal": "当前任务"})
-        run_workspace.activate_run_workspace(person / "runs/2026-12-26/open", request)
+        with _count_owner_fs_calls(person) as activation:
+            workspace = run_workspace.activate_run_workspace(person / "runs/2026-12-26/open", request)
+        assert not any("/collab/" in event or "/refs/" in event or "/output/" in event for event in activation)
         book.record_tool_call(dict(call_id="open", task_id="open", tool_name="read"))
         cost._persist({("open", "2026-12-26"): 1.0})
         ref = display_archive.archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "本次展示"}])
-    totals = len(events), len(calls)
+    totals = len(events), len(calls), len(activation), len(list(workspace.root.rglob("*")))
     reopened = ConversationStore(person / "conversations")
     assert task_history.page(path, reopened.threads.require(thread.thread_id), cursor=size) == (("open",), None)
     assert reopened.tasks.load("open").status == "active"
@@ -676,7 +680,7 @@ def _step_with_history(root, owner, size, calls):
 
 
 @pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
-# 函数用途: 对照 200 和 2000 个已结束任务，本次绑定和记录不应随历史增加文件访问与同步。
+# 函数用途: 对照 1024 和 10240 个已结束任务，本次绑定和记录不应随历史增加文件访问与同步。
 def test_history_step_cost(tmp_path, monkeypatch, owner):
     calls = _sync_count(monkeypatch)
     with kept_files.writable_process_scope(True):
@@ -684,6 +688,8 @@ def test_history_step_cost(tmp_path, monkeypatch, owner):
     print(owner, "文件事件和文件同步", small, large)
     assert large[0] <= small[0] + 2
     assert large[1] == small[1] <= 10
+    assert large[2:] == small[2:]
+    assert large[3] == 9  # 原来根内 26 项，现在只有 work 和四份记录及锁。
 
 
 # 函数用途: 独立展示只看有界原页，缺页与截断的清单都返回明确的预览提示，并保留其它归档。

@@ -75,8 +75,16 @@ def test_run_workspace_bookkeeping_is_private_and_tightens(tmp_path: Path) -> No
     assert _mode(paths.state_json) == 0o600
     assert _mode(paths.workspace_json) == 0o600
     assert _mode(paths.task_yaml) == 0o600
-    assert _mode(paths.collab_blackboard_md) == 0o600
-    assert _mode(paths.collab_messages_jsonl) == 0o600
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.memory_archive.shared_workspace import sync_shared_workspace
+
+    assert not paths.collab_dir.exists()
+    shared = sync_shared_workspace(paths.work_dir, SimpleNamespace(id="child", root_id="task-1"), now=1.0)
+    assert not shared.evidence_packets_dir.exists()
+    assert not shared.findings_jsonl.exists()
+    assert _mode(shared.blackboard_md) == 0o600
+    assert _mode(shared.messages_jsonl) == 0o600
     assert _mode(paths.work_dir) == 0o700
 
     # 预置宽权限后追加一条新时间线：文件收紧到 0600，旧内容逐字节保留。

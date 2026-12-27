@@ -867,7 +867,7 @@ def test_foreground_output_uses_original_link_birth_and_preserves_explicit_contr
     result = _host_delivery_contract(agent, params)
     output = agent.home_paths.owner_home_dir / "tasks/2024-01-01/request-a/output"
     assert result["task_workspace"]["output_dir"] == str(output)
-    assert output.is_dir()
+    assert not output.exists()
     assert _host_delivery_contract(agent, params) == result
     params.delivery_contract = {"task_workspace":{"output_dir":"/explicit/project/output"}}
     assert _host_delivery_contract(agent, params) == params.delivery_contract

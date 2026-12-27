@@ -507,7 +507,7 @@ def test_task_workspace_list_cli_shows_home_tasks(tmp_path: Path, capsys):
     assert payload["tasks"][0]["state"]["run_id"] == "run-debug"
 
 
-def test_run_workspace_creates_v2_task_ledgers(tmp_path: Path):
+def test_run_workspace_defers_unused_task_ledgers(tmp_path: Path):
     home = tmp_path / "home"
     paths = ensure_run_workspace(
         EnsureRunWorkspaceRequest(
@@ -522,13 +522,12 @@ def test_run_workspace_creates_v2_task_ledgers(tmp_path: Path):
         )
     )
 
-    assert paths.collab_blackboard_md.exists()
-    assert paths.collab_messages_jsonl.exists()
-    assert paths.collab_evidence_packets_dir.is_dir()
-    assert paths.artifact_manifest_json.exists()
+    assert not paths.collab_dir.exists()
+    assert not paths.artifacts_dir.exists()
+    assert not paths.output_dir.exists()
     assert paths.output_dir == home / "tasks" / "2026-05-13" / "长任务分析" / "output"
     assert paths.work_dir == home / "tasks" / "2026-05-13" / "长任务分析" / "work"
-    assert paths.summaries_dir.is_dir()
+    assert not paths.summaries_dir.exists()
 
 
 def test_task_workspace_payload_uses_single_output_name(tmp_path: Path):

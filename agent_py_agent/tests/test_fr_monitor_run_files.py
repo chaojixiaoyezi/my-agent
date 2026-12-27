@@ -58,6 +58,15 @@ def owner(tmp_path, request):
     return SimpleNamespace(home=home, store=store, thread=thread.thread_id, channel=request.param)
 
 
+def _legacy_collaboration_files(work):
+    """存量锁回收测试也要覆盖已有的协作和产物记录，使用正式入口建立这些文件和锁。"""
+    from agent_py_agent.agent.common.json_io import write_private_text_file_atomic
+
+    for leaf, content in (("collab/blackboard.md", "# Blackboard\n\n"), ("collab/messages.jsonl", ""),
+                          ("collab/findings.jsonl", ""), ("refs/artifacts/manifest.json", '{"artifacts":[]}')):
+        write_private_text_file_atomic(work / leaf, content)
+
+
 def _run(o, n, *, status="DONE", link="completed", finish=True):
     """One scheduled run through the original writers: task link, claim, run workspace, closeout."""
     task = f"srun_{n:032x}"
@@ -72,6 +81,7 @@ def _run(o, n, *, status="DONE", link="completed", finish=True):
         home=Path(o.home.owner_home_dir), template=f"runs/{{date}}/{key}", task_name="count-blue-tiles",
         user_prompt="Count blue tiles", request_id=task, run_id=task, task_id=task, owner_id=o.home.owner_id,
         owner_home=str(o.home.owner_home_dir), source="background_main_agent", task_link_store="conversations"))
+    _legacy_collaboration_files(paths.work_dir)
     if finish:
         assert finish_run_workspace(FinishRunWorkspaceRequest(root=paths.root, request_id=task, run_id=task,
                                                               task_id=task, status=status)) is not None
