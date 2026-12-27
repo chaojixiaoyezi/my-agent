@@ -939,6 +939,16 @@ def _active_turn_effect_recovery_report(
     return report
 
 
+def _runtime_text(raw: bytes) -> str:
+    """默认解码失败只给无错误码的 OperationalError。明确标记坏记录，让现有代次门负责复核和抢救。"""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        damaged = sqlite3.DatabaseError(f"运行记录文本不是 UTF-8，坏字节位置 {error.start}")
+        damaged.sqlite_errorcode, damaged.sqlite_errorname = sqlite3.SQLITE_CORRUPT, "SQLITE_CORRUPT"
+        raise damaged from error
+
+
 # LLM: RuntimeRepository 是 owner runtime.db 的唯一写入口；新增状态前必须区分
 # 长期 Task 身份与可停止、失败、恢复的 TaskRun/AgentRun/Attempt 执行状态。
 # wake合并探针只读取原WHERE条件，提交与取消仍走现有事务。
@@ -978,6 +988,11 @@ class RuntimeRepository(
                         or recovery_status not in {"recovered", "healthy", "already_recovered"}):
                     raise
                 self._init_runtime_schema()
+
+    def _runtime_connect(self) -> sqlite3.Connection:
+        conn = super()._runtime_connect()
+        conn.text_factory = _runtime_text
+        return conn
 
     # 函数用途: 在可写库安装时补齐同线程任务索引。只读旧库仍按原字段核对交接。
     def _install_runtime_schema(self, conn) -> bool:
