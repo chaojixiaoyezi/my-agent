@@ -30,7 +30,7 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import file_identity_snapshot
+from ..common.nofollow_fs import file_identity_snapshot, open_verified_nofollow_directory
 from ..contracts.gates.skill_guard import SkillScanResult, install_decision, scan_skill
 from ..contracts.skill_proposal_status import PROPOSAL_COMMITTED as PROPOSAL_COMMITTED
 from ..contracts.skill_proposal_status import PROPOSAL_PENDING as PROPOSAL_PENDING
@@ -44,7 +44,7 @@ from ..user_space.owner_quota import (
     OwnerQuotaUnavailable,
     owner_quota_enforcer_from_policy,
 )
-from ..user_space.staging_cleanup import staging_name
+from ..workflows.run_artifacts import create_staging
 from . import skill_proposal_cache, skill_proposal_index
 from .skill_snapshot import skill_content_sha256
 from .skills import parse_skill_file
@@ -638,8 +638,12 @@ class SkillProposalService:
             with skill_proposal_cache.publishing_proposal(
                 path, limit=_S1_PRUNE_MAX_INSPECT_COUNT, admission=_PROPOSAL_WRITE.held[2],
             ):
-                stage = self.directory / staging_name()
-                stage.mkdir(mode=0o700)
+                parent = open_verified_nofollow_directory(self.directory)
+                try:
+                    stage = self.directory / create_staging(parent, self.directory, _PROPOSAL_WRITE.held[2],
+                                                            legacy=r'[a-z0-9_]{8}')
+                finally:
+                    os.close(parent)
             publish(proposal)
         try:
             _PROPOSAL_WRITE.held[2].check([OwnerQuotaChange(stage/proposal.target.skill_name/'SKILL.md',len(render_skill_markdown(proposal.target.skill_name,proposal.draft).encode()))])

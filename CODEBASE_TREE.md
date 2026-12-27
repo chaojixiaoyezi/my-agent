@@ -3798,7 +3798,6 @@ agent_py_agent/
 |   |   |-- owner_quota.py             # 显式非零磁盘上限的跨进程配额锁；0 时退出热路径
 |   |   |-- home_retention.py          # 结构化终态/时间清理、二次校验、trash tombstone 与 legal hold
 |   |   |-- automatic_storage_upgrade.py # 就绪低峰的受管数据库自动升级协调
-|   |   |-- staging_cleanup.py         # 每日分片检查工作流与技能提案的暂存目录
 |   |   `-- owner_maintenance.py       # owner 维护间隔、状态记录与自动执行控制
 |   |-- memory_store/                  # owner 长期事实、候选、每日经历、策展、晋升与维护的唯一主链
 |   |   |-- candidate_models.py       # Candidate v2 Schema、来源/scope/状态枚举与稳定 ID
