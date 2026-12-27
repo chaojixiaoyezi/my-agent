@@ -300,6 +300,37 @@ def test_recent_row_is_passed_over_and_later_old_rows_are_processed(database, ta
     assert processed(2)
 
 
+@pytest.mark.parametrize("table,step", [
+    ("tool_operations", retention.slim_terminal_tool_outcomes_step),
+    ("runtime_events", retention.prune_terminal_runtime_events_step),
+])
+def test_protected_head_is_read_once_while_the_frontier_catches_up(database, table, step):
+    # 表头是一批暂时不能删的旧行，中间一条近期行，后面一长串可处理的旧行。一次补扫里表头只读一圈，
+    #   其余额度都用来往后追；从前每往后推进几行就把表头整批重读一遍。
+    _, _, conn = database
+    _run(conn)
+    _run(conn, "active", status="running", task="active-task", attempt="running")
+    add = (lambda name, **kw: _tool(conn, name, outcome="{}", **kw)) if table == "tool_operations" else (
+        lambda name, **kw: _event(conn, name, **{**kw, **({"task": "active-task"} if kw.get("run") else {})}))
+    for index in range(20):
+        add(f"kept-{index}", run="active")
+    add("recent", created=1000)
+    for index in range(200):
+        add(f"late-{index}")
+    conn.commit()
+    read, handled = [], 0
+    while True:
+        result = step(conn, cutoff=1000, max_rows=8)
+        read.append(result["items"])
+        handled += result.get("slimmed", 0) + result.get("deleted_events", 0)
+        if result["complete"]:
+            break
+        assert len(read) < 100
+    assert handled == 200
+    assert sum(read) == 221
+    assert result["cursor"] == 0
+
+
 def _legacy_due_prefix(rows, cutoff, time_column):
     # S2-4 之前的窗口：遇到第一条近期行就停，只返回它之前的行。
     prefix = []
