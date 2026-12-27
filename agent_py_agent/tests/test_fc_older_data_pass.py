@@ -17,6 +17,7 @@ from agent_py_agent.agent.common.packed_body import unpack
 from agent_py_agent.agent.conversation import ConversationStore, message_scan, usage_index
 from agent_py_agent.agent.conversation import store_usage as usage
 from agent_py_agent.agent.gateway_parts import older_data_pass
+from agent_py_agent.agent.gateway_parts import supervisor as supervisor_loop
 from agent_py_agent.agent.gateway_parts.older_data_pass import OlderDataPass
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.user_space import kept_files
@@ -389,29 +390,46 @@ def test_who_waits_for_the_start_sees_how_far_it_is(tmp_path, capsys):
     assert capsys.readouterr().out.splitlines() == ["共 28 步，做完了 3 步", "共 28 步，做完了 9 步"]
 
 
-def test_start_all_waits_as_long_as_the_gateway_says_it_is_starting(monkeypatch):
-    """升级后的第一次启动比平常久：网关自己还在报“正在启动”，start-all 就接着等，等到了才去启动飞书适配器。"""
-    looks = []
+@pytest.mark.parametrize("starts_for, opens_at, waited", [
+    (200, 200, 200),  # 两次查看之间从“还在启动”变成“开门了”：不能当成没起来
+    (200, 210, 210),  # 转完了，过 10 秒才开门
+    (200, 10**9, 230),  # 转完了却一直没开门：再等平常的 30 秒，照旧说没起来
+    (0, 10**9, 30),  # 从来没说过“还在启动”：和以前一样等 30 秒
+])
+def test_both_waits_last_until_the_door_is_open_however_long_the_gateway_is_starting(monkeypatch, starts_for, opens_at, waited):
+    """升级后的第一次启动比平常久：网关自己还在报“正在启动”，start-all 和守护进程就接着等，等到了才往下走。"""
+    now = [0.0]
 
     class Watch:
+        _stop_requested, _paths = False, SimpleNamespace(pid="pid")
+
         def __init__(self, *_args, **_kwargs):
-            self.starts_for = 5
+            pass
 
         def gateway_is_still_starting(self):
-            looks.append("starting")
-            return len(looks) < self.starts_for
+            return now[0] < starts_for
 
-        def _is_gateway_healthy(self):
-            return len(looks) >= healthy_after
+        def _is_gateway_healthy(self, **_quiet):
+            return now[0] >= opens_at
 
+        def _log_error(self, _text):
+            pass
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], sleep=lambda seconds: now.__setitem__(0, now[0] + seconds))
+    report = SimpleNamespace(pid=7, load_error=None)
+    for module in (supervisor_cli, supervisor_loop):
+        monkeypatch.setattr(module, "time", clock)
+        monkeypatch.setattr(module, "get_running_pid_report", lambda *_args, **_kwargs: report)
     monkeypatch.setattr(supervisor_cli, "GatewaySupervisor", Watch)
-    monkeypatch.setattr(supervisor_cli.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(supervisor_cli, "get_running_pid_report", lambda *_args, **_kwargs: SimpleNamespace(pid=7, load_error=None))
-    agent, healthy_after = SimpleNamespace(config=SimpleNamespace(config_path="agent.yaml")), 4
-    assert supervisor_cli._wait_for_gateway_ready(SimpleNamespace(pid="pid"), agent, timeout=0) == (7, True)
-    looks.clear()
-    healthy_after = 9  # 不再报“正在启动”，也没有好：照旧到点就说没起来
-    assert supervisor_cli._wait_for_gateway_ready(SimpleNamespace(pid="pid"), agent, timeout=0) is None and len(looks) == 5
+    opened, agent = opens_at < 10**9, SimpleNamespace(config=SimpleNamespace(config_path="agent.yaml"))
+    assert supervisor_cli._wait_for_gateway_ready(SimpleNamespace(pid="pid"), agent) == ((7, True) if opened else None)
+    assert waited - 1 <= now[0] <= waited + 1
+    now[0] = 0.0
+    monkeypatch.setattr(supervisor_loop, "complete_gateway_start", lambda _supervisor, _process, pid: pid)
+    monkeypatch.setattr(supervisor_loop, "_observe_supervisor_failure", lambda *_args: None)
+    child = SimpleNamespace(pid=7, poll=lambda: None)
+    assert supervisor_loop._wait_for_gateway_start(Watch(), child) == (7 if opened else None)
+    assert waited - 1 <= now[0] <= waited + (1 if opened else 91)
 
 
 def _old_tokens(home, turns=3):

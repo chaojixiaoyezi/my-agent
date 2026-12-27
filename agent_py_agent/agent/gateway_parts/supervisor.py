@@ -437,9 +437,9 @@ def _spawn_gateway_process(supervisor, cmd: list[str], creationflags: int, start
 # LLM: 原120秒预算内静音预期未就绪；超时再记录一次原因，ready仍核原child出生，不以PID充成功。
 # 函数用途: 等Gateway自己的身份、running记录和dispatcher心跳同时成立，失败只返回未就绪。
 def _wait_for_gateway_start(supervisor, process) -> int | None:
-    deadline = time.monotonic() + 120.0
+    first_deadline = deadline = time.monotonic() + 120.0
     attempt = 0
-    while time.monotonic() < deadline or (not supervisor._stop_requested and supervisor.gateway_is_still_starting()):
+    while time.monotonic() < (first_deadline if supervisor._stop_requested else deadline):
         if process.poll() is not None:
             _observe_supervisor_failure(supervisor, "gateway_start_child_exited")
             supervisor._log_error("Gateway子进程在就绪前已退出。")
@@ -448,6 +448,8 @@ def _wait_for_gateway_start(supervisor, process) -> int | None:
             report = get_running_pid_report(supervisor._paths.pid, cleanup_stale=False)
             if report.pid == process.pid:
                 return complete_gateway_start(supervisor, process, report.pid)
+        if supervisor.gateway_is_still_starting():
+            deadline = time.monotonic() + 120.0  # 还在转旧数据；转完到开门还有一小段，时限从它最后一次说“还在启动”算起
         time.sleep(min(0.5, 0.05 * (2 ** min(attempt, 4))))
         attempt += 1
     supervisor._is_gateway_healthy(quiet_unconfirmed=False)
