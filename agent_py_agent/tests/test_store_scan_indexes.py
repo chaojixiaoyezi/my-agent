@@ -1542,12 +1542,13 @@ def test_input_same_size_restored_mtime_invalidates(tmp_path, monkeypatch):
     path.write_text(original, encoding='utf-8')
     monkeypatch.setattr(module, 'input_dependency_current', lambda *_: True)
     assert module.task_has_waiting_input(agent, 'task-one')
-    before = path.stat()
-    path.write_text(original.replace('pending', 'revoked'), encoding='utf-8')
-    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
-    after = path.stat()
+    before = after = path.stat()
+    # 有的文件系统几毫秒才走一格：写到时间真的走了为止，这条测试才有意义。
+    while after.st_ctime_ns == before.st_ctime_ns:
+        path.write_text(original.replace('pending', 'revoked'), encoding='utf-8')
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = path.stat()
     assert (before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns)
-    assert before.st_ctime_ns != after.st_ctime_ns
     assert not module.task_has_waiting_input(agent, 'task-one')
 
 

@@ -86,18 +86,18 @@ def test_single_thread_read_eio_preserves_live_claim_and_renews_next_tick(
     target = store.storage.thread_path(thread.thread_id)
     claim_path = store.storage.background_claim_path(thread.thread_id)
     initial_claim = json.loads(claim_path.read_text(encoding="utf-8"))
-    original_read_text = Path.read_text
+    original_read = store_io.read_private_text
     counts = {"errors": 0, "reads": 0}
 
-    def read_once_eio(path: Path, *args, **kwargs):
+    def read_once_eio(path: Path) -> str:
         if path == target:
             counts["reads"] += 1
             if counts["errors"] == 0:
                 counts["errors"] += 1
                 raise OSError(errno.EIO, "simulated thread record read error")
-        return original_read_text(path, *args, **kwargs)
+        return original_read(path)
 
-    monkeypatch.setattr(Path, "read_text", read_once_eio)
+    monkeypatch.setattr(store_io, "read_private_text", read_once_eio)
     try:
         with register_interruptible(conversation_claim_interrupt_name(claim["claim_id"])):
             heartbeat.run()
@@ -138,16 +138,16 @@ def test_persistent_thread_read_eio_interrupts_only_after_lease_deadline(
     target = store.storage.thread_path(thread.thread_id)
     claim_path = store.storage.background_claim_path(thread.thread_id)
     before_bytes = claim_path.read_bytes()
-    original_read_text = Path.read_text
+    original_read = store_io.read_private_text
     attempts = {"count": 0}
 
-    def always_eio(path: Path, *args, **kwargs):
+    def always_eio(path: Path) -> str:
         if path == target:
             attempts["count"] += 1
             raise OSError(errno.EIO, "persistent thread read error")
-        return original_read_text(path, *args, **kwargs)
+        return original_read(path)
 
-    monkeypatch.setattr(Path, "read_text", always_eio)
+    monkeypatch.setattr(store_io, "read_private_text", always_eio)
     try:
         with register_interruptible(conversation_claim_interrupt_name(claim["claim_id"])):
             # 租约尚未到期：先进入退避重调度（由外部设好截止时间）但不中断。
@@ -365,14 +365,14 @@ def test_store_io_and_claim_reader_py314_stat_semantics_and_classification(
 
     # 4. 读错误（EIO / EACCES）、坏 JSON、非法 UTF-8、非对象根均保留 context/path 与错误分类。
     for error_number in (errno.EIO, errno.EACCES):
-        original_read = Path.read_text
+        original_read = store_io.read_private_text
         with monkeypatch.context() as patched:
-            def raise_read(path: Path, *args, err=error_number, **kwargs):
+            def raise_read(path: Path, err=error_number) -> str:
                 if path == state_path:
                     raise OSError(err, "simulated record read error")
-                return original_read(path, *args, **kwargs)
+                return original_read(path)
 
-            patched.setattr(Path, "read_text", raise_read)
+            patched.setattr(store_io, "read_private_text", raise_read)
             doc, err_report = store_io.read_json_object_report(state_path, context="audit.io.err")
         assert doc == {}
         assert err_report is not None
@@ -443,20 +443,20 @@ def test_direct_claim_store_fallback_interleaving_and_stop_rearm(
     store.threads.write(thread)
     thread_file = store.storage.thread_path(thread.thread_id)
     _drop_cached_thread(thread_file)
-    original_read = Path.read_text
+    original_read = store_io.read_private_text
     entered, release = threading.Event(), threading.Event()
     calls = {"n": 0}
 
-    def slow_first_eio(path: Path, *args, **kwargs):
+    def slow_first_eio(path: Path) -> str:
         if path == thread_file:
             calls["n"] += 1
             if calls["n"] == 1:
                 entered.set()
                 assert release.wait(3.0)
                 raise OSError(errno.EIO, "simulated concurrent thread read error")
-        return original_read(path, *args, **kwargs)
+        return original_read(path)
 
-    monkeypatch.setattr(Path, "read_text", slow_first_eio)
+    monkeypatch.setattr(store_io, "read_private_text", slow_first_eio)
     hb = ConversationRunClaimHeartbeat(
         {
             "store": store,

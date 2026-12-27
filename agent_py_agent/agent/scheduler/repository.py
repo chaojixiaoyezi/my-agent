@@ -5416,6 +5416,8 @@ def _verify_committed_witness(
     offset, revision = witness
     try:
         fd = open_readonly_file_beneath(root, (name,))
+    except FileNotFoundError:  # absent: 账本已经不在原处，手里这一代不再是现行的，由后面的正常读法判断怎么重建
+        return False
     except NoFollowPathError as exc:
         if not exc.transient_open_race:
             raise

@@ -102,24 +102,22 @@ def test_what_this_step_wrote_itself_is_seen_after_forgetting(folder):
 def test_a_path_below_a_proven_folder_needs_no_opening(folder, monkeypatch):
     (folder / "memory/routing").mkdir()
     asked: list[Path] = []
-    resolve, real = step_looks.resolve_access_path, step_looks.real_path
+    real = step_looks.is_real_path
 
-    def check_target(path):
-        asked.append(path)
-        return resolve(path)
-
-    def check_real(path, *, strict=False):
+    def check(path, *, strict=False):
         asked.append(path)
         return real(path, strict=strict)
 
-    # 只数步内发起的完整核验。不同平台可能在解析入口内部继续逐级确认路径。
-    monkeypatch.setattr(step_looks, "resolve_access_path", check_target)
-    monkeypatch.setattr(step_looks, "real_path", check_real)
+    # 整条路的核验只对文件夹做：要问的那个名字自己从不打开，它可能是正在用的数据库。
+    monkeypatch.setattr(step_looks, "is_real_path", check)
+    monkeypatch.setattr(Path, "resolve", lambda *_a, **_k: pytest.fail("路上没有链接，不该逐级解析"))
     with step_looks.one_step():
         for name in ("memory/routing", "memory", "quota.json", "memory/routing/INDEX.md", "blobs/tool_outputs/index.jsonl"):
             assert step_looks.step_real_path(folder / name) == folder / name
+        assert asked == [folder / "memory", folder / "blobs/tool_outputs"], "上面证明过了，下面看名字是什么就够"
         assert step_looks.step_real_path(folder / "memory", strict=True) == folder / "memory"
-        assert asked == [folder / "memory/routing"], "上面证明过了，下面看名字是什么就够"
+        assert step_looks.step_real_path(folder / "quota.json", strict=True) == folder / "quota.json"
+        assert asked[2:] == [folder], "要求必须存在时，再证明一次它们的文件夹"
 
 
 @pytest.mark.parametrize("suffix", ["", "notes.md"])
