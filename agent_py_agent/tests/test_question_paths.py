@@ -30,6 +30,17 @@ def owner(tmp_path, request):
     return home
 
 
+def _count_lookups(monkeypatch):
+    calls, original = Counter(), os.lstat
+
+    def count(path, **options):
+        calls[str(path)] += 1
+        return original(path, **options)
+
+    monkeypatch.setattr(os, "lstat", count)
+    return calls
+
+
 def _views(owner, target):
     policy = SimpleNamespace(resource_scopes=SimpleNamespace(mode="from_arguments", parameter_names=["path"]))
     scopes = authoritative_workspace_scopes(workspace_root=owner, write_boundary={}, policy=policy, arguments={"path": str(target)})
@@ -40,13 +51,7 @@ def _views(owner, target):
 @pytest.mark.parametrize("n", [1000, 10000])
 def test_one_look_per_level(owner, monkeypatch, n):
     task = owner / "runs/day/key"
-    calls, original = Counter(), os.lstat
-
-    def count(path, **options):
-        calls[str(path)] += 1
-        return original(path, **options)
-
-    monkeypatch.setattr(os, "lstat", count)
+    calls = _count_lookups(monkeypatch)
     with sqlite_wakeup():
         for _ in range(n):
             assert len(tuple(looks.path_chain(task))) == len(task.parts)
@@ -148,13 +153,7 @@ def test_policy_stamps_and_fresh_authority(owner, monkeypatch, n):
     path, yaml = owner / "permissions.json", owner / "capability_config.yaml"
     path.write_text('{"schema_version":"permissions.v1","network":{"enabled":true}}')
     yaml.write_text("background_user_action_notice_enabled: false")
-    calls, original = Counter(), os.lstat
-
-    def count(name, **options):
-        calls[str(name)] += 1
-        return original(name, **options)
-
-    monkeypatch.setattr(os, "lstat", count)
+    calls = _count_lookups(monkeypatch)
     read = owner_policy._read_permissions_snapshot_at
     parses, parse = [], config._load_capability_config
     monkeypatch.setattr(config, "_load_capability_config", lambda file: parses.append(file) or parse(file))
@@ -211,3 +210,27 @@ def test_system_binary_probe_and_launch(owner, monkeypatch, n):
     monkeypatch.setenv("PATH", str(owner))
     with pytest.raises(sandbox.SandboxUnavailableError, match="SEATBELT_NOT_FOUND"):
         sandbox.AttemptExecutionSandbox(spec)._macos_argv(["true"])
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_skill_roots_use_one_catalog(owner, monkeypatch, n):
+    from agent_py_agent.agent.capability import skill_service as skills
+
+    builtin = owner / "builtin"
+    builtin.mkdir()
+    home = SimpleNamespace(owner_home_dir=owner, shared_builtin_dir=builtin, shared_skills_dir=owner / "shared")
+    enabled = SimpleNamespace(enabled_skill_sources=("owner", "workspace", "builtin"))
+    service = skills.SkillsService(home_paths=home, workspace_root=owner, policy_provider=lambda: enabled)
+    calls = _count_lookups(monkeypatch)
+    with sqlite_wakeup():
+        roots, missing = service._skill_roots_and_missing(owner, enabled)
+        assert owner / "skills" in missing
+        for _ in range(n):
+            assert service._skill_roots(owner, enabled) == roots
+        assert calls[str(builtin)] == 1
+        builtin.rename(owner / "original")
+        builtin.symlink_to(owner / "original")
+        release_idle_scope_connections()
+        public = service._skill_roots(owner, enabled)[-1]
+        assert public.path == builtin
+        assert "SKILL_PATH_ESCAPE" in {error.code for error in skills._discover_root(public)[1]}
