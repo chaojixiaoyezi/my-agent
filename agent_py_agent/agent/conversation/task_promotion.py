@@ -356,11 +356,13 @@ def _materialize_promoted_workspace(
     if birth is None and link.task_path:
         inherited = _selected_task_workspace(link.task_path)
         if inherited is None:
-            # 原件可能尚未落盘或已经打包。跨日恢复只认原链接，不按当日重新选号。
+            # 已选中的旧任务、审计和打包运行都沿原链接恢复，不能把路径漂移到今天的另一个目录。
+            from .workspace_paths import canonical_task_root, validated_durable_work_path
+
             owner = Path(agent.home_paths.owner_home_dir)
             root = Path(link.task_path)
-            if (root.parent.parent != owner / "runs" or resolve_access_path(root) != root
-                    or root.is_symlink()):
+            if (not canonical_task_root(owner, root) or root.is_symlink()
+                    or validated_durable_work_path(str(owner), str(root), link.work_kind) != root):
                 return None
             inherited = root
     if inherited is not None and isinstance(attrs, dict):
