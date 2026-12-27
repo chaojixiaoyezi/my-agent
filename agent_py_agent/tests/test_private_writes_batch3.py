@@ -153,7 +153,7 @@ class TestTaskProgress:
 
         # LLM: task_progress 故障替身仅在真实 replace 调用点抛错，不执行写入；签名须随 json_io 原替换原语同步。
         # 函数用途: 模拟原子替换失败，触发产品的保旧文件与清理路径。
-        def _fail_replace(tmp, target, *, keep_mode: bool = True) -> None:
+        def _fail_replace(tmp, target, *, keep_mode, replace_once, deadline, directory_fd) -> None:
             raise OSError("replace failed")
 
         monkeypatch.setattr(json_io, "_replace_with_retry", _fail_replace)

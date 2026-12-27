@@ -23,9 +23,21 @@ from itertools import islice
 from pathlib import Path
 
 try:
-    from ..path_access_policy import NAME_ONLY, descriptor_is_at, directory_real_path, is_real_path
+    from ..path_access_policy import (
+        NAME_ONLY,
+        descriptor_is_at,
+        directory_real_path,
+        is_real_path,
+        owner_home_by_layout,
+    )
 except ImportError:  # pragma: no cover - flat layout in my_agent_plugin_api SDK
-    from .path_access_policy import NAME_ONLY, descriptor_is_at, directory_real_path, is_real_path
+    from .path_access_policy import (
+        NAME_ONLY,
+        descriptor_is_at,
+        directory_real_path,
+        is_real_path,
+        owner_home_by_layout,
+    )
 
 # dir_fd 是解释器构建能力；受管文件热路径只读取启动时的布尔结果。
 _DIR_FD_SUPPORTED = all(function in os.supports_dir_fd for function in (os.open, os.stat, os.mkdir, os.rename, os.unlink))
@@ -67,9 +79,6 @@ def _single_regular(info: os.stat_result) -> bool:
 
 def open_verified_nofollow_directory(directory: str | Path) -> int:
     target = Path(os.path.abspath(directory))
-    no_links = os.__dict__.get("O_NOFOLLOW_ANY", 0)
-    if no_links:
-        return os.open(target, os.O_RDONLY | os.O_DIRECTORY | no_links)
     o_dir = getattr(os, "O_DIRECTORY", 0)
     o_nofollow = getattr(os, "O_NOFOLLOW", 0)
     if _supports_dir_fd() and o_dir and o_nofollow:
@@ -215,28 +224,40 @@ def read_text_beneath(
     return decode(content) if content is not None else None
 
 
-# LLM: 严格只读打开复用原逐段目录和普通单链接文件校验；调用方拥有返回 fd，权限仍由原业务合同检查。
-# 函数用途: 安全打开需要 seek/fstat/分页读取的普通文件，平台能力不足不降级跟随路径。
+# LLM: 个人目录里的文件夹，命令改得到：从这个人的目录起逐级不跟链接，中途换成指向别处的链接就拒绝。
+#   数据根怎么到达都行；个人目录以外（配置、日志、网关状态）命令写不到，运维可以挪走后留一个链接，照系统的走法。
+# 函数用途: 打开私有文件所在的文件夹，返回的句柄交调用方关闭。
+def open_private_directory(directory: str | Path) -> int:
+    target = Path(os.path.abspath(directory))
+    home = owner_home_by_layout(target)
+    if home is None:
+        return os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+    return open_directory_beneath(home.parent, target.relative_to(home.parent).parts, require_dir_fd=True)
+
+
+# LLM: 边界与 open_private_directory 相同，个人目录里还要求是单链接普通文件。新建时先认准文件夹，不会在链接那头留下空文件。
+# 函数用途: 打开私有文件来读、追加或独占新建，返回的句柄交调用方关闭；验证之前不许截断。
 def open_private_regular(path: str | Path, flags: int = os.O_RDONLY) -> int:
-    """只供受管原件读、追加或独占新建。验证前不允许截断，返回的描述符交调用方关闭。"""
     if flags & os.O_TRUNC:
         raise ValueError("核验私有文件前不能截断")
     target = Path(os.path.abspath(path))
-    no_links = os.__dict__.get("O_NOFOLLOW_ANY", 0)
-    if no_links:
-        descriptor = os.open(target, flags | no_links | os.O_NONBLOCK, 0o600)
-    elif _supports_dir_fd():
-        parent = open_verified_nofollow_directory(target.parent)
+    home = owner_home_by_layout(target)
+    if home is None:
+        return os.open(target, flags | os.__dict__.get("O_BINARY", 0), 0o600)
+    if _supports_dir_fd():
+        flags &= ~os.O_NOFOLLOW
+        if not flags & os.O_CREAT and (opened := _open_regular_directly(str(target), flags)) is not None:
+            return opened[0]
+        parent = open_private_directory(target.parent)
         try:
             return _openat_file(parent, target.name, flags, 0o600)
         finally:
             os.close(parent)
-    else:
-        _portable_directory(Path(target.anchor), target.parts[1:-1], create=False)
-        descriptor = os.open(target, flags | os.__dict__.get("O_BINARY", 0), 0o600)
+    _portable_directory(home.parent, target.relative_to(home.parent).parts[:-1], create=False)
+    descriptor = os.open(target, flags | os.__dict__.get("O_BINARY", 0), 0o600)
     try:
         info = os.fstat(descriptor)
-        if not _single_regular(info) or (not no_links and not os.path.samestat(target.lstat(), info)):
+        if not _single_regular(info) or not os.path.samestat(target.lstat(), info):
             raise NoFollowPathError(f"私有文件必须是同一单链接普通文件 {target}")
         return descriptor
     except BaseException:
@@ -244,6 +265,8 @@ def open_private_regular(path: str | Path, flags: int = os.O_RDONLY) -> int:
         raise
 
 
+# LLM: 严格只读打开复用原逐段目录和普通单链接文件校验；调用方拥有返回 fd，权限仍由原业务合同检查。
+# 函数用途: 安全打开需要 seek/fstat/分页读取的普通文件，平台能力不足不降级跟随路径。
 def open_readonly_file_beneath(
     root: str | Path, relative_parts: tuple[str, ...], *,
     directory_observations: list[tuple[int, int]] | None = None,
@@ -1095,15 +1118,10 @@ def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
     target = Path(os.path.abspath(lock_path))
     if (opened := _open_lock_directly(str(target))) is not None:
         return _tightened_lock(*opened)
-    parent = target.parent
-    if _supports_dir_fd():
-        directory = open_directory_beneath(Path(target.anchor), target.parts[1:-1], create=True, require_dir_fd=True)
-        try:
-            return _tightened_lock(_open_lock_leaf(directory, target.name, exclusive=False))
-        finally:
-            os.close(directory)
-    anchor, missing = split_existing_anchor(parent)
-    return _tightened_lock(_walk_to_private_lock(anchor, (*missing, target.name)))
+    home = owner_home_by_layout(target)
+    top = target.parent if home is None else home.parent
+    anchor, missing = split_existing_anchor(top)
+    return _tightened_lock(_walk_to_private_lock(anchor, (*missing, *target.relative_to(top).parts)))
 
 
 # LLM: 缺少 dir_fd 时仍检查父链、锁叶子与打开后身份；无法承诺 POSIX 的目录替换竞态强度。
@@ -1693,6 +1711,7 @@ __all__ = [
     "open_verified_nofollow_directory",
     "list_names_beneath",
     "open_directory_beneath",
+    "open_private_directory",
     "open_private_regular",
     "open_readonly_file_beneath",
     "publish_exclusive",

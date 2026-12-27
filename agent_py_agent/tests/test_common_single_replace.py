@@ -15,13 +15,15 @@ def test_permission_failure_retains_original_error_without_extra_replace(tmp_pat
     target.write_text('original', encoding='utf-8')
     failures, sleeps = [], []
 
-    def denied(source, destination):
-        assert destination == target and stat.S_IMODE(source.stat().st_mode) == 0o600
+    def denied(source, destination, *, src_dir_fd, dst_dir_fd):
+        # 暂存件和正文只按名字在同一个已打开的文件夹里换
+        assert destination == target.name and src_dir_fd == dst_dir_fd
+        assert stat.S_IMODE((tmp_path / source).stat().st_mode) == 0o600
         error = PermissionError('own temporary replacement ' + str(len(failures)))
         failures.append(error)
         raise error
 
-    monkeypatch.setattr(Path, 'replace', denied)
+    monkeypatch.setattr(json_io.os, 'replace', denied)
     monkeypatch.setattr(json_io.time, 'sleep', sleeps.append)
     with pytest.raises(PermissionError) as caught:
         json_io.write_private_text_file_atomic_unlocked(target, 'new', replace_once=replace_once)
@@ -32,33 +34,19 @@ def test_permission_failure_retains_original_error_without_extra_replace(tmp_pat
 
 def test_omitted_default_retries_then_succeeds(tmp_path, monkeypatch):
     target, error = tmp_path / 'default.txt', PermissionError('temporary')
-    original, calls, sleeps = Path.replace, [], []
+    original, calls, sleeps = json_io.os.replace, [], []
 
-    def transient(source, destination):
+    def transient(source, destination, **folder):
         calls.append(destination)
         if len(calls) == 1:
             raise error
-        return original(source, destination)
+        return original(source, destination, **folder)
 
-    monkeypatch.setattr(Path, 'replace', transient)
+    monkeypatch.setattr(json_io.os, 'replace', transient)
     monkeypatch.setattr(json_io.time, 'sleep', sleeps.append)
     json_io.write_private_text_file_atomic_unlocked(target, 'exact\n')
-    assert calls == [target, target] and sleeps == [0.01]
+    assert calls == [target.name, target.name] and sleeps == [0.01]
     assert target.read_bytes() == b'exact\n' and list(tmp_path.glob('.*.tmp')) == []
-
-
-@pytest.mark.parametrize('explicit_default', [False, True])
-def test_default_keeps_old_monkeypatched_replacer_call_shape(tmp_path, monkeypatch, explicit_default):
-    calls = []
-
-    def old_replacer(source, target, *, keep_mode=True):
-        calls.append(keep_mode)
-        source.replace(target)
-
-    monkeypatch.setattr(json_io, '_replace_with_retry', old_replacer)
-    options = {'replace_once': False} if explicit_default else {}
-    json_io.write_private_text_file_atomic_unlocked(tmp_path / 'default.txt', 'payload', **options)
-    assert calls == [False] and (tmp_path / 'default.txt').read_text() == 'payload'
 
 
 @pytest.mark.parametrize('replace_once', [False, True])
@@ -98,10 +86,10 @@ def test_parent_creation_and_explicit_skip_keep_original_contract(tmp_path, repl
 def test_non_permission_failure_same_object_and_cleanup(tmp_path, monkeypatch, replace_once):
     target, error, sleeps = tmp_path / 'receipt.json', OSError('ordinary local IO error'), []
 
-    def failed(_source, _destination):
+    def failed(_source, _destination, **_folder):
         raise error
 
-    monkeypatch.setattr(Path, 'replace', failed)
+    monkeypatch.setattr(json_io.os, 'replace', failed)
     monkeypatch.setattr(json_io.time, 'sleep', sleeps.append)
     with pytest.raises(OSError) as caught:
         json_io.write_private_text_file_atomic_unlocked(target, 'payload', replace_once=replace_once)

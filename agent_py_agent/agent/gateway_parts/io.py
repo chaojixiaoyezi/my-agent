@@ -866,7 +866,7 @@ def _read_json_dict_unlocked_report(
     after: os.stat_result | None = None
     raw_text = ""
     try:
-        fd = nofollow_fs.open_private_regular(path)
+        fd = nofollow_fs.open_private_regular(path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
     except FileNotFoundError:  # absent: missing target JSON yields empty baseline unless require_existing
         if require_existing:
             raise FileNotFoundError(path) from None

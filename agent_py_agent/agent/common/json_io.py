@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
+from ..path_access_policy import owner_home_by_layout
 from . import cache_freshness, settled_files, step_looks, text_file_window
 from .cache_freshness import cache_stat_signature
 from .fast_dataclass import fast_frozen
@@ -32,9 +33,9 @@ from .nofollow_fs import (
     descriptor_is_at,
     ensure_private_dir,
     open_directory_beneath,
+    open_private_directory,
     open_private_lock_at_path_tightened,
     open_private_regular,
-    open_verified_nofollow_directory,
     read_bytes_beneath,
 )
 from .value_parsing import decode_json_document
@@ -92,20 +93,31 @@ def _write_all_bytes(descriptor: int, data: bytes) -> None:
         view = view[written:]
 
 
+# 函数用途: 补齐私有文件所在的文件夹；个人目录里从这个人的目录起逐级不跟链接，别处照旧。
+def _ensure_private_parent(ensure_parent: Callable, parent: Path) -> None:
+    home = owner_home_by_layout(parent)
+    if home is None:
+        ensure_parent(parent)
+        return
+    ensure_parent(home.parent)
+    ensure_parent(parent, canonical_root=home.parent)
+
+
 @contextmanager
 def _private_parent(path: Path, ensure_parent: Callable | None = None):
+    folder = Path(os.path.abspath(path.parent))
     if os.name == "nt":
-        if ensure_parent is not None and not path.parent.exists():
-            ensure_parent(path.parent, canonical_root=path.absolute().anchor)
+        if ensure_parent is not None and not folder.exists():
+            _ensure_private_parent(ensure_parent, folder)
         yield None
         return
     try:
-        parent = open_verified_nofollow_directory(path.parent)
-    except FileNotFoundError:  # absent: 只在原写入口允许建目录时沿无链接父链补齐。
+        parent = open_private_directory(folder)
+    except FileNotFoundError:  # absent: 文件夹还没建，只有允许建的写入口才补齐。
         if ensure_parent is None:
             raise
-        ensure_parent(path.parent, canonical_root=path.absolute().anchor)
-        parent = open_verified_nofollow_directory(path.parent)
+        _ensure_private_parent(ensure_parent, folder)
+        parent = open_private_directory(folder)
     try:
         yield parent
     finally:
@@ -878,9 +890,13 @@ def append_private_jsonl_records_unlocked(
 # 函数用途: 与 store_messages._seal_torn_jsonl_tail 同算法封住崩溃残尾；按大小预记偏移的调用方须先封再量。
 def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int, Path | None, int], None] | None = None) -> str:
     try:
-        handle = os.fdopen(open_private_regular(path, os.O_RDWR), "r+b", buffering=0)
+        handle = os.fdopen(open_private_regular(path, os.O_RDWR | _O_NOFOLLOW), "r+b", buffering=0)
     except FileNotFoundError:  # absent: 首次追加还没有正文，无需检查残尾。
         return ""
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.EINVAL} and path.is_symlink():
+            return ""
+        raise
     with handle:
         size = os.fstat(handle.fileno()).st_size
         handle.seek(max(size - 1, 0))
@@ -1268,16 +1284,6 @@ def _append_segmented_capped_unlocked(path: Path, record, *, max_records: int, a
             operation()
         else:
             write_commit(operation)
-
-
-# LLM: 出生即 0600（os.open 的 mode 不靠 umask 保证）；并发下目标已存在时直接返回，由收紧步骤处理权限。
-# 函数用途: 确保私有追加的目标文件存在，新建时权限为 0600。
-def _ensure_private_file(path: Path) -> None:
-    try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return
-    os.close(descriptor)
 
 
 # LLM: 只收紧不放松：比 0600 宽（group/other 任一位）才 chmod；失败只放弃收紧，不抛给调用方。
@@ -1725,7 +1731,7 @@ def _sync_parent_directory(path: Path) -> None:
     if os.name == "nt":
         return
     parent_str = os.path.abspath(os.fspath(path.parent))
-    descriptor = open_verified_nofollow_directory(parent_str)
+    descriptor = os.open(parent_str, os.O_RDONLY | _O_DIRECTORY)
     try:
         os.fsync(descriptor)
     finally:

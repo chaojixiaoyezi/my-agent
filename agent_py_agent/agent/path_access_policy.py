@@ -1009,22 +1009,33 @@ def data_root_from_boundary(boundary: object) -> Path | None:
     return agent_home_root_for_owner(owner_home) if owner_home else None
 
 
-# LLM: 识别规范 owners/local/<uid>（含 main）、local/users/<uid>及 providers/<p>/<users|groups>/<id>，
-#   只做路径运算、不读文件；调用方传已 resolve 的路径与数据根。改布局时两处一起改（守卫用例在 test_host_managed_store_access）。
+# LLM: 规范布局只写在这里：owners/local/<uid>（含 main）、local/users/<uid>、providers/<p>/<users|groups>/<id>。
+#   守卫用例在 test_host_managed_store_access。
+# 函数用途: owners 之下的各段（已 casefold）里，前几段正好是一个人的目录；不是任何人的目录返回 0。
+def _owner_home_depth(parts: tuple[str, ...]) -> int:
+    if len(parts) >= 3 and parts[:2] == ("local", "users"):
+        return 3
+    if len(parts) >= 2 and parts[0] == "local" and parts[1]:
+        return 2
+    return 4 if len(parts) >= 4 and parts[0] == "providers" and parts[2] in {"users", "groups"} else 0
+
+
+# LLM: 只做路径运算、不读文件；调用方传已 resolve 的路径与数据根。
 #   比较大小写无关（见 _relative_folded），返回值取输入路径自己的写法。
 # 函数用途: 从规范布局反推一个路径所在的 owner home；不在任何 owner home 里返回 None。
 def owner_home_containing(path: Path, agent_home_root: Path) -> Path | None:
     parts = _relative_folded(path, agent_home_root / "owners")
-    if parts is None:
-        return None
-    depth = 0
-    if len(parts) >= 3 and parts[:2] == ("local", "users"):
-        depth = 3
-    elif len(parts) >= 2 and parts[0] == "local" and parts[1]:
-        depth = 2
-    elif len(parts) >= 4 and parts[0] == "providers" and parts[2] in {"users", "groups"}:
-        depth = 4
+    depth = 0 if parts is None else _owner_home_depth(parts)
     return _prefix_of(path, parts, depth) if depth else None
+
+
+# 函数用途: 手上没有数据根时，只凭布局从绝对路径里认出个人目录，不碰磁盘；个人目录以外返回 None。
+def owner_home_by_layout(path: Path) -> Path | None:
+    folded = tuple(part.casefold() for part in path.parts)
+    for index, part in enumerate(folded, start=1):
+        if part == "owners" and (depth := _owner_home_depth(folded[index:])):
+            return Path(*path.parts[:index + depth])
+    return None
 
 
 # 对外入口也接受 resolve 后仍保留目录别名的路径。策略内部已统一映射，直接使用同一份规范路径判据。
@@ -2043,6 +2054,7 @@ __all__ = [
     "host_managed_store_resolved",
     "inheritable_declared_work_roots",
     "normalize_path_access_mode",
+    "owner_home_by_layout",
     "owner_home_containing",
     "path_scope_regime",
     "staging_relative_locations",

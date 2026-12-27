@@ -277,9 +277,9 @@ def test_unlocked_jsonl_preserves_original_bytes_permissions_and_does_not_lock(t
 
 def test_unlocked_append_keeps_original_error_object(tmp_path, monkeypatch):
     error = PermissionError("physical")
-    def reject(path):
+    def reject(path, flags):
         raise error
-    monkeypatch.setattr(json_io, "_ensure_private_file", reject)
+    monkeypatch.setattr(json_io, "open_private_regular", reject)
     with pytest.raises(PermissionError) as caught:
         json_io.append_private_text_unlocked(tmp_path / "log", "line\n")
     assert caught.value is error

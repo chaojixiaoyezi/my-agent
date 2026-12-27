@@ -17,7 +17,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import TypeVar
 
-from ..path_access_policy import is_real_path, owner_home_containing
+from ..path_access_policy import is_real_path, owner_home_by_layout
 from .nofollow_fs import NoFollowPathError
 from .settled_files import (
     kind_now,
@@ -356,10 +356,8 @@ def path_chain(target: Path, *, fresh: bool = False, root: Path | None = None) -
 def require_owner_directory(directory: Path) -> Path | None:
     """部署根可以经链接到达。只在个人目录内拒绝换链，即使链接仍指向原件。"""
     target = directory.absolute()
-    for index, part in enumerate(target.parts):
-        if part.casefold() == "owners" and (home := owner_home_containing(target, Path(*target.parts[:index]))):
-            break
-    else:
+    home = owner_home_by_layout(target)
+    if home is None:
         return None
     if is_real_path(target):
         return home
