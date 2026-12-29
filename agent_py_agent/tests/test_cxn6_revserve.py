@@ -19,6 +19,11 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     ensure_owner_home,
     home_paths_with_owner,
 )
+from agent_py_agent.agent.user_space.run_workspace import (
+    EnsureRunWorkspaceRequest,
+    ensure_run_workspace,
+)
+from agent_py_agent.cli.resume_loop import _load_task_facts
 from agent_py_agent.tests import test_storage_wiring as wiring
 from agent_py_agent.tests.test_fr_monitor_run_pack import R1208, _store
 from agent_py_agent.tests.test_storage_enabled import _finish, _seed
@@ -79,3 +84,26 @@ def test_handoff_keeps_display_pages_readable(tmp_path, monkeypatch, capsys):
                                   input=json.dumps(records), text=True, capture_output=True, check=True, timeout=90)
             seen[release[:9]] = proc.stdout.splitlines()
     assert seen == {r[:9]: ["local local", "feishu feishu"] for r in releases}
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="手动续跑把数据根链接下的本人任务误判为不存在")
+def test_resume_through_linked_data_root(tmp_path, channel):
+    actual = tmp_path.resolve() / "disk"
+    actual.mkdir()
+    entry = tmp_path / "data"
+    entry.symlink_to(actual, target_is_directory=True)
+    base = ensure_my_agent_home(entry)
+    who = OwnerIdentity.local_main() if channel == "local" else OwnerIdentity.provider_user("feishu", "ou_monitor")
+    home = home_paths_with_owner(base, ensure_owner_home(base.root, who))
+    agent = SimpleNamespace(home_paths=home)
+    paths = ensure_run_workspace(EnsureRunWorkspaceRequest(
+        home=home.owner_home_dir, template="runs/{date}/letter", task_name="来信", user_prompt="整理来信",
+        task_id="letter", run_id="run-letter", request_id="request-letter",
+        owner_id=home.owner_id, owner_home=str(home.owner_home_dir),
+    ))
+    alias = entry / paths.root.relative_to(actual)
+    if not alias.samefile(paths.root) or _load_task_facts(agent, str(paths.root))["task_id"] != "letter":
+        pytest.fail("原目录未就绪")
+    facts = _load_task_facts(agent, str(alias))
+    assert facts and facts["task_id"] == "letter"
