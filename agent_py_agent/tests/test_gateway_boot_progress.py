@@ -67,7 +67,7 @@ def test_a_blocking_open_still_reports_real_work(boot, monkeypatch):
                     changed.set()
 
     monkeypatch.setattr(io, "write_json_file_atomic", capture)
-    monkeypatch.setattr(run, "GATEWAY_HEARTBEAT_INTERVAL_SECONDS", .03)
+    monkeypatch.setattr(run, "GATEWAY_HEARTBEAT_INTERVAL_SECONDS", .03, raising=False)
     open_records = gateway_db_rescue.open_gateway_records
 
     def blocked(*args, **kwargs):

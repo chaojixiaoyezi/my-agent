@@ -103,6 +103,9 @@ def test_child_wait_uses_last_change_not_pulse_time(job, moving, monkeypatch):
         assert len(job.births) == 2 and len(job.stops) == 1 and job.stops[0][0] == 120
     else:
         assert len(job.births) == 1 and not job.stops
+        # 上一轮检查安排的重启迟到，也不能打断刚开门的网关。
+        assert not sv.restart_gateway(job.monitor)
+        assert len(job.births) == 1 and not job.stops
 
 
 def test_frozen_manual_start_expires_120_after_last_work(job):
@@ -121,6 +124,7 @@ def test_dead_child_cannot_extend_its_wait(job):
     job.progress(cpu_seconds=999)
     sv._run_health_check(job.monitor, 2)
     assert len(job.births) == 2
+    assert job.stops[0][1]["expected_identity"] == job.identity
 
 
 def test_manual_restart_between_supervisor_lookup_and_spawn_wins_once(job, monkeypatch):
