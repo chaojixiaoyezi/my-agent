@@ -199,3 +199,67 @@ def test_refused_snapshot_only_skips_the_prefix(tmp_path, channel, caplog):
     caplog.clear()
     assert ask() == home
     assert "PERSONA_PREFIX_REFUSED" not in caplog.text
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_gateway_root_uses_current_directory_identity(tmp_path, monkeypatch, n):
+    from agent_py_agent.agent import owner_activity_index as activity
+    from agent_py_agent.agent.common import step_looks
+
+    root = activity._default_gateway_root_for_home(tmp_path)
+    root.mkdir(parents=True)
+    (root / "history.jsonl").write_bytes(b'{"status":"done"}\n' * n)
+    calls = []
+
+    def count(func):
+        def counted(*args, **kwargs):
+            calls.append(func.__name__)
+            return func(*args, **kwargs)
+        return counted
+
+    with step_looks.one_step():
+        assert activity._gateway_root_for_home(tmp_path) == root
+        with monkeypatch.context() as watch:
+            for name in ("lstat", "stat", "open", "close"):
+                watch.setattr(os, name, count(getattr(os, name)))
+            assert activity._gateway_root_for_home(tmp_path) == root
+            assert activity._gateway_root_for_home(tmp_path) == root
+        print(n, "gateway", calls)
+        moved = root.with_name("moved")
+        root.rename(moved)
+        assert activity._gateway_root_for_home(tmp_path) is None
+        root.symlink_to(moved, target_is_directory=True)
+        assert activity._gateway_root_for_home(tmp_path) == moved
+        root.unlink()
+        root.mkdir()
+        assert activity._gateway_root_for_home(tmp_path) == root
+    if hasattr(os, "O_NOFOLLOW_ANY"):
+        assert len(calls) <= 6
+
+
+@pytest.mark.parametrize("scope", ["owners/local/main", "owners/providers/feishu/users/u"])
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_raw_json_reuses_verified_size(tmp_path, scope, monkeypatch, n):
+    from agent_py_agent.agent.common import json_io
+
+    path = tmp_path / scope / "state.json"
+    path.parent.mkdir(parents=True)
+    raw = json.dumps({"text": "a" * n}).encode()
+    path.write_bytes(raw)
+    calls = []
+    original = os.fstat
+
+    def observed(fd):
+        calls.append(fd)
+        return original(fd)
+
+    with monkeypatch.context() as watch:
+        watch.setattr(os, "fstat", observed)
+        assert json_io._read_raw_file_bytes(path) == raw
+    print(scope, n, "raw fstat", len(calls))
+    assert len(calls) == 1
+    path.write_bytes(b"{}")
+    assert json_io._read_raw_file_bytes(path) == b"{}"
+    os.link(path, path.with_suffix(".copy"))
+    with pytest.raises(nofollow_fs.NoFollowPathError):
+        json_io._read_raw_file_bytes(path)

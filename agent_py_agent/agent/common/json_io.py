@@ -29,11 +29,13 @@ from .fast_dataclass import fast_frozen
 from .home_paths import canonical_task_root
 from .nofollow_fs import (
     NoFollowPathError,
+    _read_descriptor,
     descriptor_is_at,
     ensure_private_dir,
     open_directory_beneath,
     open_private_directory,
     open_private_lock_at_path_tightened,
+    open_private_observed,
     open_private_regular,
     private_directory,
     read_bytes_beneath,
@@ -59,21 +61,9 @@ _CASE_INSENSITIVE_DEVS: dict[int, bool] = {}
 
 
 def _read_raw_file_bytes(path: str | os.PathLike[str]) -> bytes:
-    descriptor = open_private_regular(path)
+    descriptor, opened = open_private_observed(path, os.O_RDONLY)
     try:
-        size = int(os.fstat(descriptor).st_size)
-        if size > 0:
-            first = os.read(descriptor, size + 1)
-            if len(first) == size:
-                return first
-            chunks = [first] if first else []
-        else:
-            chunks = []
-        while True:
-            chunk = os.read(descriptor, 65536)
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
+        return _read_descriptor(descriptor, None, expected=(opened or os.fstat(descriptor)).st_size)
     finally:
         os.close(descriptor)
 
