@@ -247,7 +247,7 @@ class OlderDataPass:
         parts: tuple[_Part, ...] = (_needed_to_answer, _the_rest)
         # 同一人的两轮共用一个库。先交回前半轮的冷快照，后半轮才能写入并回填。
         waiting = {_needed_to_answer: deque(people), _the_rest: deque()}
-        long_ones, left, kinds, in_hand = set(), [], [], set()
+        long_ones, completed, ready, kinds = set(), set(), set(), []
         self._tell(f"status=before_opening people={len(people)} at_most_seconds={_BEFORE_OPENING_SECONDS}")
 
         def leaving() -> bool:
@@ -261,32 +261,25 @@ class OlderDataPass:
 
         def work_off() -> None:
             while not leaving() and (one := next_one()) is not None:
-                in_hand.add(one)
                 until = math.inf if one in long_ones else time.monotonic() + _FIRST_TURN_SECONDS
                 finished = self._take_over(one, lambda until=until: leaving() or time.monotonic() >= until, kinds.append)
-                in_hand.discard(one)  # 先放下再排回去：排回去以后别的线程马上可能拿走，那时再擦就擦掉了它的
                 if finished is False and not leaving():
                     long_ones.add(one)
                     waiting[one[1]].append(one[0])
                     continue
-                if not finished:
-                    left.append(one)
+                if finished:
+                    completed.add(one)
+                    if one[1] is _the_rest and (one[0], _needed_to_answer) in completed:
+                        ready.add(one[0])
                 if one[1] is _needed_to_answer:
                     waiting[_the_rest].append(one[0])
-
-        # 函数用途: 此刻还没转完的活：排着的、没转成的、正在手上的。
-        def not_finished() -> list[_Work]:
-            pending = [*((home, part) for part in parts for home in waiting[part].copy()), *in_hand.copy()]
-            # 到点交接时，前半轮还在排队或手上的人，后半轮也要一并交给后台。
-            return [*pending, *left.copy(), *((home, _the_rest) for home, part in pending if part is _needed_to_answer)]
 
         at_once = min(_PEOPLE_AT_ONCE_COUNT, max(1, (os.process_cpu_count() or 1) // 4))
         hands = DurableDaemonThreadPoolExecutor(at_once, thread_name_prefix="older-data")
         working = [hands.submit(work_off) for _ in range(at_once)]
         try:
             while wait(working, timeout=_LOOK_AGAIN_SECONDS).not_done and not leaving():
-                ready = len(people) - len({home for home, _part in not_finished()})
-                checkpoint(f"正在把旧版留下的数据接进数据库：{len(people)} 个人里转完了 {ready} 个，一共接好了 {len(kinds)} 类")
+                checkpoint(f"正在把旧版留下的数据接进数据库：{len(people)} 个人里转完了 {len(ready)} 个，一共接好了 {len(kinds)} 类")
         finally:
             stop.set()
             finished, stuck = wait(working, timeout=_LAST_PIECE_SECONDS)
@@ -296,8 +289,9 @@ class OlderDataPass:
             _LOGGER.error("OLDER_DATA_PASS_BROKE reason=%s", type(error).__name__, exc_info=error)
         if stuck:
             _LOGGER.error("OLDER_DATA_PASS_STUCK threads=%d", len(stuck))
-        # 没回来的线程手上那一样也算没转完，后台再转一次：它后来真转完了，再转就只是看一眼。
-        self._left = deque(sorted(not_finished(), key=lambda one: parts.index(one[1])))
+        # 只取一次成功快照。收尾时线程仍能从第一轮转入第二轮，分开复制队列会漏掉正在交接的活。
+        done = completed.copy()
+        self._left = deque(one for one in _all_work(people) if one not in done)
         self._all_listed = self._all_listed and not broken  # 有人转到哪里说不清，下次启动再看一遍
         if not self._left and not kept_files.originals_waiting():
             self._note_done(_EVERYBODY_DONE)

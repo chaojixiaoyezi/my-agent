@@ -4,7 +4,10 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+from collections import Counter, deque
+from concurrent.futures import wait
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,4 +69,79 @@ def test_later_work_cannot_invalidate_the_same_owners_cold_read(tmp_path, monkey
         with closing(sqlite3.connect(database)) as db:
             assert db.execute("SELECT created_at FROM runtime_events WHERE seq=1").fetchone()[0] == n
     finally:
+        kept_files.close_connections(gateway)
+
+
+@pytest.mark.parametrize("first,n", [("local", 1000), ("feishu", 10000)])
+def test_stuck_worker_finishes_at_handover_without_losing_any_stage(tmp_path, monkeypatch, first, n):
+    owners, gateway = tmp_path / "owners", tmp_path / "gateway"
+    gateway.mkdir()
+    main = owners / "local/main"
+    people = [owners / f"providers/feishu/users/ou_{i}" for i in range(n - 1)]
+    people.insert(0 if first == "local" else 1, main)
+    blocked, release = threading.Event(), threading.Event()
+    counts, copied, progress = Counter(), [], []
+    clock = SimpleNamespace(now=0., workers=[])
+    clock.monotonic = lambda: clock.now
+
+    def stage(name):
+        def work(home):
+            counts[home, name] += 1
+            yield
+            if home == people[0] and name == "first":
+                blocked.set()
+                assert release.wait(20)
+        return work
+
+    def advance(futures, timeout):
+        assert blocked.wait(5)
+        if timeout == migration._LAST_PIECE_SECONDS:
+            clock.workers = futures
+            clock.now += timeout
+        elif clock.now < 130:
+            clock.now += timeout
+        else:
+            clock.now = migration._BEFORE_OPENING_SECONDS
+        return wait(futures, timeout=0)
+
+    class Queue(deque):
+        def copy(self):
+            if not clock.workers:
+                copied.append(len(self))
+            return super().copy()
+
+    class Snapshot(set):
+        def copy(self):
+            # 最后一份集合快照恰好在首人交回前半轮之后，旧实现已复制完两条排队队列。
+            if clock.workers:
+                release.set()
+                assert not wait(clock.workers, timeout=5).not_done
+            return super().copy()
+
+    monkeypatch.setattr(migration, "deque", Queue)
+    monkeypatch.setattr(migration, "set", Snapshot, raising=False)
+    monkeypatch.setattr(migration, "time", clock)
+    monkeypatch.setattr(migration, "wait", advance)
+    monkeypatch.setattr(migration, "_PEOPLE_AT_ONCE_COUNT", 1)
+    monkeypatch.setattr(migration, "_needed_to_answer", stage("first"))
+    monkeypatch.setattr(migration, "_the_rest", stage("rest"))
+    monkeypatch.setattr(migration.OlderDataPass, "_people", lambda self, stop: people)
+    monkeypatch.setattr(migration.OlderDataPass, "_old_locks", staticmethod(stage("locks")))
+    kept_files.declare_writable_process()
+    try:
+        transfer = migration.OlderDataPass(gateway, owners, main, print)
+        transfer.before_opening(progress.append)
+        remaining = len(transfer._left)
+        transfer.run(threading.Event())
+        kept_files.close_connections(gateway)
+        again = migration.OlderDataPass(gateway, owners, main, print)
+        assert again._is_done(migration._EVERYBODY_DONE) and again._is_done(migration._LOCKS_DONE)
+        again.before_opening(progress.append)
+        again.run(threading.Event())
+        print("用户", n, "轮次", len(progress), "进度复制条数", sum(copied), "交接", remaining, "总执行", counts.total())
+        assert (counts[people[0], "rest"], remaining, counts.total()) == (1, 2 * n - 1, 3 * n)
+        assert all(counts[p, name] == 1 for p in people for name in ("first", "rest", "locks"))
+        assert len(progress) == 260 and sum(copied) == 0
+    finally:
+        release.set()
         kept_files.close_connections(gateway)
