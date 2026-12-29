@@ -1108,6 +1108,7 @@ class SubAgentPersistenceService:
             with locked_json_path(_canonical_state_guard_path(self.workspace, task)):
                 if self.load(task.id).state_revision == task.state_revision:
                     self.run_index.exclude_supply_failures([(task.id, stamp)])
+        # keep: SUPPLY_REVIEW_DEFERRED 保留未核实的原运行，下次巡检仍能复查。
         except (OSError, ValueError, TypeError, KeyError) as exc:
             logging.getLogger(__name__).warning("SUPPLY_REVIEW_DEFERRED run_id=%s error=%s", task.id, exc)
 
