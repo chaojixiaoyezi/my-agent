@@ -6,14 +6,21 @@ from pathlib import Path
 from ..common.step_looks import once
 from ..path_access_policy import PathAccessPolicy, _normalized_root
 from ..user_space.owner_access import resolve_owner_scope_and_access
-from ..user_space.owner_policy import resolve_effective_owner_policy
+from ..user_space.owner_policy import _read_permissions_snapshot_at, resolve_effective_owner_policy
 from ._agents_contract_fields import AgentsContractError
 from .agents_source_repository import AgentsSourceRepository
 
 
-# LLM: 静态normal owner-wall只供repository构造核owner/home，不能替代原path_policy_provider；file_commit仍只来自受信组合根。
+# 本人目录内的原件由同一条 owner 墙裁决。目录外的声明仍逐次读取完整策略。
 # 函数用途: 装配可恢复的owner来源服务；真实本地访问与URL许可仍逐次复核，构造不读取来源正文或发网络请求。
 def build_agents_source_repository(agent, *, file_commit=None):
+    home = agent.home_paths
+
+    def check_owner_permissions(for_load):
+        report = _read_permissions_snapshot_at(home.owner_permissions_json, once_per_step=for_load).report
+        if report.load_error is not None or agent.home_paths.owner_home_dir != home.owner_home_dir:
+            raise AgentsContractError("AGENTS_SOURCE_PERMISSION_REVOKED", "locator")
+
     # LLM: 复用原owner/full-access裁决，不以source配置或构造时的策略快照扩大目录权限。
     # 函数用途: 为本次来源访问读取同一宿主的最新正常路径权限。
     def path_policy():
@@ -53,6 +60,7 @@ def build_agents_source_repository(agent, *, file_commit=None):
 
     from .agents_source_options import AgentsSourceOptions
     options = AgentsSourceOptions(file_commit=file_commit, path_policy_provider=path_policy,
+                                  check_owner_permissions=check_owner_permissions,
                                   enabled=lambda: agent.config.agents_source_enabled is True,
                                   network_enabled=lambda: agent.config.agents_source_network_enabled is True,
                                   url_allowed=url_allowed)

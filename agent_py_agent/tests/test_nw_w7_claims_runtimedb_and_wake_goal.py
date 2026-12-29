@@ -26,7 +26,7 @@ from agent_py_agent.agent.concurrency.interrupt import (
     is_interrupted,
     register_interruptible,
 )
-from agent_py_agent.agent.conversation import FakeDeliveryService, store_tasks
+from agent_py_agent.agent.conversation import FakeDeliveryService, store_io, store_tasks
 from agent_py_agent.agent.conversation.background_goal import (
     GoalContinuationDependencies,
     continue_goal_after_report,
@@ -1325,18 +1325,20 @@ def real_goal_io_boundary(tmp_path: Path, monkeypatch):
 
 
 def _inject_path_read_error(monkeypatch, target: Path, *, persistent: bool = False) -> dict[str, int]:
-    original = Path.read_text
+    original = store_io.read_private_text
     counts = {"reads": 0, "errors": 0}
 
-    def read(path: Path, *args, **kwargs):
+    def read(path: Path) -> str:
         if path == target:
             counts["reads"] += 1
             if persistent or counts["errors"] == 0:
                 counts["errors"] += 1
                 raise OSError(errno.EIO, "simulated record read error")
-        return original(path, *args, **kwargs)
+        return original(path)
 
-    monkeypatch.setattr(Path, "read_text", read)
+    # 任务和目标各在自己的模块里读，同一个读口两处都换。
+    for module in (store_io, store_tasks):
+        monkeypatch.setattr(module, "read_private_text", read)
     return counts
 
 
@@ -1478,15 +1480,15 @@ def test_ensure_goal_ambiguity_not_retried_and_persistent_goal_io_fail_closed(
     goal_path.write_text(json.dumps(goals_doc), encoding="utf-8")
 
     ambiguity_reads = {"reads": 0}
-    original_read = Path.read_text
+    original_read = store_io.read_private_text
 
-    def count_goal_reads(path: Path, *args, **kwargs):
+    def count_goal_reads(path: Path) -> str:
         if path == goal_path:
             ambiguity_reads["reads"] += 1
-        return original_read(path, *args, **kwargs)
+        return original_read(path)
 
     with monkeypatch.context() as patched:
-        patched.setattr(Path, "read_text", count_goal_reads)
+        patched.setattr(store_io, "read_private_text", count_goal_reads)
         assert (
             ensure_goal_progress_continuation(
                 agent,
@@ -1689,17 +1691,17 @@ def test_scheduled_workflow_single_stat_eio_completes_task_and_guards_missing_or
     with store_tasks._TASK_LINK_CACHE_LOCK:
         store_tasks._TASK_LINK_CACHE.pop(str(active_path), None)
 
-    original_read_text = Path.read_text
+    original_read = store_tasks.read_private_text
     read_fault = {"faults": 0}
 
-    def fault_once_read(self: Path, *args, **kwargs) -> str:
-        if read_fault["faults"] == 0 and self.resolve() == active_path:
+    def fault_once_read(path: Path) -> str:
+        if read_fault["faults"] == 0 and path.resolve() == active_path:
             read_fault["faults"] += 1
             raise OSError(errno.EIO, "simulated record read error")
-        return original_read_text(self, *args, **kwargs)
+        return original_read(path)
 
     with monkeypatch.context() as patched:
-        patched.setattr(Path, "read_text", fault_once_read)
+        patched.setattr(store_tasks, "read_private_text", fault_once_read)
         with pytest.raises(DataCorruptionError):
             store.tasks.update_status(
                 {

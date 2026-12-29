@@ -1,8 +1,7 @@
-"""审计 #16(part E,medium/稳定)真测:append-only 台账有界化(background_jobs 登记)。
+"""审计 #16(part E,medium/稳定)真测:append-only 台账有界化。
 
-shell._record_background_job 原裸 open('a') 纯 append,后台任务越登记越多永不回收 → 长跑
-workspace 该 registry.jsonl 无界涨。改走 append_private_jsonl_capped:读-改-写持同一把锁,追加后只留
-最近 N 条。真写远超上限条数 + 并发写 + 损坏行,断言封顶/留最近/丢最旧/不撕行/容错。
+append_private_jsonl_capped:读-改-写持同一把锁,追加后只留最近 N 条。
+真写远超上限条数 + 并发写 + 损坏行,断言封顶/留最近/丢最旧/不撕行/容错。
 """
 
 from __future__ import annotations
@@ -51,19 +50,6 @@ def test_capped_append_concurrent_no_torn_lines(tmp_path: Path) -> None:
         t.join()
     recs = read_jsonl_objects(p)  # 若读-改-写竞态会丢记录或撕行
     assert len(recs) == 800  # 8*100 全部完整落盘,无撕行无丢失(< 5000 上限不裁剪)
-
-
-def test_record_background_job_caps_registry(tmp_path: Path) -> None:
-    from agent_py_agent.agent.tooling import shell
-
-    jobs = tmp_path / ".background_jobs"
-    jobs.mkdir()
-    n = shell._MAX_BACKGROUND_JOB_RECORD_COUNT + 200
-    for i in range(n):
-        shell._record_background_job(jobs, pid=1000 + i, command=f"cmd {i}", log_path=tmp_path / f"{i}.log")
-    recs = read_jsonl_objects(jobs / "registry.jsonl")
-    assert len(recs) == shell._MAX_BACKGROUND_JOB_RECORD_COUNT  # 登记台账封顶
-    assert recs[-1]["pid"] == 1000 + n - 1  # 最近的后台任务在册
 
 
 def test_segmented_capped_append_writes_constant_bytes_at_capacity(tmp_path, monkeypatch):
@@ -243,23 +229,18 @@ def test_segmented_rotation_reserves_exact_physical_peak_and_settles_all_paths(t
     assert read_jsonl_objects(path) == [{"n": 1}, {"n": 2}, {"n": 3}]
 
 
-def test_shell_registry_rotates_from_legacy_and_reads_exact_recent_rows(tmp_path, monkeypatch):
-    from agent_py_agent.agent.tooling import shell
-
-    monkeypatch.setattr(shell, "_MAX_BACKGROUND_JOB_RECORD_COUNT", 3)
-    jobs = tmp_path / ".background_jobs"
+def test_segmented_capped_append_rotates_from_legacy_and_reads_exact_recent_rows(tmp_path):
+    jobs = tmp_path / "ledger"
     jobs.mkdir()
     registry = jobs / "registry.jsonl"
     registry.write_text('{"pid":1,"command":"legacy"}\n', encoding="utf-8")
 
     for pid in range(2, 8):
-        shell._record_background_job(jobs, pid, f"command {pid}", tmp_path / f"{pid}.log",
-                                     session_id=f"session-{pid}", process_pid=pid + 100)
+        append_private_jsonl_capped(registry, {"pid": pid, "session_id": f"session-{pid}"}, max_records=3, segmented=True)
         expected = list(range(max(1, pid - 2), pid + 1))
         rows = read_jsonl_objects(registry)
         assert [row["pid"] for row in rows] == expected
         assert rows[-1]["session_id"] == f"session-{pid}"
-        assert rows[-1]["process_pid"] == pid + 100
 
     assert (jobs / ".registry.jsonl.capped-state").is_file()
     assert (jobs / ".registry.jsonl.capped-previous").is_file()

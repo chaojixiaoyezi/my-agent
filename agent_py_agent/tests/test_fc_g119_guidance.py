@@ -19,6 +19,7 @@ from agent_py_agent.agent.conversation.observation_index import (
     export_observations_to_files,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.gateway_parts import older_data_pass
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
@@ -693,6 +694,9 @@ finally:
             o_pending.observation_id,
             out["o_new"],
         ]
+        # 旧版留下的过渡空锁不在接管时收，网关开门以后逐户收走。
+        for _ in older_data_pass._clear_old_locks(owner, owner / "workspace/runtime/services/gateway"):
+            pass
         _assert_no_migrated_files_or_small_dbs(tmp_path, conv_root)
     finally:
         kept_files.close_connections(owner, scope="user")

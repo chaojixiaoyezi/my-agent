@@ -296,8 +296,8 @@ def test_recovery_after_only_moving_main_preserves_original_wal(legacy_store, mo
     original = rebuild.os.replace
 
     # 函数用途: 在第一笔不可逆换名前的 journal 已提交后，模拟只移动了主文件。
-    def interrupt(source, target):
-        original(source, target)
+    def interrupt(source, target, **folder):
+        original(source, target, **folder)
         if source == db and ".bak-" in Path(target).name:
             raise SimulatedCrash("main moved")
 

@@ -154,12 +154,19 @@ def test_background_immediate_failure_is_not_reported_started(tmp_path):
     assert "startup-boom" in payload["output_tail"]
 
 
-def test_background_records_registry(tmp_path):
-    _owned_shell(tmp_path).execute({"command": "echo hi", "run_in_background": True})
-    registry = tmp_path / ".background_jobs" / "registry.jsonl"
-    assert registry.exists()
-    row = json.loads(registry.read_text(encoding="utf-8").splitlines()[0])
-    assert row["pid"] > 0 and "hi" in row["command"]
+def test_background_start_writes_nothing_into_the_writable_workspace(tmp_path):
+    """工作区里的命令能把任何目录换成链接。宿主启动后台任务时不往那里登记，也就不会顺着链接写到别人家里。"""
+    workspace, elsewhere = tmp_path / "workspace", tmp_path / "elsewhere"
+    workspace.mkdir()
+    elsewhere.mkdir()
+    (workspace / ".background_jobs").symlink_to(elsewhere, target_is_directory=True)
+
+    res = _owned_shell(workspace).execute({"command": "echo started; sleep 1", "run_in_background": True})
+
+    assert res.ok
+    assert Path(json.loads(res.output)["output_file"]).is_file()
+    assert list(elsewhere.iterdir()) == []
+    assert [entry.name for entry in workspace.iterdir()] == [".background_jobs"]
 
 
 def test_wants_background_param_forms():

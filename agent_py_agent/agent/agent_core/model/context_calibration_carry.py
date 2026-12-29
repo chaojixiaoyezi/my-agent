@@ -83,6 +83,10 @@ def record_owner_ratio(agent: object, key: str, raw_tokens: int, provider_tokens
 def _says_the_same(known: dict[str, object] | None, entry: dict[str, object]) -> bool:
     if known is None or entry["observed_at"] - float(known.get("observed_at") or 0.0) >= _REFRESH_SECONDS:
         return False
+    # 两次都只用 50% 下限时，最小样本量保证奇数取整误差也在原来的 1% 以内。
+    if known["raw_estimated_tokens"] >= MIN_CARRY_RAW_TOKENS and all(
+            row["provider_input_tokens"] * 2 <= row["raw_estimated_tokens"] for row in (known, entry)):
+        return True
     before = known["provider_input_tokens"] * entry["raw_estimated_tokens"]
     now = entry["provider_input_tokens"] * known["raw_estimated_tokens"]
     return abs(now - before) <= before * _SAME_PERCENT / 100

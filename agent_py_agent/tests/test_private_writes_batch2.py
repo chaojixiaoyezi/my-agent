@@ -109,10 +109,8 @@ def test_private_batch_append_tightens_existing_wide_file(tmp_path: Path) -> Non
     assert [row["v"] for row in read_jsonl_objects(path)] == [0, 1]
 
 
-def test_background_job_registry_is_private(tmp_path: Path) -> None:
-    from agent_py_agent.agent.tooling import shell
-
-    jobs = tmp_path / ".background_jobs"
+def test_segmented_capped_append_tightens_existing_wide_ledger(tmp_path: Path) -> None:
+    jobs = tmp_path / "ledger"
     jobs.mkdir()
     registry = jobs / "registry.jsonl"
     registry.write_text('{"pid": 1}\n', encoding="utf-8")
@@ -120,7 +118,7 @@ def test_background_job_registry_is_private(tmp_path: Path) -> None:
     os.chmod(jobs, 0o755)
 
     with _umask(0o022):
-        shell._record_background_job(jobs, pid=2, command="echo hi", log_path=tmp_path / "1.log")
+        append_private_jsonl_capped(registry, {"pid": 2}, max_records=1000, segmented=True)
 
     assert _mode(registry) == 0o600
     assert [row["pid"] for row in read_jsonl_objects(registry)] == [1, 2]

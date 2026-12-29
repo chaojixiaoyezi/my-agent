@@ -1170,7 +1170,7 @@ def execute_fixed_script(
     resolved_home = Path(owner_home).absolute()
     resolved_ws = Path(workspace_root).absolute() if workspace_root is not None else None
     base_runner = runner if runner is not None else ScriptRunner(resolved_home, workspace_root=resolved_ws)
-    active_store = store if store is not None else ScriptStore(resolved_home, workspace_root=resolved_ws)
+    active_store = store if store is not None else ScriptStore(resolved_home, workspace_root=resolved_ws, for_execution=True)
     old = _read_run_definition(active_store, resolved_home, resolved_ws, script_id)
     if isinstance(old, tuple):
         return old
@@ -1705,7 +1705,7 @@ class ScriptsTool(BaseTool):
             return
         key = params["script_id"].strip()
         workspace = self._workspace_root()
-        record = _read_run_definition(self._store(), self.owner_home, workspace, key)
+        record = _read_run_definition(self._store(for_execution=True), self.owner_home, workspace, key)
         if isinstance(record, tuple):
             result, details = record
             body = {**result.to_dict(), **details, "script_id": key, "stderr": "", "error": result.error_message}
@@ -1748,8 +1748,9 @@ class ScriptsTool(BaseTool):
         _ = context
         return _complete_prestart_receipt(params, _validate_scripts_params(self, params))
 
-    def _store(self):
-        return self.store if self.store is not None else ScriptStore(self.owner_home, workspace_root=self._workspace_root())
+    def _store(self, *, for_execution=False):
+        return self.store if self.store is not None else ScriptStore(
+            self.owner_home, workspace_root=self._workspace_root(), for_execution=for_execution)
 
     def execute_scoped(self, params, context):
         return self.execute(params, context=context)
@@ -1887,7 +1888,7 @@ class ScriptsTool(BaseTool):
     def _dispatch(self, params, *, context=None):
         from ..workflows.script_runner import ScriptRunner
 
-        action, store = params["action"], self._store()
+        action, store = params["action"], self._store(for_execution=params["action"] == "run")
         if action == "find":
             errors: list[dict] = []
             rows = _plain(store.list_scripts(errors=errors))

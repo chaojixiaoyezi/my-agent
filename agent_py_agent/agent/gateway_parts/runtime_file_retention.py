@@ -46,6 +46,7 @@ from ..io.readonly_sqlite import (
 )
 from ..io.sqlite_scope import (
     ensure_private_sqlite_birth,
+    step_budgeted_read,
 )
 from ..local_storage import cold_segment_engine
 from ..runtime_errors import DataCorruptionError
@@ -419,11 +420,18 @@ def _index(paths, *, writable=False, deadline=None):
         ensure_private_sqlite_birth(path)
     check_io_deadline(deadline)
     timeout = 0.01 if deadline is None else min(0.01, max(0.0, deadline - time.monotonic()))
-    connection = open_budgeted_sqlite(path, str(path) if writable else path.absolute().as_uri() + '?mode=ro',
-                                     uri=not writable, timeout=timeout)
+    if not writable:
+        from ..io.sqlite_connection import TrackedSQLiteConnection
+
+        def read():
+            return open_budgeted_sqlite(path, path.absolute().as_uri() + '?mode=ro', uri=True,
+                                       timeout=timeout, factory=TrackedSQLiteConnection, isolation_level=None)
+
+        # 维护时有自己的剩余预算，删除热件前的回读必须重新开库。
+        return step_budgeted_read(path, read) if deadline is None else closing(read())
+    connection = open_budgeted_sqlite(path, timeout=timeout)
     try:
-        if writable:
-            connection.execute(_RUNTIME_TABLE_SQL)
+        connection.execute(_RUNTIME_TABLE_SQL)
     except BaseException:
         connection.close()
         raise
@@ -479,7 +487,7 @@ def _lookup_monthly_file(paths, directory: str, name: str, *, deadline=None) -> 
     if directory not in {'input_receipts', 'client_outbox'} or Path(name).name != name:
         raise ValueError('invalid_runtime_archive_key')
     try:
-        connection = _index(paths, deadline=deadline)
+        reader = _index(paths, deadline=deadline)
     except DataCorruptionError as exc:
         if str(exc) != 'runtime_archive_index_missing':
             raise
@@ -494,13 +502,11 @@ def _lookup_monthly_file(paths, directory: str, name: str, *, deadline=None) -> 
             copy = _cold_copy(paths, directory, name, deadline=deadline)
         _verify_cold_bindings(paths, bindings)
         return copy
-    if connection is None:
+    if reader is None:
         return None
-    try:
+    with reader as connection:
         check_io_deadline(deadline)
         row = connection.execute('SELECT month,digest FROM files WHERE directory=? AND name=?', (directory, name)).fetchone()
-    finally:
-        connection.close()
     if row is None:
         return None
     month, digest = row

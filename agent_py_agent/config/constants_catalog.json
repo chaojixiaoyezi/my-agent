@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2235,
+  "count": 2234,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15226,14 +15226,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "measured: 12-22 Linux 上每条 39 MB；一次回答里的 200 条全部启动，79 条时已占 3.1 GB，200 条约 7.8 GB。"
-    },
-    {
-      "name": "_MAX_BACKGROUND_JOB_RECORD_COUNT",
-      "file": "agent_py_agent/agent/tooling/shell.py",
-      "value": 1000,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "(审计 #16)。有界 append 只留最近 N 条(纯观测/孤儿排查用,丢最旧可接受),磁盘恒定。"
     },
     {
       "name": "_MAX_BG_LOG_BYTES",

@@ -24,12 +24,13 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Any
 
+from ..common import step_looks
 from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.settled_files import settled_answer
 from ..common.step_looks import step_real_path
 from ..io.projection_read_error import ProjectionReadUnavailableError
-from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 from ..io.sqlite_scope import (
     DamagedProjection,
     current_sqlite_owner,
@@ -38,6 +39,8 @@ from ..io.sqlite_scope import (
     rebuild_damaged_projection,
     scoped_budgeted_connection,
     sqlite_connection_factory,
+    sqlite_lane_read_scope,
+    step_budgeted_read,
 )
 from ..owner_activity_index import next_hint_revision
 from ..storage_backend import ensure_sqlite_wal
@@ -203,7 +206,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
     def _read_connection(self, *, deadline=None):
         """读写共用连接入口。读租期由调用方持有，查完仍要验证文件代次。"""
         options = {} if deadline is None else {"deadline": deadline}
-        with ExitStack() as lease:
+        with step_looks.managed_once(sqlite_lane_read_scope), ExitStack() as lease:
             token = _DUE_READ_SCOPE.set((self, lease))
             try:
                 conn = self._connect(**options)
@@ -362,16 +365,23 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
 
     def owner_due_projection(self, owner: dict[str, object], *, deadline: float) -> tuple[float, float] | None:
         """点查已发表到期与代次，派发租约单独保留，不作为原账覆盖证明。"""
+        key = self.path, _owner_key(owner)
         try:
+            check_io_deadline(deadline)
+            prior = step_looks.known_record(SchedulerDueIndex.owner_due_projection, key)
+            if prior is not None:
+                return prior[0]
             with self._read_connection(deadline=deadline) as conn:
                 row = conn.execute(
                     "SELECT next_due_at, updated_at FROM scheduler_due_owners "
                     "WHERE provider=? AND owner_kind=? AND owner_id=?",
-                    _owner_key(owner),
+                    key[1],
                 ).fetchone()
         except (OSError, sqlite3.Error) as exc:
             raise SchedulerDueIndexError("scheduler due projection read failed") from exc
-        return (float(row[0]), float(row[1])) if row is not None else None
+        answer = (float(row[0]), float(row[1])) if row is not None else None
+        step_looks.remember_record(SchedulerDueIndex.owner_due_projection, key, (answer,))
+        return answer
 
     def repair_due_projection_page(
         self, home_root: Path, *, now: float, limit: int, retry_delay: float, slice_seconds: float,
@@ -653,6 +663,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         # 只缓存写投影用的物理句柄，读仍走原只读代次门和 WAL 覆盖核验。
         options = {} if deadline is None else {"deadline": deadline}
         check_io_deadline(deadline)
+        step_looks.forget_records(SchedulerDueIndex.owner_due_projection)
         with scoped_budgeted_connection(self.path, "due", partial(self._connect, **options),
                                         prepare=lambda db: _reset_timeout(db, 10.0, deadline), shared_index=True) as db:
             yield db
@@ -665,6 +676,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             return scope[1].enter_context(readonly_sqlite_connection(
                 self.path, deadline=deadline, timeout=10.0, stable_wal_snapshot=True, require_private_directory=False,
             ))
+        step_looks.forget_records(SchedulerDueIndex.owner_due_projection)
         from ..io.sqlite_pool import open_budgeted_sqlite
         timeout = 10.0 if deadline is None else max(0.0, min(10.0, deadline - time.monotonic()))
         options = _open_options(deadline)
@@ -944,6 +956,8 @@ class SchedulerClaimClock:
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
         check_io_deadline(deadline)
         options = _open_options(deadline)
+        if not write and step_looks.in_step():
+            options["factory"] = TrackedSQLiteConnection
         if deadline is not None:
             timeout = max(0.0, min(timeout, deadline - time.monotonic()))
         try:
@@ -964,10 +978,17 @@ class SchedulerClaimClock:
     def _connection(self, *, write=False, timeout=5.0, deadline=None):
         # mode=ro 不向写句柄借；每次重新计算这一笔操作的忙等上限。
         check_io_deadline(deadline)
+        if write:
+            step_looks.forget_records(SchedulerClaimClock.apply_renewals)
         connect = partial(self.connect, write=write, timeout=timeout, deadline=deadline)
-        with scoped_budgeted_connection(self.path, "clock_rw" if write else "clock_ro", connect,
-                                        prepare=lambda db: _reset_timeout(db, timeout, deadline)) as db:
+        reuse = not write and current_sqlite_owner() is None and step_looks.in_step()
+        lease = (step_budgeted_read(self.path, connect, verify=self._file_info) if reuse else
+                 scoped_budgeted_connection(self.path, "clock_rw" if write else "clock_ro", connect,
+                                            prepare=lambda db: _reset_timeout(db, timeout, deadline)))
+        with lease as db:
             try:
+                if reuse:
+                    _reset_timeout(db, timeout, deadline)
                 yield db
             except sqlite3.DatabaseError as error:
                 raise_projection_damage(self.path, db._clock_file, error, db)

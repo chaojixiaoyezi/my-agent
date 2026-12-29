@@ -18,10 +18,11 @@ import time
 import weakref
 from collections import OrderedDict
 from concurrent.futures import CancelledError
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from operator import methodcaller
 from pathlib import Path
 
+from ..common import cache_freshness, step_looks
 from ..common.nofollow_fs import (
     NoFollowPathError,
     open_directory_beneath,
@@ -856,6 +857,14 @@ class OwnerReadIndex:
     # LLM: MEMORY journal 不需要磁盘侧文件；任何既有侧文件都不能被静默跟随或清理。
     # 函数用途: 拒绝数据库 journal、WAL 和 SHM 侧文件。
     def _reject_sidefiles(self, cache_fd, parts=_DB_PARTS):
+        # 只复用同一步内“没有旁件”的结论。每次仍核持有目录，刚变过的目录逐个现查。
+        if step_looks.in_step():
+            stamp = cache_freshness.cache_stat_signature(os.fstat(cache_fd))
+            if cache_freshness.cache_entry_trustworthy(max(stamp[3:]) + step_looks.looked_ago_ns()):
+                return step_looks.once((OwnerReadIndex, stamp, parts), lambda: self._check_sidefiles(cache_fd, parts))
+        self._check_sidefiles(cache_fd, parts)
+
+    def _check_sidefiles(self, cache_fd, parts):
         for suffix in ("-journal", "-wal", "-shm"):
             try:
                 stat_regular_leaf(cache_fd, parts[-1] + suffix)
@@ -890,6 +899,7 @@ class OwnerReadIndex:
         if opening and _stamp(actual) != expected:
             raise _Issue("cache_changed_during_connect")
         self._reject_sidefiles(cache_fd, parts)
+        return actual
 
     # LLM: schema 只包含固定四域 typed 表及来源检查点，不承载领域写事实；分片只建检查点表，领域表由 advance 惰性建立。
     # 函数用途: 在同一事务中初始化派生数据库。
@@ -1215,7 +1225,7 @@ class OwnerReadIndex:
         raise _ReseedCache(parents)
 
     # LLM: timeout 为零；无 ATTACH、无全库 VACUUM、无磁盘临时表或磁盘 journal。
-    # 函数用途: 提供始终关闭的、带身份检查和执行预算的短 SQLite 连接。
+    # 函数用途: 每次借用都核验身份和执行预算，只有只读连接能留到步末。
     @contextmanager
     def _database(self, *, create=False, write=False, deadline=None, publish_schema=methodcaller("commit"),
                   shard=None, source_bytes=None, reset=None):
@@ -1232,15 +1242,14 @@ class OwnerReadIndex:
     @contextmanager
     def _open_database(self, *, create, write, deadline, publish_schema, shard, source_bytes,
                        reset=None, reseed=False, rebound_parents=None):
-        from ..io.sqlite_pool import open_budgeted_sqlite
+        from ..io.sqlite_connection import TrackedSQLiteConnection
+        from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
         from ..io.sqlite_probe import _opened_sqlite_header, lowest_free_descriptor
-        from ..io.sqlite_scope import ensure_private_sqlite_birth
+        from ..io.sqlite_scope import ensure_private_sqlite_birth, step_budgeted_read
 
         target = self._target(shard, source_bytes)
         directory, parts, cap, schema = target
-        cache_fd = -1
-        connection = None
-        try:
+        with ExitStack() as resources:
             create_directories = create and rebound_parents is None
             if shard is not None:
                 # 分片目录建在共享 cache 下：先按原口径核验 cache 本身不可被其它用户写入，再建/开分片目录。
@@ -1252,6 +1261,7 @@ class OwnerReadIndex:
             cache_fd = open_directory_beneath(
                 self._home, directory, create=create_directories, require_dir_fd=True,
             )
+            resources.callback(os.close, cache_fd)
             cache = os.fstat(cache_fd)
             self._private(cache, directory=True)
             try:
@@ -1290,29 +1300,42 @@ class OwnerReadIndex:
                 binding["shard"] = shard
             encoded_binding = _json(binding)
             path = self._home.joinpath(*parts)
-            near = lowest_free_descriptor()
-            connection = open_budgeted_sqlite(
-                path, path.as_uri() + "?mode=" + ("rw" if write else "ro"), uri=True, timeout=0.0, isolation_level=None,
-            )
-            self._check_database(cache_fd, parents, expected, opening=True, target=target)
+            near = None
+            opened = False
+
+            def connect():
+                nonlocal near, opened
+                near = lowest_free_descriptor()
+                with close_sqlite_on_error(open_budgeted_sqlite(
+                    path, path.as_uri() + "?mode=" + ("rw" if write else "ro"), uri=True, timeout=0.0,
+                    isolation_level=None, factory=sqlite3.Connection if write else TrackedSQLiteConnection,
+                )) as db:
+                    db.row_factory = sqlite3.Row
+                    db.set_authorizer(_authorize)
+                    db.enable_load_extension(False)
+                    db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _OWNER_INDEX_MAX_DOCUMENT_BYTES + 65536)
+                    db.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+                    opened = True
+                    return db
+
+            connection = resources.enter_context(closing(connect()) if write else step_budgeted_read(path, connect))
+            actual = self._check_database(cache_fd, parents, expected, opening=True, target=target)
             if held.st_size:
                 # 库头经这条连接自己的描述符读，仍在任何 SQL 之前：WAL 库一读就会多出侧文件。
-                header = _opened_sqlite_header(path, near=near)
+                header = _opened_sqlite_header(path, near=near, info=actual)
                 if (
                     len(header) != 20
                     or header[:16] != b"SQLite format 3\0"
                     or header[18:20] != b"\x01\x01"
                 ):
                     raise _Issue("unsupported_or_corrupt_cache")
-            connection.row_factory = sqlite3.Row
-            connection.set_authorizer(_authorize)
-            connection.enable_load_extension(False)
-            connection.execute("PRAGMA busy_timeout=0")
-            connection.execute("PRAGMA trusted_schema=OFF")
-            connection.execute("PRAGMA temp_store=MEMORY")
-            connection.execute("PRAGMA mmap_size=0")
-            connection.execute("PRAGMA cache_size=-2048")
-            connection.execute("PRAGMA foreign_keys=ON")
+            if opened:
+                connection.execute("PRAGMA busy_timeout=0")
+                connection.execute("PRAGMA trusted_schema=OFF")
+                connection.execute("PRAGMA temp_store=MEMORY")
+                connection.execute("PRAGMA mmap_size=0")
+                connection.execute("PRAGMA cache_size=-2048")
+                connection.execute("PRAGMA foreign_keys=ON")
             steps = 0
 
             # LLM: 执行中断是明确 partial，不被包装成查询成功零行。
@@ -1323,11 +1346,6 @@ class OwnerReadIndex:
                 return int(steps > 2_000_000 or time.monotonic() >= deadline)
 
             connection.set_progress_handler(progress, 1000)
-            if hasattr(connection, "setlimit"):
-                connection.setlimit(
-                    sqlite3.SQLITE_LIMIT_LENGTH, _OWNER_INDEX_MAX_DOCUMENT_BYTES + 65536,
-                )
-                connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
             if held.st_size:
                 metadata = dict(
                     connection.execute("SELECT key,value FROM ori_meta WHERE key IN ('schema','binding')").fetchall()
@@ -1350,7 +1368,7 @@ class OwnerReadIndex:
                 if str(mode).lower() != "memory":
                     raise _Issue("unsupported_journal_mode")
                 connection.execute("PRAGMA synchronous=FULL")
-            else:
+            elif opened:
                 connection.execute("PRAGMA query_only=ON")
             if held.st_size == 0:
                 if not write:
@@ -1364,13 +1382,6 @@ class OwnerReadIndex:
             self._check_database(cache_fd, parents, expected, target=target)
             yield connection
             self._check_database(cache_fd, parents, expected, target=target)
-        finally:
-            try:
-                if connection is not None:
-                    connection.close()
-            finally:
-                if cache_fd >= 0:
-                    os.close(cache_fd)
 
     # LLM: 检查点损坏不能被解释成冷空库，且 through 必须落在原真实来源边界内。
     # 函数用途: 读取并验证一个来源的已提交检查点。

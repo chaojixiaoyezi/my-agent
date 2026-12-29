@@ -1,6 +1,7 @@
 """按文件代次刷新已注册配置的热更新开关与策略字段；不写配置、不授予写权限。"""
 from __future__ import annotations
 
+import stat
 import threading
 import time
 import weakref
@@ -12,7 +13,7 @@ from types import MappingProxyType
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import shared_json_file_lock
-from ..path_access_policy import real_path
+from ..path_access_policy import resolve_access_path
 from .capability_config import CapabilityConfig
 from .config import AgentConfig, load_config, normalize_agent_memory_config
 from .config_field_metadata import metadata_keys
@@ -169,7 +170,7 @@ def _preload(config) -> _FileConfigs | None:
     binding = getattr(config, "_live_switch_binding", None)
     if isinstance(binding, _ConfigBinding) and binding.config() is config and binding.raw_path == raw_path:
         return binding.source
-    path = real_path(Path(raw_path).expanduser())
+    path = resolve_access_path(Path(raw_path).expanduser())
     with _LOCK:
         source = _FILES.get(path)
         epoch = _write_epoch
@@ -483,6 +484,21 @@ def refresh_live_switches(config=None, *, path=None, force=False) -> frozenset[s
                     raise _clone_error(failure)
                 return frozenset()
     return _refresh_slow(config, path, force)
+
+
+def refresh_step_config(config, path: Path):
+    """每步首次使用时核对实际代次，刚改过的配置不等刷新时限。"""
+    try:
+        info = path.stat()
+    except FileNotFoundError:  # absent: 未部署配置时本步仍使用实例的显式设置。
+        return config
+    if stat.S_ISREG(info.st_mode):
+        source = _preload(config)
+        if source is not None:
+            with _LOCK:
+                _register(config, source)
+            refresh_live_switches(config, force=source.snapshot.version[0][1] != cache_stat_signature(info))
+    return config
 
 
 def refresh_live_config(config) -> bool:

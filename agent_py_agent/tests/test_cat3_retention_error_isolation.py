@@ -125,7 +125,7 @@ def test_storage_lanes_only_defer_unsafe_retention(tmp_path, monkeypatch, path_e
 
     safe = error_form in {"object", "dict"}
     # S2-2：全局闸门不放行时，策略可读且无 legal hold 的"本库自证"通道仍照常运行。
-    own_store = storage_lanes.LANE_OWN_STORE_PROOF_KINDS if error_form in {"unstructured", "candidates"} else set()
+    own_store = storage_lanes.LANE_BINDINGS.keys() - maintenance._PIN_READING_LANES if error_form in {"unstructured", "candidates"} else set()
     assert {request.kind for request in called} == (
         set(storage_lanes.LANE_BINDINGS) if safe else set(storage_lanes.LANE_PROJECTION_BINDINGS) | own_store)
     assert all(request.include_global_indexes is (request.kind == "global_indexes") and request.commit is None for request in called)

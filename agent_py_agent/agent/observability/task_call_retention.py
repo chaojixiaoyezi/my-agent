@@ -220,7 +220,7 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
                         remaining = None if request.budget.max_bytes is None else max(0, request.budget.max_bytes - result['bytes'])
                         current_policy, cost = _policy(request.home, remaining)
                         result['bytes'] += cost
-                        if current_policy.legal_hold or current_policy.legal_hold_task_ids or current_policy.audit_days == 0:
+                        if not cost or current_policy != policy:
                             return
                         try:
                             unlink_file_beneath(owner, (*PARTS, name))

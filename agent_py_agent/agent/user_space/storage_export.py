@@ -14,7 +14,7 @@ import stat
 import time
 from collections.abc import Callable
 from contextlib import closing, contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
 
@@ -54,6 +54,8 @@ class ExportFence:
     """发布者须自停服起持续封住重启和写者；新鲜观测不能替代该合同。"""
     exporter: RuntimeProcess
     publish: Callable[[], ExportObservation]
+    # 同一次停服核验的文件身份交给最后的交接检查；进程重入没有这份证据，必须重读。
+    verified_files: dict = field(default_factory=dict, repr=False, compare=False)
 
     def check(self):
         before = time.monotonic_ns()

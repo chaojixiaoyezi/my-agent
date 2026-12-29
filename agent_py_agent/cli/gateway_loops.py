@@ -4325,8 +4325,6 @@ def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
         reports, cursors = {}, {}  # 首片可能只发布了独立打包续点
     pending = storage.get("pending_kinds")
     checks = storage.get("projection_check_pending")
-    observed = {kind: json.dumps(_settled_progress(cursor), sort_keys=True, default=str)
-                for kind, cursor in cursors.items()}
     backlog = frozenset(kind for kind, report in reports.items()
                         if (not isinstance(pending, list) or kind in pending)
                         and (not isinstance(checks, list) or kind not in checks)
@@ -4334,8 +4332,10 @@ def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
     # 成对打包单独记续点。只在还有下页且游标前进时，和其它积压一样按本拍 CPU 份额续作。
     packing = storage.get("task_record_pack")
     if isinstance(packing, dict) and packing.get("pending") is True and isinstance(packing.get("cursor"), dict):
-        observed["task_record_pack"] = json.dumps(_settled_progress(packing["cursor"]), sort_keys=True)
+        cursors = {**cursors, "task_record_pack": packing["cursor"]}
         backlog |= {"task_record_pack"}
+    observed = {kind: json.dumps(_settled_progress(cursor), sort_keys=True, default=str)
+                for kind, cursor in cursors.items()}
     return observed, backlog
 
 

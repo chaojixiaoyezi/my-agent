@@ -50,6 +50,7 @@ class AgentsSourceRepository:
         self.default_path = self.owner_home / "AGENTS.md"
         self._path_policy = path_policy
         self._path_policy_provider = options.path_policy_provider
+        self._check_owner_permissions = options.check_owner_permissions
         if not self.owner_home.is_absolute():
             raise AgentsContractError("AGENTS_SOURCE_LOCATOR_INVALID", "owner_home")
         _validate_locator("owner_default", str(self.default_path))
@@ -145,11 +146,11 @@ class AgentsSourceRepository:
         try:
             if snapshot.kind == "url":
                 return snapshot
-            self.require_permission(snapshot)
+            self.require_permission(snapshot, for_load=True)
             raw, identity = self._read_local(snapshot, record)
             result = self._ready(snapshot, raw)
             if identity and record is None and snapshot.kind == "owner_default":
-                note_default_source(Path(snapshot.locator), identity, result.snapshot.content_sha256)
+                note_default_source(Path(snapshot.locator), identity, result.snapshot)
             return result
         except AgentsContractError as error:
             return self._unavailable(snapshot, error.code)
@@ -158,7 +159,7 @@ class AgentsSourceRepository:
 
     # LLM: 当前admin_locked先撤销旧自定义来源；其余保原URL/DNS/路径门，不能借历史active权限延寿。
     # 函数用途: 复核同owner/来源CAS和当前路径或网络策略，避免网络等待进入管理短门。
-    def require_permission(self, snapshot: AgentsSourceSnapshot, *, validate_network=True) -> None:
+    def require_permission(self, snapshot: AgentsSourceSnapshot, *, validate_network=True, for_load=False) -> None:
         validate_source_snapshot(snapshot, self.owner)
         if source_admin_locked(self.owner_home) and (snapshot.kind != "owner_default" or snapshot.locator != str(self.default_path)):
             raise AgentsContractError("AGENTS_SOURCE_PERMISSION_REVOKED", "locator")
@@ -170,7 +171,7 @@ class AgentsSourceRepository:
             if validate_network:
                 self._validate_url(snapshot.locator)
         else:
-            self._require_local_permission(Path(snapshot.locator))
+            self._require_local_permission(Path(snapshot.locator), for_load=for_load)
 
     # LLM: 受管锁先于切源；原nonce/CAS/意图及资源退役不变，管理员底线不能被换来源绕过。
     # 函数用途: 核对受管治理后串行切源与资源启动，保持原来源授权。
@@ -227,20 +228,19 @@ class AgentsSourceRepository:
 
     # LLM: Full Access仅是一般权限，不能跨owner读来源，不能把宿主控制件/凭据/SOUL/USER当AGENTS。
     # 函数用途: 在正常path policy之后执行更严格的来源专用禁区裁决。
-    def _require_local_permission(self, path: Path) -> None:
+    def _require_local_permission(self, path: Path, *, for_load=False) -> None:
         from .agents_source_local import require_local_permission
-        require_local_permission(self, path)
+        require_local_permission(self, path, for_load=for_load)
 
     # LLM: 原文最多2MiB，所有本地源读取同FD；只有无配置且默认文件缺失兼容原空文档行为。
     # 函数用途: 读取当前本地来源并复核首次配置时记录的身份。
     def _read_local(self, snapshot, record):
         try:
-            raw, identity = read_source_bytes(Path(snapshot.locator))
+            raw, identity = read_source_bytes(Path(snapshot.locator), expected_identity=record["identity"] if record else "")
         except FileNotFoundError:
             if snapshot.kind == "owner_default" and record is None:
                 return b"", ""
             raise
-        self._check_identity(record, identity)
         return raw, identity
 
     # LLM: 只有显式配置带预期身份；默认兼容外部合法编辑，但从不跳过严格nofollow读取。

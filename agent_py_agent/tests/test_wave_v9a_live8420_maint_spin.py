@@ -85,12 +85,23 @@ def _legacy_source(home):
     return source
 
 
-def _storage_tick(home, previous, retention, at=_NOW, *, config=_CONFIG):
+def _storage_tick(home, previous, retention, at=_NOW, *, config=_CONFIG, held_before=None):
+    # 保留服务把这几项写进同一份 maintenance.json，附属步骤靠它们认出还是同一轮。
+    marker = dict(storage_maintenance=previous, maintenance_partial=True,
+                  legal_hold=retention.legal_hold if held_before is None else held_before,
+                  last_attempt_at=at, last_daily_cleanup_at=at,
+                  retention_policy_fingerprint=file_fingerprint(home.owner_retention_json))
     with locked_json_path(home.owner_data_dir / "maintenance.json"):
         return owner.run_owner_storage_maintenance_slice(
-            home, {"storage_maintenance": previous} if previous else {}, retention,
+            home, marker if previous else {}, retention,
             now=at, state_locked=True, include_global_indexes=False, config=config,
         )
+
+
+# 函数用途: 按任务的保全在引用扫描完成前不放行任何删除，只留投影。
+def _hold_one_task(home):
+    policy = json.loads(home.owner_retention_json.read_text())
+    home.owner_retention_json.write_text(json.dumps({**policy, "legal_hold_task_ids": ["held-task"]}))
 
 
 def test_writing_telemetry_completes_despite_own_source_revision_change(home):
@@ -117,6 +128,7 @@ def test_writing_telemetry_completes_despite_own_source_revision_change(home):
 
 
 def test_projection_racing_source_change_still_invalidates_completion(home, monkeypatch):
+    _hold_one_task(home)
     ledger = telemetry.ToolTelemetryLedger(home.owner_home_dir, owner_id=home.owner_id)
     ledger.record_tool_call(telemetry.ToolCallRecord(call_id="first", tool_name="read_file", owner_id=home.owner_id))
     resolve = storage_lanes.resolve_storage_lane
@@ -471,7 +483,6 @@ def test_partial_owner_ticks_run_daily_cleanup_once_and_scan_events_once(home, m
 
 def test_legal_hold_skips_completed_projection_until_legacy_packing_is_eligible(home, monkeypatch):
     source = _legacy_source(home)
-    original = source.read_bytes()
     ledger = telemetry.ToolTelemetryLedger(home.owner_home_dir, owner_id=home.owner_id)
     ledger.record_tool_call(telemetry.ToolCallRecord(call_id="held", tool_name="read_file", owner_id=home.owner_id))
     index = home.owner_home_dir.joinpath(*pack._PACK_INDEX)
@@ -522,21 +533,23 @@ def test_legal_hold_skips_completed_projection_until_legacy_packing_is_eligible(
 
     home.owner_retention_json.write_text(json.dumps({**policy, "legal_hold": False}))
     partial = _report(home, partial=True)
-    resumed = unchanged
-    for step in range(2, 18):
+    # 解除保全的当拍就补上原先不许删的通道，仍在同一轮里做完。这条通道按本库事实清理，不等引用扫描。
+    resumed = _storage_tick(home, unchanged, partial, at + 2, config=config, held_before=True)
+    assert "runtime_history" in resumed["preservation_lanes"]["ran"]
+    for step in range(3, 60):
+        if resumed["cursors"][lane].get("complete"):
+            break
         resumed = _storage_tick(home, resumed, partial, at + step, config=config)
         assert resumed["deletion_enabled"] is False
         assert resumed["pass_started_at"] == state["pass_started_at"]
-        if resumed["cursors"][lane].get("legacy_pack_verified"):
-            break
-    assert resumed["cursors"][lane]["legacy_pack_verified"] is True
-    assert unlink_permissions and set(unlink_permissions) == {False}
-    assert source.read_bytes() == original
+    assert resumed["cursors"][lane]["complete"] is True
+    assert pack._has_pack_index(home.owner_home_dir) and not source.exists()
     with closing(sqlite3.connect(kept_files.db_path_for_root(home.owner_home_dir, "user"))) as reader:
         assert reader.execute("SELECT task_id FROM telemetry_task_calls").fetchall() == [("legacy-task",)]
 
 
 def test_unchanged_process_projection_is_not_requeued_in_partial_pass(home, monkeypatch):
+    _hold_one_task(home)
     root = process_session_store_root(home.owner_home_dir, home.owner_home_dir)
     root.mkdir(parents=True, exist_ok=True)
     resolve = storage_lanes.resolve_storage_lane

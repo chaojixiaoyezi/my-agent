@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -507,20 +508,19 @@ def test_confirmed_missing_user_preserves_original_bundled_failure_contract(tmp_
 
 @pytest.mark.parametrize("entry", ["agent", "cold"])
 def test_unconfirmed_user_presence_failure_does_not_become_default(tmp_path, monkeypatch, entry):
-    from pathlib import Path
     agent, _scope = _case(tmp_path / "absent")
     path = runtime_config_reload.default_capability_config_path(agent.root)
-    exists = Path.exists
+    lstat = os.lstat
     checked = []
 
-    def fail_presence(candidate):
-        if candidate == path:
-            checked.append(candidate)
+    def fail_presence(candidate, **options):
+        if str(candidate) == str(path):
+            checked.append(path)
             raise PermissionError("合成文件存在性不可核实")
-        return exists(candidate)
+        return lstat(candidate, **options)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "exists", fail_presence)
+        patch.setattr(os, "lstat", fail_presence)
         result = (runtime_config_reload.capability_config_for_agent(agent) if entry == "agent"
                   else runtime_config_reload.capability_config_for_paths(root=agent.root))
         assert result is None

@@ -58,13 +58,20 @@ def _require_previous_digest(previous: bytes, context) -> None:
 
 # LLM: 普通许可之后加来源专用禁区；Full Access不等于跨owner或宿主控制件许可，不读任何正文。
 # 函数用途: 在唯一repository的当前策略上执行本地来源路径裁决。
-def require_local_permission(repository, path: Path) -> None:
+def require_local_permission(repository, path: Path, *, for_load=False) -> None:
     from ..path_access_policy import _host_write_block, owner_home_containing
     from .agents_source_contract import _validate_locator
     from .agents_source_repository import _CONTROL_ROOTS, _SECRET_NAMES, _SECRET_PARTS
     _validate_locator("local_path", str(path))
-    policy = repository.path_policy
-    decision = policy.check(path)
+    policy = repository._path_policy
+    # 只在规范原件上使用宿主绑定的本人目录墙。链接、别名仍走完整策略，保留拒绝顺序。
+    if (repository._check_owner_permissions is not None and path == repository.default_path
+            and policy.owner_scope_root == repository.owner_home and (target := policy._check_target(path))[0] == path):
+        repository._check_owner_permissions(for_load)
+        decision = target[1]
+    else:
+        policy = repository.path_policy
+        decision = policy.check(path)
     if not decision.allowed:
         raise AgentsContractError("AGENTS_SOURCE_PERMISSION_REVOKED", "locator")
     root = policy.agent_home_root

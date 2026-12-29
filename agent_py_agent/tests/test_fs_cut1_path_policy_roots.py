@@ -308,6 +308,8 @@ def test_regression_guard_realpath_and_policy_property_counts(tmp_path: Path, mo
 
     class _CountingRepo:
         owner_home = doc.parent
+        _path_policy = policy
+        _check_owner_permissions = None
 
         @property
         def path_policy(self):

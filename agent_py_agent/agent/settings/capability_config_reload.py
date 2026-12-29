@@ -20,6 +20,7 @@ from .capability_config import (
     default_capability_config_path,
     load_capability_config,
     load_capability_config_report,
+    user_config_present,
 )
 from .capability_config_models import CapabilityConfigReloadResult, CapabilityConfigSnapshot
 from .config_diagnostics import ConfigParseDiagnostic
@@ -142,10 +143,10 @@ def capability_config_for_agent(agent: object):
     config = getattr(snapshot, "config", None)
     # 只认真正的 CapabilityConfig：替身对象上自动生成的属性不是配置，不能让它的“真值”打开能力开关。
     if isinstance(config, CapabilityConfig):
-        # 兼容显式内存注入；真实文件快照必须每次按完整 stat 身份重新核验。
+        # 普通文件共用本步代次，部署链接仍逐次确认实际目标。
         if not isinstance(snapshot, CapabilityConfigSnapshot):
             return config
-        stat_key = _config_stat_key(snapshot.path, fresh=True)
+        stat_key = _config_stat_key(snapshot.path, fresh=not step_looks.in_step() or not step_looks.step_is_real(snapshot.path))
         if stat_key == getattr(snapshot, "_runtime_stat_key", None) and stat_key[1] != -1:
             return config
         try:
@@ -213,7 +214,7 @@ def _read_capability_config(
 ) -> tuple[CapabilityConfig | None, CapabilityConfigSnapshot | None, bool | None]:
     selected_user = None
     try:
-        selected_user = user_path.exists()
+        selected_user = user_config_present(user_path)
         snapshot = load_capability_config_snapshot(user_path) if selected_user else None
         loaded = snapshot.config if snapshot is not None else load_capability_config(bundled_capability_config_path())
     except (OSError, TypeError, ValueError):
@@ -263,6 +264,10 @@ def _attach_legacy_location_warning(config: CapabilityConfig, root: object) -> N
 
 def capability_config_version(config_path: str | Path) -> str:
     path = Path(config_path)
+    return step_looks.file_look(path, capability_config_version, lambda: _read_version(path))
+
+
+def _read_version(path: Path) -> str:
     try:
         data = path.read_bytes()
     except FileNotFoundError:
@@ -302,6 +307,7 @@ def reload_capability_config_if_changed(
     *,
     router: object | None = None,
 ) -> CapabilityConfigReloadResult:
+    step_looks.forget_file(snapshot.path)
     current_version = capability_config_version(snapshot.path)
     if current_version == snapshot.version:
         return CapabilityConfigReloadResult(snapshot=snapshot, changed=False, message="unchanged")

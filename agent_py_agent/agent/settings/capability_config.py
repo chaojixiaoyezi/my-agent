@@ -589,6 +589,12 @@ def bundled_capability_config_path() -> Path:
     return _BUNDLED_CAPABILITY_CONFIG_PATH
 
 
+# 函数用途: 本步看一眼用户的能力配置在不在。看不清（没有权限等）照旧报错，不能当成“没有”去用默认配置。
+def user_config_present(path: Path) -> bool:
+    info = step_looks.entry(path)
+    return info is not None and (not stat.S_ISLNK(info.st_mode) or path.exists())
+
+
 # LLM: 运行时“实际读哪一份”的统一答案：用户位置存在就用用户位置（写进去重启就能读到），
 #   否则回落随包默认（只读、永不被写）。展示层 running_value 与运行时入口共用，
 #   保证“默认值、运行值、写入目标”三者语义一致。
@@ -596,10 +602,10 @@ def bundled_capability_config_path() -> Path:
 def resolve_capability_config_path(user_path: Path | None = None, *, root: str | Path | None = None) -> Path:
     user = Path(user_path) if user_path is not None else (
         default_capability_config_path(root) if root is not None else None)
-    if user is not None and user.exists():
+    if user is not None and user_config_present(user):
         return user
     bundled = bundled_capability_config_path()
-    return bundled if bundled.exists() else (user if user is not None else bundled)
+    return bundled if _config_stat_key(bundled)[1] != -1 else (user if user is not None else bundled)
 
 
 # LLM: 只缓存成功解析的准确stat，RLock覆盖冷装载、容量64；交回可变字段副本，显式缺失仍抛错，不借默认开启能力。

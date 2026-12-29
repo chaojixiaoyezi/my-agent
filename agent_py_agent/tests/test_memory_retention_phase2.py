@@ -1227,7 +1227,7 @@ def test_subagent_scratch_serializes_native_parent_activation_and_move(tmp_path,
     activation_contended = []
     activate_state = run_workspace._activate_task_state
 
-    def observe_state_write(path, request):
+    def observe_state_write(path, request, **facts):
         if request.run_id == resume.run_id:
             try:
                 with locked_json_path(path, blocking=False):
@@ -1235,7 +1235,7 @@ def test_subagent_scratch_serializes_native_parent_activation_and_move(tmp_path,
             except BlockingIOError:
                 activation_contended.append(True)
             attempted.set()
-        return activate_state(path, request)
+        return activate_state(path, request, **facts)
 
     def activate():
         assert start.wait(10)
