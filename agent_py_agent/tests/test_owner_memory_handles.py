@@ -66,3 +66,48 @@ def test_text_cache_reports_unsafe_entry_then_recovers(memory):
     assert isinstance(cache.last_read_error, NoFollowPathError) and not cache.get(["x"])
     path.with_suffix(".copy").unlink()
     assert cache.get(["x"]) == {"x": [1.0]}
+
+
+@pytest.mark.parametrize("operation", ["directory", "append"])
+@pytest.mark.parametrize("scope", ["owners/local/main", "owners/providers/feishu/users/u"])
+def test_first_owner_under_linked_data_root(tmp_path, scope, operation):
+    from agent_py_agent.agent.common.nofollow_fs import ensure_private_dir
+    from agent_py_agent.agent.memory_archive.storage import _append_verified_jsonl_records
+
+    data = tmp_path / "disk"
+    data.mkdir()
+    entry = tmp_path / "store"
+    entry.symlink_to(data, target_is_directory=True)
+    home = entry / scope
+    if operation == "directory":
+        ensure_private_dir(home / "logs")
+        assert (data / scope / "logs").is_dir()
+    else:
+        path = home / "memory_archive/audit/2026-12-01.jsonl"
+        _append_verified_jsonl_records(path, [{"event_id": "ok"}], key="event_id")
+        assert (data / path.relative_to(entry)).read_text() == '{"event_id": "ok"}\n'
+
+
+@pytest.mark.parametrize("source", ["config", "project", "plugin"])
+def test_load_at_authorized_directory_alias(tmp_path, memory, source):
+    directory = tmp_path / "settings" if source == "config" else memory / "new"
+    directory.mkdir()
+    entry = directory.with_name("old")
+    entry.symlink_to(directory, target_is_directory=True)
+    if source == "plugin":
+        from agent_py_agent.agent.plugin_package import read_plugin_package
+        from agent_py_agent.tests.test_plugin_package import _bundle
+
+        content = _bundle()
+        (directory / "package.zip").write_bytes(content)
+        assert read_plugin_package(entry / "package.zip").archive_bytes == content
+    else:
+        (directory / "index.json").write_text("[]")
+        assert load_memory_routes(entry / "index.json") == []
+
+
+def test_missing_route_index_names_the_file_once(memory):
+    index = memory / "missing.md"
+    with pytest.raises(ValueError, match="cannot read memory route index") as exc:
+        load_memory_routes(index)
+    assert str(exc.value).count(str(index)) == 1 and "不存在" in str(exc.value)

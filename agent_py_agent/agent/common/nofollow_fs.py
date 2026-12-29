@@ -1001,25 +1001,24 @@ def split_existing_anchor(path: str | Path, *, resolve_parent: bool = False) -> 
 # LLM: canonical_root仅由规范Home初始化显式传入；此分支从原根逐段no-follow，不接受内部链接；默认锚点规则不变。
 # 函数用途: 缺失目录按0700逐级新建，既有权限不动；显式规范根时拒绝受管子目录链接。
 def ensure_private_dir(directory: str | Path, *, canonical_root: str | Path | None = None) -> None:
+    target = Path(os.path.abspath(directory))
     if canonical_root is not None:
         root = Path(os.path.abspath(canonical_root))
-        parts = Path(os.path.abspath(directory)).relative_to(root).parts
-        if not _supports_dir_fd():
-            _portable_directory(root, parts, create=True)
-        else:
-            os.close(open_directory_beneath(root, parts, create=True))
-        return
-    target = Path(os.path.abspath(directory))
-    home = private_root_for(target)
-    root, parts = split_existing_anchor(target, resolve_parent=home is None)
-    if not parts:
-        return
-    if home is not None and root.is_relative_to(home):
-        root, parts = home.parent, target.relative_to(home.parent).parts
-    if not _supports_dir_fd():
+        parts = target.relative_to(root).parts
+    else:
+        home = private_root_for(target)
+        root, parts = split_existing_anchor(target, resolve_parent=home is None)
+        if not parts:
+            return
+        if home is not None:
+            if root.is_relative_to(home):
+                root, parts = home.parent, target.relative_to(home.parent).parts
+            else:
+                root = resolve_existing_symlink_anchor(root)
+    if _supports_dir_fd():
+        os.close(open_directory_beneath(root, parts, create=True))
+    else:
         _portable_directory(root, parts, create=True)
-        return
-    os.close(open_directory_beneath(root, parts, create=True))
 
 
 # LLM: ensure_private_dir 按约定不改已存在目录；存量目录若按旧 umask 建成 0755，只读投影门（要求 0700）会永久拒读。
