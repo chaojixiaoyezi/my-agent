@@ -117,25 +117,27 @@ def test_killed_cleanup_does_not_block_the_writer(owner, suffix):
     wal = Path(str(db) + "-wal")
     wal.touch()
     child = """
-import os, sys
+import sys
 from agent_py_agent.agent.common.home_paths import home_paths
+from agent_py_agent.agent.conversation import compact_reachability as reach
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
 from agent_py_agent.tests.test_compact_lane_offsets import _pass
 root, provider, kind, uid, cut = sys.argv[1:]
 home = home_paths_with_owner(home_paths(root), resolve_owner_home(root, OwnerIdentity(provider, kind, uid)))
-unlink = os.unlink
-def interrupt(name, **options):
-    unlink(name, **options)
-    if os.path.basename(name) == cut:
+unlink = reach._unlink_offset
+def interrupt(directory, name):
+    unlink(directory, name)
+    if name == cut:
         print("cut", flush=True)
         assert sys.stdin.readline()
-os.unlink = interrupt
+reach._unlink_offset = interrupt
 _pass(home)
 """
     args = [sys.executable, "-c", child, str(owner.root), owner.owner_provider,
             owner.owner_kind, owner.owner_home_dir.name, db.name + suffix]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as cleaner:
-        assert cleaner.stdout.readline().strip() == "cut" and not wal.exists()
+        assert cleaner.stdout.readline().strip() == "cut"
+        assert not db.exists() and wal.exists() == (suffix == "")
         with pytest.raises(BlockingIOError), locked_json_path(log, blocking=False):
             pytest.fail("清理中不允许另一进程同时写入")
         cleaner.kill()

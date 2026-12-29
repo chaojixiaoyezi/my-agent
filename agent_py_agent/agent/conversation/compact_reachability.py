@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -11,7 +12,7 @@ import sqlite3
 import stat
 import struct
 import sys
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,6 @@ from ..common.json_io import (
     read_json_object_report,
 )
 from ..common.nofollow_fs import _openat_file, _tightened_lock, open_directory_beneath
-from ..io.sqlite_probe import sqlite_connections_locked_out
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..memory_store.retired_thread_journal import (
     RetiredThreadPage,
@@ -480,6 +480,22 @@ def _exact_name(directory, name):
         os.close(fd)
 
 
+def _unlink_offset(directory, name):
+    """首次 SQL 之前外部读者还没有字节锁，必须由同一次摘除排除已打开的句柄。"""
+    if sys.platform == "darwin":
+        # sys/fcntl.h 的 AT_NODELETEBUSY。不能先打开数据库探测，否则自己的描述符也会阻止摘除。
+        if ctypes.CDLL(None, use_errno=True).unlinkat(directory.fd, os.fsencode(name), 0x4000):
+            code = ctypes.get_errno()
+            if code == errno.EBUSY:
+                raise BlockingIOError(code, os.strerror(code), name)
+            raise OSError(code, os.strerror(code), name)
+    elif os.name != "nt" and name.endswith(".offsets.sqlite3"):
+        raise RuntimeDatabaseDeferred("physical_close_unconfirmed")
+    else:
+        # Windows 的 SQLite 句柄本身拒绝删除已打开的库。
+        directory.unlink(name)
+
+
 def _retire_offsets(work, directory, name):
     """原账本来访只探一次主库，命中后在账本锁及原代次独占门内退役。"""
     if name.endswith(".jsonl"):
@@ -508,28 +524,30 @@ def _retire_offsets(work, directory, name):
         # EX 自带闲置连接排空。这里不签发恢复意图，否则忙库旁还会多出意图和锁。
         with runtime_db_generation_guard(db, exclusive=True, create_intent=False) as fd:
             try:
-                if not _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd):
+                if (not _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd)
+                        or (original is None and _offset_file(directory, db.name) is not None)):
                     work.skip("offset_database_changed")
                     return
-                with sqlite_connections_locked_out(db) if original is not None and os.name != "nt" else nullcontext():
-                    if _offset_file(directory, db.name) != original:
+                # 先摘主库，忙时整组原样保留。中断后的旁件仍由原目录页发现。
+                files = {db.name: original} if original is not None else {}
+                suffixes = ("-wal", "-shm") if original is not None else ()
+                if extra and extra != ".generation.lock":
+                    suffixes += (extra,)
+                for suffix in suffixes:
+                    leaf = db.name + suffix
+                    info = _offset_file(directory, leaf)
+                    if info is not None:
+                        files[leaf] = info
+                for leaf, info in files.items():
+                    if leaf != db.name and not _exact_name(directory, leaf):
+                        continue
+                    if directory.stamp(leaf) != info or (leaf == db.name and not _exact_name(directory, leaf)):
                         work.skip("offset_database_changed")
                         return
-                    # 主库最后删，杀在中途时下片仍可从它发现剩余成员。
-                    files = {db.name + suffix: _offset_file(directory, db.name + suffix)
-                             for suffix in ((extra,) if extra else ("-wal", "-shm")) if suffix != ".generation.lock"}
-                    if not extra:
-                        files[db.name] = original
-                    for leaf, info in files.items():
-                        if info is None or not _exact_name(directory, leaf):
-                            continue
-                        if directory.stamp(leaf) != info:
-                            work.skip("offset_database_changed")
-                            return
-                        directory.unlink(leaf)
-                        work.deleted += 1
-                        work.freed += info.st_size
-                retire_lock = retire_lock or not extra or extra == ".generation.lock"
+                    _unlink_offset(directory, leaf)
+                    work.deleted += 1
+                    work.freed += info.st_size
+                retire_lock = retire_lock or original is not None or extra == ".generation.lock"
             finally:
                 if (retire_lock and os.name != "nt" and _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd)
                         and _exact_name(directory, lock.name)):
