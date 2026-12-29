@@ -618,7 +618,11 @@ def _retired_tree_entries(path, depth=0):
         return
 
 
-def _delete_retired_entry(work, path, initial, directory):
+class _PendingOffsets(BlockingIOError):
+    """只有 live 扫描能确认旧库排空并收走它，须保留账本和当前退休行。"""
+
+
+def _delete_retired_entry(work, path, initial, directory, *, ledger=None):
     """退休写门已核台账与会话根，摘除前再核候选 inode。"""
     with _Directory(path.parent) as parent:
         try:
@@ -637,6 +641,10 @@ def _delete_retired_entry(work, path, initial, directory):
         else:
             if not _regular(current):
                 return False
+            if path == ledger:
+                db = "." + ledger.name + ".offsets.sqlite3"
+                if _offset_file(parent, db) is not None and _exact_name(parent, db):
+                    raise _PendingOffsets(db)
             if path.name.startswith('.nodes.sqlite3') and not path.name.endswith('.lock'):
                 database = path.with_name('.nodes.sqlite3')
                 with runtime_db_generation_guard(database, exclusive=True):
@@ -732,7 +740,7 @@ def _purge_retired(work, root, row, proof):
                     return False
                 work.items += 1
         for target, info in metadata:
-            if work.exhausted() or not write(lambda: _delete_retired_entry(work, target, info, False)):
+            if work.exhausted() or not write(lambda: _delete_retired_entry(work, target, info, False, ledger=ledger)):
                 return False
             work.items += 1
 
@@ -799,6 +807,10 @@ def _retired_slice(work, root, cursor):
                 done = _purge_retired(work, root, row, proof)
                 if work.items == before and not work.exhausted():
                     work.items += 1
+            except _PendingOffsets:
+                work.skip("retired_offset_database_pending")
+                cursor.update(source=0, directory={})
+                return True, "retired_offset_database_pending"
             except BlockingIOError:
                 work.skip("lock_busy")
                 return False, "lock_busy"

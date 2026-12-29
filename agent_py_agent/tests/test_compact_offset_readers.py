@@ -7,10 +7,13 @@ from contextlib import closing
 
 import pytest
 
+from agent_py_agent.agent.memory_store.retired_thread_journal import append_retired_thread
 from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+from agent_py_agent.agent.user_space.storage_lanes import resolve_storage_lane, validate_lane_receipt
 from agent_py_agent.tests.test_compact_lane_offsets import _pass
 from agent_py_agent.tests.test_compact_lane_offsets import owner as owner
 from agent_py_agent.tests.test_fr_cp_j1_no_offset_db import _line, _row
+from agent_py_agent.tests.test_issues_w3_compact_reachability import request_for
 
 
 def _legacy(owner):
@@ -71,3 +74,28 @@ os._exit(0)
     assert (deleted, after == before, child.returncode, answer.strip()) == (0, True, 0, "1024")
     remaining = len(members())
     assert _pass(owner) == remaining and not members()
+
+
+def _round(owner, cursor):
+    while True:
+        req = request_for(owner, cursor=cursor)
+        result = validate_lane_receipt(resolve_storage_lane(req.kind)(req))
+        assert not result["errors"], result
+        if result["complete"]:
+            return result["cursor"]
+        assert result["deferred_reason"] == "budget_exhausted"
+        cursor = result["cursor"]
+
+
+@pytest.mark.parametrize("phase", ["live", "retired"])
+def test_retirement_keeps_discovery_point_until_db_can_close(owner, phase):
+    log, db = _legacy(owner)
+    append_retired_thread(owner, thread_id=log.stem, conversation_root="conversations", action_id="retired",
+                          trash_container="trash/fixture", retired_at=1.0)
+    with runtime_db_generation_guard(db), closing(sqlite3.connect(db)) as conn:
+        conn.execute("BEGIN")
+        assert conn.execute("SELECT count(*) FROM offsets").fetchone()[0] == 1024
+        cursor = _round(owner, {"phase": phase})
+        assert (log.exists(), db.exists(), cursor["journal_offset"], cursor["phase"]) == (True, True, 0, "live")
+    cursor = _round(owner, cursor)
+    assert cursor["journal_offset"] > 0 and not list(log.parent.iterdir())
