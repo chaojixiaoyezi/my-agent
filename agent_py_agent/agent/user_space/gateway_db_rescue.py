@@ -11,7 +11,7 @@ import os
 import sqlite3
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, field, replace
 from itertools import batched, groupby
 from operator import itemgetter
@@ -71,19 +71,22 @@ def open_gateway_records(root: Path) -> None:
     if _present(pending):
         require_plain_sqlite_files(pending)
         _LOGGER.warning("GATEWAY_DATABASE_RESCUE_RESUMED kept_as=%s", pending)
-    elif _has_sidecar(pending) or (not _ended_by_itself(root) and _present(db) and not _intact(db)):
+    elif _has_sidecar(pending):
         _set_aside(root, db, pending)
     else:
         try:
-            kept_files.enable_gateway_on_startup(root)
-            return
+            # 等正式连接接手再关探针，否则异常退出留下的 WAL 会被 SQLite 从头重放两次。
+            with ExitStack() as opening:
+                if _ended_by_itself(root) or not _present(db) or _intact(db, opening=opening):
+                    kept_files.enable_gateway_on_startup(root)
+                    return
         except sqlite3.DatabaseError as error:
-            # 快查不比对索引键和正文。启用时真的报错才做完整核对，证实坏了再换库。
-            if sqlite_error_details(error)["sqlite_primary_code"] not in _DAMAGE_CODES | {sqlite3.SQLITE_ERROR}:
+            code = sqlite_error_details(error)["sqlite_primary_code"]
+            if code not in _DAMAGE_CODES | {sqlite3.SQLITE_ERROR}:
                 raise
-            if not _present(db) or _intact(db, full=True):
+            if not _present(db) or _intact(db, full=code in _DAMAGE_CODES):
                 raise
-            _set_aside(root, db, pending)
+        _set_aside(root, db, pending)
 
     kept_files.enable_gateway_on_startup(root)
     # 同目录保留着原件时文件号不会复用。归档只在提交后开始，搬到一半重启也能接上余下的文件。
@@ -167,17 +170,22 @@ def _index_ends_match(conn):
     """, (size, size)).fetchone() is None
 
 
-def _intact(db: Path, *, full: bool = False) -> bool:
-    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+def _intact(db: Path, *, full: bool = False, opening: ExitStack | None = None) -> bool:
+    with ExitStack() as checking:
+        conn = (opening or checking).enter_context(closing(sqlite3.connect(db, isolation_level=None)))
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)  # 只是来看：关上时不把 WAL 并进坏库
         try:
-            probe = "PRAGMA integrity_check(1)" if full else "PRAGMA quick_check(1)"
-            if conn.execute(probe).fetchone()[0] != "ok":
-                return False
             # 表内自洽仍可能有未建索引的列改了名。编译列引用即可发现，无需把正文读出来。
             conn("SELECT family, key, body, mtime_ns, revision, pending FROM kept_files")
-            if not full and not _index_ends_match(conn):
+            if full or not _index_ends_match(conn):
                 return conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
+            # 从行号中段读一页正文目录。两端分别定位，合写 min、max 会遍历全表。
+            size = kept_files._LISTING_DEFAULT_PAGE_ROWS
+            conn.execute("""
+                SELECT revision FROM kept_files NOT INDEXED
+                WHERE rowid >= (SELECT min(rowid) FROM kept_files)/2 + (SELECT max(rowid) FROM kept_files)/2 - ?
+                ORDER BY rowid LIMIT ?
+            """, (size // 2, size)).fetchall()
             return True
         except UnicodeDecodeError:  # keep: SQLite 的报错里都带着坏字节，这就是目录页坏了，交给抢救
             return False
