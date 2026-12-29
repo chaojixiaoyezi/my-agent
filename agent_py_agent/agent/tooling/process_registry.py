@@ -1076,10 +1076,9 @@ def terminate_process_tree(
     # 已证明消失的进程实例不再重查：PID 在宽限期后被新进程复用时，os.kill 探测会重新成功，
     # 但那已经是另一个实例；只有快照里同 PID 换了出生标识（根的新后代）才重新纳入核对。
     terminated: set[int] = set()
-    root_observed = pid in snapshot
     signalled = _signal_process_snapshot(snapshot, signal.SIGTERM)
-    if root_observed and pid not in snapshot:
-        return ProcessTerminationReceipt("protected_gateway", False, None, 0, (pid,), tree_observation_complete=False)
+    if signalled is None:
+        return unresolved_root("protected_gateway", 1, snapshot[pid], complete=True)
     grace = _KILL_GRACE_SECONDS if grace_seconds is None else max(0.0, grace_seconds)
     if deadline is not None:
         grace = min(grace, max(0.0, (deadline - time.monotonic()) / 2))
@@ -1091,8 +1090,11 @@ def terminate_process_tree(
                 current, current_complete = _fresh_process_tree_snapshot(pid)
                 _merge_tree_snapshot(snapshot, current, terminated)
                 complete = complete and current_complete
-            _signal_process_snapshot(snapshot, getattr(signal, "SIGKILL", signal.SIGTERM))
-            method = "SIGTERM->SIGKILL"
+            escalated = _signal_process_snapshot(snapshot, signal.SIGKILL)
+            if escalated is None:
+                return unresolved_root(method, 1, snapshot[pid], complete=True)
+            if escalated:
+                method = "SIGTERM->SIGKILL"
     if proc is not None:
         try:
             proc.wait(timeout=2 if deadline is None else min(2, max(0, deadline - time.monotonic())))
@@ -1167,6 +1169,15 @@ def _safe_popen_kill(proc: subprocess.Popen | None) -> None:
         pass
 
 
+class _ProcessTree(dict[int, str]):
+    """保留本轮采集到的父子关系，同组成员不一定是组长的后代。"""
+
+    def __init__(self, root: int):
+        super().__init__()
+        self.root = root
+        self.parents: dict[int, int] = {}
+
+
 # LLM: Darwin默认限定原生父/组枚举，Linux单遍proc；其它POSIX共享观察缓存，终止仍须fresh，map替身合同不变。
 # 函数用途: 只读采集原进程树及已换父进程的同组后代出生标识，供本次终止和退出核对共用。
 def _process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
@@ -1204,7 +1215,10 @@ def _process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
         seen.add(current)
         ordered.append(current)
         pending.extend(children.get(current, ()))
-    snapshot = {current: capture_process_birth_token(current) for current in ordered}
+    snapshot = _ProcessTree(root_pid)
+    for current in ordered:
+        snapshot[current] = capture_process_birth_token(current)
+        snapshot.parents[current] = parents.get(current, 0)
     complete = complete and all(token or _process_instance_terminated(pid, "") for pid, token in snapshot.items())
     return snapshot, complete
 
@@ -1327,7 +1341,7 @@ def _darwin_process_tree_snapshot(root_pid: int, *, deadline: float | None = Non
         except (OSError, subprocess.SubprocessError, ValueError):
             return False
 
-    snapshot: dict[int, str] = {}
+    snapshot = _ProcessTree(root_pid)
     pending = [(root_pid, 0, root_birth)]
     queued = {root_pid}
     seen: set[int] = set()
@@ -1390,6 +1404,7 @@ def _darwin_process_tree_snapshot(root_pid: int, *, deadline: float | None = Non
                 complete = False
                 continue
             snapshot[pid] = token
+            snapshot.parents[pid] = row.prefix[4]
             children, observed = native._darwin_members(6, pid)
             complete = complete and observed
             after = info(pid)
@@ -1895,9 +1910,19 @@ def settle_owned_posix_orphan_group(process: subprocess.Popen, deadline: float) 
                 pinned_group = zombie_identity[0] if zombie_identity is not None else None
             else:
                 pinned_group = os.getpgid(group)
-            if pinned_group != group or group == os.getpgrp() or group in gateway_signal_exclusions()[1]:
+            if pinned_group != group or group == os.getpgrp():
                 return False, True
-            os.killpg(group, signal.SIGKILL)
+            if group in gateway_signal_exclusions()[1]:
+                members, complete = _fresh_process_tree_snapshot(group)
+                if not complete:
+                    return False, True
+                for pid in tuple(members):
+                    if pid == group or os.getpgid(pid) != group:
+                        del members[pid]
+                _signal_process_snapshot(members, signal.SIGKILL)
+                live = not _wait_process_snapshot_gone(members, None, max(0, deadline - time.monotonic()))
+            else:
+                os.killpg(group, signal.SIGKILL)
         except PermissionError:
             # 没有可发信号的成员与权限不足均由后续活成员观察区分。
             pass
@@ -2154,8 +2179,8 @@ def _verify_birth_token_for_signal(pid: int, expected_birth_token: str) -> bool 
 #   Linux 支持 pidfd 时对带出生令牌的成员优先走 pidfd_open -> 出生核验 -> pidfd_send_signal -> close，
 #   身份不匹配或不可核验绝不发信号也不回退 os.kill；macOS/Windows 与旧核保持既有已核验路径。
 # 函数用途: 向仍存活的快照后代发送组和单PID信号，不给已退出的僵尸进程发信号。
-def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
-    """从本次清理快照剔除网关，再按组和后代发信号，绝不碰调用者自己的进程组。"""
+def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool | None:
+    """根受保护时返回 None，其余返回是否发出信号。每轮都先排除新登记的网关及其后代。"""
     own_pid = os.getpid()
     try:
         own_pgid = os.getpgrp()
@@ -2167,20 +2192,30 @@ def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
         return False
     # 命令超时时启动者可能还在，已 setsid 的网关仍是后代。同组的其他成员也不能授权整组信号。
     gateways, gateway_groups = gateway_signal_exclusions()
-    # 不等待独立服务退出，也不把它写进下一轮要补杀的命令清单。
-    for gateway in gateways:
-        snapshot.pop(gateway, None)
-    live = [(pid, token) for pid, token in live if pid in snapshot]
+    protected = list(gateways.intersection(snapshot))
+    if protected:
+        children: dict[int, list[int]] = {}
+        if isinstance(snapshot, _ProcessTree):
+            if snapshot.root in gateways:
+                return None
+            for child, parent in snapshot.parents.items():
+                children.setdefault(parent, []).append(child)
+        while protected:
+            member = protected.pop()
+            if snapshot.pop(member, None) is not None:
+                protected.extend(children.get(member, ()))
     groups: set[int] = set()
     for pid, _token in live:
         try:
             pgid = os.getpgid(pid)
         except (ProcessLookupError, PermissionError, OSError):
             continue
-        if pgid > 0 and pgid != own_pgid and pgid not in gateway_groups:
+        if pid not in snapshot:
+            gateway_groups.add(pgid)
+        elif pgid > 0 and pgid != own_pgid:
             groups.add(pgid)
     sent = False
-    for pgid in groups:
+    for pgid in groups - gateway_groups:
         try:
             os.killpg(pgid, signum)
             sent = True
@@ -2188,6 +2223,8 @@ def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
             continue
     use_pidfd = pidfd_supported()
     for pid, token in reversed(live):
+        if pid not in snapshot:
+            continue
         if use_pidfd and token:
             outcome = pidfd_signal_verified(
                 pid,
@@ -2213,6 +2250,8 @@ def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
 # LLM: 合并先按共同匹配入口排除单纯locale变化；明确变代或观察未知都重新核对，不能保留不适用的旧退出证明。
 # 函数用途: 合并补充后代快照，兼容旧语言指纹而不把未知实例误记成已经终止。
 def _merge_tree_snapshot(snapshot: dict[int, str], current: dict[int, str], terminated: set[int]) -> None:
+    if isinstance(snapshot, _ProcessTree) and isinstance(current, _ProcessTree):
+        snapshot.parents.update(current.parents)
     for member, token in current.items():
         try:
             same = _birth_token_matches(member, snapshot.get(member, ""), token)
