@@ -772,6 +772,9 @@ def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=N
             state = {**_build_run_state(request, pid), **_restart_state_fields(restart_marker)}
             if not _commit_gateway_state(paths, state, context=context, pid=pid, replace=True):
                 raise RuntimeError("gateway startup generation changed")
+        from ..agent.io.sqlite_pool import dispatch_waiting_checkpoint
+
+        dispatch_waiting_checkpoint()
         startup = getattr(context, "startup_recovery", None)
         recovery_pending = startup is not None and startup.pending
         receipt = None

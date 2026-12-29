@@ -41,6 +41,7 @@ class GatewayStartup:
         self.agent = None
         self.request = None
         self.serving = False
+        self.preparation = ExitStack()
 
     def require_owned(self):
         self.lifecycle.require_held()
@@ -98,6 +99,7 @@ class GatewayStartup:
 
     def ready(self):
         self.require_owned()
+        self.preparation.close()
         dc.finish_gateway_start(self.paths.pid, self.registration, ready=True)
         self.registration = self.before = self.agent = None
 
@@ -222,7 +224,8 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
             args._gateway_startup = boot
             stack.callback(boot.release)
             try:
-                with startup_checks(boot.check):
+                with boot.preparation:
+                    boot.preparation.enter_context(startup_checks(boot.check))
                     boot.check()
                     with measure_restart_startup("import"):
                         host = load_host() if load_host is not None else cli

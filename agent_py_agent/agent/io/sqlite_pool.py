@@ -31,6 +31,7 @@ from typing import ClassVar
 from weakref import WeakSet, WeakValueDictionary, finalize, ref
 
 from ..common.capacity_profile import SQLITE_FDS_PER_CONNECTION_COUNT
+from ..common.startup_checkpoint import startup_clock
 from ..concurrency.lock_order import held_locks
 from ..observability import health_metrics
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
@@ -1859,7 +1860,9 @@ def schedule_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None])
             registry.checkpoint_turns = 1
         else:
             registry.checkpoint_turns = len(registry.checkpoints)
-    _dispatch_checkpoint(registry)
+    # absent: 只有启动主线程在接管时安装了检查点。已提交的 WAL 留在原队列，监听就绪后再派发回填。
+    if getattr(startup_clock, "check", None) is None:
+        _dispatch_checkpoint(registry)
 
 
 def schedule_external_pool_retirement(deadline: float) -> None:

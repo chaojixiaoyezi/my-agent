@@ -109,3 +109,24 @@ def test_directory_retirement_waits_for_the_background_lane(boot, monkeypatch):
     worker.join(5)
     assert not worker.is_alive()
     assert seen == [context.agent, "continued"]
+
+
+def test_queued_checkpoint_runs_only_after_listener_publication(boot, monkeypatch):
+    from agent_py_agent.agent.io import sqlite_pool
+
+    submitted = []
+    registry = sqlite_pool._Registry()
+    monkeypatch.setattr(sqlite_pool, "_REGISTRY", registry)
+    monkeypatch.setattr(sqlite_pool, "HISTORY_REPAIR_WORKERS",
+                        SimpleNamespace(submit=lambda *args: submitted.append((args[-1], tuple(boot.phases)))))
+    path = boot.paths.root / "runtime.db"
+
+    def open_database(args):
+        sqlite_pool.schedule_wal_checkpoint(path, lambda _: True)
+        boot.interrupt_at("db")
+
+    monkeypatch.setattr(gateway_process, "_heal_runtime_db_before_agent", open_database)
+    boot.interrupt = "first_tick"
+    assert boot.invoke("run") == 0
+    assert len(submitted) == 1
+    assert submitted[0][0] == path and "bind" in submitted[0][1]
