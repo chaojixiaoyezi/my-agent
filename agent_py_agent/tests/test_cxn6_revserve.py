@@ -127,7 +127,6 @@ def test_handoff_keeps_first_workspace_resumable(old_reads):
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="手动续跑把数据根链接下的本人任务误判为不存在")
 def test_resume_through_linked_data_root(tmp_path, channel):
     actual = tmp_path.resolve() / "disk"
     actual.mkdir()
@@ -145,8 +144,12 @@ def test_resume_through_linked_data_root(tmp_path, channel):
     alias = entry / paths.root.relative_to(actual)
     if not alias.samefile(paths.root) or _load_task_facts(agent, str(paths.root))["task_id"] != "letter":
         pytest.fail("原目录未就绪")
+    inner = alias.with_name("inside")
+    inner.symlink_to(paths.root, target_is_directory=True)
+    assert _load_task_facts(agent, str(inner)) is None
     facts = _load_task_facts(agent, str(alias))
     assert facts and facts["task_id"] == "letter"
+    assert _load_task_facts(agent, str(alias / "work")) == facts
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
