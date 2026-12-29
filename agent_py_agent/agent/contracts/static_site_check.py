@@ -521,7 +521,7 @@ def _scan_html_file(request: StaticSiteHtmlScanRequest) -> None:
     state.form_ids.update(parser.form_ids)
     state.element_ids.update(parser.element_ids)
     local_script_text = "\n".join(
-        small_text(item, scan_result=result if options.max_html_bytes is not None else None) or ""
+        small_text(item, scan_result=result) or ""
         for item in unique_paths(local_script_refs(parser.refs, path, site_root))
     )
     state.script_texts.extend([text, local_script_text])

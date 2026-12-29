@@ -64,3 +64,20 @@ def test_refused_report_does_not_reopen_a_reference(project):
     payload = report.to_dict()["artifact_ref_payload"]
     assert not payload.get("hash") and not payload.get("size_bytes")
     assert artifact_ref_payload(path).size_bytes == 2
+
+
+def test_unread_local_script_prevents_a_complete_site_check(project):
+    (project / "index.html").write_text('<html><body><script src="app.js"></script></body></html>')
+    script = project / "app.js"
+    script.write_text("document.getElementById('notfound').value = 'a';")
+    check = static_site_check.check_static_site
+    options = {"strict_dom_bindings": True}
+    assert "getElementById:notfound" in check(options, project).result.missing_dom_id_hits
+    retained = project / "retained.js"
+    os.link(script, retained)
+    for post_write in (False, True):
+        outcome = check({**options, "post_write_check": post_write}, project)
+        assert outcome.executed and not outcome.passed and outcome.result.scan_incomplete
+        assert outcome.result.scan_coverage["unread_files"] == [str(script)]
+    retained.unlink()
+    assert "getElementById:notfound" in check(options, project).result.missing_dom_id_hits
