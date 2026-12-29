@@ -70,6 +70,7 @@ def old_install(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("suffix,entries,old_list", [
     ("py", 1_000, "legacy"), ("pyc", 10_000, "missing"), ("py", 1_000, "malformed"), ("pyc", 1_000, "unreadable"),
+    ("pyc", 1_000, "linked"),
 ])
 def test_update_walk_depends_on_replaced_release(old_install, tmp_path, monkeypatch, capsys, suffix, entries, old_list):
     from agent_py_agent.agent.common import offline_data_modes
@@ -100,6 +101,9 @@ def test_update_walk_depends_on_replaced_release(old_install, tmp_path, monkeypa
     assert installer.main() == 0
     assert walk.call_count == 1 and mode(sample) == 0o644 and message not in capsys.readouterr().out
     walk.reset_mock()
+    if old_list == "linked":
+        data = prefix / "data"
+        data.symlink_to(data.rename(tmp_path / "mounted-data"))
     monkeypatch.setattr(installer, "__file__", str(tmp_path / "after/installer.py"))
     replace = os.replace
 

@@ -201,12 +201,21 @@ def _wrapper_identity(pid, prefix, identity=None):
         script = _argument_file(pid, arguments[0])
     except UnicodeDecodeError:  # absent: 非 UTF-8 参数不能证明是本安装的包装脚本。
         return None
-    return identity if script and script.is_relative_to(prefix) else None
+    return identity if _installation_file(prefix, script) else None
 
 
 def _argument_file(pid, value):
     path = Path(f'/proc/{pid}/cwd') / os.fsdecode(value)
     return path.resolve() if path.is_file() else None
+
+
+def _installation_file(prefix, script, *, data_only=False):
+    if not script:
+        return False
+    data = (prefix / 'data').resolve()
+    if script.is_relative_to(data):
+        return data.stat().st_uid == os.getuid()
+    return not data_only and script.is_relative_to(prefix)
 
 
 def _command_script(pid, argv):
@@ -228,7 +237,7 @@ def _belongs_to_installation(prefix, pid, argv, status):
     """调用方已确认本进程的 exe。只用原始参数和最多八级父进程取证，解释器自己不算脚本。"""
     def matches(process, args):
         return (not args or any(b'agent_py_agent' in arg for arg in args[1:])
-                or any((path := _argument_file(process, arg)) and path.is_relative_to(prefix) for arg in args[1:]))
+                or any(_installation_file(prefix, _argument_file(process, arg)) for arg in args[1:]))
 
     if status is None or status[1]:
         return None  # 不能发信号，也不能据此放行切换。
@@ -398,8 +407,7 @@ def _wait_for_processes(targets, timeout):
 def _cleanup_notice(prefix, pid, ppid, argv, sleeping):
     label = '已清理本安装休眠包装脚本' if sleeping else '已清理遗留后台进程'
     line = f"{label}：PID {pid} PPID {ppid} ({_command_text(argv) or 'unknown'})"
-    script = _command_script(pid, argv)
-    if script and script.is_relative_to(prefix / 'data'):
+    if _installation_file(prefix, _command_script(pid, argv), data_only=True):
         line += '。这个不会自己回来，需要的话请重新拉起'
     return line
 
@@ -986,7 +994,7 @@ def _resolve_adoption_roots(prefix: Path) -> tuple[list[Path], object | None]:
     from agent_py_agent.agent.user_space.home_root import configured_home_root
     from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_config
 
-    default_data = prefix / "data"
+    default_data = (prefix / "data").resolve()
     config_path = default_data / "config" / "agent_config.yaml"
     try:
         os.lstat(config_path)
@@ -994,28 +1002,12 @@ def _resolve_adoption_roots(prefix: Path) -> tuple[list[Path], object | None]:
         return [default_data], None
     try:
         config = load_config(config_path)
-    except PermissionError:
-        raise
     except (UnicodeError, ValueError):
         return [default_data], None
-    except OSError:
-        raise
     configured = configured_home_root(config, env={"MY_AGENT_HOME": str(default_data)})
-    primary_root = Path(configured).expanduser() if configured else default_data
-    roots = [primary_root]
-    try:
-        os.lstat(default_data)
-        default_present = True
-    except FileNotFoundError:
-        default_present = False
-    except OSError:
-        # 保留权限/IO错误给下游枚举，避免悄然跳过不可核实的默认数据根。
-        default_present = True
-    if (
-        default_present
-        and default_data.resolve(strict=False) != primary_root.expanduser().resolve(strict=False)
-    ):
-        roots.append(default_data)
+    primary_root = Path(configured).expanduser().resolve() if configured else default_data
+    # 配置已从默认根读出。接管器本身区分缺失和不可读，根以下仍逐段禁止跟链。
+    roots = [primary_root] if primary_root == default_data else [primary_root, default_data]
     return roots, owner_identity_from_config(config)
 
 
@@ -1196,6 +1188,9 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         record = {"schema": SCHEMA, "prefix": str(prefix), "data": str(prefix / "data"), "workspace": str(workspace_path(prefix)), "owner_uid": os.getuid()}
         if marker.exists():
             existing = json.loads(marker.read_text(encoding="utf-8"))
+            workspace = existing.get("workspace")
+            if isinstance(workspace, str) and Path(workspace).is_absolute() and str(Path(workspace).resolve()) == record["workspace"]:
+                existing["workspace"] = record["workspace"]
             if ({key: value for key, value in existing.items() if key != 'config_migrations'} != record
                     or not isinstance(existing.get('config_migrations', {}), dict)):
                 raise ValueError("安装记录与目标路径不一致，请不要直接搬移运行中的安装目录")
@@ -1235,10 +1230,10 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         mode_update = scoped is not None and scoped['bundle'] == bundle and scoped['stopped_prefix'] == prefix
         pinned = None
         if mode_update:
-            from agent_py_agent.agent.common.nofollow_fs import open_directory_beneath
+            from agent_py_agent.agent.common.nofollow_fs import open_verified_nofollow_directory
 
             try:
-                pinned = open_directory_beneath(prefix, ("data",), require_dir_fd=True)
+                pinned = open_verified_nofollow_directory((prefix / "data").resolve())
             except FileNotFoundError:
                 pass  # 初装在建好标记但未建 data 时中断，原初始化流程仍可重试。
             else:
@@ -1256,8 +1251,6 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         state_path = prefix / ADOPTION_RECEIPT_FILENAME
         try:
             if mode_update and _current_release_has_data_modes(prefix):
-                if pinned is not None and not os.path.samestat((prefix / "data").lstat(), os.fstat(pinned)):
-                    raise ValueError("更新未收紧旧权限：原数据目录已变化。")
                 print("旧数据的权限上一版已收紧，这次不用再走全部文件", flush=True)
             elif mode_update:
                 # 原接管盘点先按自身协议记录缺口；改模式是新版本发表前的准备，失败沿原激活/恢复义务处理。
@@ -1294,6 +1287,8 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
                 current.symlink_to(Path("releases") / manifest["version"])
                 if (pids := active_processes(prefix)) and (busy := _busy_installation_error(prefix, pids, final=True)):
                     raise busy
+                if pinned is not None and not os.path.samestat((prefix / "data").stat(), os.fstat(pinned)):
+                    raise ValueError("更新未切换：原数据目录已变化。")
                 os.replace(current, prefix / "current")
             finally:
                 current.unlink(missing_ok=True)

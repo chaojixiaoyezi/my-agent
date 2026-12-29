@@ -322,9 +322,13 @@ def test_same_python_exec_after_pidfd_open_gets_no_signal(race, monkeypatch, cha
     assert race.sent == [] and installer._settle_update_background(race.prefix) == ([], None)
 
 
-def test_only_stopped_data_scripts_get_the_restart_notice(race, capsys):
+@pytest.mark.parametrize('owner', ['local/main', 'providers/feishu/users/worker'])
+def test_only_stopped_data_scripts_get_the_restart_notice(race, capsys, owner):
     python = _installed(race)
-    task = race.prefix / 'data/owners/local/main/tasks/night shift'
+    data = race.prefix / 'data'
+    if owner != 'local/main':
+        data.symlink_to(data.rename(race.tmp / 'mounted-data'))
+    task = data / 'owners' / owner / 'tasks/night shift'
     task.mkdir(parents=True)
     script, wrapper, outside = task / 'run report.py', task / 'start.sh', race.tmp / 'other.py'
     for path in (script, wrapper, outside):
