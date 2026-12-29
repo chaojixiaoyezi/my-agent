@@ -18,7 +18,11 @@ from ..common.home_paths import MyAgentHomePaths as MyAgentHomePaths
 from ..common.home_paths import home_paths as home_paths
 from ..common.home_paths import resolve_my_agent_home as resolve_my_agent_home
 from ..common.json_io import _read_raw_file_bytes, read_private_text, write_private_json_file_atomic
-from ..common.nofollow_fs import create_private_file_beneath, ensure_private_dir, open_private_regular
+from ..common.nofollow_fs import (
+    create_private_file_beneath,
+    ensure_private_dir,
+    open_private_regular,
+)
 from ..common.step_looks import step_real_path
 from ..common.value_parsing import decode_json_document
 from .home_layout_v2 import v2_home_directories, v2_seed_files, v2_seed_jsons

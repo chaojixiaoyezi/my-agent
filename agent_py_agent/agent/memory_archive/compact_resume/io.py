@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from ...common.json_io import (
-    read_private_text,
     locked_json_path,
     read_json_object,
     read_json_object_report,
+    read_private_text,
     shared_json_file_lock,
 )
 from ...io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES

@@ -5,7 +5,10 @@ from zipfile import ZipFile
 import pytest
 
 from agent_py_agent.agent.contracts import artifact_openers, static_site_check
-from agent_py_agent.agent.contracts.artifact_acceptance import ArtifactAcceptanceRequest, validate_artifact
+from agent_py_agent.agent.contracts.artifact_acceptance import (
+    ArtifactAcceptanceRequest,
+    validate_artifact,
+)
 from agent_py_agent.agent.contracts.artifact_acceptance_models import artifact_ref_payload
 from agent_py_agent.agent.tooling.web_project_integrity import _is_server_side_template_project
 from agent_py_agent.agent.verification.project_facts import _read_small

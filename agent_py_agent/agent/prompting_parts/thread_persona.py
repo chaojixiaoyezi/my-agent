@@ -18,8 +18,18 @@ from typing import Any
 from ..capability.agents_source_network import source_request_budget
 from ..common.bounded_read import read_at_most
 from ..common.cache_freshness import cache_entry_trustworthy
-from ..common.json_io import locked_json_path, private_scandir, read_private_text, write_private_text_file_atomic_unlocked
-from ..common.nofollow_fs import ensure_private_dir, open_private_observed, private_file_parts, unlink_file_beneath
+from ..common.json_io import (
+    locked_json_path,
+    private_scandir,
+    read_private_text,
+    write_private_text_file_atomic_unlocked,
+)
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    open_private_observed,
+    private_file_parts,
+    unlink_file_beneath,
+)
 from ..common.opaque_id import validate_path_segment
 from ..common.step_looks import directory_without_links
 from ..path_access_policy import resolve_access_path

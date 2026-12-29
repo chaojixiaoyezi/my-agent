@@ -6,7 +6,9 @@ import pytest
 
 from agent_py_agent.agent.assets.usage_store import file_hasher
 from agent_py_agent.agent.collaboration import CollaborationStore
-from agent_py_agent.agent.collaboration.external_mailbox_adapter import create_external_mailbox_layout
+from agent_py_agent.agent.collaboration.external_mailbox_adapter import (
+    create_external_mailbox_layout,
+)
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
 from agent_py_agent.agent.io.jsonl import append_jsonl
 

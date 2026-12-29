@@ -4,7 +4,11 @@ import os
 
 import pytest
 
-from agent_py_agent.agent.artifacts.registry import ArtifactRegistration, register_artifact, registry_path
+from agent_py_agent.agent.artifacts.registry import (
+    ArtifactRegistration,
+    register_artifact,
+    registry_path,
+)
 from agent_py_agent.agent.capability import pack_verification_matching as matching
 from agent_py_agent.agent.capability import pack_verification_originals as originals
 from agent_py_agent.agent.capability import pack_verifier_runner

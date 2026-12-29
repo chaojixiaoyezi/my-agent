@@ -29,9 +29,9 @@ from ..common.nofollow_fs import (
     inspect_file_snapshot_beneath,
     open_readonly_file_beneath,
     private_file_digest,
-    resolve_owner_path,
     read_bytes_beneath,
     read_text_beneath,
+    resolve_owner_path,
     write_bytes_atomic_beneath,
 )
 from ..path_access_policy import owner_home_by_layout

@@ -26,7 +26,11 @@ from ..common.json_io import (
     private_scandir,
 )
 from ..common.nofollow_fs import (
-    NoFollowPathError, ensure_private_dir, private_file_parts, private_tree, read_bytes_beneath,
+    NoFollowPathError,
+    ensure_private_dir,
+    private_file_parts,
+    private_tree,
+    read_bytes_beneath,
 )
 from ..common.opaque_id import validate_opaque_id
 from ..gateway_parts.io import read_json_file, write_json_file_atomic

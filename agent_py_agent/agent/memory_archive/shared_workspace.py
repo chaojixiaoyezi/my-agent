@@ -15,11 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from ..common.json_io import (
-    read_private_text,
     append_private_jsonl_records,
     jsonl_lines,
     locked_json_path,
     read_jsonl_objects,
+    read_private_text,
     write_private_json_file_atomic,
     write_private_text_file_atomic,
     write_private_text_file_atomic_unlocked,

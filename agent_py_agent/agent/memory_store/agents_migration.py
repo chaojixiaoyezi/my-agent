@@ -40,7 +40,12 @@ from ..common.json_io import (
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import ensure_private_dir, private_file_parts, tighten_private_dir, write_bytes_atomic_beneath
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    private_file_parts,
+    tighten_private_dir,
+    write_bytes_atomic_beneath,
+)
 from ..user_space.owner_policy import LearningExclusionEntry, append_learning_exclusions_locked
 from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange
 from .curator_lease import curator_lease_heartbeat, lease_exception_metadata, retire_curator_lease

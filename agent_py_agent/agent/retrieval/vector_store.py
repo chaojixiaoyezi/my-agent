@@ -27,8 +27,15 @@ from itertools import islice
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from agent_py_agent.agent.common.json_io import locked_json_path, write_private_bytes_file_atomic_unlocked
-from agent_py_agent.agent.common.nofollow_fs import open_private_regular, private_file_parts, unlink_file_beneath
+from agent_py_agent.agent.common.json_io import (
+    locked_json_path,
+    write_private_bytes_file_atomic_unlocked,
+)
+from agent_py_agent.agent.common.nofollow_fs import (
+    open_private_regular,
+    private_file_parts,
+    unlink_file_beneath,
+)
 
 # 快照文件 schema 版本；不是这个版本的 JSON 对象按 P14 之前的旧格式（整份就是 id→条目、没有身份）读入。
 VECTOR_STORE_SCHEMA_VERSION = "my-agent.memory-vectors.v2"
