@@ -179,3 +179,24 @@ def test_dead_start_that_withdrew_both_files_is_replaced(job, monkeypatch):
     monkeypatch.setattr(sv, "terminate_pid", lambda pid: pytest.fail("不向已退进程发信号"))
     assert sv._run_health_check(job.monitor, 2) == 0
     assert len(job.births) == 2
+
+
+@pytest.mark.parametrize("damaged", ["heartbeat", "state"])
+def test_one_damaged_report_does_not_shorten_the_start_window(job, damaged):
+    assert sv._run_health_check(job.monitor, 0) == 0
+    failures = 0
+    for instant in range(10, 110, 10):
+        job.clock.seconds = instant
+        job.progress(read_blocks=instant)
+        getattr(job.paths, damaged).write_text("{")
+        failures = sv._run_health_check(job.monitor, failures)
+        assert job.monitor._last_health_load_errors
+    assert not job.stops and job.births == [job.pid]
+    job.clock.seconds = 120 if damaged == "heartbeat" else 220
+    job.progress(read_blocks=100)
+    getattr(job.paths, damaged).write_text("{")
+    assert not job.monitor._is_gateway_healthy()
+    assert not job.monitor.gateway_is_still_starting()
+    job.opened()
+    assert sv._run_health_check(job.monitor, failures) == 0
+    assert not job.stops and job.births == [job.pid]

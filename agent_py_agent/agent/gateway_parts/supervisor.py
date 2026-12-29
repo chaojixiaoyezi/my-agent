@@ -1148,7 +1148,6 @@ class GatewaySupervisor:
         heartbeat_report = self._read_gateway_heartbeat_report()
         if heartbeat_report.load_error is not None:
             self._record_health_load_error(heartbeat_report.load_error)
-            return False
         pid_report = get_running_pid_report(self._paths.pid, cleanup_stale=False)
         if pid_report.load_error is not None:
             self._record_health_load_error(pid_report.load_error)
@@ -1167,11 +1166,11 @@ class GatewaySupervisor:
         state_report = read_json_file_report(self._paths.state, context="gateway.supervisor.state.read")
         if state_report.load_error is not None:
             self._record_health_load_error(state_report.load_error)
-            return False
+        # 单份报告损坏时仍核对本代启动证据，避免提前触发普通的三次失败重启。
         state, heartbeat = state_report.payload or {}, heartbeat_report.payload or {}
         if record.get("status") == "starting" or (heartbeat.get("status") == "starting" and self._heartbeat_is_fresh(heartbeat)):
             self._starting = starting_sample(record, state, heartbeat, identity)
-        if self._starting:
+        if self._starting or heartbeat_report.load_error is not None or state_report.load_error is not None:
             return False
         if has_retired_gateway_role(state) or state.get("pid") != pid or state.get("process_identity") != identity:
             return self._health_unconfirmed("gateway_state_identity_unconfirmed", quiet=quiet_unconfirmed)
