@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import stat
+import struct
+import sys
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -440,13 +443,38 @@ def _offset_file(directory, name):
     return info
 
 
+def _exact_name(directory, name):
+    """不区分大小写的卷上，同一 inode 也可能来自别名。不能为查名字开关 SQLite 文件。"""
+    if sys.platform == "darwin":
+        # getattrlistat 只取 ATTR_CMN_NAME，FSOPT_NOFOLLOW。返回长度、相对偏移和含 NUL 的名字长度。
+        attrs = struct.pack("=HH5I", 5, 0, 1, 0, 0, 0, 0)
+        encoded = os.fsencode(name)
+        buf = ctypes.create_string_buffer(12 + len(encoded) + 4)
+        if ctypes.CDLL(None, use_errno=True).getattrlistat(directory.fd, encoded, attrs, buf, len(buf), 1):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), name)
+        offset, size = struct.unpack_from("=iI", buf, 4)
+        return buf[4 + offset:4 + offset + size] == encoded + b"\0"
+    if os.name == "nt":
+        return (directory.path / name).resolve(strict=True).name == name
+    from ..path_access_policy import NAME_ONLY, directory_real_path
+
+    if not NAME_ONLY:
+        return False
+    fd = os.open(name, NAME_ONLY | os.O_NOFOLLOW, dir_fd=directory.fd)
+    try:
+        return os.path.basename(directory_real_path(fd) or b"") == os.fsencode(name)
+    finally:
+        os.close(fd)
+
+
 def _retire_offsets(work, directory, name):
     """原账本来访只探一次主库，命中后在账本锁及原代次独占门内退役。"""
     if name.endswith(".jsonl"):
         ledger, extra = name, ""
     elif match := _OFFSET_SIDE.fullmatch(name):
         ledger, extra = match.groups()
-        if _offset_file(directory, ledger) is None:
+        if _offset_file(directory, ledger) is None or not _exact_name(directory, ledger):
             return
     else:
         return
@@ -456,10 +484,14 @@ def _retire_offsets(work, directory, name):
         return
     if original is not None and extra and ".damaged-" not in extra:
         return  # 固定旁件随主库一起收，不从每个旁件重复进写门。
+    if original is not None and not _exact_name(directory, db.name):
+        return
     lock = db.with_name(db.name + ".generation.lock")
 
     def erase():
         existing = _offset_file(directory, lock.name)
+        if existing is not None and extra != ".generation.lock" and not _exact_name(directory, lock.name):
+            return
         retire_lock = existing is None
         # EX 自带闲置连接排空。这里不签发恢复意图，否则忙库旁还会多出意图和锁。
         with runtime_db_generation_guard(db, exclusive=True, create_intent=False) as fd:
@@ -473,11 +505,11 @@ def _retire_offsets(work, directory, name):
                         return
                     # 主库最后删，杀在中途时下片仍可从它发现剩余成员。
                     files = {db.name + suffix: _offset_file(directory, db.name + suffix)
-                             for suffix in ((extra,) if extra else ("-wal", "-shm"))}
+                             for suffix in ((extra,) if extra else ("-wal", "-shm")) if suffix != ".generation.lock"}
                     if not extra:
                         files[db.name] = original
                     for leaf, info in files.items():
-                        if info is None or leaf == lock.name:
+                        if info is None or not _exact_name(directory, leaf):
                             continue
                         if directory.stamp(leaf) != info:
                             work.skip("offset_database_changed")
@@ -487,7 +519,8 @@ def _retire_offsets(work, directory, name):
                         work.freed += info.st_size
                 retire_lock = retire_lock or not extra or extra == ".generation.lock"
             finally:
-                if retire_lock and os.name != "nt" and _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd):
+                if (retire_lock and os.name != "nt" and _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd)
+                        and _exact_name(directory, lock.name)):
                     directory.unlink(lock.name)
                     if existing is not None:
                         work.deleted += 1
