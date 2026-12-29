@@ -1513,8 +1513,7 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inv
 
 
 def gateway_startup_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inventory):
-    """启动阶段只登记清单；本代就绪后才由宿主显式启动复核。"""
-    _kept_files().enable_gateway_on_startup(paths.root)
+    """共享库由 open_gateway_records 启用一次。这里只登记清单，本代就绪后才由宿主显式启动复核。"""
     return _lock_retirement_scope(paths, lifecycle, recheck_inventory, None)
 
 

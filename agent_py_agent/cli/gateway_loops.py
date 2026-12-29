@@ -4582,7 +4582,13 @@ def _start_storage_migration_loop(
 
 # 函数用途: 起一个线程，把开门以前没转完的旧数据接着转完；转完线程就结束。
 def _start_older_data_pass(context: GatewayRunContext, stop_event: threading.Event) -> threading.Thread:
-    return start_gateway_loop_thread("gateway-older-data", context.older_data.run, (stop_event,))
+    def retire():
+        from ..agent.adapter.feishu_directory import forget_unused_directories
+
+        forget_unused_directories(context.agent)
+        context.older_data.run(stop_event)
+
+    return start_gateway_loop_thread("gateway-older-data", retire, ())
 
 
 # 存储迁移线程的错误落点：计数进 loop_health 的 "storage-migration"，打印以 storage-migration 的名义限流。

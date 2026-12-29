@@ -1923,10 +1923,14 @@ class _StartingHeartbeat:
 # LLM: 入口先调进程级GIL间隔；正常停止末端同锁记录stop-v1，不自证physicalquiet，旧宿主死亡由后继fresh核。
 # 函数用途: 保持原认证、恢复、循环与收尾顺序，并保存本代真实身份。
 def _run_standalone_gateway(args, lifecycle) -> int:
+    from ..agent.runtime_db.schema import park_runtime_connections
+
     _tune_gateway_gil_switch_interval()
     boot = getattr(args, "_gateway_startup", None)
     startup_checkpoint()
-    agent = make_agent(args)
+    # 各组件借用同一条可退役连接，避免最后一个句柄反复关闭、在开门前同步合并 WAL。
+    with park_runtime_connections():
+        agent = make_agent(args)
     if boot is not None:
         boot.agent = agent
         boot.check()
@@ -1946,9 +1950,6 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         workspace_root=agent.root, home_root=agent.home_paths.root,
     ):
         print(format_config_parse_diagnostic(diagnostic), file=sys.stderr)
-    from ..agent.adapter.feishu_directory import forget_unused_directories
-
-    forget_unused_directories(agent)
     startup_checkpoint()
     restart_marker = take_restart_marker(paths)
     startup = getattr(run_context, "startup_recovery", None)
