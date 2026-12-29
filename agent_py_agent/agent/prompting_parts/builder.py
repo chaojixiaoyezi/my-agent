@@ -16,6 +16,7 @@ from __future__ import annotations
 """
 
 import hashlib
+import logging
 import re
 import threading
 from collections import Counter, OrderedDict
@@ -28,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 from ..capability.persona_repository import PersonaRepository, PersonaRepositoryError
 from ..common import agent_time, step_looks
 from ..common.config_paths import PACKAGE_ROOT
+from ..common.nofollow_fs import NoFollowPathError
 from ..common.step_looks import step_real_path
 from ..common.text_spans import replace_spans
 from ..settings import AgentConfig
@@ -1203,8 +1205,13 @@ def _thread_persona_context(builder: PromptBuilder, request: PromptBuildRequest,
     if before is None:
         return [], ""
     rendered = _owner_persona_projection(builder, repository, before.epoch)
-    return freeze_thread_persona(repository.owner_home, scope, rendered, source_repository=repository.agents_source,
-                                 before_render=before)
+    try:
+        return freeze_thread_persona(repository.owner_home, scope, rendered, source_repository=repository.agents_source,
+                                     before_render=before)
+    except NoFollowPathError as exc:  # keep: 快照被拒时保留原件，只跳过本轮固定段。
+        logging.getLogger(__name__).warning("PERSONA_PREFIX_REFUSED 本轮跳过人格快照 %s.json，请核对原件并移除链接：%s",
+                                            scope.thread_id, exc)
+        return [], ""
 
 
 def _owner_persona_projection(builder, repository, epoch):
