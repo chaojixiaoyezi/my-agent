@@ -2083,7 +2083,7 @@ class _RetirementRead:
             raise BlockingIOError("owner retirement deadline became due")
         check_io_deadline(self.deadline)
 
-    def names(self, directory):
+    def names(self, directory, *, checked_page=None):
         """仅在观察到 EOF 且前缀已经核验后允许证明目录安静。"""
         before = self.stamp(directory, directory=True)
         if before is None:
@@ -2112,7 +2112,7 @@ class _RetirementRead:
             pending = current["pending"]
             if current is not page:
                 self.entries -= max(0, current["cursor"].get("last_scanned", 0) - len(pending))
-            page = current
+            previous, page = page, current
             visited = 0
             try:
                 for name in pending:
@@ -2127,6 +2127,8 @@ class _RetirementRead:
             if not pending and not page["eof"]:
                 # 可移植游标在回放或流量受限时可以交出空的未完成页。
                 raise _RetirementSlice("owner retirement directory replay pending")
+            if checked_page is not None:
+                checked_page(previous, page)
             page = self.proof[key]
         self.stamp(directory, directory=True)
 
@@ -2455,12 +2457,24 @@ def _retirement_links_present(home, root, read):
                 and before == read.stamp(directory, directory=True)):
             return False
     # 只用原生目录的六元代次，混合库目录仍由原分页核实。核过回执和最终退席前都要现查。
+    coverage = None
     if len(before) == 6 and directory.is_relative_to(home):
         coverage = _closed_link_receipt(home, directory, before)
         if coverage is not None and coverage.complete and before == read.stamp(directory, directory=True):
             return False
+        if coverage is not None and coverage.cursor:
+            read.proof.setdefault("home:" + directory.relative_to(home).as_posix(), {"cursor": coverage.cursor})
+
+    # 退役和发现共用同一个终态前缀。只续上逐条读完的整页，不能把一般退役游标当成终态证明。
+    def checked_page(previous, current):
+        if (coverage is not None and not previous.get("pending")
+                and coverage.cursor == previous.get("cursor", {}) and (coverage.cursor or not current["eof"])):
+            read.stamp(directory, directory=True)
+            coverage.cursor, coverage.complete = current["cursor"], current["eof"]
+            coverage.save(home, read.deadline)
+
     incomplete = False
-    with closing(read.names(directory)) as names:
+    with closing(read.names(directory, checked_page=checked_page)) as names:
         for name in names:
             if not name.endswith(".json"):
                 continue
@@ -2469,6 +2483,8 @@ def _retirement_links_present(home, root, read):
                 raise ValueError("owner retirement task-link identity is unconfirmed")
             status = payload.get("status")
             if status == THREAD_TASK_LINK_ACTIVE_STATUS:
+                # 主执行已经结束也不能证明关联本身已关闭。
+                coverage = None
                 result = _retirement_active_link(home, payload, read)
                 if result is True:
                     return True

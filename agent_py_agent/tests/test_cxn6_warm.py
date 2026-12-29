@@ -7,15 +7,19 @@ import sqlite3
 import time
 from collections import Counter
 from contextlib import closing, contextmanager
+from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent import owner_wake_discovery as wake
+from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.runtime_db import runtime_archive as archive
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
 from agent_py_agent.agent.user_space.storage_lane_proof import LegacySweep, StorageLaneProofs
 from agent_py_agent.tests.test_b2_rtdb_runtime_archive import _tool
+from agent_py_agent.tests.test_hist_people import _links
 
 
 @pytest.fixture(params=[OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_warm")])
@@ -279,3 +283,49 @@ def test_completed_copies_do_not_restart_a_scan(home, count, monkeypatch):
     path.write_bytes(extra.data)
     assert _complete_sweep(home, policy) == count + 1
     assert blobs.read_packed(home, extra.digest) == path.read_bytes()
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_retirement_proves_all_terminal_pages_then_notices_replacement(home, count, monkeypatch):
+    folder = _links(home, count)
+    clock = SimpleNamespace(time=lambda: time.time() + 10, time_ns=lambda: time.time_ns() + 10**10,
+                            monotonic=time.monotonic)
+    for module in (wake, cache_freshness):
+        monkeypatch.setattr(module, "time", clock)
+
+    original = wake._RetirementRead.json_object
+    reads = 0
+
+    def observe(self, parent, parts, *, witness=False):
+        nonlocal reads
+        reads += parent == folder
+        return original(self, parent, parts, witness=witness)
+
+    monkeypatch.setattr(wake._RetirementRead, "json_object", observe)
+
+    def check():
+        return wake.owner_retirement_readiness(home, current_store=folder.parent)
+
+    def finish():
+        for _ in range(count // wake.STORAGE_LANE_SLICE_ENTRIES + 2):
+            if check() is states.SETTLED:
+                return
+        pytest.fail("终态链接没有核对到末页")
+
+    states = wake.OwnerRetirementState
+    assert check() is states.UNKNOWN
+    assert not wake._closed_links(home, folder, folder.lstat()).complete
+    finish()
+    assert reads == count
+    reads = 0
+    finish()
+    print(home.name, count, "退役再查读链接", reads)
+    assert reads == 0
+    name = "srun_00000"
+    pending = folder / "replacement"
+    pending.write_text(json.dumps({"task_id": name, "status": "active"}))
+    pending.replace(folder / f"{name}.json")
+    assert not wake._closed_links(home, folder, folder.lstat()).complete
+    for _ in range(count // wake.STORAGE_LANE_SLICE_ENTRIES + 1):
+        assert check() is not states.SETTLED
+    assert reads >= count and not wake._closed_links(home, folder, folder.lstat()).complete
