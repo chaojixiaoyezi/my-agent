@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import os
+import secrets
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -22,10 +26,12 @@ from ..common.encoding_detect import (
 )
 from ..common.file_version import StaleFileVersionError, check_file_version, file_version
 from ..common.json_io import _locked_json_path
+from ..common.nofollow_fs import _DIR_FD_SUPPORTED, NoFollowPathError, open_directory_beneath
 from ..common.step_looks import step_real_path
 from ..contracts.artifact_acceptance import ArtifactAcceptanceRequest, validate_artifact
 from ..contracts.recovery import RecoveryAction
 from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
+from ..path_access_policy import owner_home_by_layout
 from ..run_intent import prepare_run_intent_locators, reference_write_feedback
 from ..user_space.owner_quota import (
     OwnerQuotaChange,
@@ -48,6 +54,7 @@ from ._filesystem_helpers import (
 from ._filesystem_read import (
     FileSystemAccessOptions,
     FileSystemTool,
+    ReadablePath,
     WriteScopeError,
     owner_quota_error_result,
 )
@@ -592,8 +599,47 @@ def _system_ledger_write_blocked_result(message: str) -> ToolHandlerOutcome:
     )
 
 
+def _anchored_root_and_parts(target: Path, extra_roots: tuple[Path, ...] = ()) -> tuple[Path, tuple[str, ...]] | None:
+    if not _DIR_FD_SUPPORTED:
+        return None
+    raw = Path(os.path.abspath(target))
+    if (home := owner_home_by_layout(raw)) is not None:
+        return Path(os.path.realpath(home.parent)) / home.name, raw.relative_to(home).parts
+    allowed = target.allowed if isinstance(target, ReadablePath) else None
+    granted = allowed.keywords.get("granted_external_roots", ()) if isinstance(allowed, partial) else ()
+    root = next((item for item in (*extra_roots, *granted) if raw.is_relative_to(item)), None)
+    return (root, raw.relative_to(root).parts) if root is not None else None
+
+
+def _open_anchored_parent(anchored: tuple[Path, tuple[str, ...]], *, create: bool = False) -> int:
+    try:
+        return open_directory_beneath(anchored[0], anchored[1][:-1], create=create, mode=0o777, require_dir_fd=True)
+    except NoFollowPathError as exc:
+        raise NoFollowPathError("目标目录在核验后包含符号链接，已拒绝越界操作；请恢复普通目录或检查路径后重试。") from exc
+
+
+def _stat_anchored_leaf(parent_fd: int, target: Path, expected: object = None) -> os.stat_result | None:
+    if expected is not None and (not isinstance(expected, str) or not expected or len(expected) > 128):
+        raise ValueError("expected_version 必须是 read_file 返回的非空版本字符串")
+    try:
+        info = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:  # absent: 目标文件尚未存在，按 absent 版本参与比较与新建
+        info = None
+    if info is not None and stat.S_ISLNK(info.st_mode):
+        raise NoFollowPathError("目标文件在核验后变为符号链接，已拒绝越界操作；请重新核验最新路径。")
+    stamp = None if info is None else (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    actual = "absent" if stamp is None else "file-v1:" + hashlib.sha256(repr(stamp).encode("ascii")).hexdigest()
+    if expected is not None and actual != expected:
+        raise StaleFileVersionError("STALE_VERSION: 文件已变化，请重新 read_file 并合并修改，不要重放旧内容",
+                                    changed_path=target if info is not None else None)
+    return info
+
+
 def _prepare_write_target(tool: WriteFileTool, target: Path) -> Path:
-    target.parent.mkdir(parents=True, exist_ok=True)
+    if (anchored := _anchored_root_and_parts(target, tool.granted_external_roots)) is None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        os.close(_open_anchored_parent(anchored, create=True))
     return tool.resolve_write_path(target)
 
 
@@ -800,51 +846,65 @@ def _atomic_write_bytes(
 ) -> FileSyntaxObservation | None:
     missing_dirs = _missing_parent_dirs(target)
     existing_stream: BinaryIO | None = None
+    anchored = _anchored_root_and_parts(target)
+    parent_fd: int | None = None
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        check_file_version(target, expected_version)
-        exists = target.exists()
-        original_mode = file_mode if file_mode is not None else (target.stat().st_mode & 0o777 if exists else None)
-        if mode == "append" and exists:
-            existing_stream = target.open("rb")
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{target.name}.", suffix=_temp_suffix_for(target), dir=str(target.parent)
-        )
+        if anchored is not None:
+            parent_fd = _open_anchored_parent(anchored, create=True)
+            info = _stat_anchored_leaf(parent_fd, target, expected_version)
+            original_mode = file_mode if file_mode is not None else (info.st_mode & 0o777 if info is not None else None)
+            if mode == "append" and info is not None:
+                if not stat.S_ISREG(info.st_mode):
+                    raise IsADirectoryError(errno.EISDIR, "目标是目录", str(target))
+                existing_stream = os.fdopen(os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd), "rb")
+            tmp_name = f".{target.name}.{secrets.token_hex(8)}{_temp_suffix_for(target)}"
+            fd = os.open(tmp_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            check_file_version(target, expected_version)
+            exists = target.exists()
+            original_mode = file_mode if file_mode is not None else (target.stat().st_mode & 0o777 if exists else None)
+            if mode == "append" and exists:
+                existing_stream = target.open("rb")
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=_temp_suffix_for(target), dir=str(target.parent))
     except OSError as exc:
         if existing_stream is not None:
             existing_stream.close()
+        if parent_fd is not None:
+            os.close(parent_fd)
         _mark_write_not_started(exc, missing_dirs)
         raise
+    leaf = target.name if parent_fd is not None else target
     try:
-        observation = _write_temp_bytes(
-            fd,
-            target,
-            data,
-            mode=mode,
-            diagnostics=diagnostics,
-            existing_stream=existing_stream,
-            append_plan=append_plan,
-        )
-        _validate_final_artifact_candidate(Path(tmp_name), target)
-        if original_mode is not None:
-            os.chmod(tmp_name, original_mode & 0o777)
+        observation = _write_temp_bytes(fd, target, data, mode=mode, diagnostics=diagnostics,
+                                        existing_stream=existing_stream, append_plan=append_plan,
+                                        anchored=parent_fd is not None, file_mode=original_mode)
+        if parent_fd is None:
+            _validate_final_artifact_candidate(Path(tmp_name), target)
+            if original_mode is not None:
+                os.chmod(tmp_name, original_mode & 0o777)
         # 仅宿主管理的精确报告叶与closeout共用锁；普通用户文件不产生锁sidecar。
         with _locked_json_path(target) if _readable_agent_final_report(target) else nullcontext():
-            check_file_version(target, expected_version)
+            _stat_anchored_leaf(parent_fd, target, expected_version) if parent_fd is not None else check_file_version(target, expected_version)
             if create_only:
-                os.link(tmp_name, target)
-                _unlink_temp_file(tmp_name)
+                os.link(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                _unlink_temp_file(tmp_name, parent_fd)
             else:
-                candidate = os.lstat(tmp_name)
-                os.replace(tmp_name, target)
-                _note_atomic_publication(target, candidate)
+                candidate = os.stat(tmp_name, dir_fd=parent_fd, follow_symlinks=False)
+                if parent_fd is not None:
+                    os.rename(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                else:
+                    os.replace(tmp_name, target)
+                _note_atomic_publication(target, candidate, parent_fd=parent_fd)
         return observation
     except Exception:
-        _unlink_temp_file(tmp_name)
+        _unlink_temp_file(tmp_name, parent_fd)
         raise
     finally:
         if existing_stream is not None and not existing_stream.closed:
             existing_stream.close()
+        if parent_fd is not None:
+            os.close(parent_fd)
 
 
 # LLM: 诊断只读当前 mkstemp fd；关闭保留原写模式，普通诊断错误不拦发布，ToolCancelled 必须传播并清理候选。
@@ -854,20 +914,27 @@ def _write_temp_bytes(
     diagnostics: FileSyntaxDiagnostics | None = None,
     existing_stream: BinaryIO | None = None,
     append_plan: _AppendTextPlan | None = None,
+    anchored: bool = False,
+    file_mode: int | None = None,
 ) -> FileSyntaxObservation | None:
-    open_mode = "w+b" if (diagnostics is not None or append_plan is not None) else "wb"
+    validate_anchored = anchored and target.suffix.lower() in _PREWRITE_VALIDATED_SUFFIXES
+    open_mode = "w+b" if (diagnostics is not None or append_plan is not None or validate_anchored) else "wb"
     with os.fdopen(fd, open_mode) as file:
         data = _copy_existing_for_append(
-            file,
-            target,
-            mode,
-            data,
-            existing_stream=existing_stream,
-            append_plan=append_plan,
+            file, target, mode, data, existing_stream=existing_stream, append_plan=append_plan, anchored=anchored,
         )
         file.write(data)
         file.flush()
         os.fsync(file.fileno())
+        if anchored and file_mode is not None:
+            os.fchmod(file.fileno(), file_mode & 0o777)
+        if validate_anchored:
+            with tempfile.TemporaryDirectory() as stage_dir:
+                stage_path = Path(stage_dir) / f"candidate{_temp_suffix_for(target)}"
+                file.seek(0)
+                with stage_path.open("wb") as stage_out:
+                    shutil.copyfileobj(file, stage_out)
+                _validate_final_artifact_candidate(stage_path, target, workspace_root=Path(stage_dir))
         if diagnostics is not None:
             try:
                 return diagnostics.observe_candidate(target, file)
@@ -878,7 +945,7 @@ def _write_temp_bytes(
     return None
 
 
-def _note_atomic_publication(target: Path, candidate: os.stat_result) -> None:
+def _note_atomic_publication(target: Path, candidate: os.stat_result, *, parent_fd: int | None = None) -> None:
     """仅原 write_file 领取在原子替换成功后留证；临时文件、候选内容或工具输出均不是提交。"""
     import threading
 
@@ -890,7 +957,7 @@ def _note_atomic_publication(target: Path, candidate: os.stat_result) -> None:
             or cell.thread_id != threading.get_ident() or cell.request.tool_name != WRITE_FILE_NAME
             or not isinstance(cell.request.store, ManagedOperationStore)):
         return
-    installed = os.lstat(target)
+    installed = os.stat(target.name if parent_fd is not None else target, dir_fd=parent_fd, follow_symlinks=False)
     if (candidate.st_dev, candidate.st_ino) != (installed.st_dev, installed.st_ino):
         return
     record_publication(cell.request.store, cell.record, target, installed)
@@ -904,12 +971,13 @@ def _copy_existing_for_append(
     *,
     existing_stream: BinaryIO | None = None,
     append_plan: _AppendTextPlan | None = None,
+    anchored: bool = False,
 ) -> bytes:
     if mode != "append":
         return data
     stream = existing_stream
     if stream is None:
-        if not target.exists():
+        if anchored or not target.exists():
             if append_plan is not None:
                 append_plan.bytes_written = len(data)
             return data
@@ -943,12 +1011,12 @@ def _check_append_projection_growth(
         )
 
 
-def _unlink_temp_file(tmp_name: str) -> None:
+def _unlink_temp_file(tmp_name: str, parent_fd: int | None = None) -> None:
     # 兜全部 OSError:此函数在原子写的异常清理路径被调,清理失败绝不能
     # 二次抛异常掩盖真正的写入错误(临时文件残留由进程退出/系统清理兜底)。
     try:
-        os.unlink(tmp_name)
-    except OSError:
+        os.unlink(tmp_name, dir_fd=parent_fd)
+    except OSError:  # absent: 临时文件可能已被原子发布改名或提前清理，忽略缺失不覆盖首因
         pass
 
 
@@ -968,11 +1036,13 @@ _PREWRITE_VALIDATED_SUFFIXES = frozenset({
 })
 
 
-def _validate_final_artifact_candidate(candidate: Path, target: Path) -> None:
+def _validate_final_artifact_candidate(
+    candidate: Path, target: Path, *, workspace_root: Path | None = None,
+) -> None:
     if target.suffix.lower() not in _PREWRITE_VALIDATED_SUFFIXES:
         return
     report = validate_artifact(
-        ArtifactAcceptanceRequest(path=candidate, workspace_root=target.parent)
+        ArtifactAcceptanceRequest(path=candidate, workspace_root=workspace_root or target.parent)
     )
     if report.ok:
         return
