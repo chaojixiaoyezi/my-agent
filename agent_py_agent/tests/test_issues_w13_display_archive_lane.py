@@ -406,3 +406,76 @@ def test_day_expiring_during_open_reports_expired(owners, owner, monkeypatch):
     with pytest.raises(archive.DisplayArchiveError) as after:
         archive.read_display_archive_page(store(root), ref, 0)
     assert during.value.code == after.value.code == "DISPLAY_ARCHIVE_EXPIRED"
+
+
+@pytest.mark.parametrize("owner", [0, 1], ids=["tui", "feishu"])
+@pytest.mark.parametrize("flat", [False, True], ids=["bucket", "flat"])
+def test_raw_entry_budget_and_restart_across_unrelated_files(owners, owner, flat, monkeypatch):
+    from contextlib import contextmanager
+
+    from agent_py_agent.agent.common import bounded_walk, sharded_dir_routing
+
+    home, roots = owners[owner]
+    root = roots[owner]
+    base = root / "display_archives"
+    _, folder = legacy_archive(base, flat=flat)
+    os.utime(folder, (NOW,) * 2)
+    parent = folder.parent
+    walked, seen = [], set()
+    scandir = os.scandir
+    advance = bounded_walk._DirectoryStream.__next__
+
+    def observe(item):
+        name = item.name
+        if name.startswith("unrelated-"):
+            seen.add(name)
+        if name.startswith("unrelated-") or name in (folder.name, parent.name):
+            walked.append(name)
+        return item
+
+    @contextmanager
+    def directory(path):
+        with scandir(path) as entries:
+            yield map(observe, entries) if isinstance(path, int) else entries
+
+    def stream_next(stream):
+        return observe(advance(stream))
+
+    def step(cursor):
+        walked.clear()
+        row = maintenance.maintain_display_archives_lane(request(home, cursor, maximum=1))
+        assert not row["errors"] and row["items"] <= 1
+        return json.loads(json.dumps(row["cursor"]))
+
+    monkeypatch.setattr(os, "scandir", directory)
+    monkeypatch.setattr(bounded_walk._DirectoryStream, "__next__", stream_next)
+    counts, previous = [], 1
+    for size in (1024, 10240):
+        for index in range(previous, size):
+            (parent / f"unrelated-{index}").touch()
+        previous = size
+        step({"root": str(root)})
+        counts.append(len(walked))
+    print(owner, flat, "原始目录项", counts)
+    assert 0 < counts[0] == counts[1] <= 64
+
+    if flat:
+        # 退役标记发表后由老版本放回的平铺目录也要能找到。
+        moved = folder.rename(root / "saved")
+        assert sharded_dir_routing.confirm_and_mark_legacy_flat_empty(
+            base, strategy="hash_prefix_2", is_legacy_entry=lambda entry: entry.name == folder.name,
+        )
+        moved.rename(folder)
+        assert not sharded_dir_routing.legacy_fallback_enabled(base)
+    os.utime(folder, (NOW - 15 * DAY,) * 2)
+    seen.clear()
+    cursor = {"root": str(root)}
+    for _ in range(2 * size // 64 + 10):
+        cursor = step(cursor)
+        assert len(walked) <= 64
+        if cursor.get("root") != str(root):
+            break
+    else:
+        pytest.fail("从持久游标续扫后未能走完旧目录")
+    assert len(seen) == size - 1 and not folder.exists()
+    assert (parent / f"unrelated-{size - 1}").is_file()
