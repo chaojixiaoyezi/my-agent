@@ -9,7 +9,10 @@ import pytest
 
 from agent_py_agent.agent.memory_store.retired_thread_journal import append_retired_thread
 from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
-from agent_py_agent.agent.user_space.storage_lanes import resolve_storage_lane, validate_lane_receipt
+from agent_py_agent.agent.user_space.storage_lanes import (
+    resolve_storage_lane,
+    validate_lane_receipt,
+)
 from agent_py_agent.tests.test_compact_lane_offsets import _pass
 from agent_py_agent.tests.test_compact_lane_offsets import owner as owner
 from agent_py_agent.tests.test_fr_cp_j1_no_offset_db import _line, _row

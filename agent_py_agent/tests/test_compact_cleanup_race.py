@@ -10,7 +10,6 @@ from agent_py_agent.tests.test_compact_lane_offsets import owner as owner
 from agent_py_agent.tests.test_fr_cp_j1_no_offset_db import _line, _row
 from agent_py_agent.tests.test_issues_w3_compact_reachability import aged
 
-
 _CLEANER = """
 import sys
 from pathlib import Path
