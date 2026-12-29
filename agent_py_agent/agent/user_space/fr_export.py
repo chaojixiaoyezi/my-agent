@@ -176,7 +176,7 @@ def _page(source, stage, cursor):
         need(advances and page.files, 'PLAN_INVALID', name)
     sized, items, h = 0, [], hashlib.sha256()
     if page.already_present:
-        need(name in journal.RUN_DOMAINS and not page.directories and page.files, 'PLAN_INVALID', name)
+        need(name in (*journal.RUN_DOMAINS, 'run_task') and not page.directories and page.files, 'PLAN_INVALID', name)
         journal.feed(h, ('current-loose',))
     if page.directories:
         need(name in journal.RUN_DOMAINS and page.files, 'PLAN_INVALID', name)

@@ -82,6 +82,16 @@ def test_display_after_export(owner):
     assert restored == pages
 
 
+def _pack_tasks(owner, now):
+    _activate(owner)
+    step = {}
+    for _ in range(40):
+        step = task_record_pack.pack_task_records_slice(owner.home, step, now=now)
+        if not step["pending"]:
+            break
+    assert not step["pending"] and "reason" not in step, step
+
+
 def test_old_monitor_after_export(owner):
     now = int(time.time()) + 2 * 3600
     recent, aged = (monitor._run(owner, n) for n in range(2))
@@ -92,19 +102,38 @@ def test_old_monitor_after_export(owner):
             if path.exists():
                 os.utime(path, (stamp, stamp))
     before = {p: p.read_bytes() for p in monitor._files(owner, [recent, aged]) if not p.name.endswith(".lock")}
-    _activate(owner)
-    step = {}
-    for _ in range(40):
-        step = task_record_pack.pack_task_records_slice(owner.home, step, now=now)
-        if not step["pending"]:
-            break
-    assert not step["pending"] and "reason" not in step, step
+    _pack_tasks(owner, now)
     assert owner.store.storage.task_path(recent).exists()
+    assert not owner.store.storage.task_path(aged).exists()
     assert owner.store.tasks.load(aged).status == "completed"
     _export(owner)
     missing = [str(path.relative_to(owner.root)) for path in before if not path.is_file()]
     assert not missing, f"旧监控缺件 {missing}"
     assert {p: p.read_bytes() for p in before} == before
+
+
+@pytest.mark.parametrize("different_thread", [False, True])
+def test_late_stop_and_packed_member_after_export(owner, capsys, different_thread):
+    task = monitor._run(owner, 1)
+    monitor._strip_mark(owner, task, days=31)
+    record, _, member = monitor._files(owner, [task])
+    original_member = member.read_bytes()
+    _pack_tasks(owner, time.time() + 7200)
+    assert not record.exists() and not member.exists()
+    stopped = owner.store.tasks.update_status({"task_id": task, "status": "cancelled"})
+    assert stopped.status == "cancelled" and not member.exists()
+    if different_thread:
+        record.write_text(json.dumps({**stopped.to_dict(), "thread_id": owner.thread + "-other"}))
+        changed = record.read_bytes()
+        capsys.readouterr()
+        assert wiring.main(["storage", "export-back", "--all", "--json"]) == 1
+        last = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert last["code"] == "EXPORT_DOMAIN_CONFLICT" and last["domain"] == "run_task"
+        assert record.read_bytes() == changed and not member.exists()
+        return
+    latest = record.read_bytes()
+    _export(owner)
+    assert record.read_bytes() == latest and member.read_bytes() == original_member
 
 
 @pytest.mark.parametrize("part", ["data", "config", "agent_config.yaml"])

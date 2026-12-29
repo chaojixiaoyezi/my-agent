@@ -193,7 +193,19 @@ def page(source, stage, cursor):
         elif (name, step) in (('run_task', 1), ('run_history', 0)):
             for record, member in journal.task_pairs(db, source.root, mark.owner, after):
                 key, revision, store = record if name == 'run_task' else member
-                return Page((_output(source, store, key, revision),), record[0])
+                output = _output(source, store, key, revision)
+                if name == 'run_task' and step_looks.entry(source.root / key) is not None:
+                    # 迟到写只放回任务，历史成员仍在包里。导回中断留下的原样副本沿用原计划。
+                    row = _loose(source, key)
+                    journal.need(row is not None, 'RUN_SOURCE_INCOMPLETE', name)
+                    current = Output(key, row.stat.st_size, hashlib.sha256(row.content).hexdigest(), row.stat.st_mtime_ns)
+                    if current != output:
+                        before = _object(source, key, journal.read_segment(store, key, revision)[0])
+                        after_link = _object(source, key, row.content)
+                        if any(after_link.get(k) != before.get(k) for k in ('task_id', 'thread_id', 'created_at', 'pack_origin')):
+                            raise journal.Refusal('CONFLICT', name, relative=key)
+                        return Page((current,), key, already_present=True)
+                return Page((output,), record[0])
     return Page((), None)
 
 
