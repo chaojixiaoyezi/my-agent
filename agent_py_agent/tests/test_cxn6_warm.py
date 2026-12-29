@@ -14,6 +14,7 @@ from agent_py_agent.agent.runtime_db import runtime_archive as archive
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+from agent_py_agent.agent.user_space.storage_lane_proof import LegacySweep, StorageLaneProofs
 from agent_py_agent.tests.test_b2_rtdb_runtime_archive import _tool
 
 
@@ -226,3 +227,55 @@ def test_missing_scan_reads_only_affected_hot_rows(home, count, monkeypatch):
     assert not state["done"]
     end, missing = scan(json.loads(json.dumps(state)), 2, 1 << 30)
     assert end["done"] and missing == {str(count): _external(count - 1)[1].ref}
+
+
+def _complete_sweep(home, policy):
+    proofs = StorageLaneProofs("migration")
+    proof = proofs.begin(home, policy)
+    if proof is None:
+        return 0
+    sweep = LegacySweep(home)
+    total = 0
+    for _ in range(200):
+        result = blobs.compact_legacy_tool_result_blobs_slice(
+            home, max_entries=128, max_ms=5_000, idle_sweep=sweep)
+        assert not result.get("error") and not result["skipped"]
+        total += result["scanned"]
+        if result["complete"]:
+            sweep.seal(proof)
+            proofs.finish(proof, policy)
+            return total
+    pytest.fail("合包没有按游标收到末页")
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_completed_copies_do_not_restart_a_scan(home, count, monkeypatch):
+    segment = _seed(home, count, legacy=True)
+    source = blobs._locked_source
+    opened = 0
+
+    def observe(root, digest):
+        nonlocal opened
+        opened += 1
+        return source(root, digest)
+
+    monkeypatch.setattr(blobs, "_locked_source", observe)
+    with blobs.legacy_lock(home, _external(0)[1].digest[:2]):
+        pass
+    policy = (7, True)
+    assert _complete_sweep(home, policy) == opened == count
+    opened = 0
+    scanned = _complete_sweep(home, policy)
+    print(home.name, count, "重新打开旧件", opened)
+    assert opened == scanned == 0
+    assert StorageLaneProofs("migration").begin(home, (0, True)) is not None
+    # 段被改动会让证明失效，不能把它当作对永久可靠性的保证。
+    segment.touch()
+    assert StorageLaneProofs("migration").begin(home, policy) is not None
+    assert _complete_sweep(home, policy) == count
+    _, extra = _external(count)
+    path = home.joinpath(*blobs.legacy_parts(extra.digest))
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.write_bytes(extra.data)
+    assert _complete_sweep(home, policy) == count + 1
+    assert blobs.read_packed(home, extra.digest) == path.read_bytes()

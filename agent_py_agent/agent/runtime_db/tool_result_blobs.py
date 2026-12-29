@@ -752,10 +752,12 @@ def _discover(home, db, shard, cursor, now, bucket, max_bytes, facts, *, deadlin
             continue
         try:
             with _locked_source(home, digest) as source:
-                scan.watch(home.joinpath(*legacy_parts(digest)))
                 data = source.read()
                 with _try_file_lock(home, (*SEGMENTS, "writer.lock"), _WriterBusy):
                     fresh = _store(home, db, digest, data, now, bucket, max_bytes, legacy=True, deadline=deadline, scan=scan)
+                # 已逐帧核实的同摘要副本不再逐件占用跨页证明。新名字看分片，段仍逐个监视，到期删除仍重读两份。
+                if fresh or scan.sweep is None:
+                    scan.watch(home.joinpath(*legacy_parts(digest)))
             facts["packed"] += fresh
         except _WriterBusy:
             raise
