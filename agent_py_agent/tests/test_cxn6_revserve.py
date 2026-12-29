@@ -188,3 +188,54 @@ def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel
     if not published and publish(open_service()) != [second["job_id"]]:
         pytest.fail("重开后同一到期记录也未发出")
     assert published == [second["job_id"]]
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="项目原地留链接后，旧会话拒绝同一目录上的下一次新受理")
+def test_tui_next_turn_after_project_move(tmp_path):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.gateway_parts import (
+        GatewayAskParams,
+        _process_gateway_requests,
+        read_json_file,
+        submit_gateway_ask,
+    )
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
+    from agent_py_agent.agent.gateway_parts.workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY
+    from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
+    from agent_py_agent.cli.gateway_process import _build_gateway_auth_middleware
+    from agent_py_agent.tests.test_steer_delivery_recovery import _free_port, _gateway_agent
+
+    agent, paths = _gateway_agent(tmp_path)
+    project, moved = tmp_path / "project", tmp_path / "moved"
+    project.mkdir()
+    port = _free_port()
+    client = GatewayChatClientAgent(SimpleNamespace(), replace(agent.config, gateway_port=port),
+                                    project, [project], agent.home_paths)
+    server = GatewayHTTPServer(port, paths, params=GatewayHTTPServerParams(
+        agent=agent, auth_middleware=_build_gateway_auth_middleware(agent.config)))
+
+    def ask(session, prompt):
+        params = GatewayAskParams(prompt=prompt, chat_session_id=session, save=False,
+                                  workspace_root=str(project), workspace_roots=[str(project)])
+        _, queued, response = submit_gateway_ask(
+            paths, params=params, submit_request=lambda body: client.post_gateway_json("/ask", body, timeout=5))
+        ref = read_json_file(queued)[GATEWAY_WORKSPACE_RECEIPT_KEY]["workspace_ref"]
+        _process_gateway_requests(agent, paths)
+        return ref["root_identities"], read_json_file(response)
+
+    server.start()
+    try:
+        before, first = ask("original", "检查项目")
+        project.rename(moved)
+        project.symlink_to(moved, target_is_directory=True)
+        after, second = ask("original", "接着检查")
+        comparison, other = ask("fresh", "检查新位置")
+    finally:
+        server.stop()
+    if not first["ok"] or not other["ok"] or before != after or before != comparison:
+        pytest.fail("对照会话未成功或目录身份已变")
+    assert second["ok"], (second.get("error_code"), second.get("error"))
