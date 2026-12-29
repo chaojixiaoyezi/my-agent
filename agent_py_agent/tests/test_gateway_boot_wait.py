@@ -203,6 +203,36 @@ def test_changing_foreign_pulse_and_display_note_cannot_buy_time(boot, slow, mon
     assert all(item.starting["starting_note"] != "前任消息" for item in seen)
 
 
+@pytest.mark.parametrize("outer", [True, False])
+def test_linked_runtime_root_still_checks_the_state_file_and_owner_boundary(boot, slow, tmp_path, outer):
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    slow.opens, slow.exact = 4, True
+    moved = tmp_path / "moved"
+    root = boot.paths.root
+    root.rename(moved)
+    root.symlink_to(moved, target_is_directory=True)
+    slow.manual()
+    if outer:
+        old = tmp_path / "before"
+        old.symlink_to(tmp_path, target_is_directory=True)
+        alias = gateway_paths_from_root(old / "moved")
+        assert not status.gateway_readiness(alias).load_errors
+    assert boot.invoke("start", "--ready-timeout", "7") == 0
+    assert slow.now == pytest.approx(4) and not slow.births
+    assert status.gateway_readiness(boot.paths).ready
+    for relative in ("owners/local/main", "owners/providers/feishu/users/ou_7"):
+        owner = tmp_path / relative
+        owner.mkdir(parents=True)
+        (owner / "service").symlink_to(moved, target_is_directory=True)
+        assert not status.gateway_readiness(gateway_paths_from_root(owner / "service")).ready
+    for path in (boot.paths.state, boot.paths.heartbeat):
+        target = tmp_path / path.name
+        path.rename(target)
+        path.symlink_to(target)
+    assert not status.gateway_readiness(boot.paths).ready
+
+
 @pytest.mark.parametrize("columns", [40, 80])
 def test_long_owner_notes_only_repaint_one_terminal_row(monkeypatch, columns):
     import io

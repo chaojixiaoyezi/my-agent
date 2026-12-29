@@ -42,6 +42,25 @@ def test_first_database_sees_same_process_starting(boot, monkeypatch):
     assert not any(t.name == "gateway-starting" for t in threading.enumerate())
 
 
+def test_run_checks_original_sources_through_a_moved_service_root(boot, tmp_path):
+    from agent_py_agent.cli.common import cold_gateway_paths
+
+    moved = tmp_path / "moved"
+    moved.mkdir()
+    boot.paths.root.symlink_to(moved, target_is_directory=True)
+    boot.interrupt = "db"
+    assert boot.invoke("run") == 0
+    assert "db" in boot.phases and not boot.paths.pid.exists()
+    args = SimpleNamespace(config=str(tmp_path / "agent.yaml"))
+    assert cold_gateway_paths(args).root == moved
+    for relative in ("owners/local/main", "owners/providers/feishu/users/ou_7"):
+        owner = tmp_path / relative
+        owner.mkdir(parents=True)
+        (owner / "service").symlink_to(moved, target_is_directory=True)
+        (tmp_path / "agent.yaml").write_text(f"gateway_workspace: {owner}/service\nmodel_backend: echo\n")
+        assert cold_gateway_paths(args).root == owner / "service"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="getrusage 是 POSIX 接口")
 def test_a_blocking_open_still_reports_real_work(boot, monkeypatch):
     import resource

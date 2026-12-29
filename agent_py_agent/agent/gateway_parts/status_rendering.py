@@ -37,7 +37,9 @@ from ..common import hot_json
 from ..common.display_width import display_width, truncate_display
 from ..common.fast_dataclass import fast_frozen
 from ..common.log_redaction import redact_sensitive_text
+from ..common.step_looks import step_real_path
 from ..conversation.channels import redact_host_absolute_paths
+from ..path_access_policy import owner_home_by_layout
 from ..runtime_errors import runtime_error_report
 from .daemon_control import (
     RunningPidReport,
@@ -263,12 +265,20 @@ def snapshot_status_model_name(config, home, thread) -> str | None:
     return str(selected.model_name or "")
 
 
+def read_startup_snapshot(path: Path, *, context: str) -> GatewayJsonReadReport:
+    # 外层配置目录可经链接到达。从个人目录起及状态文件本身仍逐段拒绝链接。
+    owner = owner_home_by_layout(path)
+    outer = owner.parent if owner else path.parent
+    trusted = step_real_path(outer)
+    return read_json_snapshot(trusted / path.relative_to(outer), trusted_root=trusted, context=context)
+
+
 def _status_record_reports(
     paths: GatewayPaths, *, context: str,
 ) -> tuple[GatewayJsonReadReport, GatewayJsonReadReport]:
     return (
-        read_json_snapshot(paths.state, context=f"{context}.state.read"),
-        read_json_snapshot(paths.heartbeat, context=f"{context}.heartbeat.read"),
+        read_startup_snapshot(paths.state, context=f"{context}.state.read"),
+        read_startup_snapshot(paths.heartbeat, context=f"{context}.heartbeat.read"),
     )
 
 

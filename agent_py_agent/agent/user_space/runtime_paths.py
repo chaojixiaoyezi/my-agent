@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.step_looks import step_real_path
+from ..path_access_policy import owner_home_by_layout
 
 
 @dataclass(frozen=True)
@@ -189,7 +190,10 @@ def _configured_owner_service_path(
     if not raw:
         return owner_default
     path = Path(raw).expanduser()
-    return path if path.is_absolute() else owner_workspace / path
+    # 接管时就固定运维配置的外部目录，个人目录内仍保留原路径供逐段核验。
+    if not path.is_absolute():
+        return owner_workspace / path
+    return path if owner_home_by_layout(path) else step_real_path(path)
 
 
 def _configured_or_default(config: Any, root: Path, field_name: str, owner_default: Path) -> Path:
