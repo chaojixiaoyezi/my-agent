@@ -15,6 +15,7 @@ from agent_py_agent.agent.agent_core.orchestration.dispatch import orphan_revive
 from agent_py_agent.agent.capability import skill_learning
 from agent_py_agent.agent.capability import skill_learning_store as learn
 from agent_py_agent.agent.common import settled_files, step_looks
+from agent_py_agent.agent.io.sqlite_lease import SQLiteLeaseExpiredError
 from agent_py_agent.agent.local_storage import event_segment_proofs, maintenance
 from agent_py_agent.agent.memory_store import candidate_node_maintenance as marks
 from agent_py_agent.agent.memory_store import lessons
@@ -131,6 +132,20 @@ def test_lessons(tmp_path, kind, scale):
     sent = skill_learning.SkillLearningService._call_model_guarded(host, material)
     print(kind, scale, "经验二读", again.call_count, "准入前枚举", scan.call_count)
     assert not again.call_count and not scan.call_count and sent.active_lessons
+
+
+def test_event_connection_identity(tmp_path, kind, scale):
+    _, store = _event_store(tmp_path, kind, 177000 * scale)
+    with gateway_loops.sqlite_connection_scope(True):
+        with store._connection() as previous:
+            assert previous.execute("SELECT MAX(seq) FROM events").fetchone()[0] == 177000 * scale
+        with store._connection() as current, store._connection() as other:
+            assert current is not previous and current.same_connection_as(previous)
+            assert not other.same_connection_as(previous)
+            with pytest.raises(SQLiteLeaseExpiredError):
+                previous.same_connection_as(current)
+            with pytest.raises(SQLiteLeaseExpiredError):
+                previous.execute("SELECT 1")
 
 
 def test_daily_events(tmp_path, kind, scale):

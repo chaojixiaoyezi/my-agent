@@ -1252,16 +1252,15 @@ def _select_prunable_event_ids(conn, before: float, keep_last: int, max_delete: 
             if surplus is None and prefix is not None:
                 from ..io.sqlite_lease import SQLiteConnectionLease
 
-                # 每笔事务都换租约。底层连接仅比身份，查询始终走当笔租约。
-                physical = conn._target if isinstance(conn, SQLiteConnectionLease) else conn
+                previous = prefix.get("connection")
+                same = conn.same_connection_as(previous) if isinstance(conn, SQLiteConnectionLease) else conn is previous
                 version = conn.execute("PRAGMA data_version").fetchone()[0]
-                if (prefix.get("connection") is physical and prefix["version"] == version
-                        and prefix["changes"] == conn.total_changes):
+                if same and prefix["version"] == version and prefix["changes"] == conn.total_changes:
                     surplus = prefix["remaining"]
                 else:
                     surplus = _count_event_prefix(conn, keep_last + STEADY_STATE_EVENTS_MAX_DELETE) - keep_last
                 # 只有本笔删满才会开始下一笔，写门和行的时间仍逐笔核对。
-                prefix.update(connection=physical, version=version, changes=conn.total_changes + max_delete,
+                prefix.update(connection=conn, version=version, changes=conn.total_changes + max_delete,
                               remaining=surplus - max_delete)
             elif surplus is None:
                 surplus = _count_event_prefix(conn, keep_last + max_delete) - keep_last
