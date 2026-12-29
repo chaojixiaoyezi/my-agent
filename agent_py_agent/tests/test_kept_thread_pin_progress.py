@@ -203,6 +203,12 @@ def _delete(home, targets):
 
 
 def test_new_reference_in_an_already_scanned_page_survives_all_four_lanes(home, monkeypatch):
+    from agent_py_agent.agent.user_space.owner_maintenance import (
+        _lane_deletion_safe,
+        _record_pin_pacing,
+        apply_owner_retention,
+    )
+
     _fill(home, 1000)
     targets = _targets(home)
     seen = set()
@@ -214,15 +220,29 @@ def test_new_reference_in_an_already_scanned_page_survives_all_four_lanes(home, 
         return read(path, **kwargs)
 
     monkeypatch.setattr(kept_files, "read_with_stat", observe)
+    names = ("tool_outputs", "asset_auxiliary", "subagents", "session_task_payloads")
     for _ in range(500):
-        assert not _advance(home)[1]
+        report = apply_owner_retention(home, now=targets[0])
+        assert not any(_lane_deletion_safe(kind, report, home) for kind in names)
         if len(seen) > 128:
             break
     assert "thread_000000.json" in seen
     _thread(home, 0, [str(targets[2])])
-    pins = _finish(home)
-    assert pins.protects(targets[2], [])
-    assert len(scan._CURRENT_PIN_BUILDS[home.owner_home_dir].sources) < 128
+    progress = []
+    for _ in range(1000):
+        report = apply_owner_retention(home, now=targets[0])
+        assert report.applied and not report.load_errors
+        if not report.scan_partial:
+            break
+        if report.scan_cursor["pins:projection"]["phase"] == "discovery":
+            payload = {"retention_scan_partial": True}
+            _record_pin_pacing(report, payload, {}, None)
+            progress.append(payload["retention_pin_pacing"]["validated"])
+    assert len(set(progress)) > 1
+    assert all(_lane_deletion_safe(kind, report, home) for kind in names)
+    projection = scan._CURRENT_PIN_BUILDS[home.owner_home_dir]
+    assert projection.value[0].protects(targets[2], [])
+    assert len(projection.sources) < 128
     print(_delete(home, targets))
 
 
@@ -271,3 +291,54 @@ def test_restart_does_not_parse_the_proven_prefix_again(home, count, monkeypatch
     pins, complete = ready.value
     assert complete and {"R-000000-0", f"R-{count-1:06}-7"} <= pins.ids
     assert pins.paths.overlaps(home.owner_home_dir / "assets/ref-0.bin")
+
+
+@pytest.mark.parametrize("change", ["body", "log", "missing", "damaged"])
+def test_only_intact_pages_of_the_same_generation_can_resume(home, change):
+    _fill(home, 1000)
+    root = home.owner_home_dir
+    path = root / "conversations/threads/thread_000000.json"
+    checkpoint = home.owner_compact_dir / "conversations/thread_000000.jsonl"
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    checkpoint.write_text('{"source_refs":["before-log"]}\n')
+    row = json.loads(kept_files.read_with_stat(path)[0])
+    row["compact_checkpoint_id"] = "saved"
+    kept_files.write(path, json.dumps(row).encode(), durable=False)
+    for _ in range(128):
+        cursor = _persist(home).scan_cursor["pins:projection"]
+        if cursor.get("page_epoch"):
+            break
+    assert cursor.get("page_epoch")
+    scan.release_owner_pin_builds(root)
+    if change == "body":
+        _thread(home, 0, ["new-body"])
+    elif change == "log":
+        checkpoint.write_text('{"source_refs":["new-log"]}\n')
+    elif change == "missing":
+        with kept_files.transaction(root, scope="user", durable=False) as db:
+            db.execute("DROP TABLE retention_pin_steps")
+    else:
+        with kept_files.transaction(root, scope="user", durable=False) as db:
+            db.execute("UPDATE retention_pin_steps SET page=x'00' WHERE slot=0")
+        for _ in range(32):
+            with budgets.cursor_pass(home):
+                report = scan.build_retention_plan(home=home, candidates=CandidateService(home.owner_memory_candidates_jsonl),
+                                                   scan_cursor=budgets.load_scan_cursor(home),
+                                                   scan_budget=budgets.RetentionScanBudget.default())
+                budgets.save_scan_cursor(home, report.scan_cursor)
+            if report.errors:
+                break
+        assert report.errors[0].error_code == "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE"
+        assert not report.actions and root not in scan._CURRENT_PIN_BUILDS
+    for _ in range(512):
+        report = _persist(home)
+        if not report.scan_partial:
+            break
+    assert not report.scan_partial
+    pins, complete = scan._CURRENT_PIN_BUILDS[root].value
+    assert complete and {"R-000000-0", "R-000999-7"} <= pins.ids
+    assert ("before-log" in pins.ids) == (change in {"missing", "damaged"})
+    assert ("new-log" in pins.ids) == (change == "log")
+    assert ("new-body" in pins.ids) == (change == "body")
+    with kept_files.read_leaf(root, "user") as db:
+        assert db.execute("SELECT count(*) FROM retention_pin_steps").fetchone()[0] == 0

@@ -1414,6 +1414,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         elif discovery is not None:
             discovery.conversation_roots = self.roots
             discovery.curator_pins = self.value[0]
+            discovery.pin_projection = self
             if not self.discovery_done:
                 for action in _budgeted_discovery_actions(discovery):
                     self.queued_actions[action.action_id] = action
@@ -2170,9 +2171,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self._drop_sources(unit)
         pins = _RetentionPins(Path(self.home.owner_home_dir))
         self.reading_unit = unit
+        start_slot = self.page_slot
         try:
             extra = yield from reader(pins)
         except _PinReadChanged as exc:
+            self.page_slot = start_slot
             self.reading_unit = None
             self._fail_unit(unit, attempt=True, paths=(Path(exc.filename),) if exc.filename else ())
             if unit.kind == "candidates" and self.candidate_index is not None:
@@ -5402,6 +5405,8 @@ def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Pat
                 "after": before, "window": list(selected[index:]), "window_complete": complete_window,
             }
             return
+        # 只有跨过该条才算发现进展，重读同一条不能让空转续拍。
+        context.pin_projection.pacing_members += 1
     if len(selected) > limit:
         context.scan_partial = True
         context.scan_cursor[key] = {

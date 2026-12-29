@@ -1119,7 +1119,7 @@ def _record_pin_pacing(retention, payload, previous, config):
         payload.pop('retention_pin_pacing', None)
         pin = cursor.get(_PIN_CURSOR_KEY) if isinstance(cursor, dict) else None
         if (payload.get('retention_scan_partial') is True and isinstance(pin, dict)
-                and pin.get('phase') in ('build', 'verify') and isinstance(fact := pin.get('pacing'), dict)
+                and pin.get('phase') in ('build', 'verify', 'discovery') and isinstance(fact := pin.get('pacing'), dict)
                 and fact.get('stale_source') == fact.get('stale_code') == ''
                 and fact.get('generation') == pin.get('token') and pin.get('token')
                 and type(fact.get('progress')) is int and fact['progress'] > 0):
