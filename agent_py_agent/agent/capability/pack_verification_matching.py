@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from ..common.nofollow_fs import open_private_regular
+from ..common.nofollow_fs import open_private_regular, resolve_owner_path
 
 # 宿主认识、能做字段比对的格式名。
 FIELD_MATCH_FORMAT_JSON = "json"
@@ -158,6 +158,7 @@ def file_state(path: Path) -> FileState | None:
 #   不跟随符号链接目录，跳过符号链接文件；走访条目或匹配文件超限即停，truncated=True。
 # 函数用途: 对工作区做一次有界快照。
 def scan_workspace(root: Path, patterns: tuple[str, ...]) -> WorkspaceScan:
+    root = resolve_owner_path(root)
     files: dict[str, FileState] = {}
     visited = 0
     for directory, dirnames, filenames in os.walk(root):
@@ -175,6 +176,7 @@ def scan_workspace(root: Path, patterns: tuple[str, ...]) -> WorkspaceScan:
 def scan_workspace_candidates(root: Path, written: Iterable[str], patterns: tuple[str, ...]) -> WorkspaceScan:
     paths = sorted({path for path in written if isinstance(path, str)}, key=_walk_order_key)
     truncated = len(paths) > MAX_SCAN_VISITED_ENTRIES_COUNT
+    root = resolve_owner_path(root)
     files: dict[str, FileState] = {}
     for relpath in paths[:MAX_SCAN_VISITED_ENTRIES_COUNT]:
         path = _candidate_path(root, relpath)

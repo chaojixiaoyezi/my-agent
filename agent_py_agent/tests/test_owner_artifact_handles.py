@@ -81,3 +81,104 @@ def test_originals_manifest_uses_a_private_name(home):
     manifest.unlink()
     assert originals._write_private(manifest, b'{"files":[]}')
     assert originals.load_task_originals(folder) == {}
+
+
+@pytest.fixture
+def moved_project(home):
+    root = home / "project"
+    (root / "sub").mkdir()
+    entry = home / "old"
+    entry.symlink_to(root, target_is_directory=True)
+    path = root / "sub/doc.json"
+    path.write_text('{"kind":"doc","revision":1}')
+    return root, entry, path
+
+
+def _declaration(check_field):
+    from agent_py_agent.agent.capability_verification_manifest import (
+        DeliverableDeclaration,
+        DeliverableFieldMatch,
+    )
+
+    field = DeliverableFieldMatch("json", "kind", ("doc",)) if check_field else None
+    return DeliverableDeclaration("doc", ("sub/*.json",), field)
+
+
+@pytest.mark.parametrize("check_field", [False, True])
+def test_moved_output_rechecks_revisions(home, moved_project, monkeypatch, check_field):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.capability import pack_verification_service as service
+    from agent_py_agent.agent.capability.pack_verification_hooks import written_paths
+    from agent_py_agent.agent.capability_verification_manifest import VerifierDeclaration
+
+    root, entry, path = moved_project
+    verifier = VerifierDeclaration("check", "scripts/check.py", "python", "doc", ("{target}",), 5)
+    install = SimpleNamespace(package_sha256="a" * 64, manifest=SimpleNamespace(plugin_id="pkg"))
+    declarations = SimpleNamespace(deliverables=(_declaration(check_field),), verifiers=(verifier,))
+    package = service.PinnedVerificationPackage(install, declarations)
+    ledger = service.PackVerificationLedger(home / "task/run.jsonl")
+    scope = service._RunScope(home, root, ledger, (package,), None, ("run", "attempt"))
+    monkeypatch.setattr(service, "_run_scope", lambda *_: scope)
+    first = hashlib.sha256(path.read_bytes()).hexdigest()
+    checked = []
+
+    def check(request):
+        digest = pack_verifier_runner._file_sha256(request.target)
+        checked.append((request.target, digest))
+        return service.PackVerificationResult("check", "pkg", "passed" if digest == first else "failed",
+                                              target="sub/doc.json", target_sha256=digest)
+
+    monkeypatch.setattr(service, "run_pack_verifier", check)
+    paths = written_paths({"target_path": str(entry / "sub/doc.json")})
+    results = [service.verify_written_files(None, None, paths)]
+    path.write_text('{"kind":"doc","revision":2}')
+    results.append(service.verify_written_files(None, None, paths))
+    results.append(service.verify_written_files(None, None, paths))
+    assert [[item["status"] for item in result] for result in results] == [["passed"], ["failed"], ["failed"]]
+    assert checked == [(path, first), (path, hashlib.sha256(path.read_bytes()).hexdigest())]
+    assert ledger.written_paths() == {"sub/doc.json"} and ledger.count("result") == 2
+
+
+@pytest.mark.parametrize("source", ["target", "input"])
+def test_missing_digest_never_reuses_a_check(home, moved_project, source, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.capability import pack_verification_service as service
+
+    root, _, path = moved_project
+    package = SimpleNamespace(installation=SimpleNamespace(package_sha256="a" * 64))
+    verifier = SimpleNamespace(id="check")
+    ledger = service.PackVerificationLedger(home / "task/run.jsonl")
+    scope = service._RunScope(home, root, ledger, (package,), None, ("run", "attempt"))
+    extra = root / "input.json"
+    extra.write_text("{}")
+    monkeypatch.setattr(service, "_resolve_inputs", lambda *_: ((("--source", extra),), {}))
+    monkeypatch.setattr(service, "run_pack_verifier",
+                        lambda _: service.PackVerificationResult("check", "pkg", "passed", target="sub/doc.json"))
+    unverified = extra if source == "input" else path
+    with unverified.open("wb") as out:
+        out.truncate(matching.MAX_SCAN_HASHED_FILE_BYTES + 1)
+    for _ in range(2):
+        service._run_once(scope, (package, verifier), path, service.TRIGGER_POST_WRITE)
+    assert ledger.count("result") == 2
+    assert all(not row["key"] for row in ledger.records())
+
+
+@pytest.mark.parametrize("mode", ["all", "candidates", "originals"])
+def test_moved_workspace_has_one_verified_root(home, moved_project, mode):
+    root, entry, path = moved_project
+    link = path.with_name("alias.json")
+    link.symlink_to(path)
+    patterns = ("**/*.json",)
+    expected = matching.scan_workspace(root, patterns)
+    assert set(expected.files) == {"sub/doc.json"}
+    if mode == "all":
+        assert matching.scan_workspace(entry, patterns) == expected
+    elif mode == "candidates":
+        assert matching.scan_workspace_candidates(entry, ["sub/doc.json", "sub/alias.json"], patterns) == expected
+    else:
+        pack = home / "task/data/pack_verification"
+        originals.capture_task_originals((pack, entry), expected, [("pkg", [_declaration(False)])])
+        record = originals.load_task_originals(pack)["sub/doc.json"]
+        assert record.copied and originals.original_copy_path(pack, record).read_bytes() == path.read_bytes()

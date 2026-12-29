@@ -20,6 +20,7 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     private_file_parts,
     read_bytes_beneath,
+    resolve_owner_path,
     write_bytes_atomic_beneath,
 )
 from .pack_verification_matching import WorkspaceScan, file_matches
@@ -79,6 +80,7 @@ def capture_task_originals(roots: tuple[Path, Path], scan: WorkspaceScan, packag
     manifest = Path(pack_root) / ORIGINALS_MANIFEST
     if manifest.exists():
         return
+    workspace_root = resolve_owner_path(workspace_root)
     matched = [(relpath, ids) for relpath, ids in ((relpath, _matching_packages(packages, relpath, workspace_root))
                                                    for relpath, state in sorted(scan.files.items()) if state.sha256) if ids]
     originals, budget = [], MAX_ORIGINAL_COPIES_TOTAL_BYTES
