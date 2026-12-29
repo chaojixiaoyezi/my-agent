@@ -301,9 +301,11 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
                     host._apply_capacity_auto(frozen)
                     host._install_health_meters()
                     from ..agent.common.capacity_profile import gateway_hosted_scope
+                    from ..agent.io.sqlite_pool import defer_wal_checkpoints
                     from ..agent.user_space.gateway_db_rescue import open_gateway_records
 
                     stack.enter_context(gateway_hosted_scope())
+                    boot.preparation.enter_context(defer_wal_checkpoints())
                     boot.check(step="打开网关数据库")
                     open_gateway_records(paths.root, clean_stop=clean_stop)
                     boot.check(step="核对运行库恢复标记")

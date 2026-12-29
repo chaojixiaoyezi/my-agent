@@ -31,7 +31,6 @@ from typing import ClassVar
 from weakref import WeakSet, WeakValueDictionary, finalize, ref
 
 from ..common.capacity_profile import SQLITE_FDS_PER_CONNECTION_COUNT
-from ..common.startup_checkpoint import startup_clock
 from ..concurrency.lock_order import held_locks
 from ..observability import health_metrics
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
@@ -196,6 +195,7 @@ class _Registry:
         # 只登记尚未收完的库。同一库在复制中收到新通知，仍只排下一份。
         self.checkpoints: OrderedDict[Path, Callable[[Path], bool | None]] = OrderedDict()
         self.checkpoint_turns = 0
+        self.checkpoints_deferred = False
         self.checkpoint_active: Path | None = None
 
     def state(self, path: Path) -> _PathState:
@@ -1816,8 +1816,19 @@ def dispatch_waiting_checkpoint() -> None:
     _dispatch_checkpoint(_REGISTRY)
 
 
+@contextmanager
+def defer_wal_checkpoints():
+    """启动期间后台维护也会唤醒队列，监听之前只登记已提交的库。"""
+    registry = _REGISTRY
+    registry.checkpoints_deferred = True
+    try:
+        yield
+    finally:
+        registry.checkpoints_deferred = False
+
+
 def _dispatch_checkpoint(registry: _Registry, *, maintenance: bool = False) -> None:
-    if not registry.checkpoints:
+    if not registry.checkpoints or registry.checkpoints_deferred:
         return
     with HISTORY_REPAIR_LOCK:
         if registry.checkpoint_active is not None or not registry.checkpoints:
@@ -1860,9 +1871,7 @@ def schedule_wal_checkpoint(path: Path, maintain: Callable[[Path], bool | None])
             registry.checkpoint_turns = 1
         else:
             registry.checkpoint_turns = len(registry.checkpoints)
-    # absent: 只有启动主线程在接管时安装了检查点。已提交的 WAL 留在原队列，监听就绪后再派发回填。
-    if getattr(startup_clock, "check", None) is None:
-        _dispatch_checkpoint(registry)
+    _dispatch_checkpoint(registry)
 
 
 def schedule_external_pool_retirement(deadline: float) -> None:

@@ -123,6 +123,11 @@ def test_queued_checkpoint_runs_only_after_listener_publication(boot, monkeypatc
 
     def open_database(args):
         sqlite_pool.schedule_wal_checkpoint(path, lambda _: True)
+        # 同一调度器也会被已启动的后台维护线程唤醒。
+        worker = threading.Thread(target=sqlite_pool.dispatch_waiting_checkpoint)
+        worker.start()
+        worker.join(5)
+        assert not worker.is_alive()
         boot.interrupt_at("db")
 
     monkeypatch.setattr(gateway_process, "_heal_runtime_db_before_agent", open_database)
