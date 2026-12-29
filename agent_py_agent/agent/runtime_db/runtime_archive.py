@@ -39,6 +39,7 @@ from .operations import OP_CANCELLED, OP_FAILED, OP_SUCCEEDED
 from .schema import runtime_db_identity, runtime_db_path
 from .tool_result_blobs import (
     ToolResultBodyCorrupt,
+    archive_result_reads,
     read_tool_result_body,
     tool_result_body_present,
 )
@@ -432,7 +433,7 @@ def prepare_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
         receipt["bytes"] += len(encoded)
         return True
 
-    with repo._runtime_connection() as conn:
+    with repo._runtime_connection() as conn, archive_result_reads(owner_root):
         blobs_present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                      "AND name='tool_operation_result_blobs'").fetchone() is not None
         if highwater >= snapshot_end:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from collections import Counter
@@ -64,6 +65,89 @@ def _seed(home, count, *, legacy=False):
         db.execute("INSERT INTO segments(segment,bucket,end_pos,last_use) VALUES(?,?,?,?)",
                    (name, bucket, stream.tell(), now))
     return segment
+
+
+def _slice(home, count, state=None):
+    return archive.prepare_runtime_archive_slice(
+        home, state=state or {}, max_rows=count, max_bytes=1 << 30,
+        deadline=float("inf"), should_yield=lambda: False)
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_archive_borrows_index_only_for_this_slice(home, count, monkeypatch):
+    _seed(home, count)
+    calls = Counter()
+    connect, directory = blobs.open_budgeted_sqlite, blobs._projection_directory
+
+    def count_open(*args, **kwargs):
+        calls["opens"] += 1
+        return connect(*args, **kwargs)
+
+    def count_dir(*args, **kwargs):
+        calls["chains"] += 1
+        return directory(*args, **kwargs)
+
+    monkeypatch.setattr(blobs, "open_budgeted_sqlite", count_open)
+    monkeypatch.setattr(blobs, "_projection_directory", count_dir)
+    receipt = _slice(home, count)
+    assert receipt["rows"] == receipt["source_highwater"] == count
+    for _, data in receipt["retained_segments"]:
+        for raw in data.splitlines():
+            row = json.loads(raw)
+            assert json.loads(row["result_blob"]["text"])["output"] == str(row["source_offset"] - 1)
+    print(home.name, count, calls)
+    assert calls == {"opens": 1, "chains": 1}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="目录模式为 POSIX 权限")
+@pytest.mark.parametrize("change", ["mode", "replace", "segment", "permission"])
+def test_archive_rechecks_inside_slice(home, monkeypatch, change):
+    segment = _seed(home, 1_000)
+    index = segment.parent / "index.sqlite3"
+    read = archive.read_tool_result_body
+    connect = blobs.open_budgeted_sqlite
+    opens = 0
+    reads = 0
+
+    def count_opens(*args, **kwargs):
+        nonlocal opens
+        opens += 1
+        return connect(*args, **kwargs)
+
+    def after_read(root, digest):
+        nonlocal reads
+        data = read(root, digest)
+        reads += 1
+        if reads == 500:
+            if change == "mode":
+                segment.parent.chmod(0o755)
+            elif change == "permission":
+                index.chmod(0)
+            elif change == "replace":
+                index.rename(index.with_suffix(".saved"))
+                index.write_bytes(b"damaged")
+            else:
+                segment.rename(segment.with_suffix(".saved"))
+        return data
+
+    monkeypatch.setattr(archive, "read_tool_result_body", after_read)
+    monkeypatch.setattr(blobs, "open_budgeted_sqlite", count_opens)
+    first = _slice(home, 1_000)
+    assert first["rows"] == first["source_highwater"] == 500
+    assert opens <= 2
+    paused = _slice(home, 1_000, first)
+    assert paused["error"]["code"] == "RUNTIME_ARCHIVE_RESULT_BODY_UNAVAILABLE"
+    assert paused["source_highwater"] == 500
+    if change == "mode":
+        segment.parent.chmod(0o700)
+    elif change == "permission":
+        index.chmod(0o600)
+    elif change == "replace":
+        index.with_suffix(".saved").replace(index)
+    else:
+        segment.with_suffix(".saved").replace(segment)
+    final = _slice(home, 1_000, paused)
+    assert final["rows"] == 500 and final["source_highwater"] == 1_000
 
 
 def _cold_rows(home, count, backfill=False):

@@ -11,11 +11,12 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..common import step_looks
 from ..common.bounded_walk import directory_page
 from ..common.directory_lock import fcntl, locked_private_directory, msvcrt
 from ..common.nofollow_fs import (
@@ -33,9 +34,13 @@ from ..io.readonly_sqlite import (
     _regular_identity,
     _verify_sidefiles,
 )
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, main_table_exists
+from ..io.sqlite_connection import (
+    SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
+    TrackedSQLiteConnection,
+    main_table_exists,
+)
 from ..io.sqlite_pool import open_budgeted_sqlite
-from ..io.sqlite_scope import ensure_private_sqlite_birth
+from ..io.sqlite_scope import ensure_private_sqlite_birth, step_budgeted_read
 from ..local_storage.cold_segment_engine import (
     IdleStorageScan,
     encode_json_frame,
@@ -454,10 +459,25 @@ def _refresh_index_busy_timeout(db, deadline):
 
 
 @contextmanager
+def archive_result_reads(home):
+    """只在本户这一片内持有只读目录和连接。让步、异常和正常交卷都在片末归还。"""
+    with step_looks.one_step(), step_looks.managed_once(ExitStack) as held:
+        step_looks.remember_record(archive_result_reads, home.absolute(), held)
+        yield
+
+
+@contextmanager
 def _index(home, *, write=False, deadline=None):
     _check_slice_deadline(deadline)
     path = home.absolute().joinpath(*SEGMENTS, "index.sqlite3")
-    with _projection_directory(path, read_only=True) as (parent, verify):
+    held = None if write else step_looks.known_record(archive_result_reads, home.absolute())
+    with ExitStack() as resources:
+        def directory():
+            return (held or resources).enter_context(_projection_directory(path, read_only=True))
+
+        parent, verify = directory() if held is None else step_looks.once((_index, path), directory)
+        if held is not None:
+            verify()
         _verify_sidefiles(path, transient_unlinked=True)
         if _regular_identity(path, require_owner=True) is None:
             with os.scandir(path.parent if parent is None else parent) as entries:
@@ -482,10 +502,19 @@ def _index(home, *, write=False, deadline=None):
             _verify_sidefiles(path, transient_unlinked=True)
             _check_slice_deadline(deadline)
 
-        with closing(open_budgeted_sqlite(
-            path, path.as_uri() + "?mode=" + mode, uri=True, timeout=_index_wait_seconds(deadline),
-            before_connect=before_connect,
-        )) as db:
+        def connect():
+            return open_budgeted_sqlite(
+                path, path.as_uri() + "?mode=" + mode, uri=True, timeout=_index_wait_seconds(deadline),
+                before_connect=before_connect, isolation_level="" if held is None else None,
+                factory=sqlite3.Connection if held is None else TrackedSQLiteConnection,
+            )
+
+        def check_readable():
+            if not os.access(path, os.R_OK):
+                raise PermissionError(f"工具结果索引不可读：{path}")
+
+        lease = closing(connect()) if held is None else step_budgeted_read(path, connect, verify=check_readable)
+        with lease as db:
             verify_identity()
             _check_slice_deadline(deadline)
             _refresh_index_busy_timeout(db, deadline)
