@@ -107,3 +107,29 @@ def test_old_monitor_after_export(owner):
     missing = [str(path.relative_to(owner.root)) for path in before if not path.is_file()]
     assert not missing, f"旧监控缺件 {missing}"
     assert {p: p.read_bytes() for p in before} == before
+
+
+@pytest.mark.parametrize("part", ["data", "config", "agent_config.yaml"])
+@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="正常链接被拒"),
+                   reason="停服前的安装盘点拒绝户根上方指向原目录或原文件的链接")
+def test_linked_installation(owner, part, capsys):
+    from agent_py_agent.cli.storage_export import package_scope
+
+    prefix = owner.ctx.prefix
+    config = owner.ctx.home / "config" / "agent_config.yaml"
+    config.parent.mkdir(mode=0o700, exist_ok=True)
+    config.write_text("# 使用安装目录下的数据\n", encoding="utf-8")
+    config.chmod(0o600)
+    assert package_scope(prefix).roots == (owner.ctx.home,)
+    _activate(owner)
+    path = {"data": owner.ctx.home, "config": config.parent, config.name: config}[part]
+    moved = path.rename(prefix / f"moved-{part}")
+    path.symlink_to(moved, target_is_directory=moved.is_dir())
+    assert path.samefile(moved) and wiring.markers(owner.root)[0] == "3"
+    capsys.readouterr()
+    code = wiring.main(["storage", "export-back", "--all", "--json"])
+    last = json.loads(capsys.readouterr().out.splitlines()[-1])
+    if code:
+        assert last["reason"] == "install_unverified" and last["gateway"] == "unchanged", last
+        raise AssertionError(f"正常链接被拒 {part} {last['code']}")
+    assert wiring.markers(owner.root)[0] == "1"
