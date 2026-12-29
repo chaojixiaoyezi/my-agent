@@ -463,3 +463,19 @@ def test_workspace_change(tmp_path, kind, monkeypatch):
         assert history._page(home, {}, limit=6000)["complete"]
     assert history._status(home, "t0", 1) == "failed"
     assert read.call_count == 1002
+
+
+def test_bad_manifest(tmp_path, kind):
+    _, store = _event_store(tmp_path, kind, 177000)
+    lines = [segments._line(f"gone-{i}", 9) for i in range(2400)]
+    first = segments._seal(store, "2026-10-01.jsonl", lines)
+    meta = event_segment_proofs.event_segment_manifest_path(first)
+    for i, value in enumerate(("e-00177000", "\ud800"), 2):
+        second = segments._seal(store, f"2026-10-0{i}.jsonl", lines)
+        meta.write_text(json.dumps(dict(json.loads(meta.read_bytes()), last_event_id=value)))
+        maintenance._expire_event_segments(store, 8388608)
+        assert first.exists() and not second.exists()
+    tail = segments._seal(store, "2026-10-04.jsonl", lines + [segments._line("e-00177000", 9)])
+    with patch.object(event_segment_proofs, "_first_live_row", wraps=event_segment_proofs._first_live_row) as scan:
+        maintenance._expire_event_segments(store, 8388608)
+    assert tail.exists() and sum(len(c.args[1]) for c in scan.call_args_list) == 1

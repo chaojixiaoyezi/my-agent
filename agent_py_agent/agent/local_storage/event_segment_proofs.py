@@ -559,7 +559,7 @@ def read_segment_manifest(segment: Path) -> dict | None:
     if manifest.get("segment") != segment.name:
         return None
     for key in ("db_identity", "first_event_id", "last_event_id"):
-        if not isinstance(manifest.get(key), str) or not manifest[key]:
+        if not isinstance(manifest.get(key), str) or not manifest[key] or re.search(r"[\ud800-\udfff]", manifest[key]):
             return None
     for key in ("bytes", "mtime_ns"):
         if type(manifest.get(key)) is not int or manifest[key] < 0:
@@ -771,9 +771,15 @@ def _verify_segment_window(conn, segment: Path, manifest: dict, identity: str, c
         position = segment_cursor(cursor, segment, info, identity)
         line = position.pop("line", None)
         offset = position["offset"]
-        # 段尾仍活可以直接保留。尾行可能回滚，缺失时仍须逐行证明，绝不据此删除。
+        # 清单只是提示。预算内从同一描述符核实末行，长行留给原有的逐窗验证。
+        tail_bytes = 0
         if not offset and line is None and _first_live_row(conn, [manifest["last_event_id"]]) is not None:
-            return "live", position, 0
+            tail_bytes = min(info.st_size, max_bytes // 2)
+            handle.seek(info.st_size - tail_bytes)
+            tail = handle.read(tail_bytes)
+            if tail.endswith(b"\n") and (tail_bytes == info.st_size or b"\n" in tail[:-1]):
+                last = _line_facts(tail[:-1].rsplit(b"\n", 1)[-1])[0]
+                return ("live" if last == manifest["last_event_id"] else "mismatch"), position, tail_bytes
         rows = []
         if line is not None and "event_id" in line:
             if _first_live_row(conn, [line["event_id"]]) is not None:
@@ -781,11 +787,11 @@ def _verify_segment_window(conn, segment: Path, manifest: dict, identity: str, c
             rows.append((line["event_id"], line["end"] - offset))
         long_line = None if line is None or "scan" not in line else _LongLineScan.restore(line["scan"])
         read_from = line["end"] if rows else offset if long_line is None else line["read"]
-        amount = min(max_bytes, info.st_size - read_from)
+        amount = min(max_bytes - tail_bytes, info.st_size - read_from)
         handle.seek(read_from)
         data = handle.read(amount) if amount > 0 else b""
-    scanned = len(data)
-    at_end = read_from + scanned >= info.st_size
+    scanned = len(data) + tail_bytes
+    at_end = read_from + len(data) >= info.st_size
     finished_long = False
     try:
         start = 0
@@ -795,7 +801,7 @@ def _verify_segment_window(conn, segment: Path, manifest: dict, identity: str, c
             if end < 0:
                 if at_end:
                     raise EventSegmentCorrupt("event segment does not end with a newline")
-                position["line"] = {"start": offset, "read": read_from + scanned, "scan": long_line.state()}
+                position["line"] = {"start": offset, "read": read_from + len(data), "scan": long_line.state()}
                 return "partial", position, scanned
             rows.append((long_line.finish()[0], read_from + end + 1 - offset))
             finished_long = True
@@ -805,7 +811,7 @@ def _verify_segment_window(conn, segment: Path, manifest: dict, identity: str, c
             if cut == 0 and not rows:
                 long_line = _LongLineScan()
                 long_line.feed(data)
-                position["line"] = {"start": offset, "read": read_from + scanned, "scan": long_line.state()}
+                position["line"] = {"start": offset, "read": read_from + len(data), "scan": long_line.state()}
                 return "partial", position, scanned
             data = data[:max(cut, start)]
         elif len(data) > start and not data.endswith(b"\n"):
