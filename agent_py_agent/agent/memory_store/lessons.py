@@ -745,7 +745,7 @@ class LessonRepository:
                 continue
             try:
                 text = read_private_text(path)
-            except OSError as exc:
+            except OSError as exc:  # keep: 只跳过读不到的记录，其他经验仍可召回。
                 logger.warning("LESSON_READ_FAILED 已跳过 %s：%s", path, exc)
                 continue
             first, _, _ = text.partition("\n")
