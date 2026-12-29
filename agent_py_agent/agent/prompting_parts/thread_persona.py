@@ -19,7 +19,7 @@ from ..capability.agents_source_network import source_request_budget
 from ..common.bounded_read import read_at_most
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import locked_json_path, private_scandir, read_private_text, write_private_text_file_atomic_unlocked
-from ..common.nofollow_fs import ensure_private_dir, open_private_regular, private_file_parts, unlink_file_beneath
+from ..common.nofollow_fs import ensure_private_dir, open_private_observed, private_file_parts, unlink_file_beneath
 from ..common.opaque_id import validate_path_segment
 from ..common.step_looks import directory_without_links
 from ..path_access_policy import resolve_access_path
@@ -249,13 +249,13 @@ def _source_diff_denied(current, repository) -> bool:
 #   只有打开时明确的 ENOENT 才算缺失：类型、大小与正文都取自同一个不跟随链接打开的描述符，元数据或读取的其它
 #   OSError（EIO 等）原样抛出，失效遍历因此保留屏障、不签完成（Path.exists/is_file 会把这类错误折成假）。
 # 函数用途: 有界读回快照，内容不合法记录原因码后返回None，不让缓存优化卡死回合。
-def _read_snapshot(path: Path, *, log_invalid: bool = True) -> dict | None:
+def _read_snapshot(path: Path, *, log_invalid: bool = True, observed: os.stat_result | None = None) -> dict | None:
     def _invalid() -> None:
         return _invalid_snapshot(path) if log_invalid else None
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        descriptor = open_private_regular(path, flags)
+        descriptor, opened = open_private_observed(path, flags, observed)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -263,7 +263,7 @@ def _read_snapshot(path: Path, *, log_invalid: bool = True) -> dict | None:
             raise ValueError("PERSONA_PREFIX_SYMLINK") from None
         raise
     with os.fdopen(descriptor, "rb") as handle:
-        info = os.fstat(handle.fileno())
+        info = opened or os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("PERSONA_PREFIX_INVALID")
         if info.st_size > _MAX_PERSONA_SNAPSHOT_BYTES:
@@ -348,7 +348,7 @@ def _read_snapshot_cached(path: Path, *, log_invalid: bool = True) -> dict | Non
             if cached is not None:
                 _SNAPSHOT_CACHE.move_to_end(cache_key)
                 return _copy_snapshot(cached)
-    saved = _read_snapshot(path, log_invalid=log_invalid)
+    saved = _read_snapshot(path, log_invalid=log_invalid, observed=info)
     if saved is not None:
         try:
             post_info = path.lstat()

@@ -179,6 +179,7 @@ def publish_owner_seed(path: Path, content: bytes) -> bool:
                 raise NoFollowPathError(f"种子文件暂存名已变化，未发布：{path}")
             try:
                 publish_exclusive(temporary, path if parent is None else path.name, directory=parent)
+                original = None
             except FileExistsError:  # absent: 本次没有创建种子，保留先发布的文件。
                 return False
             return True

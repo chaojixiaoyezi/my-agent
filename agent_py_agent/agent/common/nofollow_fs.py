@@ -50,7 +50,7 @@ _DIR_FD_SUPPORTED = all(function in os.supports_dir_fd for function in (os.open,
 #   系统报出的真实路径与要的一字不差（路上没有链接），再从这个句柄打开，开到的就是看过的那一个。别的系统先看后开，打开后再核一遍。
 #   有一条不成立就返回 None，由逐级核对的老路给出确切的错误，所以放行的标准和逐级核对相同；文件不存在时照常抛出。
 # 函数用途: 按完整路径打开一个已有的受管文件，返回句柄和元数据。
-def _open_regular_directly(target: str, flags: int) -> tuple[int, os.stat_result] | None:
+def _open_regular_directly(target: str, flags: int, observed: os.stat_result | None = None) -> tuple[int, os.stat_result] | None:
     name = -1
     try:
         if NAME_ONLY:
@@ -59,7 +59,7 @@ def _open_regular_directly(target: str, flags: int) -> tuple[int, os.stat_result
             if not _single_regular(info) or not descriptor_is_at(name, target):
                 return None
             return os.open(f"/proc/self/fd/{name}", flags | os.O_NONBLOCK), info
-        if not _single_regular(os.lstat(target)):
+        if not _single_regular(observed if observed is not None else os.lstat(target)):
             return None
         descriptor = os.open(target, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -268,8 +268,9 @@ def read_user_text(path: Path, *, encoding: str = "utf-8", errors: str = "strict
 
 def private_file_digest(path: Path) -> tuple[str, int]:
     """摘要和长度来自同一份已打开的原件。"""
-    with os.fdopen(open_private_regular(path), "rb") as source:
-        size = os.fstat(source.fileno()).st_size
+    descriptor, opened = open_private_observed(path, os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as source:
+        size = (opened or os.fstat(descriptor)).st_size
         return hashlib.file_digest(source, "sha256").hexdigest(), size
 
 
@@ -296,19 +297,26 @@ def open_private_directory(directory: str | Path) -> int:
 # LLM: 边界与 open_private_directory 相同，个人目录里还要求是单链接普通文件。新建时先认准文件夹，不会在链接那头留下空文件。
 # 函数用途: 打开私有文件来读、追加或独占新建，返回的句柄交调用方关闭；验证之前不许截断。
 def open_private_regular(path: str | Path, flags: int = os.O_RDONLY) -> int:
+    return open_private_observed(path, flags)[0]
+
+
+def open_private_observed(
+    path: str | Path, flags: int, observed: os.stat_result | None = None,
+) -> tuple[int, os.stat_result | None]:
+    """复用调用方的叶子预检，始终核对打开的文件。有句柄元数据时一并交给读方。"""
     if flags & os.O_TRUNC:
         raise ValueError("核验私有文件前不能截断")
     target = Path(os.path.abspath(path))
     home = private_root_for(target)
     if home is None:
-        return os.open(target, flags | os.__dict__.get("O_BINARY", 0), 0o600)
+        return os.open(target, flags | os.__dict__.get("O_BINARY", 0), 0o600), None
     if _supports_dir_fd():
         flags &= ~os.O_NOFOLLOW
-        if not flags & os.O_CREAT and (opened := _open_regular_directly(str(target), flags)) is not None:
-            return opened[0]
+        if not flags & os.O_CREAT and (opened := _open_regular_directly(str(target), flags, observed)) is not None:
+            return opened
         parent = open_private_directory(target.parent)
         try:
-            return _openat_file(parent, target.name, flags, 0o600)
+            return _openat_file(parent, target.name, flags, 0o600), None
         finally:
             os.close(parent)
     _portable_directory(home.parent, target.relative_to(home.parent).parts[:-1], create=False)
@@ -317,7 +325,7 @@ def open_private_regular(path: str | Path, flags: int = os.O_RDONLY) -> int:
         info = os.fstat(descriptor)
         if not _single_regular(info) or not os.path.samestat(target.lstat(), info):
             raise NoFollowPathError(f"私有文件必须是同一单链接普通文件 {target}")
-        return descriptor
+        return descriptor, info
     except BaseException:
         os.close(descriptor)
         raise

@@ -843,12 +843,15 @@ def append_private_text_unlocked(path: Path, content: str, *, deadline: float | 
 
 
 # 函数用途: 锁内私有追加的共用叶；newline="" 时按 content 的 UTF-8 字节原样落盘（不做平台换行转换）。
-def _append_private_unlocked(path: Path, content: str, *, deadline: float | None, newline: str | None) -> None:
-    descriptor = open_private_regular(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+def _append_private_unlocked(path: Path, content: str, *, deadline: float | None, newline: str | None,
+                             verify: Callable[[int, os.stat_result], None] | None = None) -> None:
+    mode = os.O_WRONLY if verify is None else os.O_RDWR
+    descriptor = open_private_regular(path, mode | os.O_APPEND | os.O_CREAT)
     try:
+        info = os.fstat(descriptor) if verify is not None or _FCHMOD is not None else None
         if os.name == "nt":
             _tighten_private_file(path)
-        elif _FCHMOD is not None and stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
+        elif _FCHMOD is not None and stat.S_IMODE(info.st_mode) & 0o077:
             try:
                 _FCHMOD(descriptor, 0o600)
             except OSError:  # keep: append still proceeds when existing owner cannot fchmod
@@ -857,6 +860,8 @@ def _append_private_unlocked(path: Path, content: str, *, deadline: float | None
         data = _encode_text(content, newline=newline)
         check_io_deadline(deadline)
         _write_all_bytes(descriptor, data)
+        if verify is not None:
+            verify(descriptor, info)
     finally:
         os.close(descriptor)
 
@@ -865,6 +870,7 @@ def _append_private_unlocked(path: Path, content: str, *, deadline: float | None
 # 直接追加时顺带返回尾部检查用过的写前文件信息。新建、封尾和通用写口没有这份证明。
 def append_private_jsonl_records_unlocked(
     path: Path, records: list[dict[str, object]], *, sort_keys: bool = True, deadline: float | None = None,
+    verify: Callable[[int, os.stat_result], None] | None = None,
 ) -> os.stat_result | None:
     if not records:
         return None
@@ -887,12 +893,14 @@ def append_private_jsonl_records_unlocked(
                     data = _encode_text(blob, newline="")
                     check_io_deadline(deadline)
                     _write_all_bytes(descriptor, data)
+                    if verify is not None:
+                        verify(descriptor, info)
                     return info
             finally:
                 os.close(descriptor)
     seal_private_jsonl_tail_unlocked(path)
     # 按大小/长度记行定位的调用方（如调度历史索引）要求物理字节与 UTF-8 长度一致；Windows 文本模式会把 LF 写成 CRLF。
-    _append_private_unlocked(path, blob, deadline=deadline, newline="")
+    _append_private_unlocked(path, blob, deadline=deadline, newline="", verify=verify)
     return None
 
 
