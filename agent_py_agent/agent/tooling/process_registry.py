@@ -1093,6 +1093,7 @@ def terminate_process_tree(
                         return unresolved_root("protected_gateway", 1, expected_birth_token)
         try:
             return _terminate_windows_tree(pid, proc, deadline=deadline)
+        # keep: TASKKILL_FAILED 整树终止未获确认，记录原错，复核后只允许使用原有的子进程句柄。
         except (OSError, subprocess.SubprocessError) as exc:
             _LOGGER.warning("TASKKILL_FAILED pid=%s error=%s", pid, exc)
         if proc is not None:
@@ -1102,6 +1103,7 @@ def terminate_process_tree(
             try:
                 proc.kill()
                 return unresolved_root("popen.kill", 1, expected_birth_token)
+            # keep: PROCESS_KILL_FAILED 补杀失败仍保留原代未决回执，不能据异常推断进程已退出。
             except OSError as exc:
                 _LOGGER.warning("PROCESS_KILL_FAILED pid=%s error=%s", pid, exc)
         return unresolved_root("taskkill/T/F", 1, expected_birth_token)
