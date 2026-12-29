@@ -57,3 +57,52 @@ def test_plain_question_handles(tmp_path, monkeypatch, scope, n):
     with pytest.raises(storage.MemoryArchiveError):
         storage._append_verified_jsonl_records(archive, [record], key="event_id")
 
+
+
+@pytest.mark.parametrize("scope", ["owners/local/main", "owners/providers/feishu/groups/g"])
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_compact_syncs_the_descriptor_it_wrote(tmp_path, monkeypatch, scope, n):
+    from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
+    from agent_py_agent.agent.memory_archive.compact_apply import _append_durable_record_unlocked
+
+    ledger = tmp_path / scope / "memory_archive/compact_applies/ledger.jsonl"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_bytes(b'{"apply_id":"prior"}\n' * n)
+    real_open, real_fsync, real_write = os.open, os.fsync, os.write
+    opened, synced = [], []
+
+    def record_open(file, *args, **kwargs):
+        fd = real_open(file, *args, **kwargs)
+        if str(file).endswith(ledger.name):
+            opened.append(fd)
+        return fd
+
+    io_open = io.open
+
+    def record_stream(file, *args, **kwargs):
+        stream = io_open(file, *args, **kwargs)
+        if str(file).endswith(ledger.name):
+            opened.append(stream.fileno())
+        return stream
+
+    def record_sync(fd):
+        synced.append(fd)
+        real_fsync(fd)
+
+    def replace_on_write(fd, data):
+        count = real_write(fd, data)
+        ledger.rename(ledger.with_suffix(".previous"))
+        ledger.touch()
+        return count
+
+    with monkeypatch.context() as watch:
+        watch.setattr(os, "open", record_open)
+        watch.setattr(io, "open", record_stream)
+        watch.setattr(os, "fsync", record_sync)
+        end = _append_durable_record_unlocked(ledger, {"apply_id": "first"})
+        assert end == ledger.stat().st_size
+        print(scope, n, len(opened), len(synced))
+        assert len(opened) == 1 and synced == opened
+        watch.setattr(os, "write", replace_on_write)
+        with pytest.raises(NoFollowPathError):
+            _append_durable_record_unlocked(ledger, {"apply_id": "second"})

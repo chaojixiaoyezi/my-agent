@@ -5,6 +5,7 @@ from __future__ import annotations
 from ...common.json_io import (
     _sync_parent_directory,
     append_private_jsonl_records_unlocked,
+    appended_file_stat,
     ensure_durable_private_dir,
     locked_json_path,
     write_private_text_file_atomic,
@@ -522,11 +523,15 @@ def _finalize_apply_payload_unlocked(request: CompactApplyFinalizeRequest) -> No
 
 
 def _append_durable_record_unlocked(path: Path, record: dict[str, Any]) -> int:
+    end: int
+
+    def sync(descriptor, opened):
+        nonlocal end
+        os.fsync(descriptor)
+        end = appended_file_stat(path, opened).st_size
+
     created = not path.exists()
-    append_private_jsonl_records_unlocked(path, [record])
-    with os.fdopen(open_private_regular(path, os.O_RDWR), "rb+") as handle:
-        os.fsync(handle.fileno())
-        end = os.fstat(handle.fileno()).st_size
+    append_private_jsonl_records_unlocked(path, [record], verify=sync)
     if created:
         _sync_parent_directory(path)
     return end

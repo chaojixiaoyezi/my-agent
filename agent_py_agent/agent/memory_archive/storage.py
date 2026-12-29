@@ -6,6 +6,7 @@ from __future__ import annotations
 from ..common.json_io import (
     append_private_jsonl_records,
     append_private_jsonl_records_unlocked,
+    appended_file_stat,
     jsonl_lines,
     locked_json_path,
     read_private_text,
@@ -167,9 +168,7 @@ def _read_tail_jsonl_text(path: Path, *, min_bytes: int, appended=None) -> str |
         fd = open_private_regular(path) if appended is None else appended[0]
         with os.fdopen(fd, "rb", closefd=appended is None) as handle:
             # 写后核对必须仍是账本当前指向的文件，正文只从追加时的句柄读取。
-            info = os.fstat(fd) if appended is None else path.lstat()
-            if appended is not None and (info.st_nlink != 1 or not os.path.samestat(info, appended[1])):
-                return None
+            info = os.fstat(fd) if appended is None else appended_file_stat(path, appended[1])
             size = info.st_size
             if size <= 0:
                 return None

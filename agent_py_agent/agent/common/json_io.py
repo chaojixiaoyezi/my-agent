@@ -53,7 +53,6 @@ def _kept_files():
 
 _O_BINARY = int(os.__dict__.get("O_BINARY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
-_O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
 _FCHMOD = os.__dict__.get("fchmod")
 _PC_CASE_SENSITIVE = os.pathconf_names.get("PC_CASE_SENSITIVE") if "pathconf_names" in os.__dict__ else None
 _CASE_INSENSITIVE_DEVS: dict[int, bool] = {}
@@ -864,6 +863,14 @@ def _append_private_unlocked(path: Path, content: str, *, deadline: float | None
             verify(descriptor, info)
     finally:
         os.close(descriptor)
+
+
+def appended_file_stat(path: Path, opened: os.stat_result) -> os.stat_result:
+    """写后确认名字仍指向追加句柄，避免将新占用同名的文件误记为已提交。"""
+    current = path.lstat()
+    if current.st_nlink != 1 or not os.path.samestat(opened, current):
+        raise NoFollowPathError(f"已追加但账本路径已变更，提交未确认，请核对原件：{path}")
+    return current
 
 
 # LLM: 仅将原JSONL编码交给已有锁内append叶，调用方已准备父目录/原锁；不改sort_keys、尾换行或原异常。
@@ -1748,8 +1755,7 @@ def _windows_lock_descriptor(descriptor: int, *, blocking: bool) -> None:
 def _sync_parent_directory(path: Path) -> None:
     if os.name == "nt":
         return
-    parent_str = os.path.abspath(os.fspath(path.parent))
-    descriptor = os.open(parent_str, os.O_RDONLY | _O_DIRECTORY)
+    descriptor = open_private_directory(path.parent)
     try:
         os.fsync(descriptor)
     finally:
@@ -1927,6 +1933,7 @@ def workspace_pin_commit(owner: Path, expected: bytes | None):
 
 __all__ = [
     "JsonObjectReadReport", "JsonlObjectsReadReport", "PrivateDirectoryChainResult",
+    "appended_file_stat", "private_directory", "private_scandir",
     "append_private_jsonl_capped",
     "append_private_jsonl_records", "append_private_jsonl_records_unlocked",
     "append_private_text", "append_private_text_unlocked", "check_io_deadline",
