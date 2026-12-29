@@ -213,6 +213,9 @@ def _read_local_manifest_bytes(path: Path) -> bytes | None:
             if total > 65536:
                 raise ValueError("transcript manifest exceeds 65536 byte bound")
             chunks.append(chunk)
+            # 每次都比上限多请求一字节，读满本次打开时的长度就不用再探一次文件尾。
+            if total == info.st_size:
+                return b"".join(chunks)
     finally:
         os.close(fd)
 # 每个热分卷的派生 SQLite 页数换算为最多 64 MiB，超限回到规范 JSONL 核验。

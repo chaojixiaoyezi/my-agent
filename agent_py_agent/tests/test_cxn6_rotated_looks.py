@@ -1,5 +1,6 @@
 """真实分卷后，核对两种账户的热消息、封印覆盖、追加和跨进程换件。"""
 import json
+import os
 import random
 
 import pytest
@@ -15,7 +16,12 @@ from agent_py_agent.agent.gateway_parts.history_ledger import GatewayHistoryLedg
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.user_space import kept_files
-from agent_py_agent.tests.test_compact_load_incremental_cache_perf import _LAYOUTS, _append_rows, _row, open_case
+from agent_py_agent.tests.test_compact_load_incremental_cache_perf import (
+    _LAYOUTS,
+    _append_rows,
+    _row,
+    open_case,
+)
 from agent_py_agent.tests.test_hist_question import _other_writer
 
 
@@ -66,6 +72,19 @@ def _exercise(case, size, monkeypatch):
     ledger, thread, path, tail = _rotate(case, size)
     store, tid = case.store, thread.thread_id
     manifest = path.with_suffix(".manifest.json")
+    expected = manifest.read_bytes()
+    reads, native = [], os.read
+
+    def measured(fd, size):
+        data = native(fd, size)
+        reads.append(len(data))
+        return data
+
+    with monkeypatch.context() as counter:
+        counter.setattr(os, "read", measured)
+        assert message_scan._read_local_manifest_bytes(path) == expected
+        counter.setattr(os, "read", lambda fd, count: native(fd, min(count, 83)))
+        assert message_scan._read_local_manifest_bytes(path) == expected
     proof_reads, manifests = [], []
     read, raw = store_io.read_evidence, message_scan._read_local_manifest_bytes
 
@@ -103,5 +122,5 @@ def _exercise(case, size, monkeypatch):
     _other_writer(manifest, original)
     with step_looks.one_step():
         assert selected()[-1] == extra.message_id
-    print(case.layout, size, "证明、清单", len(proof_reads), len(manifests))
-    assert (len(proof_reads), len(manifests)) == (0, 1)
+    print(case.layout, size, "证明、清单、单次清单读取", len(proof_reads), len(manifests), len(reads))
+    assert (len(proof_reads), len(manifests), len(reads)) == (0, 1, 1)
