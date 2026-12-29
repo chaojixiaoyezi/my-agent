@@ -1,5 +1,6 @@
 """监护者从原配置启动，并以自己持有的子进程和出生身份确认退出。"""
 import copy
+import json
 import os
 import subprocess
 import sys
@@ -52,10 +53,11 @@ def test_uncertain_configuration_does_not_spawn(supervisor, tmp_path, monkeypatc
 
 def test_fresh_start_uses_public_gateway_cli(supervisor, monkeypatch):
     seen = []
-    process = object()
+    process = SimpleNamespace(pid=os.getpid())
     monkeypatch.setattr(sv, "_spawn_gateway_process", lambda sup, argv, *args: seen.append(argv) or process)
     monkeypatch.setattr(sv, "_wait_for_gateway_start", lambda sup, child: 777 if child is process else None)
     assert sv.start_gateway(supervisor) == 777
+    assert json.loads(supervisor._paths.pid.read_bytes())["status"] == "starting"
     assert seen == [[sys.executable, "-m", "agent_py_agent", "--config", supervisor.config_path, "gateway", "run"]]
 
 

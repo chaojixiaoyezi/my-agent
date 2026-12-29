@@ -433,6 +433,7 @@ def write_targeted_gateway_stop_request(
     expected_identity: dict[str, object] | None = None,
     deadline: float | None = None,
     timeout_seconds: float | None = None,
+    only_starting: bool = False,
 ) -> dict[str, object] | None:
     with _write_sidecar(pid_path, deadline) if expected_identity is not None else nullcontext():
         identity = gateway_process_identity(pid_path, target_pid)
@@ -443,6 +444,7 @@ def write_targeted_gateway_stop_request(
             record = report.payload or {}
             recorded = {key: record.get(key) for key in ("host_id", "pid", "start_time")}
             if (report.load_error is not None or record.get("kind") != "my-agent-gateway"
+                    or (only_starting and record.get("status") != "starting")
                     or identity != expected_identity or recorded != expected_identity
                     or process_identity_is_live(expected_identity) is not True):
                 return None

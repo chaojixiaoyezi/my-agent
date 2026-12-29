@@ -532,7 +532,7 @@ def test_who_waits_for_the_start_sees_how_far_it_is(tmp_path, capsys):
 @pytest.mark.parametrize("starts_for, opens_at, waited", [
     (200, 200, 200),  # 两次查看之间从“还在启动”变成“开门了”：不能当成没起来
     (200, 210, 210),  # 转完了，过 10 秒才开门
-    (200, 10**9, 230),  # 转完了却一直没开门：再等平常的 30 秒，照旧说没起来
+    (200, 10**9, 320),  # 两个入口都从最后一次进展等 120 秒
     (0, 10**9, 30),  # 从来没说过“还在启动”：和以前一样等 30 秒
 ])
 def test_both_waits_last_until_the_door_is_open_however_long_the_gateway_is_starting(monkeypatch, starts_for, opens_at, waited):
@@ -546,6 +546,7 @@ def test_both_waits_last_until_the_door_is_open_however_long_the_gateway_is_star
             pass
 
         def gateway_is_still_starting(self):
+            self._startup = SimpleNamespace(deadline=now[0] + 120)
             return now[0] < starts_for
 
         def _is_gateway_healthy(self, **_quiet):

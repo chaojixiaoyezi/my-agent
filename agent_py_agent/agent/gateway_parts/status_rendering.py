@@ -119,6 +119,34 @@ _GATEWAY_SOURCE_HEARTBEAT = "heartbeat"
 _GATEWAY_READY_POLL_SECONDS = 0.2
 
 
+def starting_sample(record, state, heartbeat, identity):
+    """只认存活的本代。父进程的占位给出初始窗口，交接期间旧 state 仍归前任。"""
+    if not identity or record.get("kind") != "my-agent-gateway":
+        return {}
+    for row in (heartbeat, state):
+        if (row.get("status") == "starting" and row.get("pid") == identity["pid"]
+                and row.get("process_identity") == identity):
+            return row
+    if record.get("status") == "starting" and complete_process_identity(record) == identity:
+        return {"process_identity": identity}
+    return {}
+
+
+@dataclass
+class StartupWatch:
+    """同一代只按工作量续期，心跳时间和展示文字都不能续期。"""
+
+    movement: tuple = ()
+    deadline: float = 0.
+
+    def observe(self, sample, now):
+        movement = tuple(sample.get(k) for k in ("process_identity", "starting_step", "cpu_seconds", "read_blocks"))
+        if movement != self.movement:
+            self.movement = movement
+            self.deadline = now + GATEWAY_STALE_SECONDS
+        return self.deadline
+
+
 # LLM: 一次就绪观测的结构化结果，是 CLI/TUI 唯一可以据此分支的事实；ready 只可能来自本模块判据。
 # 类用途: 描述某个 PID 在当前代次下的存活、阶段、就绪与否以及代际记录来源，供启动等待分型。
 @fast_frozen

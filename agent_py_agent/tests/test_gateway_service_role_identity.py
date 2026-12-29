@@ -194,6 +194,8 @@ def test_start_refuses_existing_or_unconfirmed_gateway_without_spawn(health, mon
 
 @pytest.mark.parametrize('stop_result', [False, True])
 def test_restart_requires_old_gateway_stop_success(health, monkeypatch, stop_result):
+    # 只有不健康的实例才能进入自动停止，已就绪时不消耗恢复机会。
+    health.paths.heartbeat.write_text(json.dumps({**health.heartbeat, "dispatcher_alive": False}))
     effects = []
     monkeypatch.setattr(health.supervisor, '_stop_gateway', lambda **kwargs: stop_result)
     monkeypatch.setattr(health.supervisor, '_start_gateway', lambda: effects.append('spawn') or 12346)
