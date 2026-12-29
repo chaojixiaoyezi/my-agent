@@ -133,3 +133,42 @@ def test_linked_installation(owner, part, capsys):
         assert last["reason"] == "install_unverified" and last["gateway"] == "unchanged", last
         raise AssertionError(f"正常链接被拒 {part} {last['code']}")
     assert wiring.markers(owner.root)[0] == "1"
+
+
+@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="已确认的收尾被回滚"),
+                   reason="旧件读完至打标之间写入的完成回执被下一次接管误判为残件")
+def test_claim_finished_while_taking_over(owner):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.user_space import kept_files
+    from agent_py_agent.cli.kept_export import export_person
+
+    claims = owner.store.claims
+    active = claims.acquire({"thread_id": owner.thread, "task_id": "report", "reason": "scheduled_job_due"})
+    assert active["status"] == "running"
+    path = owner.store.storage.background_claim_path(owner.thread)
+    assert path in export_person(owner.root)
+    assert json.loads(path.read_bytes())["status"] == "running"
+    family = kept_files.resolve_kept_path(path).family
+
+    def old_writer(stage):
+        if stage == "after_import":
+            # 另一进程在提交前仍只看得到旧布局，沿真实原锁完成收尾。
+            subprocess.run([sys.executable, "-B", "-c", """
+import sys
+from pathlib import Path
+from agent_py_agent.agent.conversation.store import ConversationStore
+store = ConversationStore(Path(sys.argv[1]), initialize=False)
+result = store.claims.finish(dict(thread_id=sys.argv[2], claim_id=sys.argv[3], status="finished"))
+assert result["status"] == "finished"
+""", str(owner.store.storage.root), owner.thread, active["claim_id"]], check=True, timeout=30)
+
+    switched = kept_files.switch_family(owner.root, family, _crash_hook=old_writer)
+    assert switched == {"imported": 1, "removed": 0}
+    assert json.loads(path.read_bytes())["status"] == "finished"
+    kept_files.close_connections(owner.root, scope="user")
+    kept_files.take_over_family(owner.root, family)
+    result = claims.load(owner.thread)
+    assert result["claim_id"] == active["claim_id"]
+    assert result["status"] == "finished" or path.exists(), "已确认的收尾被回滚且原件被删除"
