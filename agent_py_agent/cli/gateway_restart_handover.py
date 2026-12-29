@@ -549,8 +549,10 @@ def wait_for_predecessor_exit(after_pid: int, *, checkpoint=None) -> bool:
             return False
 
 
-def take_restart_marker(paths, *, consume: bool = True, boot=None) -> dict[str, object] | None:
+def take_restart_marker(source, *, consume: bool = True) -> dict[str, object] | None:
     """以取得接班权的时间验龄，消费前仍核对同一标记、前任退出及交接许可。"""
+    paths, startup = (source.paths, source.startup_recovery) if isinstance(source, GatewayRunContext) else (source, None)
+    boot = startup.launch if startup else None
     with measure_restart_startup("epoch_transfer"):
         marker = boot.restart_marker if boot else consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
         if consume and marker is not None:

@@ -287,7 +287,7 @@ def test_interrupted_checkpoint_stops_before_consuming_marker(boot, monkeypatch)
     from agent_py_agent.agent.conversation import background_restart_recovery as recovery
 
     marker = {"request_id": "synthetic", "cleanup_result": {"status": "update_checkpoint"}}
-    monkeypatch.setattr(host, "take_restart_marker", lambda _, *, boot: marker)
+    monkeypatch.setattr(host, "take_restart_marker", lambda _: marker)
     monkeypatch.setattr(host, "update_checkpoint_requested", lambda _: True)
     monkeypatch.setattr(recovery, "check_update_predecessor", _noop)
 

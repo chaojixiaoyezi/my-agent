@@ -1938,7 +1938,7 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     ):
         print(format_config_parse_diagnostic(diagnostic), file=sys.stderr)
     startup_checkpoint(step="恢复未完成请求")
-    restart_marker = take_restart_marker(paths, boot=boot)
+    restart_marker = take_restart_marker(run_context)
     startup = getattr(run_context, "startup_recovery", None)
     try:
         requeued, pid = _cmd_gateway_run_setup(agent, paths, context=run_context, restart_marker=restart_marker)
