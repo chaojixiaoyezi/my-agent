@@ -191,12 +191,13 @@ def test_sleeping_owned_wrapper_without_child_is_stopped_through_pidfd(race, cap
 
 
 def test_borrowed_python_survives_cleanup_and_settle(race, capsys):
+    race.prefix = race.tmp / 'agent_py_agent'
     python = _installed(race)
     outside = race.tmp / 'web server.py'
     outside.touch()
     (race.prefix / 'data/link').symlink_to(outside)
     foreign = [[str(python), str(outside), '长' * 250], [str(python), '-m', 'uvicorn', 'other.app'],
-               ['python3', 'data/link'], ['python3', str(race.prefix / 'data')]]
+               ['python3', 'data/link'], ['python3', 'data']]
     for offset, argv in enumerate(foreign):
         _proc_entry(race.proc, FAKE_PID + offset, python, argv=argv, cwd=race.prefix)
     for offset, role in enumerate(('gateway', 'adapter'), 10):
@@ -241,8 +242,15 @@ def test_only_eight_ancestors_can_prove_a_child_belongs(race, wrapper):
     for i in range(1, 10):
         _proc_entry(race.proc, FAKE_PID + i, python if i >= 8 else race.shell, ppid=FAKE_PID + i - 1,
                     argv=['python3'] if i >= 8 else ['bash', '-c', 'other'])
+    def finish(pid, sig):
+        if pid != FAKE_PID:
+            _exit(race.proc, pid)
+            _exit(race.proc, FAKE_PID)
+
+    race.on_signal = finish
     installer.cleanup_orphan_background_processes(race.prefix, timeout=0)
     assert set(race.opened) == {FAKE_PID, FAKE_PID + 8}
+    assert [pid for pid, _, _ in race.sent] == [FAKE_PID, FAKE_PID + 8]
 
 
 @pytest.mark.parametrize('already_running', [False, True])
@@ -274,14 +282,21 @@ def test_cleanup_rechecks_when_a_pid_is_reused_by_a_borrower(race, monkeypatch):
     assert not race.opened
 
 
-def test_same_python_exec_after_pidfd_open_gets_no_signal(race, monkeypatch):
+@pytest.mark.parametrize('change', ['exec', 'cwd'])
+def test_same_python_exec_after_pidfd_open_gets_no_signal(race, monkeypatch, change):
     python = _installed(race)
-    entry = _proc_entry(race.proc, FAKE_PID, python, argv=['python3', '-m', 'agent_py_agent'])
+    for folder in (race.tmp, race.prefix):
+        (folder / 'run.py').touch()
+    entry = _proc_entry(race.proc, FAKE_PID, python, argv=[str(python), 'run.py'], cwd=race.prefix)
     open_pidfd = installer._open_pidfd
 
     def change_command(pid):
         fd = open_pidfd(pid)
-        (entry / 'cmdline').write_bytes(b'python3\0-m\0other.app\0')
+        if change == 'cwd':
+            (entry / 'cwd').unlink()
+            (entry / 'cwd').symlink_to(race.tmp)
+        else:
+            (entry / 'cmdline').write_bytes(b'python3\0-m\0other.app\0')
         return fd
 
     monkeypatch.setattr(installer, '_open_pidfd', change_command)
@@ -298,7 +313,7 @@ def test_only_stopped_data_scripts_get_the_restart_notice(race, capsys):
         path.touch()
     _proc_entry(race.proc, FAKE_PID, race.shell, argv=['bash', '-e', '--', wrapper.name], cwd=task)
     _proc_entry(race.proc, FAKE_PID + 1, python, ppid=FAKE_PID, argv=[str(python), '-B', script.name], cwd=task)
-    _proc_entry(race.proc, FAKE_PID + 2, python, argv=[str(python), '-X', 'utf8', str(script)])
+    _proc_entry(race.proc, FAKE_PID + 2, python, argv=[str(python), '-BX', 'utf8', str(script)])
     _proc_entry(race.proc, FAKE_PID + 3, race.shell, argv=['bash', str(wrapper)])
     _proc_entry(race.proc, FAKE_PID + 4, python, argv=['python3', str(outside), str(script)])
     _proc_entry(race.proc, FAKE_PID + 5, python, argv=['python3', '-m', 'agent_py_agent', str(script)])
@@ -311,6 +326,27 @@ def test_only_stopped_data_scripts_get_the_restart_notice(race, capsys):
     for offset in range(6):
         line, = [line for line in lines if f'：PID {FAKE_PID + offset} PPID' in line]
         assert line.endswith(notice) == (offset < 4)
+
+
+def test_only_exited_tasks_are_reported_when_another_stays_alive(race, capsys):
+    py = _installed(race)
+    job = race.prefix / 'data/job.py'
+    job.touch()
+    task = _proc_entry(race.proc, FAKE_PID, py, argv=[str(py), str(job)])
+    _proc_entry(race.proc, FAKE_PID + 1, py, argv=['python3', '-m', 'agent_py_agent'])
+
+    def close(pid, sig):
+        if pid == FAKE_PID and sig == signal.SIGTERM:
+            with (task / 'cmdline').open('ab') as stream:
+                stream.write(b'--closing\0')
+        elif pid == FAKE_PID:
+            _exit(race.proc, pid)
+
+    race.on_signal = close
+    with pytest.raises(ValueError, match=str(FAKE_PID + 1)):
+        installer.cleanup_orphan_background_processes(race.prefix, timeout=0)
+    assert race.sent[-2][:2] == (FAKE_PID, signal.SIGKILL)
+    assert capsys.readouterr().out.count('需要的话请重新拉起') == 1
 
 
 def test_sleeping_unowned_interactive_or_ancestor_wrappers_are_never_touched(race, monkeypatch):
@@ -383,8 +419,7 @@ def test_update_new_owned_wrapper_and_child_in_race_window_are_cleaned_inside_lo
         script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text('while true; do python3 tools/monitor.py --quiet; sleep 10; done')
         _proc_entry(case.proc, FAKE_PID + 20, case.shell, argv=['bash', str(script)])
-        _proc_entry(case.proc, FAKE_PID + 21, python, ppid=FAKE_PID + 20,
-                    argv=['python3', 'tools/monitor.py', '--quiet'])
+        _monitor(case, FAKE_PID + 21, python, FAKE_PID + 20)
 
     _drive_update(case, monkeypatch, spawn_wrapper, events)
     assert installer.main() == 0
