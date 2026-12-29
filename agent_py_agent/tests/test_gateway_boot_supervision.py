@@ -114,7 +114,8 @@ def test_frozen_manual_start_expires_120_after_last_work(job):
         job.progress(cpu_seconds=2 if instant >= 90 else 1)
         sv._run_health_check(job.monitor, 0)
     assert len(job.births) == 2
-    assert job.stops == [(210, {"expected_identity": job.identity, "missing_pid": False})]
+    assert job.stops == [(210, {"expected_identity": job.identity, "missing_pid": False,
+                                "stalled": (job.identity, "初始化助手", 2, 2)})]
 
 
 def test_dead_child_cannot_extend_its_wait(job):
@@ -165,7 +166,7 @@ def test_stop_request_rechecks_starting_under_pid_lock(job):
     job.clock.seconds = 120
     assert not job.monitor.gateway_is_still_starting()
     job.opened()
-    assert sv._write_supervisor_stop_request(job.monitor, job.pid, job.identity) is None
+    assert sv._write_supervisor_stop_request(job.monitor, job.pid, job.identity, job.monitor._startup.movement) is None
     assert not job.paths.stop_request.exists()
 
 
@@ -200,3 +201,168 @@ def test_one_damaged_report_does_not_shorten_the_start_window(job, damaged):
     job.opened()
     assert sv._run_health_check(job.monitor, failures) == 0
     assert not job.stops and job.births == [job.pid]
+
+
+@pytest.fixture
+def stopping(job, monkeypatch):
+    """保留真实的停机决定、身份复核、锁和停止文件，只在进程边界截住等待和信号。"""
+    events = job.events = []
+    job.monitor._agent.config.gateway_stop_timeout = 5
+    job.accept = False
+    monkeypatch.delattr(job.monitor, "_stop_gateway")
+    monkeypatch.setattr(sv, "get_running_pid_report", dc.get_running_pid_report)
+    monkeypatch.setattr(sv, "process_identity_is_live", dc.process_identity_is_live)
+
+    def wait_for_exit(pid, timeout):
+        assert pid == job.pid
+        if job.paths.stop_request.exists():
+            assert json.loads(job.paths.stop_request.read_text())["target_process"] == job.identity
+        events.append(("wait", job.clock.seconds, job.paths.stop_request.exists()))
+        if job.accept or not job.alive:
+            return True
+        job.clock.seconds += timeout
+        return False
+
+    def term(pid):
+        assert pid == job.pid
+        events.append(("TERM", job.clock.seconds))
+        job.alive = False
+
+    def replace():
+        events.append(("spawn", job.clock.seconds))
+        job.births.append(job.pid + 1)
+        return job.pid + 1
+
+    monkeypatch.setattr(sv, "wait_for_pid_exit", wait_for_exit)
+    monkeypatch.setattr(sv, "terminate_pid", term)
+    monkeypatch.setattr(sv, "kill_pid", lambda pid: pytest.fail("未观察到 TERM 退出"))
+    monkeypatch.setattr(sv, "_capture_unresponsive_gateway_diagnostics", lambda *args: True)
+    monkeypatch.setattr(job.monitor, "_start_gateway", replace)
+    return job
+
+
+@pytest.mark.parametrize("ready", [False, True])
+def test_empty_target_cannot_acquire_a_manual_successor(stopping, monkeypatch, ready):
+    job = stopping
+    state, pid = job.paths.state.read_bytes(), job.paths.pid.read_bytes()
+    for path in (job.paths.pid, job.paths.state, job.paths.heartbeat):
+        path.unlink()
+    read = sv.read_bytes_beneath
+
+    def manual(root, parts, **options):
+        if parts == (job.paths.state.name,) and not job.paths.pid.exists():
+            job.paths.pid.write_bytes(pid)
+            job.paths.state.write_bytes(state)
+            job.progress(read_blocks=222)
+            if ready:
+                job.opened()
+            else:
+                job.progress(read_blocks=333)
+        return read(root, parts, **options)
+
+    monkeypatch.setattr(sv, "read_bytes_beneath", manual)
+    sv._run_health_check(job.monitor, 2)
+    assert job.paths.pid.exists()
+    assert not job.events and not job.paths.stop_request.exists()
+    assert job.monitor._is_gateway_healthy() == ready
+
+
+def test_resume_inside_pid_lock_cancels_the_stop(stopping, monkeypatch):
+    from contextlib import contextmanager
+
+    job = stopping
+    lock = dc._write_sidecar
+    resumed = []
+
+    @contextmanager
+    def progress(path, deadline):
+        with lock(path, deadline):
+            if path == job.paths.pid:
+                resumed.append(job.clock.seconds)
+                job.progress(read_blocks=222)
+            yield
+
+    monkeypatch.setattr(dc, "_write_sidecar", progress)
+    sv._run_health_check(job.monitor, 0)
+    job.clock.seconds = 120
+    sv._run_health_check(job.monitor, 2)
+    assert resumed == [120]
+    assert not job.paths.stop_request.exists() and not job.events
+    assert job.monitor._startup.deadline == 240
+
+
+@pytest.mark.parametrize("missing_pid", [True, False])
+def test_only_a_stalled_generation_is_stopped_then_replaced(stopping, missing_pid):
+    job = stopping
+    failures = sv._run_health_check(job.monitor, 0)
+    if missing_pid:
+        job.paths.pid.unlink()
+    for now in range(10, 601, 10):
+        job.clock.seconds = now
+        job.progress()
+        failures = sv._run_health_check(job.monitor, failures)
+        if len(job.births) > 1:
+            break
+    assert job.events == [("wait", 120, not missing_pid), ("TERM", 125),
+                          ("wait", 125, not missing_pid), ("spawn", 125)]
+
+
+@pytest.mark.parametrize("change", ["progress", "replacement", "missing", "unverifiable"])
+def test_residual_identity_and_progress_are_rechecked_before_term(stopping, monkeypatch, change):
+    job = stopping
+    sv._run_health_check(job.monitor, 0)
+    job.paths.pid.unlink()
+    job.clock.seconds = 120
+    wait = sv.wait_for_pid_exit
+
+    def changed(pid, timeout):
+        result = wait(pid, timeout)
+        if change == "progress":
+            job.progress(read_blocks=500)
+        elif change == "replacement":
+            job.paths.state.write_text(json.dumps({"pid": pid, "process_identity": {**job.identity, "start_time": "new"}}))
+        elif change == "missing":
+            job.paths.state.unlink()
+        else:
+            monkeypatch.setattr(sv, "process_identity_is_live", lambda _: None)
+        return result
+
+    monkeypatch.setattr(sv, "wait_for_pid_exit", changed)
+    sv._run_health_check(job.monitor, 2)
+    assert job.events == [("wait", 120, False)]
+    assert not job.paths.stop_request.exists()
+
+
+@pytest.mark.parametrize("damage", ["malformed", "regression", "missing", "old_step"])
+def test_old_samples_and_missing_counters_never_extend_start(stopping, damage):
+    job = stopping
+    failures = 0
+    for now in range(0, 601, 10):
+        job.clock.seconds = now
+        job.progress(read_blocks=2 if damage == "old_step" else 100, starting_step="接管旧数据")
+        if now % 20:
+            if damage in {"malformed", "old_step"}:
+                job.paths.heartbeat.write_text("{")
+            elif damage == "missing":
+                job.progress(cpu_seconds=None, read_blocks=None, starting_step=None)
+            else:
+                job.progress(read_blocks=2, starting_step="初始化助手")
+        else:
+            job.progress(cpu_seconds=1.)
+        failures = sv._run_health_check(job.monitor, failures)
+        if job.events:
+            break
+    assert job.events == [("wait", 120, True), ("TERM", 125), ("wait", 125, True), ("spawn", 125)]
+
+
+def test_explicit_shutdown_still_stops_the_gateway_that_just_opened(stopping):
+    job = stopping
+    job.accept = True
+    assert sv._run_health_check(job.monitor, 0) == 0
+    assert not sv.restart_gateway(job.monitor)
+    assert not job.events
+    job.clock.seconds = 1
+    job.opened()
+    sv._finish_supervisor_run(job.monitor, job.paths.root / "supervisor.pid")
+    assert job.events == [("wait", 1, True)]
+    assert json.loads(job.paths.supervisor_state.read_text())["status"] == "stopped"

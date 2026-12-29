@@ -122,12 +122,13 @@ _GATEWAY_READY_POLL_SECONDS = 0.2
 
 def starting_sample(record, state, heartbeat, identity):
     """只认存活的本代。父进程的占位给出初始窗口，交接期间旧 state 仍归前任。"""
-    if not identity or record.get("kind") != "my-agent-gateway":
+    if not identity or (record and record.get("kind") != "my-agent-gateway"):
         return {}
     for row in (heartbeat, state):
         if (row.get("status") == "starting" and row.get("pid") == identity["pid"]
                 and row.get("process_identity") == identity):
-            return {key: row.get(key) for key in ("process_identity", "starting_step", "starting_note", "cpu_seconds", "read_blocks")}
+            return {key: row.get(key) for key in (
+                "process_identity", "starting_step", "starting_note", "cpu_seconds", "read_blocks", "updated_at")}
     if record.get("status") == "starting" and complete_process_identity(record) == identity:
         return {"process_identity": identity}
     return {}
@@ -139,9 +140,20 @@ class StartupWatch:
 
     movement: tuple = ()
     deadline: float = 0.
+    step_at: float = 0.
 
     def observe(self, sample, now):
-        movement = tuple(sample.get(k) for k in ("process_identity", "starting_step", "cpu_seconds", "read_blocks"))
+        identity, step = sample["process_identity"], sample.get("starting_step")
+        if not self.movement or self.movement[0] != identity:
+            self.step_at, self.movement = 0., ()
+        old = self.movement or (identity, None, 0, 0)
+        updated = _float_value(sample.get("updated_at"))
+        cpu, blocks = (_float_value(sample.get(k)) for k in ("cpu_seconds", "read_blocks"))
+        # 心跳损坏时读到的 state 可能更早。不能用旧步骤或回退后重现的累计数续期。
+        if not step or updated < self.step_at or cpu < old[2] or blocks < old[3]:
+            step = old[1]
+        self.step_at = max(self.step_at, updated)
+        movement = (identity, step, max(old[2], cpu), max(old[3], blocks))
         if movement != self.movement:
             self.movement = movement
             self.deadline = now + GATEWAY_STALE_SECONDS
