@@ -458,8 +458,10 @@ def _settle_update_background(prefix: Path) -> tuple[list[int], BaseException | 
 # LLM: 旧错误前缀逐字保留供调用方识别；详情补父命令行，末尾给出查看父进程的准确ps命令，不推测、不停止外部父进程。
 # 函数用途: 生成活动进程阻断安装时的可操作诊断。
 def _busy_installation_error(prefix: Path, pids: list[int], cleanup_error: BaseException | None = None) -> ValueError:
-    rows = [row for row in inspect_active_processes(prefix)
-            if _belongs_to_installation(prefix, row['pid'], _process_argv(row['pid']), (row['ppid'], row['tty_nr']))]
+    observed = {row['pid']: row for row in inspect_active_processes(prefix)}
+    pids = [pid for pid in pids if (row := observed.get(pid)) is None
+            or _belongs_to_installation(prefix, pid, _process_argv(pid), (row['ppid'], row['tty_nr']))]
+    rows = [observed[pid] for pid in pids if pid in observed]
     details = '; '.join(f"PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})"
         + (f" 父进程: {row['parent_cmdline']}" if row.get('parent_cmdline') else '') for row in rows)
     cleanup = f"；自动清理未完成：{cleanup_error}" if cleanup_error is not None else ''

@@ -225,6 +225,8 @@ def test_busy_error_only_names_the_terminal_client(race):
         _proc_entry(race.proc, FAKE_PID + i, python, tty=tty, argv=[str(python), '-m', 'other.app'])
     with pytest.raises(ValueError, match=f'交互进程再更新：PID {FAKE_PID + 1}'):
         installer.assert_interactive_processes_exited(race.prefix)
+    details = installer._busy_installation_error(race.prefix, installer.active_processes(race.prefix))
+    assert str(FAKE_PID) not in str(details)
     with pytest.raises(ValueError) as error:
         installer.install(_bundle(race.tmp / 'new', 'new'), race.prefix, settle_background_on_update=True)
     assert f'活动 PID: [{FAKE_PID + 1}]' in str(error.value) and str(FAKE_PID) not in str(error.value)
