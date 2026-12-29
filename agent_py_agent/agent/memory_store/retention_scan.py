@@ -982,6 +982,7 @@ class _RetentionScanContext:
     held_conversations: Counter = field(default_factory=Counter)
     # 只读打开的会话库，按会话根缓存，供探查整理游标之后的消息。
     conversation_stores: dict = field(default_factory=dict)
+    discovered_threads: int = 0
 
     # LLM: 法律保留任务 ID 从已解析策略转成统一集合，供所有扫描器按精确身份复用。
     # 函数用途: 返回禁止清理的任务编号集合。
@@ -1414,10 +1415,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         elif discovery is not None:
             discovery.conversation_roots = self.roots
             discovery.curator_pins = self.value[0]
-            discovery.pin_projection = self
             if not self.discovery_done:
                 for action in _budgeted_discovery_actions(discovery):
                     self.queued_actions[action.action_id] = action
+                self.pacing_members += discovery.discovered_threads
                 self.discovery_done = not _discovery_pending(discovery.scan_cursor)
             discovery.discovery_actions = list(self.queued_actions.values())
             self.queued_actions.clear()
@@ -3423,7 +3424,8 @@ def _budgeted_pin_projection(context):
                 **({"page_epoch": snapshot.page_epoch} if snapshot.page_slot or snapshot.page_epoch != snapshot.token else {}),
                 **({"changed": snapshot.last_change} if snapshot.last_change else {}),
             }
-            if continuation and snapshot.page_slot and (pending := retention_scan_budget.pin_pages.get()) is not None:
+            if (continuation and snapshot.page_slot and (pending := retention_scan_budget.pin_pages.get()) is not None
+                    and pending.root == owner):
                 pending.retire = True
                 snapshot.page_slot -= 1
             snapshot._change_unreported = False  # The natural budget boundary may already have reported it.
@@ -5406,7 +5408,7 @@ def _kept_budgeted_thread_paths(context: _RetentionScanContext, threads_dir: Pat
             }
             return
         # 只有跨过该条才算发现进展，重读同一条不能让空转续拍。
-        context.pin_projection.pacing_members += 1
+        context.discovered_threads += 1
     if len(selected) > limit:
         context.scan_partial = True
         context.scan_cursor[key] = {
