@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
+from collections import Counter
 from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
@@ -163,3 +165,69 @@ def test_reversed_range_cannot_cancel_prior_backfill(home, monkeypatch, count):
     if count > 1_000:
         assert first == [1]
     assert returned <= len(segments)
+
+
+def _scan_cost(home, monkeypatch, **limits):
+    costs = Counter()
+    connect, open_fd = sqlite3.connect, os.open
+
+    def tick():
+        costs["steps"] += 100
+        return 0
+
+    def count_connect(*args, **kwargs):
+        costs["connect"] += 1
+        db = connect(*args, **kwargs)
+        db.set_progress_handler(tick, 100)
+        return db
+
+    def count_open(*args, **kwargs):
+        costs["open"] += 1
+        return open_fd(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", count_open)
+        patch.setattr(sqlite3, "connect", count_connect)
+        scan, missing, costs["refs"] = _scan(home, monkeypatch, **limits)
+    return scan, missing, costs
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_scan_cost_for_dense_and_sparse_references(home, monkeypatch, count):
+    warm._seed(home, count)
+    segments = warm._cold_rows(home, count)
+    first, missing, dense = _scan_cost(home, monkeypatch, budget=segments[0]["bytes"])
+    assert first["next_idx"] == 1 and missing == {"1": warm._external(0)[1].ref}
+
+    # 同一批操作改为只有最后一条外置，每千行单独归档，仍须发现末段的缺件。
+    inline = json.dumps({"schema": "managed_operation.v1", "result": {
+        "output": "行内结果", "ok": True, "effect_outcome": "confirmed"}})
+    with closing(sqlite3.connect(home / "runtime.db")) as db, db:
+        db.execute("UPDATE tool_operations SET created_at=1699999999+rowid, handler_started_at=1699999999+rowid,"
+                   " settled_at=1700000000+rowid, updated_at=1700000001+rowid")
+        db.execute("UPDATE tool_operations SET outcome_json=? WHERE rowid<?", (inline, count))
+        db.execute("DELETE FROM tool_operation_result_blobs WHERE operation_id<>?", (f"op-{count-1:04d}",))
+    last = warm._external(count - 1)[1]
+    with blobs._index(home, write=True) as index, index:
+        index.execute("DELETE FROM blobs WHERE sha256=?", (last.digest,))
+    state, sealed = {}, []
+    for _ in range(count // 1_000):
+        state = warm._slice(home, 1_000, state)
+        assert state["rows"] == 1_000
+        (info, raw), = state["retained_segments"]
+        path = home / info["relative_path"]
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        sealed.append(info)
+    path = storage_migration.manifest_path(home)
+    manifest = json.loads(path.read_bytes())
+    manifest["domains"]["runtime"]["sealed_segments"] = sealed
+    path.write_text(json.dumps(manifest))
+    end, missing, sparse = _scan_cost(home, monkeypatch, revision=2)
+    print(home.name, count, "密集首片", dense, "仅末行有引用", sparse)
+    assert end["done"] and missing == {str(count): last.ref}
+    # 同库、同样一个缺件，包含开库和读 schema 的固定成本。稀疏片不应比密集片多扫历史。
+    assert 0 < sparse["steps"] <= dense["steps"]
+    assert dense["connect"] == sparse["connect"] == 1
+    assert dense["open"] == sparse["open"]
+    assert dense["refs"] == sparse["refs"] == 1
