@@ -245,7 +245,9 @@ def _belongs_to_installation(prefix, pid, argv, status):
         return (not args or any(b'agent_py_agent' in arg for arg in args)
                 or any((path := _argument_file(process, arg)) and path.is_relative_to(prefix) for arg in args[1:]))
 
-    if status is None or status[1] or matches(pid, argv):
+    if status is None or status[1]:
+        return None  # 不能发信号，也不能据此放行切换。
+    if matches(pid, argv):
         return True
     for _ in range(8):
         if status is None or (pid := status[0]) <= 1:
@@ -273,7 +275,7 @@ def _blocking_pids(prefix: Path, *, polling=False) -> tuple[list[int], bool]:
     for pid in active_processes(prefix):
         argv = _process_argv(pid)
         status = _process_parent_tty(pid)
-        if _belongs_to_installation(prefix, pid, argv, status):
+        if _belongs_to_installation(prefix, pid, argv, status) is not False:
             busy.append(pid)
             if status and status[1]:
                 interactive = True
@@ -323,6 +325,8 @@ def _orphan_targets(prefix, rows):
                 or not Path(identity.kernel[1]).is_relative_to(prefix / 'releases')):
             continue
         current = _process_parent_tty(row['pid'])
+        if not current or current[1]:
+            continue
         if not _belongs_to_installation(prefix, row['pid'], identity.argv, current):
             # 更新时由锁内最后一轮统一报告。单独清理时在这里报告。
             if _UPDATE_ORPHAN_OBSERVATIONS.get() is None and _MAIN_INSTALL_OPTIONS.get() is None:
@@ -483,7 +487,7 @@ def _settle_update_background(prefix: Path) -> tuple[list[int], BaseException | 
 def _busy_installation_error(prefix: Path, pids: list[int], cleanup_error: BaseException | None = None) -> ValueError:
     observed = {row['pid']: row for row in inspect_active_processes(prefix)}
     pids = [pid for pid in pids if (row := observed.get(pid)) is None
-            or _belongs_to_installation(prefix, pid, _process_argv(pid), (row['ppid'], row['tty_nr']))]
+            or _belongs_to_installation(prefix, pid, _process_argv(pid), (row['ppid'], row['tty_nr'])) is not False]
     rows = [observed[pid] for pid in pids if pid in observed]
     details = '; '.join(f"PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})"
         + (f" 父进程: {row['parent_cmdline']}" if row.get('parent_cmdline') else '') for row in rows)
@@ -1848,6 +1852,15 @@ def _observed_stop_slot(snapshot):
     return _StopSlot(pid, str(birth) if type(birth) in (int, str) else None, host if type(host) is str else None)
 
 
+def _protected_service(prefix, path, slots=None):
+    # 旧命令自己也会发信号。登记仍指向本发行解释器时，必须核对当前程序和终端。
+    if sys.platform != 'linux':
+        return False
+    slot = slots.get(path) if slots is not None else _observed_stop_slot(_observe_update_record(path))
+    return bool(slot and (kernel := _process_identity(slot.pid)) and Path(kernel[1]).is_relative_to(prefix / 'releases')
+                and (kernel[3] or not _belongs_to_installation(prefix, slot.pid, _process_argv(slot.pid), _process_parent_tty(slot.pid))))
+
+
 def _observe_update_stops(handles, prefix, paths):
     slots, bindings = {}, {}
     if sys.platform == 'linux':
@@ -1885,11 +1898,15 @@ def _update_stop_error(command, detail):
 
 # LLM: 旧 CLI 和历史补等/诊断仍是主路径；只在固定原代 pidfd 且旧 CLI 失败后用该句柄接手。
 # 函数用途: 串行执行离线更新停止命令；保存旧失败说明和已经用句柄确认的原服务。
-def _run_update_stop_commands(prefix, commands, bindings):
+def _run_update_stop_commands(prefix, root, commands, bindings):
     launcher = str(prefix / 'bin' / 'my-agent-preview')
     failures, confirmed = [], []
     for arguments in commands:
         command = arguments[:2]
+        supervisor = command == ['gateway', 'supervisor-stop']
+        role = 'supervisor' if supervisor else arguments[0]
+        if _protected_service(prefix, root / f'{role}.pid'):
+            continue
         waiting = _update_step_waiting(arguments)
         print(f"离线更新步骤：{' '.join(command)}（{waiting}）", flush=True)
         try:
@@ -1899,9 +1916,7 @@ def _run_update_stop_commands(prefix, commands, bindings):
             code = None
         if code == 0:
             continue
-        supervisor = command == ['gateway', 'supervisor-stop']
         adapter = command == ['adapter', 'stop']
-        role = 'supervisor' if supervisor else arguments[0]
         target = bindings.get(role)
         if supervisor:
             print('Supervisor停止命令未成功，继续原服务停止与遗留进程核验（旧发行可能不支持该命令）')
@@ -2080,6 +2095,9 @@ def _restore_update_services(prefix, root, original):
     started = []
     for kind, value, label in operations:
         try:
+            role = 'supervisor' if kind == 'systemd' or value[1] == 'supervisor-start' else value[0]
+            if _protected_service(prefix, root / f'{role}.pid'):
+                continue
             if kind == 'systemd':
                 _control_supervisor_unit('start', value)
             else:
@@ -2107,11 +2125,13 @@ def update_services(prefix: Path, *, restore: tuple | None = None) -> tuple:
 
 
 def _stop_update_services(prefix, paths, slots, bindings):
-    adapter_alive = _service_alive(paths.adapter_pid)
+    adapter_alive = _service_alive(paths.adapter_pid) and not _protected_service(prefix, paths.adapter_pid, slots)
     channel = restore_channel(json.loads((paths.root / 'adapter_state.json').read_text(encoding='utf-8'))) if adapter_alive else 'all'
-    original = (_service_alive(paths.pid), adapter_alive, channel)
+    original = (_service_alive(paths.pid) and not _protected_service(prefix, paths.pid, slots), adapter_alive, channel)
     supervisor_alive = _service_alive(paths.root / 'supervisor.pid')
     unit_active, unit = _supervisor_unit_state(paths.root)
+    if _protected_service(prefix, paths.root / 'supervisor.pid', slots):
+        supervisor_alive = unit_active = False
     release = _update_json_object(prefix / 'current' / 'release.json')
     protocols = release.get('protocols')
     if protocols is None:
@@ -2122,11 +2142,11 @@ def _stop_update_services(prefix, paths, slots, bindings):
         original = (*original, supervisor_alive, unit_active, unit)
     _maintenance_lock(paths.root)
     try:
-        if unit_active:
+        if unit_active and not _protected_service(prefix, paths.root / 'supervisor.pid'):
             _control_supervisor_unit('stop', unit)
         commands = ([['gateway', 'supervisor-stop']] if supervisor_alive else []) + (
             [['adapter', 'stop']] if adapter_alive else []) + [['gateway', 'stop', '--timeout', '3', '--kill']]
-        failures, confirmed = _run_update_stop_commands(prefix, commands, bindings)
+        failures, confirmed = _run_update_stop_commands(prefix, paths.root, commands, bindings)
         if slots:
             token = _UPDATE_ORPHAN_OBSERVATIONS.set((prefix.resolve(), slots, tuple(stop.pid for stop in confirmed)))
             try:
