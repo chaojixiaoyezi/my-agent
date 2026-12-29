@@ -2467,11 +2467,15 @@ def _retirement_links_present(home, root, read):
 
     # 退役和发现共用同一个终态前缀。只续上逐条读完的整页，不能把一般退役游标当成终态证明。
     def checked_page(previous, current):
-        if (coverage is not None and not previous.get("pending")
-                and coverage.cursor == previous.get("cursor", {}) and (coverage.cursor or not current["eof"])):
-            read.stamp(directory, directory=True)
-            coverage.cursor, coverage.complete = current["cursor"], current["eof"]
-            coverage.save(home, read.deadline)
+        if coverage is None or previous.get("pending") or coverage.cursor != previous.get("cursor", {}):
+            return
+        # 多目录共享本拍余量。首片未到末尾不等于目录超过整页，小目录仍逐文件确认原地恢复。
+        if not coverage.cursor and (current["eof"] or len(step_looks.names(
+                directory, limit=STORAGE_LANE_SLICE_ENTRIES)) <= STORAGE_LANE_SLICE_ENTRIES):
+            return
+        read.stamp(directory, directory=True)
+        coverage.cursor, coverage.complete = current["cursor"], current["eof"]
+        coverage.save(home, read.deadline)
 
     incomplete = False
     with closing(read.names(directory, checked_page=checked_page)) as names:
