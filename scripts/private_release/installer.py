@@ -256,25 +256,15 @@ def _borrower_notice(pid, argv):
 
 
 def _blocking_pids(prefix: Path, *, polling=False) -> tuple[list[int], bool]:
-    # 每轮独立核验。只在作出切换决定的那轮提示，不在等待期间反复打印。
-    busy, notices, interactive = [], '', False
+    busy, interactive = [], False
     for pid in active_processes(prefix):
-        argv = _process_argv(pid)
         status = _process_parent_tty(pid)
-        if _belongs_to_installation(prefix, pid, argv, status) is not False:
+        if _belongs_to_installation(prefix, pid, _process_argv(pid), status) is not False:
             busy.append(pid)
-            if status and status[1]:
-                interactive = True
-        else:
-            notices += _borrower_notice(pid, argv) + '\n'
-    waiting = polling and bool(busy) and not interactive
-    if notices and not waiting:
-        print(notices, end='', flush=True)
-    return busy, waiting
+            interactive |= bool(status and status[1])
+    return busy, polling and bool(busy) and not interactive
 
 
-# LLM: 安装器自身及整条祖先链（含包装脚本、无tty自动化调用的更新链）永不作为清理目标；读不到父进程即止，不猜。
-# 函数用途: 返回当前安装器进程链上的PID集合。
 def _installer_ancestors():
     chain, pid = {os.getpid(), os.getppid()}, os.getppid()
     while pid > 1 and len(chain) < 256:
@@ -479,17 +469,26 @@ def _settle_update_background(prefix: Path) -> tuple[list[int], BaseException | 
     return _blocking_pids(prefix)[0], cleanup_error
 
 
-# LLM: 旧错误前缀逐字保留供调用方识别；详情补父命令行，末尾给出查看父进程的准确ps命令，不推测、不停止外部父进程。
-# 函数用途: 生成活动进程阻断安装时的可操作诊断。
-def _busy_installation_error(prefix: Path, pids: list[int], cleanup_error: BaseException | None = None) -> ValueError:
+def _busy_installation_error(prefix, pids, cleanup_error=None, *, final=False):
+    # 枚举后进程可能退出或脱离终端。只用最后一轮核实的集合决定是否阻断及提示谁。
     observed = {row['pid']: row for row in inspect_active_processes(prefix)}
-    pids = [pid for pid in pids if (row := observed.get(pid)) is None
-            or _belongs_to_installation(prefix, pid, _process_argv(pid), (row['ppid'], row['tty_nr'])) is not False]
+    missing = set(pids) - observed.keys()
+    if missing:
+        missing.intersection_update(active_processes(prefix))
+    borrowers = {pid: argv for pid, row in observed.items()
+                 if _belongs_to_installation(prefix, pid, argv := _process_argv(pid), (row['ppid'], row['tty_nr'])) is False}
+    pids = sorted((observed.keys() - borrowers.keys()) | missing)
+    if final or pids:
+        for pid, argv in borrowers.items():
+            print(_borrower_notice(pid, argv), flush=True)
+    if not pids:
+        return None
     rows = [observed[pid] for pid in pids if pid in observed]
-    details = '; '.join(f"PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})"
+    details = '; '.join(f"PID {row['pid']} ({row['cmdline'] or 'unknown'})" if row['ppid'] in borrowers else
+        f"PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})"
         + (f" 父进程: {row['parent_cmdline']}" if row.get('parent_cmdline') else '') for row in rows)
     cleanup = f"；自动清理未完成：{cleanup_error}" if cleanup_error is not None else ''
-    parents = sorted({row['ppid'] for row in rows if row['ppid'] > 1})
+    parents = sorted({row['ppid'] for row in rows if row['ppid'] > 1} - borrowers.keys())
     hint = (f"；下一步：用 ps -fp {','.join(map(str, parents))} 查看父进程" if parents
             else f"；下一步：用 ps -fp {','.join(map(str, pids))} 查看进程来源")
     return ValueError(f"请先退出本安装的 TUI 并停止 Gateway 后重试；活动 PID: {pids}；详情: {details}{cleanup}{hint}"
@@ -1191,9 +1190,9 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         if settle_background_on_update:
             pids, cleanup_error = _settle_update_background(prefix)
         else:
-            pids, cleanup_error = _blocking_pids(prefix)[0], None
-        if pids:
-            raise _busy_installation_error(prefix, pids, cleanup_error)
+            pids, cleanup_error = active_processes(prefix), None
+        if pids and (busy := _busy_installation_error(prefix, pids, cleanup_error)):
+            raise busy
         record = {"schema": SCHEMA, "prefix": str(prefix), "data": str(prefix / "data"), "workspace": str(workspace_path(prefix)), "owner_uid": os.getuid()}
         if marker.exists():
             existing = json.loads(marker.read_text(encoding="utf-8"))
@@ -1293,6 +1292,8 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
             current.unlink(missing_ok=True)
             try:
                 current.symlink_to(Path("releases") / manifest["version"])
+                if (pids := active_processes(prefix)) and (busy := _busy_installation_error(prefix, pids, final=True)):
+                    raise busy
                 os.replace(current, prefix / "current")
             finally:
                 current.unlink(missing_ok=True)

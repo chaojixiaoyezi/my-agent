@@ -222,7 +222,8 @@ def test_borrowed_python_survives_cleanup_and_settle(race, capsys):
 def test_busy_error_only_names_the_terminal_client(race):
     python = _installed(race)
     for i, tty in enumerate((0, 34816)):
-        _proc_entry(race.proc, FAKE_PID + i, python, tty=tty, argv=[str(python), '-m', 'other.app'])
+        _proc_entry(race.proc, FAKE_PID + i, python, tty=tty, ppid=FAKE_PID if i else 1,
+                    argv=[str(python), '-m', 'other.app', 'Z' * (0 if i else 280)])
     with pytest.raises(ValueError, match=f'交互进程再更新：PID {FAKE_PID + 1}'):
         installer.assert_interactive_processes_exited(race.prefix)
     assert str(FAKE_PID) not in str(installer._busy_installation_error(race.prefix, installer.active_processes(race.prefix)))
@@ -230,6 +231,8 @@ def test_busy_error_only_names_the_terminal_client(race):
         installer.install(_bundle(race.tmp / 'new', 'new'), race.prefix, settle_background_on_update=True)
     assert f'活动 PID: [{FAKE_PID + 1}]' in str(error.value) and str(FAKE_PID) not in str(error.value)
     assert race.opened == [] and race.clock.slept == 0
+    _exit(race.proc, FAKE_PID + 1)
+    assert installer._busy_installation_error(race.prefix, [FAKE_PID + 1]) is None
 
 
 @pytest.mark.parametrize('wrapper', [False, True])
@@ -268,6 +271,21 @@ def test_foreign_at_switch_does_not_delay_the_update(race, monkeypatch, capsys, 
     assert race.opened == [] and race.clock.slept == 0
     assert capsys.readouterr().out.count(f'没有停 PID {FAKE_PID}：') == 1
     assert [event for event, _ in events] == ['stop', 'restore']
+
+
+@pytest.mark.parametrize('tty', [0, 42])
+def test_process_first_seen_after_initialize(race, monkeypatch, capsys, tty):
+    py, initialize = _installed(race), installer.initialize_data
+    _drive_update(race, monkeypatch, lambda: None, [])
+
+    def start(*args):
+        initialize(*args)
+        _proc_entry(race.proc, FAKE_PID, py, tty=tty, argv=[str(py), '-m', 'other.app'])
+
+    monkeypatch.setattr(installer, 'initialize_data', start)
+    assert installer.main() == (1 if tty else 0)
+    assert (race.prefix / 'current').resolve().name == ('test.1' if tty else 'test.2')
+    assert not race.sent and capsys.readouterr().out.count('没有停 PID') == (0 if tty else 1)
 
 
 def test_cleanup_rechecks_when_a_pid_is_reused_by_a_borrower(race, monkeypatch):
