@@ -291,6 +291,30 @@ def test_same_python_exec_after_pidfd_open_gets_no_signal(race, monkeypatch):
     assert race.sent == [] and installer._settle_update_background(race.prefix) == ([], None)
 
 
+def test_only_stopped_data_scripts_get_the_restart_notice(race, capsys):
+    python = _installed(race)
+    task = race.prefix / 'data/owners/local/main/tasks/night shift'
+    task.mkdir(parents=True)
+    script, wrapper, outside = task / 'run report.py', task / 'start.sh', race.tmp / 'other.py'
+    for path in (script, wrapper, outside):
+        path.touch()
+    _proc_entry(race.proc, FAKE_PID, race.shell, argv=['bash', '-e', '--', wrapper.name], cwd=task)
+    _proc_entry(race.proc, FAKE_PID + 1, python, ppid=FAKE_PID, argv=[str(python), '-B', script.name], cwd=task)
+    _proc_entry(race.proc, FAKE_PID + 2, python, argv=[str(python), '-X', 'utf8', str(script)])
+    _proc_entry(race.proc, FAKE_PID + 3, race.shell, argv=['bash', str(wrapper)])
+    _proc_entry(race.proc, FAKE_PID + 4, python, argv=['python3', str(outside), str(script)])
+    _proc_entry(race.proc, FAKE_PID + 5, python, argv=['python3', '-m', 'agent_py_agent', str(script)])
+    _proc_entry(race.proc, FAKE_PID + 6, python, tty=42, argv=['python3', str(script)])
+    installer.cleanup_orphan_background_processes(race.prefix, timeout=0)
+    assert sorted(race.opened) == list(range(FAKE_PID, FAKE_PID + 6))
+    notice = '这个不会自己回来，需要的话请重新拉起'
+    lines = capsys.readouterr().out.splitlines()
+    assert sum(notice in line for line in lines) == 4
+    for offset in range(6):
+        line, = [line for line in lines if f'：PID {FAKE_PID + offset} PPID' in line]
+        assert line.endswith(notice) == (offset < 4)
+
+
 def test_sleeping_unowned_interactive_or_ancestor_wrappers_are_never_touched(race, monkeypatch):
     case = race
     owned = case.prefix / 'data/monitor_loop.sh'

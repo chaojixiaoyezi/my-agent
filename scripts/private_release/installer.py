@@ -224,6 +224,21 @@ def _argument_file(pid, value):
     return path.resolve() if path.is_file() else None
 
 
+def _command_script(pid, argv):
+    # 只有入口脚本需要手动重启。模块、命令串和脚本后面的数据参数不算入口。
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == b'--':
+            return _argument_file(pid, next(args, b''))
+        if not arg.startswith(b'-'):
+            return _argument_file(pid, arg)
+        if arg in (b'-W', b'-X', b'--check-hash-based-pycs'):
+            next(args, None)
+        elif arg == b'-' or re.match(br'-[^WX-]*[cm]', arg):
+            break
+    return None
+
+
 def _belongs_to_installation(prefix, pid, argv, status):
     """调用方已确认本进程的 exe。只用原始参数和最多八级父进程取证，解释器自己不算脚本。"""
     def matches(process, args):
@@ -388,6 +403,18 @@ def _wait_for_processes(targets, timeout):
         time.sleep(min(0.05, remaining))
 
 
+def _cleanup_notice(prefix, pid, argv, sleeping):
+    # 退出后 /proc 下的工作目录就消失了，先核对入口，确认已停后再打印。
+    if (status := _process_parent_tty(pid)) is None:
+        return None
+    label = '已清理本安装休眠包装脚本' if pid in sleeping else '已清理遗留后台进程'
+    line = f"{label}：PID {pid} PPID {status[0]} ({_command_text(argv) or 'unknown'})"
+    script = _command_script(pid, argv)
+    if script and script.is_relative_to(prefix / 'data'):
+        line += '。这个不会自己回来，需要的话请重新拉起'
+    return line
+
+
 # LLM: 在原服务停止命令之后调用（旧CLI失败/超时亦然）；先同uid无tty包装器再子进程，超时才KILL，未退出不谎报成功。
 #   休眠包装脚本另经/proc直接发现；本轮父子关系已变的旧PPID与安装器祖先链不经直接扫描升级为目标，留给最终安装阻断。
 # 函数用途: 清理本安装残留旧解释器并打印PID/PPID/命令行，返回原诊断供更新回执使用。
@@ -400,9 +427,9 @@ def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 1.5) -
     moved = {row['ppid'] for row in rows
              if (current := _process_details(row['pid'])) is not None and current['ppid'] != row['ppid']}
     sleeping = _sleeping_wrapper_targets(prefix, _installer_ancestors() | moved | set(targets))
-    wrappers = [row for row in map(_process_details, sleeping) if row is not None]
     targets = {**sleeping, **targets}
     excluded = {pid: targets.pop(pid) for pid in sorted(_reused_update_pids(prefix, targets))}
+    notices = {pid: _cleanup_notice(prefix, pid, identity.argv, sleeping) for pid, identity in targets.items()}
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid, identity in tuple(targets.items()):
             if not _signal_process(pid, identity, sig) and sig == signal.SIGTERM:
@@ -411,14 +438,10 @@ def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 1.5) -
     remaining = [pid for pid, identity in {**targets, **excluded}.items() if _orphan_identity(pid) == identity]
     if remaining:
         raise ValueError(f'遗留后台进程清理未完成，活动 PID: {remaining}')
-    for row in wrappers:
-        if row['pid'] not in targets:
-            continue
-        print(f"已清理本安装休眠包装脚本：PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})")
-    cleaned = [row for row in rows if row['pid'] in targets]
-    for row in cleaned:
-        print(f"已清理遗留后台进程：PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})")
-    return cleaned
+    for pid in targets:
+        if notices[pid]:
+            print(notices[pid])
+    return [row for row in rows if row['pid'] in targets]
 
 
 # 更新切换前的有界沉降：每轮先等短命脚本自然退出，再按原边界清理；2轮×(0.5秒+2×0.5秒)≈3秒上限。
