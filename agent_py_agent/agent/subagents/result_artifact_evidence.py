@@ -12,10 +12,12 @@ closeout and the parent model decide what to do with incomplete delivery.
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from ..artifacts.registry import ArtifactRegistration, register_artifact
 from ..common.bounded_walk import bounded_walk
+from ..common.nofollow_fs import NoFollowPathError
 from ..model_visible_refs import has_placeholder_path_segment
 from ..runtime_errors import runtime_error_report
 from .evidence_packet_serializer import serialize_evidence_packet as _packet_payload
@@ -60,19 +62,23 @@ def _with_registry_ref(task: SubAgentTask, item: dict[str, object]) -> dict[str,
     root = _registry_workspace_root(task, path)
     if path is None or root is None:
         return item
-    registered = register_artifact(
-        ArtifactRegistration(
-            workspace_root=root,
-            path=path,
-            artifact_id=str(item.get("artifact_id") or ""),
-            run_id=str(getattr(task, "id", "") or ""),
-            task_id=str(getattr(task, "root_id", "") or getattr(task, "id", "") or ""),
-            agent_id=str(getattr(task, "id", "") or ""),
-            kind=str(item.get("kind") or ""),
-            source="subagent_result",
-            created_by_tool="subagent_runner",
+    try:
+        registered = register_artifact(
+            ArtifactRegistration(
+                workspace_root=root,
+                path=path,
+                artifact_id=str(item.get("artifact_id") or ""),
+                run_id=str(getattr(task, "id", "") or ""),
+                task_id=str(getattr(task, "root_id", "") or getattr(task, "id", "") or ""),
+                agent_id=str(getattr(task, "id", "") or ""),
+                kind=str(item.get("kind") or ""),
+                source="subagent_result",
+                created_by_tool="subagent_runner",
+            )
         )
-    )
+    except NoFollowPathError as exc:
+        logging.getLogger(__name__).warning("ARTIFACT_REGISTRATION_REFUSED 未登记该引用：%s", exc)
+        return item
     _append_task_registry_ref(task, registered.to_dict())
     return {**item, "artifact_id": registered.artifact_id, "registry_ref": registered.to_dict()}
 

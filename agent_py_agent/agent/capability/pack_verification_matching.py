@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+from ..common.nofollow_fs import open_private_regular
+
 # 宿主认识、能做字段比对的格式名。
 FIELD_MATCH_FORMAT_JSON = "json"
 # 字段比对时读取文件的字节上限；更大的文件不解析，按“不匹配”处理。
@@ -109,7 +111,7 @@ def file_readable(path: Path, field_match: object) -> bool:
     if field_match is not None and field_match.format == FIELD_MATCH_FORMAT_JSON:
         return _json_document(path) is not None
     try:
-        with path.open("rb") as handle:
+        with os.fdopen(open_private_regular(path), "rb") as handle:
             handle.read(1)
     except OSError:
         return False
@@ -119,9 +121,11 @@ def file_readable(path: Path, field_match: object) -> bool:
 # 函数用途: 在字节上限内把文件解析成 JSON，失败返回 None。
 def _json_document(path: Path) -> object:
     try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FIELD_MATCH_FILE_BYTES:
+        if path.is_symlink() or not path.is_file():
             return None
-        return json.loads(path.read_bytes())
+        with os.fdopen(open_private_regular(path), "rb") as handle:
+            data = handle.read(MAX_FIELD_MATCH_FILE_BYTES + 1)
+        return json.loads(data) if len(data) <= MAX_FIELD_MATCH_FILE_BYTES else None
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -140,10 +144,12 @@ def file_state(path: Path) -> FileState | None:
     try:
         if path.is_symlink() or not path.is_file():
             return None
-        size = path.stat().st_size
-        if size > MAX_SCAN_HASHED_FILE_BYTES:
-            return FileState("", size)
-        return FileState(hashlib.sha256(path.read_bytes()).hexdigest(), size)
+        with os.fdopen(open_private_regular(path), "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size > MAX_SCAN_HASHED_FILE_BYTES:
+                return FileState("", size)
+            data = handle.read(size + 1)
+            return FileState(hashlib.sha256(data).hexdigest(), size) if len(data) == size else None
     except OSError:
         return None
 

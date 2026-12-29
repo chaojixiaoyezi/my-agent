@@ -28,6 +28,7 @@ from ..capability_verification_manifest import (
 )
 from ..capability_verifier_consent import verifier_consent_matches
 from ..common.cancellation import ToolCancelled, cancellation_requested
+from ..common.nofollow_fs import NoFollowPathError, private_file_digest, resolve_owner_path
 from ..plugin_content_activation import PluginContentActivation
 from ..plugin_install_store import PluginInstallStore
 from ..plugin_installation import PluginInstallationError
@@ -148,8 +149,11 @@ def run_pack_verifier(request: PackVerifierRequest) -> PackVerificationResult:
     refusal = _refusal_reason(entry, verifier)
     if refusal:
         return PackVerificationResult(**base, status="not_run", reason_code=refusal)
-    base.update(inputs=tuple(_input_fact(item, path, request.workspace_root)
-                             for item, path in _provided_inputs(verifier, request)))
+    try:
+        base.update(inputs=tuple(_input_fact(item, path, request.workspace_root)
+                                 for item, path in _provided_inputs(verifier, request)))
+    except NoFollowPathError:
+        return PackVerificationResult(**base, status="not_run", reason_code="verifier_input_unresolved")
     if any(item["required"] and not item["path"] for item in base["inputs"]):
         return PackVerificationResult(**base, status="not_run", reason_code="verifier_input_unresolved")
     if not request.target.is_file():
@@ -158,7 +162,10 @@ def run_pack_verifier(request: PackVerifierRequest) -> PackVerificationResult:
         member_bytes = _pinned_member(request, verifier)
     except (PluginInstallationError, PluginPackageError, ValueError):
         return PackVerificationResult(**base, status="error", reason_code="verifier_member_mismatch")
-    base.update(member_sha256=hashlib.sha256(member_bytes).hexdigest(), target_sha256=_file_sha256(request.target))
+    try:
+        base.update(member_sha256=hashlib.sha256(member_bytes).hexdigest(), target_sha256=_file_sha256(request.target))
+    except NoFollowPathError:
+        return PackVerificationResult(**base, status="error", reason_code="target_unreadable")
     started = time.monotonic()
     try:
         outcome = _sandboxed_run(request, verifier, member_bytes)
@@ -367,11 +374,7 @@ def _declared_verifier(manifest, verifier_id: str) -> VerifierDeclaration | None
 
 # 函数用途: 计算文件内容的 sha256。
 def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return private_file_digest(resolve_owner_path(path))[0]
 
 
 # 函数用途: 把绝对路径换成工作区相对路径；不在工作区内时只保留文件名，账本不记宿主绝对路径。

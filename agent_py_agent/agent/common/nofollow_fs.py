@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import os
 import secrets
 import stat
@@ -231,6 +232,13 @@ def private_file_parts(path: Path) -> tuple[Path, tuple[str, ...]]:
     home = owner_home_by_layout(target)
     root = target.parent if home is None else home.parent
     return root, target.relative_to(root).parts
+
+
+def private_file_digest(path: Path) -> tuple[str, int]:
+    """摘要和长度来自同一份已打开的原件。"""
+    with os.fdopen(open_private_regular(path), "rb") as source:
+        size = os.fstat(source.fileno()).st_size
+        return hashlib.file_digest(source, "sha256").hexdigest(), size
 
 
 def resolve_owner_path(path: Path) -> Path:
@@ -1738,6 +1746,7 @@ __all__ = [
     "open_directory_beneath",
     "open_private_directory",
     "private_file_parts",
+    "private_file_digest",
     "resolve_owner_path",
     "open_private_regular",
     "open_readonly_file_beneath",

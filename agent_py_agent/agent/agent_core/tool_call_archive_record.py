@@ -786,7 +786,7 @@ def _existing_file_ref(value: object, *, allow_deleted: bool = False) -> Path | 
         path = Path(text).expanduser()
         if allow_deleted and not path.is_absolute():
             return None
-        path = path.resolve(strict=False)
+        path = path.absolute()
     except OSError:
         return None
     return path if path.is_file() or (allow_deleted and not path.exists() and not path.is_symlink()) else None

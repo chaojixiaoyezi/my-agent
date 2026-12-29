@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ...common.json_io import write_private_jsonl_records
+from ...common.nofollow_fs import NoFollowPathError, private_file_digest, resolve_owner_path
 from ...common.path_segments import safe_path_segment
 
 
@@ -165,9 +166,13 @@ def _artifact_record(
     ref: str,
     resolved: _ResolvedArtifactRef,
 ) -> dict[str, object]:
-    exists = bool(resolved.path and resolved.status == "resolved" and resolved.path.is_file())
-    size_bytes = resolved.path.stat().st_size if exists and resolved.path else 0
-    digest = _sha256_file(resolved.path) if exists and resolved.path else ""
+    digest, size_bytes = "", 0
+    if resolved.path and resolved.status == "resolved":
+        try:
+            digest, size_bytes = private_file_digest(resolved.path)
+        except NoFollowPathError:
+            resolved = _ResolvedArtifactRef(None, "blocked_outside_workspace")
+    exists = bool(digest)
     return {
         "version": 1,
         "artifact_id": _artifact_id(context.run_id, index, ref),
@@ -242,7 +247,10 @@ def _allowed_roots(request: _AllowedRootsRequest) -> tuple[Path, ...]:
     ]
     normalized: list[Path] = []
     for root in roots:
-        resolved = Path(root).expanduser().resolve(strict=False)
+        try:
+            resolved = resolve_owner_path(Path(root).expanduser())
+        except NoFollowPathError:  # keep: 跳过越出个人目录的根，引用保留为未获准状态。
+            continue
         if resolved not in normalized:
             normalized.append(resolved)
     return tuple(normalized)
@@ -264,14 +272,6 @@ def _write_manifest(path: Path, records: list[dict[str, object]]) -> None:
     # LLM: 清单属会话与任务数据，落盘走私有原子写（0600/0700）；输出格式与 write_jsonl_records 一致。
     # 函数用途: 以仅本人可读写的权限原子替换产物清单 JSONL（写文件、可能 chmod 目录）。
     write_private_jsonl_records(path, records)
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(32 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _artifact_id(run_id: str, index: int, ref: str) -> str:
