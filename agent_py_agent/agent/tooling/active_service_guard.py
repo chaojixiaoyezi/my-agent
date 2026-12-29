@@ -11,12 +11,18 @@ import logging
 import os
 import re
 import shlex
+import sys
 from pathlib import Path
 
 from ..common.home_paths import resolve_my_agent_home
 from ..common.nofollow_fs import read_bytes_beneath
 from ..common.step_looks import step_real_directory
-from ..gateway_parts.daemon_metadata import process_identity_is_live
+from ..gateway_parts.daemon_metadata import (
+    _darwin_kernel_birth_format,
+    complete_process_identity,
+    process_host_id,
+    process_identity_is_live,
+)
 
 _SERVICES = ('gateway', 'adapter', 'supervisor')
 _CLI_NAMES = frozenset({'my-agent', 'my_agent', 'agent_py_agent'})
@@ -85,32 +91,34 @@ def _default_service_root(data_root: Path) -> Path:
     return data_root / 'owners/local/main/workspace/runtime/services/gateway'
 
 
-def _live_service_identity(root: Path, name: str, *, state: bool = False) -> dict:
+def _service_identity(root: Path, name: str, *, state: bool = False) -> tuple[dict, bool]:
     try:
         # 活网关的状态写入上限为 16 KiB，沿用服务登记的 64 KiB 读取边界。
         raw = read_bytes_beneath(root, (name,), max_bytes=65536, require_dir_fd=True)
         record = json.loads(raw) if raw is not None else None
-        if not isinstance(record, dict):
-            return {}
-        identity = record.get("process_identity") if state else record
-        if process_identity_is_live(identity) is True and identity["pid"] == record.get("pid"):
-            return identity
+        identity = record.get("process_identity") if state and isinstance(record, dict) else record
+        if complete_process_identity(identity) and identity["pid"] == record.get("pid") and identity["host_id"] == process_host_id():
+            if process_identity_is_live(identity) is True:
+                return identity, True
+            # 旧的本地时间无法证明时区相同。只保留未知，不授予同代身份。
+            if sys.platform == "darwin" and not _darwin_kernel_birth_format(identity["start_time"]):
+                return identity, False
     # keep: SERVICE_RECORD_UNREADABLE 保留损坏的登记，其余身份仍逐份核验
     except (OSError, ValueError, RecursionError, OverflowError) as exc:
         logging.getLogger(__name__).warning("SERVICE_RECORD_UNREADABLE path=%s error=%s", root / name, exc)
-    return {}
+    return {}, False
 
 
-def gateway_signal_exclusions() -> tuple[set[int], set[int]]:
+def gateway_signal_exclusions() -> tuple[dict[int, bool], set[int]]:
     """换代时 PID 登记已属新进程，状态仍可能属于尚未退出的上一代。"""
     # measured: 12-29 实跑独立会话的网关仍被父进程清理命中两次，守护进程日志与登记同目录。
     log = os.environ.get("MY_AGENT_DAEMON_LOG_PATH")
     root = step_real_directory(Path(log).parent) if log else _default_service_root(resolve_my_agent_home())
-    registration = _live_service_identity(root, "gateway.pid")
-    current = _live_service_identity(root, "gateway_state.json", state=True)
-    pids = {registration["pid"]} if registration.get("kind") == "my-agent-gateway" else set()
+    registration, verified = _service_identity(root, "gateway.pid")
+    current, running = _service_identity(root, "gateway_state.json", state=True)
+    pids = {registration["pid"]: verified} if registration.get("kind") == "my-agent-gateway" else {}
     if current:
-        pids.add(current["pid"])
+        pids[current["pid"]] = running or pids.get(current["pid"], False)
     groups = {group for pid in pids if (group := _process_group(pid)) is not None}
     return pids, groups
 
@@ -155,8 +163,8 @@ def active_service_stop_denial(command: str, *, data_root: Path,
         return None
     root = service_root if service_root is not None else _default_service_root(Path(data_root))
     for role in _SERVICES:
-        record = _live_service_identity(root, f'{role}.pid')
-        if record.get('kind') not in (('my-agent-adapter', 'my-agent-gateway') if role == 'adapter' else (f'my-agent-{role}',)):
+        record, verified = _service_identity(root, f'{role}.pid')
+        if not verified or record.get('kind') not in (('my-agent-adapter', 'my-agent-gateway') if role == 'adapter' else (f'my-agent-{role}',)):
             continue
         pid = record.get('pid')
         if (role in services or everything or unresolved or pid in targets

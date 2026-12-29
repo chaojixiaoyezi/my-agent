@@ -133,7 +133,7 @@ def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
 
 
 def _write_gateway_start_files(paths, *, pid: int, command: list[str], spawned_at: float) -> None:
-    seed_gateway_pid_record(paths.pid, build_process_identity(pid), command, spawned_at)
+    seed_gateway_pid_record(paths.pid, build_process_identity(pid, gateway=True), command, spawned_at)
 
 
 # 函数用途: 网关开门以前要忙几分钟时，把它自己报的进展显示给正在等的人；同一句只显示一次。
@@ -280,7 +280,7 @@ def run_gateway_start(args, cli) -> int:
             return _report_existing(paths, existing["pid"], existing)
         spawned_at = time.time()
         process = cli._spawn_gateway_process(paths, command, cwd=ROOT.parent)
-        publish(daemon_control.gateway_seed_record(build_process_identity(process.pid), command, spawned_at))
+        publish(daemon_control.gateway_seed_record(build_process_identity(process.pid, gateway=True), command, spawned_at))
     ready = cli._wait_for_gateway_start_ready(
         paths,
         process,

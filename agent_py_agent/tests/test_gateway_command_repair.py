@@ -1,6 +1,8 @@
 """命令树、网关登记和退出核销之间的真实进程交错。"""
 from __future__ import annotations
 
+import ctypes
+import json
 import os
 import select
 import signal
@@ -12,6 +14,7 @@ from unittest.mock import patch
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts import daemon_metadata
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.subagents.process_control import terminate_pid_with_escalation
 from agent_py_agent.agent.tooling import process_registry as registry
@@ -142,3 +145,49 @@ def test_new_gateway_subtree_on_second_snapshot_never_receives_kill(service, mon
                     if sig and pid in protected]
         assert receipt.confirmed and receipt.method == "SIGTERM->SIGKILL"
         assert receipt.observed_processes == 1 and child.returncode == -signal.SIGKILL
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin 旧登记为本地化时间")
+@pytest.mark.parametrize("legacy", [False, True])
+def test_gateway_start_from_different_timezone_never_authorizes_signal(service, legacy):
+    with _worker() as child:
+        zone = "UTC" if time.localtime().tm_gmtoff else "America/Los_Angeles"
+        producer = """
+import json,sys,time
+from pathlib import Path
+from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.cli.gateway_start_command import _write_gateway_start_files
+paths = gateway_paths_from_root(Path(sys.argv[1]))
+pid = int(sys.argv[2])
+if sys.argv[3] == "old":
+    record = dict(kind="my-agent-gateway", **build_process_identity(pid))
+    paths.pid.write_text(json.dumps(record))
+else:
+    _write_gateway_start_files(paths, pid=pid, command=["gateway", "run"], spawned_at=time.time())
+"""
+        subprocess.run([sys.executable, "-c", producer, str(service.root), str(child.pid), "old" if legacy else "new"],
+                       env={**os.environ, "TZ": zone}, check=True, timeout=30)
+        token = registry.capture_owned_process_birth(child.pid)
+        assert token.startswith("kernel:")
+        receipt = registry.terminate_process_tree(child.pid, None, expected_birth_token=token)
+        assert child.poll() is None
+        assert not receipt.confirmed
+        if legacy:
+            assert receipt.method == "identity_unavailable"
+        else:
+            assert receipt.method == "protected_gateway"
+            assert token == "kernel:" + json.loads(service.pid.read_bytes())["start_time"]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin 内核出生观察")
+def test_gateway_birth_reuses_libproc_binding_but_observes_new_instance():
+    with _worker() as first, _worker() as second:
+        observed = daemon_metadata._darwin_proc_birth_token(first.pid)
+        assert observed
+        for count in (1, 10):
+            with patch.object(ctypes, "CDLL", wraps=ctypes.CDLL) as load:
+                for _ in range(count):
+                    current = daemon_metadata._darwin_proc_birth_token(second.pid)
+                    assert current and current != observed
+            assert load.call_count == 0

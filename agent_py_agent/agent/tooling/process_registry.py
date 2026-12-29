@@ -1077,8 +1077,8 @@ def terminate_process_tree(
     # 但那已经是另一个实例；只有快照里同 PID 换了出生标识（根的新后代）才重新纳入核对。
     terminated: set[int] = set()
     signalled = _signal_process_snapshot(snapshot, signal.SIGTERM)
-    if signalled is None:
-        return unresolved_root("protected_gateway", 1, snapshot[pid], complete=True)
+    if isinstance(signalled, str):
+        return unresolved_root(signalled, 1, snapshot[pid], complete=signalled == "protected_gateway")
     grace = _KILL_GRACE_SECONDS if grace_seconds is None else max(0.0, grace_seconds)
     if deadline is not None:
         grace = min(grace, max(0.0, (deadline - time.monotonic()) / 2))
@@ -1091,8 +1091,8 @@ def terminate_process_tree(
                 _merge_tree_snapshot(snapshot, current, terminated)
                 complete = complete and current_complete
             escalated = _signal_process_snapshot(snapshot, signal.SIGKILL)
-            if escalated is None:
-                return unresolved_root(method, 1, snapshot[pid], complete=True)
+            if isinstance(escalated, str):
+                return unresolved_root(method, 1, snapshot[pid], complete=escalated == "protected_gateway")
             if escalated:
                 method = "SIGTERM->SIGKILL"
     if proc is not None:
@@ -2179,8 +2179,8 @@ def _verify_birth_token_for_signal(pid: int, expected_birth_token: str) -> bool 
 #   Linux 支持 pidfd 时对带出生令牌的成员优先走 pidfd_open -> 出生核验 -> pidfd_send_signal -> close，
 #   身份不匹配或不可核验绝不发信号也不回退 os.kill；macOS/Windows 与旧核保持既有已核验路径。
 # 函数用途: 向仍存活的快照后代发送组和单PID信号，不给已退出的僵尸进程发信号。
-def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool | None:
-    """根受保护时返回 None，其余返回是否发出信号。每轮都先排除新登记的网关及其后代。"""
+def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool | str:
+    """根被排除时返回原因，其余返回是否发出信号。每轮都先排除新登记的网关及其后代。"""
     own_pid = os.getpid()
     try:
         own_pgid = os.getpgrp()
@@ -2192,12 +2192,12 @@ def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool | No
         return False
     # 命令超时时启动者可能还在，已 setsid 的网关仍是后代。同组的其他成员也不能授权整组信号。
     gateways, gateway_groups = gateway_signal_exclusions()
-    protected = list(gateways.intersection(snapshot))
+    protected = list(gateways.keys() & snapshot.keys())
     if protected:
         children: dict[int, list[int]] = {}
         if isinstance(snapshot, _ProcessTree):
             if snapshot.root in gateways:
-                return None
+                return "protected_gateway" if gateways[snapshot.root] else "identity_unavailable"
             for child, parent in snapshot.parents.items():
                 children.setdefault(parent, []).append(child)
         while protected:
