@@ -203,6 +203,24 @@ def test_changing_foreign_pulse_and_display_note_cannot_buy_time(boot, slow, mon
     assert all(item.starting["starting_note"] != "前任消息" for item in seen)
 
 
+@pytest.mark.parametrize("phase", ["empty", "damaged", "old", "publishing"])
+def test_join_waits_for_running_unless_stop_targets_the_birth(boot, slow, phase, capsys):
+    slow.exact = True
+    slow.manual()
+    paths = boot.paths
+    if phase == "publishing":
+        dc.finish_gateway_start(paths.pid, dc.read_pid_record(paths.pid), ready=True)
+    else:
+        paths.stop_request.write_text({"empty": "{}", "damaged": "{", "old": '{"requested_at":1,"reason":"old"}'}[phase])
+    assert not status.gateway_readiness(paths).ready
+    assert boot.invoke("start", "--ready-timeout", "7") == 2
+    assert slow.now == 7 and not slow.births and "GATEWAY_START_TIMEOUT" in capsys.readouterr().err
+    slow.manual()
+    dc.write_targeted_gateway_stop_request(paths.pid, paths.stop_request, reason="planned", expected_identity=boot.identity)
+    assert boot.invoke("start", "--ready-timeout", "7") == 0
+    assert slow.now == 7 and paths.stop_request.exists() and not slow.births
+
+
 @pytest.mark.parametrize("outer", [True, False])
 def test_linked_runtime_root_still_checks_the_state_file_and_owner_boundary(boot, slow, tmp_path, outer):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root

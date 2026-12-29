@@ -21,7 +21,6 @@ from ..agent.gateway_parts.daemon_control import (
 from ..agent.gateway_parts.daemon_control import (
     read_pid_record as read_pid_record,
 )
-from ..agent.gateway_parts.io import read_json_snapshot
 from ..agent.gateway_parts.paths import GatewayPaths
 from ..agent.gateway_parts.paths import gateway_paths as gateway_paths
 from ..agent.gateway_parts.process_control import (
@@ -36,6 +35,8 @@ from ..agent.gateway_parts.process_control import (
 from ..agent.gateway_parts.status_rendering import (
     REASON_GATEWAY_START_TIMEOUT,
     StartupProgress,
+    gateway_readiness,
+    read_startup_snapshot,
     wait_for_gateway_readiness,
 )
 from .common import ROOT
@@ -55,6 +56,16 @@ def _gateway_start_options_from_args(args, *, workspace_root: str | Path = "") -
 def _clear_gateway_stop_request(paths, identity, payload) -> None:
     """启动者仅撤销自己实际消费的请求，父进程不清空其他代次的信箱。"""
     daemon_control.remove_gateway_stop_request_if_owned(paths.stop_request, identity, expected=payload)
+
+
+def _startup_stop_request(paths, identity):
+    """启动者与加入者都只认完整的同代目标，旧的无目标请求不参与启动判断。"""
+    if paths.stop_request.exists():
+        request = read_startup_snapshot(paths.stop_request, context="gateway.start.stop_request").payload
+        target = daemon_metadata.complete_process_identity(request.get("target_process"))
+        if target and target == identity:
+            return request
+    return None
 
 
 # LLM: CLI start/restart writes the same target-bound stop contract as HTTP, supervisor, and
@@ -213,8 +224,8 @@ def run_gateway_start(args, cli) -> int:
     requested = getattr(args, "ready_timeout", None)
 
     def existing_gateway(pid, record):
-        if record.get("status") == "starting" and not (paths.stop_request.exists() and
-                daemon_control.stop_request_targets_process(read_json_snapshot(paths.stop_request).payload, record)):
+        starting = record.get("status") == "starting" or gateway_readiness(paths).starting
+        if starting and not _startup_stop_request(paths, daemon_metadata.complete_process_identity(record)):
             return _await_start(cli, agent, paths, requested, pid)
         return _report_existing(paths, pid, record)
 

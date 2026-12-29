@@ -17,14 +17,15 @@ from ..agent.gateway_parts import daemon_control as dc
 from ..agent.gateway_parts import daemon_metadata as metadata
 from ..agent.gateway_parts import io
 from ..agent.gateway_parts.gateway_state_bounds import fit_or_refuse
-from ..agent.gateway_parts.io import read_json_snapshot, update_json_file_atomic
+from ..agent.gateway_parts.io import update_json_file_atomic
 from ..agent.gateway_parts.loop_threads import start_gateway_loop_thread
 from ..agent.gateway_parts.process_control import is_pid_alive
 from ..agent.gateway_parts.restart_service import consume_restart_marker, measure_restart_startup, restart_completed_path
 from ..agent.gateway_parts.restart_service import restart_startup_timing as restart_startup_timing
 from ..agent.gateway_parts.standalone_lifecycle import StandaloneLifecycleUnavailable
+from ..agent.gateway_parts.status_rendering import read_startup_snapshot
 from .gateway_host_guard import mark_hosting_gateway_process as mark_hosting_gateway_process
-from .gateway_start_command import _clear_gateway_stop_request
+from .gateway_start_command import _clear_gateway_stop_request, _startup_stop_request
 from .models import GATEWAY_HEARTBEAT_INTERVAL_SECONDS
 
 
@@ -102,15 +103,7 @@ class GatewayStartup:
             raise StandaloneLifecycleUnavailable("已保留新的启动记录，本次启动已停止。可稍后重试或取消。")
 
     def pending_stop(self):
-        if not self.paths.stop_request.exists():
-            return None
-        request = read_json_snapshot(self.paths.stop_request).payload
-        target = metadata.complete_process_identity(request.get("target_process"))
-        if target and target == self.process_identity and dc.stop_request_targets_process(
-            request, self.process_identity, process_started_at=self.process_started_at,
-        ):
-            return request
-        return None
+        return _startup_stop_request(self.paths, self.process_identity)
 
     def check(self, *, paced=False, step="", note=""):
         if self.serving or (paced and time.monotonic() < self.next_check):
@@ -167,7 +160,7 @@ class GatewayStartup:
                     if self.owns_state and self.before["status"] == "starting":
                         with io.locked_file_transition(self.paths.state):
                             self.require_owned()
-                            if read_json_snapshot(self.paths.state).payload == self.before:
+                            if read_startup_snapshot(self.paths.state, context="gateway.start.release").payload == self.before:
                                 if self.original is None:
                                     self.paths.state.unlink()
                                 else:
@@ -211,10 +204,8 @@ def _isolate_gateway_package_path() -> None:
 
 def _cancel_wait_if_seed_stopped(paths, *, identity):
     """尚未取生命周期锁，只能撤销已核验的本代父进程占位，不能代前任写 state。"""
-    if not paths.stop_request.exists():
-        return
-    request = read_json_snapshot(paths.stop_request).payload
-    if metadata.complete_process_identity(request.get("target_process")) != identity:
+    request = _startup_stop_request(paths, identity)
+    if not request:
         return
     seed = dc.read_pid_record_report(paths.pid).payload
     if not seed or not _same_seed(seed, identity):
