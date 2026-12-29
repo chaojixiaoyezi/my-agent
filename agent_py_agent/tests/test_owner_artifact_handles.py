@@ -211,3 +211,48 @@ def test_registry_size_counts_the_stream_that_was_hashed(home, monkeypatch):
         assert item["status"] == "ready"
         assert item["sha256"] == hashlib.sha256(b"first-second").hexdigest()
         assert item["size_bytes"] == len(b"first-second")
+
+
+def test_subagent_registers_beneath_moved_ancestor(moved_project):
+    from agent_py_agent.agent.subagents.models import SubAgentTask
+    from agent_py_agent.agent.subagents.result_artifact_evidence import normalize_artifact_items
+
+    _, entry, path = moved_project
+    task = SubAgentTask(id="run1", root_id="task1", goal="g", thought="", plan=[], task_workspace_dir=str(entry / "sub"))
+    item, = normalize_artifact_items(task, [{"path": str(entry / "sub/doc.json"), "kind": "json"}])
+    assert item["artifact_id"] == item["registry_ref"]["artifact_id"]
+    assert item["registry_ref"]["path"] == str(path)
+    assert task.attributes["artifact_registry_refs"] == [item["registry_ref"]]
+    assert len(registry_path(path.parent).read_text().splitlines()) == 1
+    task.task_workspace_dir = str(entry)
+    refused, = normalize_artifact_items(task, [{"path": str(path), "kind": "json"}])
+    assert "artifact_id" not in refused
+    assert not registry_path(entry).exists()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_receipt_alias_is_registered_once(moved_project, monkeypatch, deleted):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core import tool_call_archive_record as archive
+    from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
+
+    root, entry, path = moved_project
+    details = {"path": {"resolved": str(path), "raw": str(entry / "sub/doc.json")}}
+    result = ToolResult("call", "read_file", "succeeded", handler_executed=True,
+                        metadata={"handler_details": details})
+    refs = archive._tool_result_refs_from_result(result)
+    assert len(refs) == 2
+    if deleted:
+        path.unlink()
+        for ref in refs:
+            ref["status"] = "deleted"
+    record = SimpleNamespace(params=SimpleNamespace(run_id="run1", task_id="task1"), result=result)
+    monkeypatch.setattr(archive, "current_run_artifact_registry_root", lambda *_: root)
+    output = {"call_id": "call", "tool_result_refs": refs}
+    archive._register_tool_result_artifacts(None, output, record)
+    assert "artifact_registration_failures" not in output
+    assert len(registry_path(root).read_text().splitlines()) == 1
+    row, = output["artifact_registry_refs"]
+    assert row["path"] == str(path)
+    assert row["status"] == ("deleted" if deleted else "ready")

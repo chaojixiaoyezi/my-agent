@@ -17,7 +17,7 @@ from pathlib import Path
 
 from ..artifacts.registry import ArtifactRegistration, register_artifact
 from ..common.bounded_walk import bounded_walk
-from ..common.nofollow_fs import NoFollowPathError
+from ..common.nofollow_fs import NoFollowPathError, resolve_owner_path
 from ..model_visible_refs import has_placeholder_path_segment
 from ..runtime_errors import runtime_error_report
 from .evidence_packet_serializer import serialize_evidence_packet as _packet_payload
@@ -65,7 +65,7 @@ def _with_registry_ref(task: SubAgentTask, item: dict[str, object]) -> dict[str,
     try:
         registered = register_artifact(
             ArtifactRegistration(
-                workspace_root=root,
+                workspace_root=resolve_owner_path(root.parent) / root.name,
                 path=path,
                 artifact_id=str(item.get("artifact_id") or ""),
                 run_id=task.id,
