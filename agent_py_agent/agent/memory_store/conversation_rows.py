@@ -45,6 +45,7 @@ CONVERSATION_TABLES = {
 NON_CONVERSATION_TABLES = {
     "tasks": "task authority; a conversation reference is not its lifetime",
     "thread_stop_fences": "stop acknowledgement belongs to an execution attempt",
+    "pending_foreground_targets": "前台恢复定位由尝试号和事件序号维护，子轮会话只指明送达目标",
     "wake_queue": "scheduler work, including other outstanding task and run obligations",
     "llm_call_records": "owner-wide call accounting with separate retention",
     "wake_locators": "locator for a task's wake and its receipt",
