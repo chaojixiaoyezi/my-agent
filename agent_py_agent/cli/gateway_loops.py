@@ -9389,7 +9389,8 @@ class _GatewayOwnerMaintenanceController:
             location = resolve_owner_home_location(self._base_home.root, identity)
             require_managed_owner_generation("request_admission")
             try:
-                due = owner_maintenance_due(location.owner_home_dir, now=current)
+                # 优先队列直接进正式入口。入口仍现查是否到期，结束后再核对新提交的续作。
+                due = key in self._priority or owner_maintenance_due(location.owner_home_dir, now=current)
             except Exception:
                 due = None  # 优化探测未知时仍走原正式入口，不将源错误当not_due。
             if due is False:
@@ -9403,8 +9404,13 @@ class _GatewayOwnerMaintenanceController:
                     scoped_home = home_paths_with_owner(self._base_home, owner)
                     from ..agent.user_space.owner_maintenance import invoke_owner_maintenance
 
-                    report = invoke_owner_maintenance(run_owner_retention_if_due, scoped_home,
-                        now=current, config=getattr(self._base_agent, "config", None))
+                    config = getattr(self._base_agent, "config", None)
+                    if getattr(self._base_agent, "runtime_path_resolution", None):
+                        from ..agent.gateway_parts.request_worker import _config_without_runtime_paths
+
+                        # 宿主解析出的会话目录只属于宿主，作用域维护从本户目录发现会话。
+                        config = _config_without_runtime_paths(self._base_agent)
+                    report = invoke_owner_maintenance(run_owner_retention_if_due, scoped_home, now=current, config=config)
                     return report, scoped_home.owner_home_dir
 
                 report, owner_home = _commit_gateway_background(

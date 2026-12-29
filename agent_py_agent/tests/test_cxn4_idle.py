@@ -182,6 +182,37 @@ def test_pending_scratch(tmp_path, kind, scale):
     assert result.actions[0].status == "state_changed" and (first.path / "old.txt").exists()
 
 
+def test_priority_maintenance(tmp_path, kind, scale):
+    from agent_py_agent.agent.user_space import owner_maintenance
+
+    # 双向核对跨户调度，宿主和等待续办的目标必须使用不同工作区。
+    base, *_ = history._owner(tmp_path, "user" if kind == "main" else "main")
+    home, _ = _event_store(base.home_paths.root, kind, 177000 * scale)
+    identity = quiet.owner_identity_from_owner_id(home.owner_id)
+    key = (identity.provider, identity.owner_kind, identity.owner_id)
+    loop = gateway_loops._GatewayOwnerMaintenanceController(SimpleNamespace(agent=base))
+    loop._priority[key] = identity
+    reports, now = [], time.time()
+    with (patch.object(owner_maintenance, "_maintenance_due", wraps=owner_maintenance._maintenance_due) as check,
+          patch.object(owner_maintenance, "_run_due_retention", wraps=owner_maintenance._run_due_retention) as run):
+        loop._run_scoped_owner(identity, now, reports)
+    assert reports and run.call_count == 1
+    config = run.call_args.args[-1]
+    print(kind, scale, "续办到期检查", check.call_count, "沿用宿主会话路径", bool(config.conversation_workspace), flush=True)
+    assert check.call_count == 2 and not config.conversation_workspace
+    assert base.config.conversation_workspace and run.call_args.args[0].owner_home_dir == home.owner_home_dir
+    # 提示排队后留存已完成，但索引还到期。只办索引，再来同一提示就不应重办。
+    marker = home.owner_data_dir / "maintenance.json"
+    marker.write_text(json.dumps({"last_attempt_at": now}))
+    loop._priority[key] = identity
+    loop._run_scoped_owner(identity, now, reports)
+    assert reports[-1].ran and reports[-1].status == "index_maintenance"
+    loop._priority[key] = identity
+    loop._run_scoped_owner(identity, now, reports)
+    assert len(reports) == 3
+    assert not reports[-1].ran and reports[-1].status == "not_due"
+
+
 def test_daily_events(tmp_path, kind, scale):
     count = 177000 * scale
     _, store = _event_store(tmp_path, kind, count)
