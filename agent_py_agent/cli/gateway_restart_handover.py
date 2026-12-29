@@ -549,13 +549,14 @@ def wait_for_predecessor_exit(after_pid: int, *, checkpoint=None) -> bool:
             return False
 
 
-def take_restart_marker(paths, *, consume: bool = True) -> dict[str, object] | None:
-    """只读识别原标记。后台交接总是留到 setup，其他标记按同一记录消费。"""
+def take_restart_marker(paths, *, consume: bool = True, boot=None) -> dict[str, object] | None:
+    """以取得接班权的时间验龄，消费前仍核对同一标记、前任退出及交接许可。"""
     with measure_restart_startup("epoch_transfer"):
-        marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
-        if (consume and marker is not None
-                and (marker.get("cleanup_result") or {}).get("status") not in {"safe_background_handoff", "update_checkpoint"}):
-            if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=marker) is None:
+        marker = boot.restart_marker if boot else consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
+        if consume and marker is not None:
+            deferred = (marker.get("cleanup_result") or {}).get("status") in {"safe_background_handoff", "update_checkpoint"}
+            if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=marker,
+                                      now=boot.process_started_at if boot else None, consume=not deferred) is None:
                 raise RuntimeError("交接标记已变更，尚未启动通用恢复。请核对原 Gateway 的交接状态。")
     if marker is None:
         mark_restart_startup_phase("epoch_transfer", "not_applicable")

@@ -19,7 +19,8 @@ from ..agent.gateway_parts import io
 from ..agent.gateway_parts.gateway_state_bounds import fit_or_refuse
 from ..agent.gateway_parts.io import read_json_snapshot, update_json_file_atomic
 from ..agent.gateway_parts.loop_threads import start_gateway_loop_thread
-from ..agent.gateway_parts.restart_service import measure_restart_startup, restart_completed_path
+from ..agent.gateway_parts.process_control import is_pid_alive
+from ..agent.gateway_parts.restart_service import consume_restart_marker, measure_restart_startup, restart_completed_path
 from ..agent.gateway_parts.restart_service import restart_startup_timing as restart_startup_timing
 from ..agent.gateway_parts.standalone_lifecycle import StandaloneLifecycleUnavailable
 from .gateway_host_guard import mark_hosting_gateway_process as mark_hosting_gateway_process
@@ -93,6 +94,7 @@ class GatewayStartup:
         self.serving = False
         self.preparation = ExitStack()
         self.heartbeat = _StartingHeartbeat(self)
+        self.restart_marker = None
 
     def require_owned(self):
         self.lifecycle.require_held()
@@ -294,7 +296,10 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
                     ))
                     clean_stop = boot.before.get("status") == "stopped"
                     # 更新交接须用旧 state 与完成标记配对，消费前只用本代 PID 和心跳报告。
-                    if not os.path.lexists(restart_completed_path(paths)):
+                    if os.path.lexists(restart_completed_path(paths)):
+                        boot.restart_marker = consume_restart_marker(
+                            paths, old_pid_alive=is_pid_alive, now=boot.process_started_at, consume=False)
+                    else:
                         boot.publish(boot.heartbeat.snapshot())
                     with measure_restart_startup("import"):
                         host = load_host() if load_host is not None else cli

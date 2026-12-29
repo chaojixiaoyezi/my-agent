@@ -462,7 +462,8 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
                     restart_marker.get("request_id"), len(resume["rejected"]),
                     sorted({item["reason"] for item in resume["rejected"]}),
                 )
-            if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=restart_marker) is None:
+            if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=restart_marker,
+                                      now=boot.process_started_at if boot else None) is None:
                 raise RuntimeError("后台交接标记变更，未启动通用恢复。请核对本次接班标记和原 Gateway 进程。")
     checkpoint = bool(restart_marker and update_checkpoint_requested(restart_marker))
     startup = getattr(context, "startup_recovery", None)
@@ -1937,7 +1938,7 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     ):
         print(format_config_parse_diagnostic(diagnostic), file=sys.stderr)
     startup_checkpoint(step="恢复未完成请求")
-    restart_marker = take_restart_marker(paths)
+    restart_marker = take_restart_marker(paths, boot=boot)
     startup = getattr(run_context, "startup_recovery", None)
     try:
         requeued, pid = _cmd_gateway_run_setup(agent, paths, context=run_context, restart_marker=restart_marker)

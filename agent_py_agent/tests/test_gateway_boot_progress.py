@@ -86,3 +86,65 @@ def test_a_blocking_open_still_reports_real_work(boot, monkeypatch):
     assert first["cpu_seconds"] == next_tick["cpu_seconds"] == resumed["cpu_seconds"]
     assert next_tick["read_blocks"] == first["read_blocks"]
     assert resumed["read_blocks"] == first["read_blocks"] + 25
+
+
+@pytest.mark.parametrize("case", ["slow", "expired", "replaced", "alive"])
+def test_handover_age_is_fixed_at_takeover_and_authority_rechecked(boot, monkeypatch, case):
+    import time
+
+    from agent_py_agent.agent.gateway_parts import daemon_metadata, restart_service
+    from agent_py_agent.cli import gateway_process as host
+    from agent_py_agent.cli import gateway_restart_handover as handover
+
+    paths = boot.paths
+    old = {**boot.identity, "pid": 88}
+    checked, before_open, receipts = [], [], []
+    original_live = daemon_metadata.process_identity_is_live
+    clock = SimpleNamespace(monotonic=time.monotonic, perf_counter_ns=time.perf_counter_ns, sleep=time.sleep,
+                            now=time.time() - (610 if case == "expired" else 0))
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(restart_service, "time", clock)
+
+    def live(identity):
+        if identity == old:
+            checked.append(clock.now)
+            return case == "alive" and bool(before_open)
+        return original_live(identity)
+
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", live)
+    marker = restart_service.mark_restart_drained(
+        paths, {"request_id": "gwrestart-slow"}, old_pid=88, old_process_identity=old,
+        old_process_started_at=100., active_turns_at_exit=0,
+        cleanup_result={"status": "clean_drain", "handover_allowed": True},
+    )
+    completed = restart_service.restart_completed_path(paths)
+    clock.now = time.time()
+
+    def opening(args):
+        before_open.append(len(checked))
+        assert io.read_json_file(completed) == marker
+        if case == "replaced":
+            io.write_json_file_atomic(completed, {**marker, "request_id": "gwrestart-other"})
+        for _ in range(61):
+            clock.now += 10
+
+    serve = host._run_gateway_service_loop
+
+    def wait_for_cli(context, **kwargs):
+        state = io.read_json_file(paths.state)
+        result = handover._wait_for_cli_restart(paths, 88, "gwrestart-slow", 0, ready_timeout=0)
+        receipts.append((state.get("restart_request_id"), result))
+        return serve(context, **kwargs)
+
+    monkeypatch.setattr(host, "_heal_runtime_db_before_agent", opening)
+    monkeypatch.setattr(host, "_run_gateway_service_loop", wait_for_cli)
+    boot.interrupt = "first_tick"
+    if case in {"replaced", "alive"}:
+        with pytest.raises(RuntimeError, match="交接标记"):
+            boot.invoke("run")
+        assert not receipts and completed.exists()
+    else:
+        assert boot.invoke("run") == 0
+        assert receipts == ([("gwrestart-slow", 0)] if case == "slow" else [(None, 2)])
+        assert completed.exists() == (case == "expired")
+    assert before_open[0] > 0
