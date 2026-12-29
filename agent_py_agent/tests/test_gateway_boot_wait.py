@@ -201,3 +201,35 @@ def test_changing_foreign_pulse_and_display_note_cannot_buy_time(boot, slow, mon
     assert not outcome.ready and outcome.reason == "GATEWAY_START_TIMEOUT"
     assert slow.now == 120
     assert all(item.starting["starting_note"] != "前任消息" for item in seen)
+
+
+@pytest.mark.parametrize("columns", [40, 80])
+def test_long_owner_notes_only_repaint_one_terminal_row(monkeypatch, columns):
+    import io
+    import shutil
+
+    from agent_py_agent.agent.common.display_width import display_width
+
+    terminal = io.StringIO()
+    terminal.isatty = lambda: True
+    monkeypatch.setattr(status.sys, "stderr", terminal)
+    monkeypatch.setattr(shutil, "get_terminal_size", lambda: os.terminal_size((columns, 24)))
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(status, "time", clock)
+    progress = status.StartupProgress()
+    for n in range(3):
+        clock.now = n * 60
+        progress.show({"starting_step": "接管旧数据",
+                       "starting_note": f"正在把旧版留下的数据接进数据库：1000 个人里转完了 {n} 个，一共接好了 0 类"})
+    progress.show({"starting_step": "工作" * 80})
+    rows = terminal.getvalue().split("\n")
+    assert rows[-1] == "" and len(rows) == 5
+    for i, row in enumerate(rows[:-1]):
+        if i:
+            assert row.startswith("\033[1A\r\033[K")
+            row = row.removeprefix("\033[1A\r\033[K")
+        assert display_width(row) < columns
+        if i < 3:
+            assert row == f"网关正在启动：接管旧数据，已 {i * 60} 秒"
+        assert row.endswith(" 秒")

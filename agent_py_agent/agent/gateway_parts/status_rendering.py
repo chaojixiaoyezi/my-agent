@@ -22,6 +22,7 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
 import sys
 import time
@@ -33,6 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common import hot_json
+from ..common.display_width import display_width, truncate_display
 from ..common.fast_dataclass import fast_frozen
 from ..common.log_redaction import redact_sensitive_text
 from ..conversation.channels import redact_host_absolute_paths
@@ -160,9 +162,15 @@ class StartupWatch:
         return self.deadline
 
 
-def starting_line(sample, elapsed):
-    step = sample.get("starting_note") or sample.get("starting_step") or "加载网关"
-    return f"网关正在启动：{step}，已 {int(elapsed)} 秒"
+def starting_line(sample, elapsed, columns=None):
+    step = sample.get("starting_step") or sample.get("starting_note") or "加载网关"
+    prefix, duration = "网关正在启动：", f"，已 {int(elapsed)} 秒"
+    if columns is not None:
+        # 留出末列，避免自动折行后向上擦除只能清掉半句。
+        room = columns - 1 - display_width(duration)
+        prefix = truncate_display(prefix, room)
+        step = truncate_display(" ".join(str(step).splitlines()), room - display_width(prefix))
+    return f"{prefix}{step}{duration}"
 
 
 class StartupProgress:
@@ -176,7 +184,7 @@ class StartupProgress:
         if not sample or (self.shown and not (sample.get("starting_step") or sample.get("starting_note"))):
             return
         tty = sys.stderr.isatty()
-        line = starting_line(sample, time.monotonic() - self.started)
+        line = starting_line(sample, time.monotonic() - self.started, shutil.get_terminal_size().columns if tty else None)
         key = line if tty else starting_line(sample, 0)
         if self.shown != key:
             print(("\033[1A\r\033[K" if tty and self.shown else "") + line, file=sys.stderr, flush=True)
