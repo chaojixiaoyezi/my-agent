@@ -68,9 +68,9 @@ def test_sibling_publication_waits_for_in_flight_observation_append(tmp_path, mo
     original_append = json_io._append_private_unlocked
 
     # 只让发布者 A 的这一行分两半落盘：前半写入后停在原写锁内，等测试放行再写后半（含行尾 LF）。
-    def split_append(path, content, *, deadline, newline):
+    def split_append(path, content, *, deadline, newline, verify=None):
         if Path(path) != ledger or threading.get_ident() != writer.get("a"):
-            return original_append(path, content, deadline=deadline, newline=newline)
+            return original_append(path, content, deadline=deadline, newline=newline, verify=verify)
         data = content.encode("utf-8")
         cut = len(data) // 2
         with open(path, "ab") as handle:
