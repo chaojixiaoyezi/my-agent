@@ -1468,12 +1468,14 @@ def _verified_update_service(prefix, path, snapshot=None):
                 return None
         else:
             return None
+        prefix = prefix.resolve()
         executable = (prefix / 'current/runtime/bin/python3').resolve(strict=True)
-        if not executable.is_relative_to(prefix.resolve() / 'releases'):
+        if not executable.is_relative_to(prefix / 'releases'):
             return None
         kernel = _process_identity(pid)
         if (kernel != (os.getuid(), str(executable), str(identity['start_time']), 0)
-                or process_identity_is_live(identity) is not True):
+                or process_identity_is_live(identity) is not True
+                or not _belongs_to_installation(prefix, pid, _process_argv(pid), _process_parent_tty(pid))):
             return None
         return _ServiceRegistration(identity, stamp, kernel)
     except (OSError, ValueError, OverflowError, RuntimeError):

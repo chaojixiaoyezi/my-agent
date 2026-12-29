@@ -180,6 +180,9 @@ def svc(tmp_path, monkeypatch):
 
     monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', cleanup)
     monkeypatch.setattr(installer, '_process_identity', case.kernel_identity)
+    case.argv = [b'python3', b'-m', b'agent_py_agent']
+    monkeypatch.setattr(installer, '_process_parent_tty', lambda pid: (1, case.kernel_identity(pid)[3]), raising=False)
+    monkeypatch.setattr(installer, '_process_argv', lambda pid: case.argv, raising=False)
     monkeypatch.setattr(installer, '_open_pidfd', case.open_pidfd)
     monkeypatch.setattr(installer, '_send_pidfd_signal', case.send)
     monkeypatch.setattr(installer, 'time', case.clock)
@@ -218,8 +221,6 @@ def _use_fake_orphan_discovery(svc, monkeypatch):
     monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', _CLEANUP)
     monkeypatch.setattr(installer, 'inspect_active_processes', inspect)
     monkeypatch.setattr(installer, '_process_details', details)
-    monkeypatch.setattr(installer, '_process_parent_tty', lambda pid: (1, svc.kernel_identity(pid)[3]))
-    monkeypatch.setattr(installer, '_process_argv', lambda pid: [b'python3', b'-m', b'agent_py_agent'])
     monkeypatch.setattr(installer, '_installer_ancestors', lambda: {810, 811})
     monkeypatch.setattr(installer, '_wrapper_identity', lambda *_: None)
     monkeypatch.setattr(installer, '_sleeping_wrapper_targets', lambda *_: {})
@@ -399,7 +400,7 @@ def test_adapter_grace_exit_keeps_old_quiet_success(svc, capsys, verified):
     assert '旧版停止命令未正常完成' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('change', ['unknown', 'reused', 'missing', 'rewritten', 'changed_state'])
+@pytest.mark.parametrize('change', ['unknown', 'reused', 'missing', 'rewritten', 'changed_state', 'exec'])
 def test_no_kill_without_an_unchanged_live_registration_and_no_exit_from_a_missing_file(svc, change):
     path = svc.register('adapter', 701)
 
@@ -408,6 +409,8 @@ def test_no_kill_without_an_unchanged_live_registration_and_no_exit_from_a_missi
             svc.unknown.add(pid)
         elif change == 'reused':
             svc.register('adapter', pid, 50001)
+        elif change == 'exec':
+            svc.argv = [str(svc.exe).encode()]
         elif change == 'missing':
             path.unlink()
         elif change == 'rewritten':
