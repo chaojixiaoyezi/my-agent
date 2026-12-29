@@ -344,3 +344,32 @@ def test_header_read_limit_and_page_validation(tmp_path):
                 read_display_archive_page(store, expanded, count - 1)
         else:
             assert read_display_archive_page(store, expanded, count - 1)["reference"] == expanded
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
+def test_day_reader_releases_descriptor_when_fdopen_fails(tmp_path, monkeypatch, owner):
+    import errno
+
+    root = tmp_path / "owners" / owner
+    agent, thread = _owner(root / ("conversations" if owner == "local/main" else "workspace/runtime/workspaces/scope/conversations"))
+    ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "原文"}])
+    captured = []
+
+    def fail(fd, mode, *, buffering):
+        captured.append(fd)
+        raise OSError(errno.EIO, "无法接管展示页")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive.os, "fdopen", fail)
+        with pytest.raises(DisplayArchiveError) as caught:
+            read_display_archive_page(agent.conversation_store, ref, 0)
+    assert caught.value.code == "DISPLAY_ARCHIVE_UNAVAILABLE"
+    fd, = captured
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        os.close(fd)
+        pytest.fail("展示页打开失败后仍持有文件描述符")
+    assert read_display_archive_page(agent.conversation_store, ref, 0)["rows"][0]["text"] == "原文"

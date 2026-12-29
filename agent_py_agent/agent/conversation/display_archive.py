@@ -132,7 +132,7 @@ def _read_day(root, archive_id, thread_id, index):
     size = int(archive_id[4:12], 16)
     offset = int(archive_id[13:24], 16)
     try:
-        with os.fdopen(open_private_regular(_day_path(root, day)), "rb", buffering=0) as source:
+        with _fdopen_owned(open_private_regular(_day_path(root, day)), buffering=0) as source:
             info = os.fstat(source.fileno())
             if info.st_nlink != 1 or offset + size > info.st_size:
                 raise ValueError("记录已截断")
@@ -266,9 +266,9 @@ def _read_json_bounded(path: Path, maximum: int) -> dict:
 
 
 # LLM: 成功返回后所有权仅归文件对象；构造抛错时本层关闭裸FD，不二次关闭成功封装的资源。
-def _fdopen_owned(descriptor: int):
+def _fdopen_owned(descriptor: int, *, buffering: int = -1):
     try:
-        return os.fdopen(descriptor, "rb")
+        return os.fdopen(descriptor, "rb", buffering=buffering)
     except BaseException:
         os.close(descriptor)
         raise
