@@ -11,7 +11,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, TextIO
 
-from ..common.nofollow_fs import open_private_lock_beneath_tightened, split_existing_anchor
+from ..common.nofollow_fs import open_private_lock_at_path_tightened, open_private_regular
 
 try:
     import fcntl
@@ -65,25 +65,15 @@ def _locked_text_file(path: Path) -> Iterator[TextIO]:
     try:
         with entry.lock, ExitStack() as stack:
             lock_path = path.with_name(path.name + ".lock")
-            descriptor = _open_lock_descriptor(lock_path)
+            descriptor = open_private_lock_at_path_tightened(lock_path)
             stack.callback(os.close, descriptor)
             _lock_os_descriptor(descriptor)
             stack.callback(_unlock_os_descriptor, descriptor)
-            target = stack.enter_context(path.open("a", encoding="utf-8"))
+            fd = open_private_regular(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+            target = stack.enter_context(os.fdopen(fd, "a", encoding="utf-8"))
             yield target
     finally:
         _release_lock_entry(resolved, entry)
-
-
-def _open_lock_descriptor(lock_path: Path) -> int:
-    """Open one private lock descriptor, tightening an existing world-readable lock to 0600.
-
-    把绝对锁路径拆成“已存在的最近父目录 + 其余段”，让缺失目录仍统一经 no-follow 原语创建（0700；
-    已存在的目录一律不动）。"""
-
-    lock_path = Path(os.path.abspath(lock_path))
-    anchor, missing = split_existing_anchor(lock_path.parent)
-    return open_private_lock_beneath_tightened(anchor, (*missing, lock_path.name))
 
 
 def _acquire_lock_entry(resolved: str) -> _PathLockEntry:

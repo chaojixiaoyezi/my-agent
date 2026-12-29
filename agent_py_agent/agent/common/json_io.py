@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
-from ..path_access_policy import owner_home_by_layout
 from . import cache_freshness, settled_files, step_looks, text_file_window
 from .cache_freshness import cache_stat_signature
 from .fast_dataclass import fast_frozen
@@ -36,6 +35,7 @@ from .nofollow_fs import (
     open_private_directory,
     open_private_lock_at_path_tightened,
     open_private_regular,
+    private_root_for,
     read_bytes_beneath,
 )
 from .value_parsing import decode_json_document
@@ -95,7 +95,7 @@ def _write_all_bytes(descriptor: int, data: bytes) -> None:
 
 # 函数用途: 补齐私有文件所在的文件夹；个人目录里从这个人的目录起逐级不跟链接，别处照旧。
 def _ensure_private_parent(ensure_parent: Callable, parent: Path) -> None:
-    home = owner_home_by_layout(parent)
+    home = private_root_for(parent)
     if home is None:
         ensure_parent(parent)
         return

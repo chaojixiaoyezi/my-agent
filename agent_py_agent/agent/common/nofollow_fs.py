@@ -17,7 +17,7 @@ import secrets
 import stat
 import sys
 from collections.abc import Callable, Iterable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -227,10 +227,30 @@ def read_text_beneath(
     return decode(content) if content is not None else None
 
 
+_PRIVATE_TREES: ContextVar[tuple[Path, ...]] = ContextVar("private_trees", default=())
+
+
+@contextmanager
+def private_tree(directory: Path):
+    """外部授权项目只把受管子树交给私有读写和原有锁，退出时恢复上一层边界。"""
+    token = _PRIVATE_TREES.set((*_PRIVATE_TREES.get(), Path(directory).absolute()))
+    try:
+        yield
+    finally:
+        _PRIVATE_TREES.reset(token)
+
+
+def private_root_for(target: Path) -> Path | None:
+    home = owner_home_by_layout(target)
+    if home is not None:
+        return home
+    return next((root for root in _PRIVATE_TREES.get() if target.is_relative_to(root)), None)
+
+
 def private_file_parts(path: Path) -> tuple[Path, tuple[str, ...]]:
     """受管文件从个人目录入口开始核对，入口以上保留部署时的链接。"""
     target = path.absolute()
-    home = owner_home_by_layout(target)
+    home = private_root_for(target)
     root = target.parent if home is None else home.parent
     return root, target.relative_to(root).parts
 
@@ -267,7 +287,7 @@ def resolve_owner_path(path: Path) -> Path:
 # 函数用途: 打开私有文件所在的文件夹，返回的句柄交调用方关闭。
 def open_private_directory(directory: str | Path) -> int:
     target = Path(os.path.abspath(directory))
-    home = owner_home_by_layout(target)
+    home = private_root_for(target)
     if home is None:
         return os.open(target, os.O_RDONLY | os.O_DIRECTORY)
     return open_directory_beneath(home.parent, target.relative_to(home.parent).parts, require_dir_fd=True)
@@ -279,7 +299,7 @@ def open_private_regular(path: str | Path, flags: int = os.O_RDONLY) -> int:
     if flags & os.O_TRUNC:
         raise ValueError("核验私有文件前不能截断")
     target = Path(os.path.abspath(path))
-    home = owner_home_by_layout(target)
+    home = private_root_for(target)
     if home is None:
         return os.open(target, flags | os.__dict__.get("O_BINARY", 0), 0o600)
     if _supports_dir_fd():
@@ -942,7 +962,7 @@ def ensure_private_dir(directory: str | Path, *, canonical_root: str | Path | No
             os.close(open_directory_beneath(root, parts, create=True))
         return
     target = Path(os.path.abspath(directory))
-    home = owner_home_by_layout(target)
+    home = private_root_for(target)
     root, parts = split_existing_anchor(target, resolve_parent=home is None)
     if not parts:
         return
@@ -1160,7 +1180,7 @@ def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
     target = Path(os.path.abspath(lock_path))
     if (opened := _open_lock_directly(str(target))) is not None:
         return _tightened_lock(*opened)
-    home = owner_home_by_layout(target)
+    home = private_root_for(target)
     top = target.parent if home is None else home.parent
     anchor, missing = split_existing_anchor(top)
     return _tightened_lock(_walk_to_private_lock(anchor, (*missing, *target.relative_to(top).parts)))
