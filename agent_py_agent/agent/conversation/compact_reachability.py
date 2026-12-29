@@ -8,7 +8,7 @@ import os
 import re
 import sqlite3
 import stat
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -293,21 +293,18 @@ def _live_thread(work, root, tid, thread):
 
         if not index_store_due(work, root, thread, stores):
             return True
-        ledger = root / 'conversations' / (tid + '.jsonl')
-        with locked_json_path(ledger, blocking=False, birth_commit=work.request.run_write):
-            current = _thread_record(work, tid)
-            if current is None:
-                raise OSError('thread record disappeared')
-            return maintain_index_store(work, root, current)
-    marks = _collect_roots(work, root, thread)
-    stage = _sweep_spaces(work, root, tid, marks, preview=True)
-    if stage != "ready":
-        return stage == "complete"
+    else:
+        marks = _collect_roots(work, root, thread)
+        stage = _sweep_spaces(work, root, tid, marks, preview=True)
+        if stage != "ready":
+            return stage == "complete"
     ledger = root / "conversations" / (tid + ".jsonl")
-    with locked_json_path(ledger, blocking=False, birth_commit=work.request.run_write):
+    with _ledger_write(work.request, ledger):
         current = _thread_record(work, tid)
         if current is None:
             raise OSError("thread record disappeared")
+        if indexed:
+            return maintain_index_store(work, root, current)
         marks = _collect_roots(work, root, current)
         return _sweep_spaces(work, root, tid, marks, preview=False) == "complete"
 
@@ -558,21 +555,8 @@ def _retired_tree_entries(path, depth=0):
         return
 
 
-# LLM: 同一写门内复核四态、所有会话根和候选 inode；不递归，不跟随叶链接。
-# 函数用途: 删除一个仍由退休证明覆盖的文件或空目录。
-def _delete_retired_entry(work, row, path, initial, directory, proof):
-    home = work.request.home
-    if (
-        work.exhausted()
-        or _journal_stamp(home) != proof
-        or retired_thread_state(home, row) != "purged"
-    ):
-        return False
-    if _thread_record(work, row["thread_id"]) is not None:
-        return False
-    evidence_root = Path(home.owner_compact_dir) / 'evidence'
-    if not directory and path.is_relative_to(evidence_root) and path.name.endswith('.json'):
-        return False
+def _delete_retired_entry(work, path, initial, directory):
+    """退休写门已核台账与会话根，摘除前再核候选 inode。"""
     with _Directory(path.parent) as parent:
         try:
             current = parent.stamp(path.name)
@@ -614,80 +598,60 @@ def _packed_compact(work, tid, action):
         raise OSError("compact packed copies of a retired thread are unverifiable") from exc
 
 
-# LLM: 预算中断保留当前台账字节位置，下片重扫已变小的同一棵树；原锁叶永不删除。
-# 函数用途: 在原 compact ledger 锁下分批清除一个已清空回收站的退休线程旁树。
 def _purge_retired(work, root, row, proof):
+    """只剩锁锚或未封段的旧证据时不建锁。首项写入后沿用同一账本锁到本片结束。"""
     tid = row["thread_id"]
     if _thread_record(work, tid) is not None:
         return False
+    home = work.request.home
     ledger = root / "conversations" / (tid + ".jsonl")
-    packed = retired_segment_path(root, tid)
-    objects = packed is not None
-    for name in ("evidence", "archive"):
-        try:
-            _owner_path(work.request.home, root / name / tid)
-        except FileNotFoundError:
-            continue
-        objects = True
+
+    # 先核验全部元数据，异常叶不能授权同线程的任何删除。
+    metadata = []
     try:
-        with _Directory(_owner_path(work.request.home, ledger.parent)) as directory:
-            for name in (tid + ".jsonl", tid + ".meta.json", tid + ".jsonl.meta.json"):
+        with _Directory(ledger.parent) as parent:
+            for name in (tid + ".meta.json", tid + ".jsonl.meta.json", tid + ".jsonl"):
                 try:
-                    info = directory.stamp(name)
-                except FileNotFoundError:
+                    info = parent.stamp(name)
+                except FileNotFoundError:  # absent: 已清完的账本或元数据不触发写门
                     continue
                 if not _regular(info):
                     raise OSError("untrusted retired compact metadata")
-                objects = True
-    except FileNotFoundError:
-        pass  # best-effort: 无账本目录仍继续检查已确认存在的退休旁树。
-    # 打包副本只在散叶全部清完后才查 owner 状态，清除途中的每片不付这次读取。
-    packs = not objects and _packed_compact(work, tid, "present")
-    if not objects and not packs:
-        return True
-    # 不因一条过期台账就新建 conversations 目录或空锁。
-    try:
-        _owner_path(work.request.home, ledger.parent)
-    except FileNotFoundError:
-        has_tree = packed is not None or packs
-        for name in ("evidence", "archive"):
-            try:
-                _owner_path(work.request.home, root / name / tid)
-            except FileNotFoundError:
-                continue
-            has_tree = True
-        if not has_tree:
-            return True
+                metadata.append((ledger.parent / name, info))
+    except FileNotFoundError:  # absent: 没有账本目录时仍要检查旁树和打包副本
+        pass
 
-        def birth():
-            # 原目录已消失但退休旁树仍在时，只在正面证明仍成立的写门内恢复规范锁目录。
-            if (
-                _journal_stamp(work.request.home) != proof
-                or retired_thread_state(work.request.home, row) != "purged"
-                or _thread_record(work, tid) is not None
-            ):
-                return False
-            parts = ledger.parent.relative_to(work.request.home.owner_home_dir).parts
-            descriptor = open_directory_beneath(
-                work.request.home.owner_home_dir, parts, create=True
-            )
-            os.close(descriptor)
-            return True
+    def current():
+        return (_journal_stamp(home) == proof and retired_thread_state(home, row) == "purged"
+                and _thread_record(work, tid) is None)
 
-        if not work.request.run_write(birth):
+    def birth():
+        if not current():
             return False
-    with locked_json_path(ledger, blocking=False, birth_commit=work.request.run_write):
+        parts = ledger.parent.relative_to(home.owner_home_dir).parts
+        os.close(open_directory_beneath(home.owner_home_dir, parts, create=True))
+        return True
+
+    with ExitStack() as held:
+        locked = False
+
+        def write(operation, *, final_batch=False):
+            nonlocal locked
+            if not locked:
+                try:
+                    _owner_path(home, ledger.parent)
+                except FileNotFoundError:
+                    # 旁树还在而账本目录已消失时，须先在写门内重新证明退休。
+                    if not work.request.run_write(birth):
+                        return False
+                held.enter_context(_ledger_write(work.request, ledger))
+                locked = True
+            # 在复核之前判断本片是否还能开工，不能因复核本身耗时放弃已准入的单项。
+            return work.request.run_write(lambda: (final_batch or not work.exhausted()) and current() and operation())
+
+        packed = retired_segment_path(root, tid)
         while packed is not None:
-            if work.exhausted():
-                return False
-
-            def erase_packed():
-                if (_journal_stamp(work.request.home) != proof or retired_thread_state(work.request.home, row) != 'purged'
-                        or _thread_record(work, tid) is not None):
-                    return False
-                return purge_retired_segment_path(root, tid, packed)
-
-            if not work.request.run_write(erase_packed):
+            if work.exhausted() or not write(lambda: purge_retired_segment_path(root, tid, packed)):
                 return False
             work.items += 1
             work.deleted += 1
@@ -695,44 +659,26 @@ def _purge_retired(work, root, row, proof):
         for name in ("evidence", "archive"):
             path = root / name / tid
             try:
-                _owner_path(work.request.home, path)
-            except FileNotFoundError:
+                _owner_path(home, path)
+            except FileNotFoundError:  # absent: 退休线程可能没有这类旁树
                 continue
             for target, info, directory in _retired_tree_entries(path):
-                if work.exhausted():
+                if work.exhausted() or (name == "evidence" and not directory and target.name.endswith(".json")):
                     return False
-                if not work.request.run_write(
-                    lambda: _delete_retired_entry(work, row, target, info, directory, proof)
-                ):
+                if not write(lambda: _delete_retired_entry(work, target, info, directory)):
                     return False
                 work.items += 1
-        for name in (tid + ".meta.json", tid + ".jsonl.meta.json", tid + ".jsonl"):
-            with _Directory(ledger.parent) as parent:
-                try:
-                    info = parent.stamp(name)
-                except FileNotFoundError:
-                    continue
-            if work.exhausted() or not _regular(info):
-                return False
-            target = ledger.parent / name
-            if not work.request.run_write(
-                lambda: _delete_retired_entry(work, row, target, info, False, proof)
-            ):
+        for target, info in metadata:
+            if work.exhausted() or not write(lambda: _delete_retired_entry(work, target, info, False)):
                 return False
             work.items += 1
 
         def erase_compact_packs():
-            # 散叶清完后，在同一台账证明下撤本线程的打包定位并删除它的月分片；中断后下片因分片仍在而重入。
-            # 这一步有界（一个线程的定位与分片），不再看片预算，免得高负载下每片都在此前耗尽而永不收尾。
-            if (_journal_stamp(work.request.home) != proof or retired_thread_state(work.request.home, row) != 'purged'
-                    or _thread_record(work, tid) is not None):
-                return False
+            # 本线程的分片收尾仍沿用原有界批次，不会因片预算耗尽而永远无法收尾。
             work.deleted += _packed_compact(work, tid, "purge")
             return True
 
-        if not packs:
-            packs = _packed_compact(work, tid, "present")
-        if packs and not work.request.run_write(erase_compact_packs):
+        if _packed_compact(work, tid, "present") and not write(erase_compact_packs, final_batch=True):
             return False
     return True
 
