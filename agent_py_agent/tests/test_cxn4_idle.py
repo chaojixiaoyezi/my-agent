@@ -281,3 +281,29 @@ def test_view(tmp_path, kind, scale, monkeypatch):
         assert all(views._visit(identity, stop) for _ in range(20)) and not refresh.called
         store.session_tasks.create(quiet.SessionTaskDraft("s", "t", "二"))
         assert not views._visit(identity, stop) and refresh.call_count == 1
+
+
+def test_old_locks_beside_history(tmp_path, kind, scale):
+    from agent_py_agent.agent.conversation import task_history
+    from agent_py_agent.agent.gateway_parts import older_data_pass as older
+
+    home = history._home(tmp_path, kind).owner_home_dir
+    parts = ("conversations", "threads")
+    folder = home.joinpath(*parts)
+    folder.mkdir(parents=True)
+    for i in range(10 * scale):
+        path = folder / f"thread-{i}.json"
+        ids = [f"task-{i}-{j}" for j in range(task_history.PAGE_SIZE + 1)]
+        thread = SimpleNamespace(task_ids=ids, active_task_ids=())
+        path.write_text(json.dumps(vars(thread)))
+        task_history.initialize(path, thread)
+    live = path.with_suffix(".json.lock")
+    live.touch()
+    with patch.object(older.os, "scandir", wraps=older.os.scandir) as listing:
+        assert sum(older._clear_folder(home, parts)) == 0
+    stale = folder / "removed.json.lock"
+    stale.touch()
+    assert sum(older._clear_folder(home, parts)) == 1 and not stale.exists()
+    assert live.exists() and task_history.contains(path, thread, ids[-1])
+    print(kind, scale, "清旧锁列目录", listing.call_count, flush=True)
+    assert listing.call_count == 1
