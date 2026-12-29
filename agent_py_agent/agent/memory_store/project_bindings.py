@@ -12,7 +12,7 @@ from uuid import uuid4
 from ..common.json_io import (
     locked_json_path,
     read_json_object_report,
-    write_json_file_atomic_unlocked,
+    write_private_json_file_atomic_unlocked,
 )
 from ..tooling.registry_workspace import WorkspaceRef, freeze_workspace_ref
 from .scope_contract import canonical_scope_key
@@ -121,7 +121,7 @@ def record(
             aliases[selected_alias] = root
         binding["generation"] = publication[1] if publication else uuid4().hex
         roots[root] = binding
-        write_json_file_atomic_unlocked(path, {"roots": roots, "aliases": aliases})
+        write_private_json_file_atomic_unlocked(path, {"roots": roots, "aliases": aliases})
         return "settled"
 
 

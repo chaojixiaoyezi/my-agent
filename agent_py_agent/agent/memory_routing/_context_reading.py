@@ -7,6 +7,7 @@ import hashlib
 import time
 from typing import Any
 
+from ..common.json_io import read_private_text
 from ._context_paths import _ReadTarget
 
 
@@ -27,7 +28,7 @@ def _read_authority_file(
             receipt["status"] = "not_file"
             receipt["error"] = f"authority path is not a file: {target.path}"
             return "", _finish_receipt(receipt, started)
-        content = target.absolute_path.read_text(encoding="utf-8")
+        content = read_private_text(target.absolute_path)
     except (OSError, UnicodeError) as exc:
         receipt["status"] = "error"
         receipt["error"] = str(exc)

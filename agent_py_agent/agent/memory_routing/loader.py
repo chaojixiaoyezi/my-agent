@@ -13,7 +13,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from ..common.step_looks import file_bytes
+from ..common.nofollow_fs import private_file_parts
+from ..common.step_looks import private_file
 from .models import MemoryRoute
 
 LIST_FIELDS = frozenset({"trigger_keywords", "related_terms"})
@@ -23,9 +24,12 @@ def load_memory_routes(index_path: str | Path) -> list[MemoryRoute]:
 
     path = Path(index_path)
     try:
-        text = file_bytes(path, lambda name: Path(name).read_bytes()).decode("utf-8")
+        raw = private_file(*private_file_parts(path))
+        if raw is None:
+            raise FileNotFoundError(f"记忆索引不存在：{path}")
+        text = raw.decode("utf-8")
     except OSError as exc:
-        raise ValueError(f"cannot read memory route index {path}: {exc}") from exc
+        raise ValueError(f"无法读取记忆索引 {path}：{exc}") from exc
     if path.suffix.lower() == ".json":
         return parse_json_routes(text, source_path=path)
     return parse_markdown_routes(text, source_path=path)

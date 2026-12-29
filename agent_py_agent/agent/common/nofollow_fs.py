@@ -921,9 +921,13 @@ def ensure_private_dir(directory: str | Path, *, canonical_root: str | Path | No
         else:
             os.close(open_directory_beneath(root, parts, create=True))
         return
-    root, parts = split_existing_anchor(Path(os.path.abspath(directory)), resolve_parent=True)
+    target = Path(os.path.abspath(directory))
+    home = owner_home_by_layout(target)
+    root, parts = split_existing_anchor(target, resolve_parent=home is None)
     if not parts:
         return
+    if home is not None and root.is_relative_to(home):
+        root, parts = home.parent, target.relative_to(home.parent).parts
     if not _supports_dir_fd():
         _portable_directory(root, parts, create=True)
         return

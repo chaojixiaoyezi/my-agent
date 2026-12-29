@@ -103,9 +103,19 @@ def _ensure_private_parent(ensure_parent: Callable, parent: Path) -> None:
     ensure_parent(parent, canonical_root=home.parent)
 
 
-@contextmanager
 def _private_parent(path: Path, ensure_parent: Callable | None = None):
-    folder = Path(os.path.abspath(path.parent))
+    return private_directory(path.parent, ensure_parent)
+
+
+@contextmanager
+def private_scandir(directory: Path):
+    with private_directory(directory) as fd, os.scandir(directory if fd is None else fd) as entries:
+        yield entries
+
+
+@contextmanager
+def private_directory(directory: Path, ensure_parent: Callable | None = None):
+    folder = Path(os.path.abspath(directory))
     if os.name == "nt":
         if ensure_parent is not None and not folder.exists():
             _ensure_private_parent(ensure_parent, folder)

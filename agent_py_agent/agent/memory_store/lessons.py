@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,12 +26,18 @@ logger = logging.getLogger(__name__)
 from ..common.json_io import (
     jsonl_lines,
     locked_json_path,
+    private_directory,
+    private_scandir,
+    read_private_text,
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
     inspect_file_snapshot_beneath,
+    list_names_beneath,
+    open_private_regular,
+    private_file_parts,
     read_bytes_snapshot_beneath,
     read_text_beneath,
 )
@@ -407,7 +413,7 @@ class LessonRepository:
     # 函数用途: 返回指定 HOT lesson 的最小热度行（lesson_id -> last_hit_at、hits），供 HOT 按活跃度排序。
     def hot_heat_rows(self, lesson_ids: Iterable[str]) -> dict[str, dict[str, object]] | None:
         wanted = frozenset(text for raw in lesson_ids if (text := str(raw or "").strip()))
-        root, parts = self.routing_index_path.parent, (self._heat_path().name,)
+        root, parts = private_file_parts(self._heat_path())
         slot, data = getattr(self, "_hot_heat_slot", None), None
         try:
             probe = None if root.is_symlink() else inspect_file_snapshot_beneath(root, parts)
@@ -729,21 +735,25 @@ class LessonRepository:
     def list(self) -> list[LessonRecord]:
         tolerate_legacy = not (self.lessons_dir.parent / "migration.json").exists()
         records: list[LessonRecord] = []
-        for path in sorted(self.lessons_dir.glob("*.md")):
+        for filename in list_names_beneath(*private_file_parts(self.lessons_dir)):
+            path = self.lessons_dir / filename
+            if path.suffix != ".md":
+                continue
             name = re.fullmatch(r"([A-Za-z0-9_][A-Za-z0-9_.-]{0,79})-[0-9a-f]{8}", path.stem)
             if name is None or (len(name[1]) < 80 and name[1].endswith((".", "-"))):
                 logger.debug("Ignoring non-canonical lesson name=%s", path.name)
                 continue
             try:
-                text = path.read_text(encoding="utf-8")
-            except OSError:
+                text = read_private_text(path)
+            except OSError as exc:
+                logger.warning("LESSON_READ_FAILED 已跳过 %s：%s", path, exc)
                 continue
             first, _, _ = text.partition("\n")
             if not first.startswith(_LESSON_META_PREFIX) or not first.endswith(_META_SUFFIX):
                 if tolerate_legacy:
                     continue
                 raise ValueError(f"legacy lesson requires migration: {path.name}")
-            records.append(_read_lesson(path))
+            records.append(_parse_lesson_text(text, path.name))
         return sorted(records, key=lambda item: (item.subject_key, item.lesson_id))
 
     # LLM: lesson_id 是 HOT 的唯一目标；不得按正文模糊选一个 lesson。
@@ -849,7 +859,7 @@ class LessonRepository:
                             active_exhausted = True
                             break
                         try:
-                            raw_text = read_text_beneath(self.lessons_dir, (name,))
+                            raw_text = read_text_beneath(*private_file_parts(self.lessons_dir / name))
                             if raw_text is None:
                                 after_name = name
                                 continue
@@ -1067,7 +1077,7 @@ class LessonRepository:
                     self._restore_pending_hits(unmatched_hits)
                 if routing_text is not None:
                     existing_routing = (
-                        self.routing_index_path.read_text(encoding="utf-8")
+                        read_private_text(self.routing_index_path)
                         if self.routing_index_path.exists()
                         else None
                     )
@@ -1213,7 +1223,7 @@ class LessonRepository:
         if not heat_path.exists():
             return ("missing", "lesson_heat.json does not exist")
         try:
-            raw = read_text_beneath(routing_dir, (heat_path.name,))
+            raw = read_text_beneath(*private_file_parts(heat_path))
         except NoFollowPathError as exc:
             return ("symlink", str(exc))
         except FileNotFoundError:
@@ -1234,7 +1244,7 @@ class LessonRepository:
         _reject_symlink_dir(self.lessons_dir)
         if not self.lessons_dir.exists():
             return False
-        with os.scandir(self.lessons_dir) as entries:
+        with private_scandir(self.lessons_dir) as entries:
             for entry in entries:
                 if entry.name == "archive":
                     continue
@@ -1337,7 +1347,7 @@ class HotRuleRepository:
             if lessons_sibling.is_dir() and in_lessons_sibling:
                 target_name = Path(lesson.path).name
                 try:
-                    target_raw = read_text_beneath(lessons_sibling, (target_name,))
+                    target_raw = read_text_beneath(*private_file_parts(lessons_sibling / target_name))
                 except (OSError, NoFollowPathError):
                     target_raw = None
                 if target_raw is None:
@@ -1486,14 +1496,14 @@ def _render_lesson(record: LessonRecord) -> str:
 # LLM: 读取元数据 marker 后校验 path/content；缺 marker 的 legacy lesson 必须先迁移。
 # 函数用途: 从 Markdown 恢复 LessonRecord。
 def _read_lesson(path: Path) -> LessonRecord:
-    return _parse_lesson_text(path.read_text(encoding="utf-8"), path.name)
+    return _parse_lesson_text(read_private_text(path), path.name)
 
 
 def _read_referenced_lesson(
     directory: Path, filename: str, rel_path: str, *, tolerate_legacy: bool,
 ) -> LessonRecord | None:
     try:
-        raw_text = read_text_beneath(directory, (filename,))
+        raw_text = read_text_beneath(*private_file_parts(directory / filename))
     except FileNotFoundError:
         return None
     if raw_text is None:
@@ -1685,11 +1695,11 @@ def _render_hot(records: list[HotRuleRecord]) -> str:
 # 函数用途: 恢复正式 HOT records。
 def _read_hot_records(path: Path, *, for_recall: bool = False) -> list[HotRuleRecord]:
     if for_recall:
-        raw = private_file(path.parent, (path.name,))
+        raw = private_file(*private_file_parts(path))
         # 保留坏字节的位置，避免一行解码失败抹掉其他有效元数据。
         text = raw.decode("utf-8", errors="surrogateescape") if raw is not None else ""
     else:
-        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        text = read_private_text(path) if path.exists() else ""
     records: list[HotRuleRecord] = []
     # JSONL 记录边界只能是物理 LF：splitlines() 会在 U+0085/U+2028/U+2029 等合法正文字符处切开记录。
     for line_number, line in enumerate(jsonl_lines(text), 1):
@@ -2281,7 +2291,7 @@ def _compute_routing_from_rows(
                     active_survivors -= 1
                 continue
             try:
-                raw_text = read_text_beneath(lessons_dir, (fname,))
+                raw_text = read_text_beneath(*private_file_parts(lessons_dir / fname))
                 if raw_text is None:
                     if drop_missing:
                         rows.pop(lid, None)
@@ -2328,7 +2338,7 @@ def _list_top_canonical_lessons(lessons_dir: Path) -> list[str]:
     if not lessons_dir.exists():
         return []
     names: list[str] = []
-    with os.scandir(lessons_dir) as entries:
+    with private_scandir(lessons_dir) as entries:
         for entry in entries:
             if entry.name == "archive":
                 continue
@@ -2365,7 +2375,7 @@ def _reconcile_duplicate_active_subjects(
                 continue
             fpath = lessons_dir / fname
             try:
-                raw_text = read_text_beneath(lessons_dir, (fname,))
+                raw_text = read_text_beneath(*private_file_parts(lessons_dir / fname))
                 if raw_text is None:
                     continue
                 rec = _parse_lesson_text(raw_text, fname)
@@ -2388,7 +2398,7 @@ def _reconcile_duplicate_active_subjects(
         for loser, loser_path in loaded[1:]:
             with locked_json_path(loser_path):
                 try:
-                    raw_loser = read_text_beneath(lessons_dir, (loser_path.name,))
+                    raw_loser = read_text_beneath(*private_file_parts(loser_path))
                     if raw_loser is None:
                         continue
                     current = _parse_lesson_text(raw_loser, loser_path.name)
@@ -2428,19 +2438,15 @@ def _archive_lesson_file(
     src_path = lessons_dir / filename
     if not _is_canonical_lesson_filename(filename) or src_path.is_symlink() or not src_path.exists():
         return False, 0
-    path_options = {}
     archive_root = lessons_dir / "archive"
     bucket_dir = archive_root / bucket_name
     if archive_root.is_symlink() or bucket_dir.is_symlink():
         raise NoFollowPathError(f"LESSON_ARCHIVE_SYMLINK_REJECTED: {bucket_dir}")
     bytes_loaded = 0
-    with locked_json_path(src_path, **path_options):
-        if not src_path.exists() or src_path.is_symlink():
-            return False, 0
+    with locked_json_path(src_path), ExitStack() as opened:
         try:
-            raw = read_text_beneath(lessons_dir, (filename,))
-            if raw is None:
-                return False, 0
+            handle = opened.enter_context(os.fdopen(open_private_regular(src_path), "rb"))
+            raw = handle.read().decode("utf-8")
             bytes_loaded = len(raw.encode())
             record = _parse_lesson_text(raw, filename)
         except (FileNotFoundError, OSError, ValueError, NoFollowPathError):
@@ -2463,17 +2469,19 @@ def _archive_lesson_file(
                 stem = filename[:-3]
                 dest_path = bucket_dir / f"{stem}.{uuid.uuid4().hex[:8]}.md"
 
-        def _move_op() -> None:
-            os.replace(src_path, dest_path)
-            os.chmod(dest_path, 0o600)
-            for dpath in (bucket_dir, lessons_dir):
-                dfd = os.open(dpath, os.O_RDONLY)
-                try:
-                    os.fsync(dfd)
-                finally:
-                    os.close(dfd)
-
-        _move_op()
+        with private_directory(lessons_dir) as src, private_directory(bucket_dir) as dst:
+            source = src_path if src is None else filename
+            target = dest_path if dst is None else dest_path.name
+            if not os.path.samestat(os.fstat(handle.fileno()), os.stat(source, dir_fd=src, follow_symlinks=False)):
+                raise NoFollowPathError(f"教训文件已变化，未归档：{filename}")
+            if src is not None:
+                os.fchmod(handle.fileno(), 0o600)
+            else:
+                handle.close()
+            os.replace(source, target, src_dir_fd=src, dst_dir_fd=dst)
+            if dst is not None:
+                os.fsync(dst)
+                os.fsync(src)
     return True, bytes_loaded
 
 
@@ -2491,11 +2499,9 @@ def _count_archive_slice(
     if archive_root.is_symlink():
         return running_tally, True, "", "", 0, True
     try:
-        buckets = sorted(
-            entry.name
-            for entry in os.scandir(archive_root)
-            if _ARCHIVE_BUCKET_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)
-        )
+        with private_scandir(archive_root) as entries:
+            buckets = sorted(entry.name for entry in entries
+                             if _ARCHIVE_BUCKET_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False))
     except OSError:
         return running_tally, True, "", "", 0, True
     pending_buckets = [b for b in buckets if not start_bucket or b >= start_bucket]
@@ -2504,11 +2510,9 @@ def _count_archive_slice(
     for bucket in pending_buckets:
         bucket_path = archive_root / bucket
         try:
-            files = sorted(
-                entry.name
-                for entry in os.scandir(bucket_path)
-                if entry.is_file(follow_symlinks=False) and _is_canonical_lesson_filename(entry.name)
-            )
+            with private_scandir(bucket_path) as entries:
+                files = sorted(entry.name for entry in entries
+                               if entry.is_file(follow_symlinks=False) and _is_canonical_lesson_filename(entry.name))
         except OSError:
             had_error = True
             continue
