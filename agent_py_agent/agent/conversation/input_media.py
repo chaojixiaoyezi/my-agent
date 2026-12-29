@@ -125,6 +125,12 @@ def media_type_for_path(path: Path, declared: str = "") -> str:
     return media_type
 
 
+def _media_path(path: Path) -> Path:
+    """仅固定个人目录以上的部署入口，内部各段仍由私有句柄核验。"""
+    anchor, parts = private_file_parts(path)
+    return anchor.resolve().joinpath(*parts)
+
+
 # LLM: 拷贝和哈希分块进行，临时文件与最终文件同目录并原子替换；引用永远指向导入时的字节，原文件变化不影响重试。
 # 函数用途: 把用户明确选择的本机文件保存到私有附件目录，返回不含二进制的小引用。
 def import_input_media(source: Path, root: Path, *, max_bytes: int = DEFAULT_MEDIA_BYTES,
@@ -136,7 +142,7 @@ def import_input_media(source: Path, root: Path, *, max_bytes: int = DEFAULT_MED
         info = os.fstat(reader.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
             raise InputMediaError(f"附件不是普通文件或超过 {max_bytes // 1024 // 1024} MiB 上限。")
-        stage = root / f".import-{secrets.token_hex(16)}"
+        stage = _media_path(root / f".import-{secrets.token_hex(16)}")
         with _private_parent(stage, ensure_private_dir) as parent:
             temporary = stage if parent is None else stage.name
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
@@ -157,12 +163,12 @@ def import_input_media(source: Path, root: Path, *, max_bytes: int = DEFAULT_MED
                 if not _same_stage(parent, stage, original):
                     raise NoFollowPathError("附件暂存名已变更，未导入，请重新添加。")
                 sha = digest.hexdigest()
-                os.replace(temporary, root / sha if parent is None else sha, src_dir_fd=parent, dst_dir_fd=parent)
+                os.replace(temporary, stage.with_name(sha) if parent is None else sha, src_dir_fd=parent, dst_dir_fd=parent)
             except BaseException:
                 if original is not None and _same_stage(parent, stage, original):
                     os.unlink(temporary, dir_fd=parent)
                 raise
-    return {"path": str(root.absolute() / sha), "sha256": sha,
+    return {"path": str(stage.with_name(sha)), "sha256": sha,
             "media_type": kind, "size_bytes": size, "name": source.name}
 
 
@@ -176,7 +182,7 @@ def import_input_media_bytes(data: bytes, root: Path, *, media_type: str = "imag
     if not str(media_type or "").startswith(("image/", "video/")):
         raise InputMediaError("附件必须是图片或视频。")
     sha = hashlib.sha256(data).hexdigest()
-    destination = root.absolute() / sha
+    destination = _media_path(root / sha)
     if not regular_file_exists_beneath(*private_file_parts(destination)):
         write_private_bytes_file_atomic_unlocked(destination, data)
     return {"path": str(destination), "sha256": sha, "media_type": media_type,
@@ -200,10 +206,9 @@ def validate_input_media(value: object, *, root: Path | None = None,
         path = Path(str(item.get("path") or ""))
         if not re.fullmatch(r"[a-f0-9]{64}", sha) or path.name != sha:
             raise InputMediaError("附件内容标识无效。")
-        if root is not None:
-            if path.parent != root and path.parent.resolve() != root.resolve():
-                raise InputMediaError("附件不属于当前用户。")
-            path = root / sha
+        path = _media_path(path)
+        if root is not None and path != _media_path(root / sha):
+            raise InputMediaError("附件不属于当前用户。")
         if path.is_symlink():
             raise InputMediaError("附件是链接，请重新添加原件。")
         try:
@@ -217,7 +222,7 @@ def validate_input_media(value: object, *, root: Path | None = None,
         total += size
         if total > max_bytes:
             raise InputMediaError(f"单条消息附件总大小超过 {max_bytes // 1024 // 1024} MiB 上限。")
-        result.append({"path": str(path.absolute()), "sha256": sha,
+        result.append({"path": str(path), "sha256": sha,
                        "media_type": media_type_for_path(path, str(item.get("media_type") or "")),
                        "size_bytes": size, "name": str(item.get("name") or sha)})
     return tuple(result)

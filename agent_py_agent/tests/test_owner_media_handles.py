@@ -30,9 +30,11 @@ def test_private_media_reopens_at_owner(home, tmp_path, operation, monkeypatch):
         "bytes": lambda: input_media.import_input_media_bytes(b"media", dest),
         "import": lambda: input_media.import_input_media(source, dest),
     }
-    with pytest.raises(NoFollowPathError, match="链接"):
+    with pytest.raises(NoFollowPathError) as refused:
         actions[operation]()
     assert not (tmp_path / "absent").exists()
+    assert source.read_bytes() == b"media" and (home / "media").is_symlink()
+    assert "链接" in str(refused.value)
 
 
 def test_upload_allows_local_alias_and_rejects_unbound_parent(home, tmp_path, monkeypatch):
@@ -49,3 +51,26 @@ def test_upload_allows_local_alias_and_rejects_unbound_parent(home, tmp_path, mo
     with pytest.raises(NoFollowPathError, match="链接"):
         feishu._upload_feishu(alias / "note.txt", "file", {}, "")
     assert received == [b"text"]
+
+
+@pytest.mark.parametrize("operation", ["bytes", "import", "validate"])
+def test_history_media_survives_removal_of_data_alias(home, tmp_path, operation):
+    folder = input_media.owner_input_media_root(home)
+    original = home / "image.png"
+    original.write_bytes(b"test-media")
+    if operation == "import":
+        ref = input_media.import_input_media(original, folder)
+    else:
+        ref = input_media.import_input_media_bytes(b"test-media", folder, name=original.name)
+    expected = folder.resolve() / ref["sha256"]
+    if operation == "validate":
+        saved = {**ref, "path": str(folder / ref["sha256"])}
+        ref, = input_media.validate_input_media([saved], root=folder)
+    messages = [{"role": "user", "content": input_media.input_media_blocks([ref])},
+                {"role": "assistant", "content": "收到"}]
+    assert input_media.project_input_media(messages, 1024) == messages
+    (tmp_path / "entry").unlink()
+    assert expected.read_bytes() == b"test-media"
+    assert input_media.project_input_media(messages, 1024) == messages
+    assert ref["path"] == str(expected)
+    assert input_media.validate_input_media([ref], root=expected.parent) == (ref,)
