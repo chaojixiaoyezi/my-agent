@@ -1037,55 +1037,31 @@ def terminate_process_tree(
       后续同号 PID 被别的进程复用也不能把它记回 unresolved(2026-09-25 CI 复现)。
     Windows:taskkill /T /F 杀整棵进程树(/T 含子进程,/F 强制)。
     """
-    if pid == os.getpid():
-        return ProcessTerminationReceipt("protected_self", False, None, 0, (pid,), tree_observation_complete=False)
+    def unresolved_root(method: str, count: int, token: str | None = None, *, complete: bool = False):
+        instances = ({"pid": pid, "birth_token": token},) if token else ()
+        return ProcessTerminationReceipt(method, False, None, count, (pid,),
+                                         tree_observation_complete=complete, unresolved_instances=instances)
+
     if pid <= 0:
-        return ProcessTerminationReceipt(
-            "noop", False, None, 0, tree_observation_complete=False,
-        )
-    if expected_birth_token is not None and not expected_birth_token:
-        return ProcessTerminationReceipt(
-            "identity_unavailable", False, None, 0, (pid,), tree_observation_complete=False,
-        )
-    if _IS_WINDOWS:
+        return ProcessTerminationReceipt("noop", False, None, 0, tree_observation_complete=False)
+    if expected_birth_token == "":
+        return unresolved_root("identity_unavailable", 0)
+    if _IS_WINDOWS or pid == os.getpid():
         if expected_birth_token is not None and not _same_process(pid, expected_birth_token):
-            return ProcessTerminationReceipt(
-                "identity_changed", False, None, 0, (pid,), tree_observation_complete=False,
-            )
+            return unresolved_root("identity_changed", 0)
+        if pid == os.getpid():
+            return unresolved_root("protected_self", 0)
         return _terminate_windows_tree(pid, proc, deadline=deadline)
     snapshot, complete = _fresh_process_tree_snapshot(pid)
     if expected_birth_token is not None:
         if not snapshot.get(pid):
-            return ProcessTerminationReceipt(
-                "identity_unavailable",
-                False,
-                None,
-                len(snapshot),
-                (pid,),
-                tree_observation_complete=False,
-                unresolved_instances=({"pid": pid, "birth_token": expected_birth_token},),
-            )
+            return unresolved_root("identity_unavailable", len(snapshot), expected_birth_token)
         try:
             same = _birth_token_matches(pid, expected_birth_token, snapshot[pid])
         except (OSError, subprocess.TimeoutExpired, ValueError):
-            return ProcessTerminationReceipt(
-                "identity_unavailable",
-                False,
-                None,
-                len(snapshot),
-                (pid,),
-                tree_observation_complete=False,
-                unresolved_instances=({"pid": pid, "birth_token": expected_birth_token},),
-            )
+            return unresolved_root("identity_unavailable", len(snapshot), expected_birth_token)
         if not same:
-            return ProcessTerminationReceipt(
-                "identity_changed",
-                False,
-                None,
-                len(snapshot),
-                (pid,),
-                tree_observation_complete=False,
-            )
+            return unresolved_root("identity_changed", len(snapshot))
     if deadline is None and not complete and snapshot.get(pid) and _same_process(pid, snapshot[pid]):
         for _ in range(2):
             time.sleep(0.01)

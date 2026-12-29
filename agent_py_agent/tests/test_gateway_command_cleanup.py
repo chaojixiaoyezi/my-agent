@@ -14,6 +14,7 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.subagents.process_control import terminate_pid_with_escalation
 from agent_py_agent.agent.tooling import process_registry as registry
 from agent_py_agent.cli.gateway_start_command import _spawn_gateway_process
 
@@ -132,3 +133,15 @@ def test_bad_pid_cannot_disable_live_gateway_state(tmp_path, monkeypatch, caplog
         assert command.wait(timeout=5) == -signal.SIGTERM
         assert gateway.poll() is None
         assert "SERVICE_RECORD_UNREADABLE" in caplog.text and "gateway.pid" in caplog.text
+
+
+@pytest.mark.parametrize(("token", "status"), [
+    ("kernel:1:000000", "identity_changed"), ("", "identity_unavailable"), (None, "protected_self"),
+])
+def test_self_protection_respects_birth_evidence_without_claiming_signal(token, status):
+    pid = os.getpid()
+    with patch.object(registry, "_fresh_process_tree_snapshot") as snapshot:
+        result = terminate_pid_with_escalation(pid, expected_birth_token=registry.capture_process_birth_token(pid) if token is None else token)
+    snapshot.assert_not_called()
+    assert result["status"] == status
+    assert not result["exited"] and not result["escalated"]

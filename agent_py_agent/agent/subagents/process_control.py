@@ -112,16 +112,8 @@ def terminate_pid_with_escalation(
         return {"status": "not_alive", "pid": pid}
     from ..tooling.process_registry import terminate_process_tree
 
-    if expected_birth_token is not None:
-        receipt = terminate_process_tree(
-            pid,
-            None,
-            grace_seconds=grace_seconds,
-            expected_birth_token=expected_birth_token,
-        )
-    else:
-        receipt = terminate_process_tree(pid, None, grace_seconds=grace_seconds)
-    if receipt.method in {"identity_changed", "identity_unavailable"}:
+    receipt = terminate_process_tree(pid, None, grace_seconds=grace_seconds, expected_birth_token=expected_birth_token)
+    if receipt.method in {"identity_changed", "identity_unavailable", "protected_self", "protected_gateway"}:
         return {
             "status": receipt.method,
             "pid": pid,
