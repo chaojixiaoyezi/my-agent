@@ -829,10 +829,19 @@ class GatewayHistoryIndex:
 
     def _audit_keys(self, conn, records):
         """白名单键与原历史同事务更新；不形成第二终态权威。"""
-        if records:
-            groups = ",".join(["(?,?,?,?,?,?,?)"] * len(records))
-            conn.execute("INSERT OR REPLACE INTO audit_keys VALUES " + groups,
-                         tuple(value for key, payload in records for value in self._audit_values(key, payload)))
+        if not records:
+            return
+        write = "INSERT OR REPLACE"
+        if len(records) > 1:
+            # 写事务内只查这一批键。全新时整笔失败就回滚，SQLite 不必为替换再留语句日志。
+            marks = ",".join("?" * len(records))
+            prior = conn.execute(f"SELECT 1 FROM audit_keys WHERE request_id IN ({marks}) LIMIT 1",
+                                 tuple(key for key, _ in records)).fetchone()
+            if prior is None:
+                write = "INSERT OR ROLLBACK"
+        groups = ",".join(["(?,?,?,?,?,?,?)"] * len(records))
+        conn.execute(f"{write} INTO audit_keys VALUES " + groups,
+                     tuple(value for key, payload in records for value in self._audit_values(key, payload)))
 
     @staticmethod
     def _audit_values(request_id, payload):

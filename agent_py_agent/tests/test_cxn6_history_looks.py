@@ -100,7 +100,8 @@ def test_audit_once_and_export_by_row(batch, monkeypatch):
             (key, "providers/feishu/users/ou_hist_01", "feishu", 0) if i % 2 else (key, "local/main", "chat", 0)
             for i, key in enumerate(keys)]
         # SQLite 对触发器重复报告原句。不同请求的展开值不同，按完整语句去重。
-        inserts = {s for s in sql if s.startswith("INSERT OR REPLACE INTO audit_keys")}
+        inserts = {s for s in sql if s.startswith("INSERT") and " INTO audit_keys VALUES " in s}
+        replacements = sum("OR REPLACE" in s for s in inserts)
         upgrades = sum("SELECT value FROM meta WHERE key='publish_upgrade_done'" in s for s in sql)
         cleared = [s for s in sql if s.startswith("UPDATE history SET export_pending=0")]
         assert len(cleared) == len(keys)
@@ -116,6 +117,17 @@ def test_audit_once_and_export_by_row(batch, monkeypatch):
         assert int(index._meta(db, "append_seq")) == size + 32
         assert int(index._meta(db, "source_generation")) == generation + 2
         assert db.execute("SELECT COUNT(*) FROM audit_keys WHERE thread_id='thread-2'").fetchone()[0] == 2
+        # 一份孤立的旧审计键就足以让整批走原来的替换语义。只看 history 的命中不足以判定。
+        db.execute("INSERT INTO audit_keys VALUES (?,'old','old',1,'done','','')", (_request_id(45),))
+    with kept_files.transaction(index.paths.root):
+        for number in range(32, 64):
+            _hold(index, number)
+    index.take()
+    with index.connection() as db:
+        assert int(index._meta(db, "source_generation")) == generation + 3
+        assert int(index._meta(db, "append_seq")) == size + 64
+        row = db.execute("SELECT owner_id,channel FROM audit_keys WHERE request_id=?", (_request_id(45),)).fetchone()
+        assert tuple(row) == ("providers/feishu/users/ou_hist_01", "feishu")
     assert not _waiting(index)
-    print(size, "审计写句、旧版上界、导出二级索引", len(inserts), upgrades, searches)
-    assert (len(inserts), upgrades, searches) == (1, 0, 0)
+    print(size, "审计写句、旧版上界、导出二级索引、无冲突替换", len(inserts), upgrades, searches, replacements)
+    assert (len(inserts), upgrades, searches, replacements) == (1, 0, 0, 0)
