@@ -27,6 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from ....common.cleanup_calendar import DAY_SECONDS
 from ....contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
 from ....conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS
 from ....observability import health_metrics
@@ -576,6 +577,8 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     # run_id -> 本 run 自身失败终态投影出的会话关联状态；其余门全部放行后才在启动前 CAS 重开。
     reopen: dict[str, str] = {}
     closed = []
+    # 运行结束后一天内仍可能补报，此时只拦重派，保留复检资格。
+    closed_before = time.time() - DAY_SECONDS
     waiting = 0
     for task in tasks:
         decision = decisions.get(str(getattr(task, "id", "") or ""))
@@ -584,7 +587,8 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
         if not decision.allowed:
             closed_status = _own_failure_link_status(task, decision)
             if not closed_status:
-                if task.id in stamps and decision.reason in {"parent_link_closed", "run_link_closed"}:
+                if (task.id in stamps and decision.reason in {"parent_link_closed", "run_link_closed"}
+                        and 0 < task.ended_at < closed_before):
                     closed.append((task.id, stamps[task.id]))
                 continue
             reopen[str(task.id)] = closed_status

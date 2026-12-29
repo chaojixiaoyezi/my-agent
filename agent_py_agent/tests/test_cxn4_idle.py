@@ -42,9 +42,11 @@ def scale(request, monkeypatch):
     return request.param
 
 
-def test_closed_supply(tmp_path, kind, scale, monkeypatch):
+@pytest.mark.parametrize("age", [pytest.param(3600, id="one-hour"), pytest.param(86400, id="exactly-one-day")])
+def test_closed_supply(tmp_path, kind, scale, age, monkeypatch):
     agent, manager, store, _, task = _scoped_failed_run(
         tmp_path, channel="tui" if kind == "main" else "feishu", parent_status="cancelled", limit=6)
+    task = manager.mutate(task.id, lambda row: setattr(row, "ended_at", time.time()))
     monkeypatch.setattr(model_profiles, "model_catalog_generation", lambda _: "same")
     starts, parent = [], task.attributes["conversation_task_id"]
     bg, start = _fake_start(manager, starts)
@@ -65,6 +67,12 @@ def test_closed_supply(tmp_path, kind, scale, monkeypatch):
             index._write_projection(db, index._prepare_projection(replace(task, id=key, root_id=key)), watch=False)
     report, run = manager.persistence.supply_failures_report, sweep.redispatch_provider_supply_failures
     assert len(report().runs) == 126 * scale
+    # 父任务虽已关闭，最近一天内结束的运行仍可能补报结果。
+    now = task.ended_at + age
+    monkeypatch.setattr(sweep, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
+    assert not run(agent)["provider_supply_waiting"]
+    assert len(report().runs) == 126 * scale and not starts
+    now = task.ended_at + 86401
     assert not run(agent)["provider_supply_waiting"]
     with patch.object(manager.persistence, "list_runs_by_ids_report", wraps=manager.persistence.list_runs_by_ids_report) as load:
         assert not run(agent)["provider_supply_waiting"]
