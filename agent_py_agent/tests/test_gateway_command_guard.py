@@ -62,3 +62,29 @@ def test_command_may_check_offline_package_but_cannot_start_installer(tmp_path, 
         assert parser.main(args) != 0
         assert install.call_count == 1
         assert "终端" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("logs", [True, False])
+def test_allowed_command_builds_parser_once_and_observes_changes(logs, tmp_path, monkeypatch, capsys):
+    cfg, service = tmp_path / "agent.yaml", tmp_path / "service"
+    service.mkdir()
+    cfg.write_text(f'model_backend: echo\ngateway_workspace: "{service}"\n')
+    monkeypatch.setenv("MY_AGENT_COMMAND", "1")
+    args = ["gateway", "logs", "--lines", "1"] if logs else ["update", "--package", "absent.run", "--check"]
+
+    def invoke(index):
+        (service / "gateway.log").write_text(f"记录 {index}\n")
+        assert parser.main(["--config", str(cfg), *args]) == (0 if logs else 1)
+        assert (f"记录 {index}" if logs else "离线包不存在") in capsys.readouterr().out
+
+    invoke(-1)
+    for n in (1, 10):
+        with patch.object(parser, "build_parser", wraps=parser.build_parser) as build:
+            for index in range(n):
+                invoke(index)
+        assert build.call_count == n
+
+    # 能读配置的操作仍须观察最新内容，保护操作在配置不可读时仍给同一句指引。
+    cfg.unlink()
+    assert parser.main(["--config", str(cfg), "gateway", "restart"]) == 2
+    assert "restart_gateway" in capsys.readouterr().err
