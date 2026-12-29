@@ -738,6 +738,9 @@ class _SchedulerJobOperations:
                 require_current_monitor(normalized)
                 from .monitor_state import next_alias
                 normalized["alias"] = self.due_index.allocate_job_alias() if self.due_index is not None else next_alias(store)
+                if (self._history_source_seen and not store["jobs"] and not store["runs"]
+                        and self._fast_store_stat_signature() is None):
+                    self._reset_history_for_new_store()
                 store["jobs"][str(normalized["job_id"])] = normalized
                 self._write_store_unlocked(store, admission, source_changed_job_ids=(normalized['job_id'],))
         return deepcopy(normalized), False
@@ -4300,6 +4303,21 @@ class _SchedulerStoreSupport:
 
     def _tick_history_is_new(self):
         return self._tick_history_info() is None
+
+    def _reset_history_for_new_store(self):
+        """首笔建账持有原写锁。账本和历史同时消失时才结束上一代的核验。"""
+        try:
+            self.history_path.lstat()
+        except FileNotFoundError:  # absent: 新账没有旧运行，旧目录的终态证明不再适用。
+            with self._store_payload_cache_lock:
+                self._history_source_seen = False
+                self._history_maintenance_complete = None
+                self._recovery_history_absent = None
+                self._history_prefixes.clear()
+            _LOGGER.warning("SCHEDULER_HISTORY_SOURCE_MISSING owner=%s path=%s action=new_store",
+                            self.owner["id"], self.history_path)
+        except OSError as exc:
+            raise _history_read_error(exc) from exc
 
     def _tick_history_info(self):
         try:

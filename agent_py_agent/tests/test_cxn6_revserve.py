@@ -203,7 +203,6 @@ def test_resume_through_linked_data_root(tmp_path, channel):
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="监控目录移走后，新建监控一直等旧目录的历史证明")
 def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel):
     base = ensure_my_agent_home(tmp_path.resolve() / "home")
     who = OwnerIdentity.local_main() if channel == "local" else OwnerIdentity.provider_user("feishu", "ou_monitor")
@@ -216,9 +215,9 @@ def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel
                                    owner_id=home.owner_id, conversation_store=store)
         return SchedulerService(repo, conversation_store=store, monitor_jitter_window_seconds=0)
 
-    def publish(service):
+    def publish(service, now=1010):
         for _ in range(16):
-            service.prepare_tick_slice(now=1010, deadline=time.monotonic() + 1, limit=16, direct_history=True)
+            service.prepare_tick_slice(now=now, deadline=time.monotonic() + 1, limit=16, direct_history=True)
             if store.wakes.pending():
                 break
         return [wake.metadata["scheduler_job_id"] for wake in store.wakes.pending()]
@@ -241,6 +240,19 @@ def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel
     if not published and publish(open_service()) != [second["job_id"]]:
         pytest.fail("重开后同一到期记录也未发出")
     assert published == [second["job_id"]]
+    signal, = store.wakes.pending()
+    claim = service.claim_wake(signal, lease_seconds=60, now=1011).claim
+    service.finish(claim, status="done", response="完成", delivery_status="sent", now=1012)
+    store.wakes.mark_handled(signal.wake_signal_id, now=1013)
+
+    # 仅移走历史时，旧账中已排队的运行仍须等原来的终态核验。
+    third = _create(service.repository, thread, name="third")
+    service.repository.reserve_due_runs(now=1014)
+    history = service.repository.history_path
+    saved = history.rename(tmp_path / "saved-history")
+    assert not publish(service, 1015)
+    saved.rename(history)
+    assert publish(service, 1016) == [third["job_id"]]
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="项目原地留链接后，旧会话拒绝同一目录上的下一次新受理")
