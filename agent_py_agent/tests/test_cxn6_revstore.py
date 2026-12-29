@@ -82,8 +82,6 @@ def test_display_after_export(owner):
     assert restored == pages
 
 
-@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="旧监控缺件"),
-                   reason="旧监控静置满 30 天后打包，导回却跳过了没有新标记的任务和历史成员")
 def test_old_monitor_after_export(owner):
     now = int(time.time()) + 2 * 3600
     recent, aged = (monitor._run(owner, n) for n in range(2))

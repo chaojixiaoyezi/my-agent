@@ -263,8 +263,8 @@ def task_pairs(db, root, owner, after):
     for key in _keys(records, after):
         revision = _latest(records, key)
         link = load_strict_json(read_segment(records, key, revision)[0])
-        # 调度建链也带同一打包标记，但没有前台晋升绑定的任务路径。
-        if link.get('pack_origin') != TASK_LINK_PACK_ORIGIN or not link.get('task_path'):
+        # 旧版写的记录没有标记，退回时要连同历史成员交还。带标记的仍只导回前台晋升的记录。
+        if 'pack_origin' in link and (link['pack_origin'] != TASK_LINK_PACK_ORIGIN or not link.get('task_path')):
             continue
         task, thread = link['task_id'], link['thread_id']
         path = root / key

@@ -5,15 +5,14 @@
 先在线程 JSON 锁内核 inode 删成员 → 再借原转场锁、持记录 JSON 锁核 inode 删记录，最后删它的 JSON 锁。
 先删成员：中途崩溃只会留下“记录在、成员已打包”，1208/1117 的 heal 只把“成员在、记录缺”的当幽灵，不会误删。
 
-除本版首次建链时写入打包标记的记录外，还接收旧版调度用运行号直接建的根链接，静置满 30 天才收：打包后旧版看不到，
-留着近 30 天的原件，随时退回旧版都列得出、读得回。
+除本版首次建链时写入打包标记的记录外，还接收旧版调度用运行号直接建的根链接，静置满 30 天才收。
 会话库有两处：户级 conversations/，和真实运行实际写的
 workspace/runtime/workspaces/<scope>/conversations/ 工作区会话库；两处同一套规则，月段键是相对户根的原路径。结算证明复用运行工作区锁退役的同一组既有事实：链接已
 关闭且静置满宽限、不在活动集、控制面执行态不含它、无待投 guidance/wake、调度库没有它的活动运行或待停。
 
 读者：记录缺失或只有零字节时读同一相对路径最近发表的打包修订；打包件读不了抛 OSError，不当缺失。迟到写先在
 原 JSON 锁内把打包原字节放回原名（新 mtime，宽限内不会再被打包），再走原写口；新散件为准，字段不丢。
-回退时把前台晋升的记录和成员成对导回。调度建链的监控记录仍不导回。
+回退时把旧版写的记录和前台晋升的记录各自连同历史成员成对导回。
 """
 from __future__ import annotations
 
@@ -67,7 +66,7 @@ _TASK_RECORD_PACK_PAGE_ENTRIES = 256
 # 监控任务记录打包单页发现阶段的墙钟预算（毫秒）；用尽即不再取新候选。
 _TASK_RECORD_PACK_PAGE_MS = 40
 # 旧版写的监控任务记录，最后一次改动满这么久才打包；没满的留原件，旧版照常列出和读回。
-_OLD_RECORD_KEPT_SECONDS = 30 * 86_400  # measured: 12-27 逐对导回一对要 0.17 秒，几万对会让退回停服几小时，所以只收久远的、不导回
+_OLD_RECORD_KEPT_SECONDS = 30 * 86_400  # measured: 12-27 逐对导回一对要 0.17 秒，近 30 天保留原件以减少停服导回量
 _TASKS = ("conversations", "tasks")
 _HISTORY = ("conversations", "threads", "task_history")
 _WORKSPACE_STORES = ("workspace", "runtime", "workspaces")
