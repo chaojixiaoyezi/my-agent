@@ -35,7 +35,7 @@ from .nofollow_fs import (
     open_private_directory,
     open_private_lock_at_path_tightened,
     open_private_regular,
-    private_root_for,
+    private_directory,
     read_bytes_beneath,
 )
 from .value_parsing import decode_json_document
@@ -92,45 +92,8 @@ def _write_all_bytes(descriptor: int, data: bytes) -> None:
         view = view[written:]
 
 
-# 函数用途: 补齐私有文件所在的文件夹；个人目录里从这个人的目录起逐级不跟链接，别处照旧。
-def _ensure_private_parent(ensure_parent: Callable, parent: Path) -> None:
-    home = private_root_for(parent)
-    if home is None:
-        ensure_parent(parent)
-        return
-    ensure_parent(home.parent)
-    ensure_parent(parent, canonical_root=home.parent)
-
-
 def _private_parent(path: Path, ensure_parent: Callable | None = None):
     return private_directory(path.parent, ensure_parent)
-
-
-@contextmanager
-def private_scandir(directory: Path):
-    with private_directory(directory) as fd, os.scandir(directory if fd is None else fd) as entries:
-        yield entries
-
-
-@contextmanager
-def private_directory(directory: Path, ensure_parent: Callable | None = None):
-    folder = Path(os.path.abspath(directory))
-    if os.name == "nt":
-        if ensure_parent is not None and not folder.exists():
-            _ensure_private_parent(ensure_parent, folder)
-        yield None
-        return
-    try:
-        parent = open_private_directory(folder)
-    except FileNotFoundError:  # absent: 文件夹还没建，只有允许建的写入口才补齐。
-        if ensure_parent is None:
-            raise
-        _ensure_private_parent(ensure_parent, folder)
-        parent = open_private_directory(folder)
-    try:
-        yield parent
-    finally:
-        os.close(parent)
 
 
 def _same_stage(parent, tmp, original) -> bool:
@@ -1933,7 +1896,7 @@ def workspace_pin_commit(owner: Path, expected: bytes | None):
 
 __all__ = [
     "JsonObjectReadReport", "JsonlObjectsReadReport", "PrivateDirectoryChainResult",
-    "appended_file_stat", "private_directory", "private_scandir",
+    "appended_file_stat",
     "append_private_jsonl_capped",
     "append_private_jsonl_records", "append_private_jsonl_records_unlocked",
     "append_private_text", "append_private_text_unlocked", "check_io_deadline",

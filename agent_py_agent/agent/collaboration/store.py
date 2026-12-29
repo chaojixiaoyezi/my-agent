@@ -23,12 +23,12 @@ from ..common import step_looks
 from ..common.json_io import (
     append_private_jsonl_records,
     locked_json_path,
-    private_scandir,
 )
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
     private_file_parts,
+    private_scandir,
     private_tree,
     read_bytes_beneath,
 )

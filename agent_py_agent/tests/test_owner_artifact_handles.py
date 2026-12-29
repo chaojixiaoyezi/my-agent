@@ -66,3 +66,18 @@ def test_optional_copy_and_verifier_share_regular_file_rule(home):
     assert matching.file_state(path).sha256 == digest
     assert matching._json_document(path) == {"id": 1}
     assert pack_verifier_runner._file_sha256(path) == digest
+
+
+def test_originals_manifest_uses_a_private_name(home):
+    folder = home / "task/data/pack_verification"
+    folder.mkdir(parents=True)
+    manifest = folder / originals.ORIGINALS_MANIFEST
+    original = folder / "previous"
+    original.write_bytes(b'{"files":[]}')
+    manifest.symlink_to(original)
+    assert originals.load_task_originals(folder) is None
+    assert not originals._write_private(manifest, b'{"files":[]}')
+    assert manifest.is_symlink()
+    manifest.unlink()
+    assert originals._write_private(manifest, b'{"files":[]}')
+    assert originals.load_task_originals(folder) == {}

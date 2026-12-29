@@ -247,6 +247,43 @@ def private_root_for(target: Path) -> Path | None:
     return next((root for root in _PRIVATE_TREES.get() if target.is_relative_to(root)), None)
 
 
+# 函数用途: 补齐私有文件所在的文件夹；个人目录里从这个人的目录起逐级不跟链接，别处照旧。
+def _ensure_private_parent(ensure_parent: Callable, parent: Path) -> None:
+    home = private_root_for(parent)
+    if home is None:
+        ensure_parent(parent)
+        return
+    ensure_parent(home.parent)
+    ensure_parent(parent, canonical_root=home.parent)
+
+
+@contextmanager
+def private_scandir(directory: Path):
+    with private_directory(directory) as fd, os.scandir(directory if fd is None else fd) as entries:
+        yield entries
+
+
+@contextmanager
+def private_directory(directory: Path, ensure_parent: Callable | None = None):
+    folder = Path(os.path.abspath(directory))
+    if os.name == "nt":
+        if ensure_parent is not None and not folder.exists():
+            _ensure_private_parent(ensure_parent, folder)
+        yield None
+        return
+    try:
+        parent = open_private_directory(folder)
+    except FileNotFoundError:  # absent: 文件夹还没建，只有允许建的写入口才补齐。
+        if ensure_parent is None:
+            raise
+        _ensure_private_parent(ensure_parent, folder)
+        parent = open_private_directory(folder)
+    try:
+        yield parent
+    finally:
+        os.close(parent)
+
+
 def private_file_parts(path: Path) -> tuple[Path, tuple[str, ...]]:
     """受管文件从个人目录入口开始核对，入口以上保留部署时的链接。"""
     target = path.absolute()
@@ -1786,7 +1823,8 @@ __all__ = [
     "open_directory_beneath",
     "open_private_directory",
     "private_tree",
-    "private_root_for",
+    "private_directory",
+    "private_scandir",
     "open_private_observed",
     "private_file_parts",
     "private_file_digest",

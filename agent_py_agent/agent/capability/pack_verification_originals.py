@@ -16,8 +16,12 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..common.json_io import read_private_text, write_private_bytes_file_atomic_unlocked
-from ..common.nofollow_fs import private_file_parts, read_bytes_beneath
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    private_file_parts,
+    read_bytes_beneath,
+    write_bytes_atomic_beneath,
+)
 from .pack_verification_matching import WorkspaceScan, file_matches
 
 INPUT_POLICY_PRESERVE_ORIGINALS = "preserve_originals"
@@ -50,7 +54,8 @@ class OriginalFile:
 # 函数用途: 读出本任务的原件清单（没有清单时返回 None，表示还没记过）。
 def load_task_originals(pack_root: Path) -> dict[str, OriginalFile] | None:
     try:
-        payload = json.loads(read_private_text(Path(pack_root) / ORIGINALS_MANIFEST))
+        raw = read_bytes_beneath(*private_file_parts(Path(pack_root) / ORIGINALS_MANIFEST))
+        payload = json.loads(raw) if raw is not None else None
     except (OSError, ValueError):
         return None
     rows = payload.get("files") if isinstance(payload, dict) else None
@@ -124,7 +129,9 @@ def _store_copy(source: Path, pack_root: Path, sha256: str) -> bool:
 # 函数用途: 以 600 权限原子写一个文件（目录 700）；失败返回 False。
 def _write_private(path: Path, data: bytes) -> bool:
     try:
-        write_private_bytes_file_atomic_unlocked(path, data, durable=False)
+        root, parts = private_file_parts(path)
+        ensure_private_dir(root)
+        write_bytes_atomic_beneath(root, parts, data, durable=False)
     except OSError as exc:  # keep: 只省略这个原件副本或清单，保留任务和源文件。
         logging.getLogger(__name__).warning("ORIGINAL_WRITE_FAILED 未保存 %s：%s", path, exc)
         return False

@@ -14,12 +14,13 @@ from sqlite3 import OperationalError
 
 from ..common import cache_freshness, nofollow_fs, step_looks
 from ..common.cache_freshness import cache_stat_signature, wal_stat_signature
-from ..common.json_io import check_io_deadline, locked_json_path, private_scandir
+from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
     open_readonly_file_beneath,
     private_file_parts,
+    private_scandir,
     private_tree,
     tighten_private_dir,
 )

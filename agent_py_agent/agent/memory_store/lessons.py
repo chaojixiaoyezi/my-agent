@@ -26,8 +26,6 @@ logger = logging.getLogger(__name__)
 from ..common.json_io import (
     jsonl_lines,
     locked_json_path,
-    private_directory,
-    private_scandir,
     read_private_text,
     write_private_text_file_atomic_unlocked,
 )
@@ -37,7 +35,9 @@ from ..common.nofollow_fs import (
     inspect_file_snapshot_beneath,
     list_names_beneath,
     open_private_regular,
+    private_directory,
     private_file_parts,
+    private_scandir,
     read_bytes_snapshot_beneath,
     read_text_beneath,
 )

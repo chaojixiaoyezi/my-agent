@@ -12,10 +12,9 @@ from typing import Any
 
 from ..common.json_io import (
     _read_raw_file_bytes,
-    private_directory,
     write_private_text_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.nofollow_fs import ensure_private_dir, private_directory
 from ..common.path_segments import safe_path_segment
 from ..io.verified_read_cache import resolve_directory_cached
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS

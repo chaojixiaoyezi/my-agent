@@ -5,8 +5,12 @@ from itertools import islice
 from pathlib import Path
 from typing import Any
 
-from ..common.json_io import private_scandir
-from ..common.nofollow_fs import NoFollowPathError, open_user_binary, resolve_owner_path
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    open_user_binary,
+    private_scandir,
+    resolve_owner_path,
+)
 from .artifact_integrity import ArtifactIntegrityDecision, ArtifactIntegrityIssue
 
 _WEB_ASSET_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".mjs", ".cjs"})
