@@ -188,6 +188,7 @@ class _PinSources(UserDict):
 class _ThreadPins:
     """临时页只保存本代引用。旧发布仍在使用时，不能跟随后续扫描一起换代。"""
     def __init__(self):
+        self.retired = False
         self.db = sqlite3.connect("", check_same_thread=False)
         weakref.finalize(self, self.db.close)
         self.db.execute("CREATE TABLE pins(kind INTEGER, value BLOB, PRIMARY KEY(kind,value)) WITHOUT ROWID")
@@ -1129,6 +1130,14 @@ def _register_removed(snapshot, path, member):
     old = snapshot.sources.get(path)
     if old is None and member is not None:
         parent = snapshot.sources.get(path.parent)
+        unit = snapshot.units.get(("dir", path.parent))
+        if parent and unit and isinstance(unit.extra, _ThreadPins):
+            stamp = parent[0]
+            # 只接受动作前同代且恰好删除一行。并发增改仍会使下一次实查失配。
+            if stamp[3][0] == member[1]:
+                snapshot.sources[path.parent] = ((*stamp[:3], (member[1] + 1, stamp[3][1]), 0, 0), None)
+                unit.extra.retired = True
+            return
         # 混合inventory目录只计相关成员、线程目录只计.json成员：不计入摘要的成员不登记，保持原代次门。
         if (parent is None or parent[0] is None or parent[1] is None or not stat.S_ISDIR(parent[0][2])
                 or path.parent in snapshot.inventory
@@ -1251,6 +1260,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def __init__(self, context):
         super().__init__(context.home, context.conversation_roots, context.now, current_retention_pins,
                          config=context.config)
+        from ..user_space import kept_files
+
+        self.kept_files = kept_files
         self.sources = _PinSources()
         self.thread_directories = {root / "threads" for root in self.roots}
         self.checkpoint = Path(context.home.owner_compact_dir) / "conversations"
@@ -1358,33 +1370,16 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     self.contents["bytes"] = 0
                     for key in ("digest_bytes", "verified", "recheck"):
                         self.contents[key].clear()
-                    self.queued_actions.clear()
                     self.candidate_index = None
-                    self.candidate_actions.clear()
-                    self.candidate_errors.clear()
-                    self.post_scopes.clear()
-                    self.pacing_invalidations.clear()
-                    self.pacing_directories.clear()
-                    self.pacing_files.clear()
-                    self.removed_roots.clear()
-                    self.directory_removals.clear()
-                    self.directory_additions.clear()
-                    self.trash_additions.clear()
-                    self.journal_appends.clear()
-                    self.trash_tombstones.clear()
-                    self.metadata_checks.clear()
-                    self.verified_leaves.clear()
-                    self.source_children.clear()
-                    self.task_state_parents.clear()
-                    self.retry_units.clear()
-                    self.thread_directories.clear()
-                    self.index_revisions.clear()
-                    self.units.clear()
-                    self.source_units.clear()
-                    self.retired.clear()
-                    self.pin_roots.clear()
-                    self.pin_ancestors.clear()
-                    self.inventory.clear()
+                    for group in (
+                        self.queued_actions, self.candidate_actions, self.candidate_errors, self.post_scopes,
+                        self.pacing_invalidations, self.pacing_directories, self.pacing_files, self.removed_roots,
+                        self.directory_removals, self.directory_additions, self.trash_additions, self.journal_appends,
+                        self.trash_tombstones, self.metadata_checks, self.verified_leaves, self.source_children,
+                        self.task_state_parents, self.retry_units, self.thread_directories, self.index_revisions,
+                        self.units, self.source_units, self.retired, self.pin_roots, self.pin_ancestors, self.inventory,
+                    ):
+                        group.clear()
                     self.reading_unit = self.assembled = None
 
     def _current(self, errors, *, target=None):
@@ -1453,8 +1448,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             try:
                 parent_mode = parent.stat(follow_symlinks=False).st_mode
             except FileNotFoundError:
-                from ..user_space import kept_files
-                if kept_files.active_ref(path) is not None or kept_files.active_dir(path) is not None:
+                if self.kept_files.active_ref(path) is not None or self.kept_files.active_dir(path) is not None:
                     continue
                 raise
             if not stat.S_ISDIR(parent_mode):
@@ -1463,14 +1457,17 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 confirmed.add(parent)
 
     def _stamp(self, path):
-        from ..user_space import kept_files
-
-        if path in self.thread_directories and (managed := kept_files.active_dir(path)):
+        if path.parent in self.thread_directories and self.kept_files.active_ref(path):
+            try:
+                return reference_pins._metadata_stamp(replace(self.kept_files.stat(path), st_mtime_ns=0))
+            except FileNotFoundError:  # absent: 会话回收后，已移走的叶代次为空。
+                return None
+        if path in self.thread_directories and (managed := self.kept_files.active_dir(path)):
             root, family = managed
-            kept_files.verify_directory_path(root, path)
+            self.kept_files.verify_directory_path(root, path)
             # 不能从只读探针借用本拍早先的变更号。库被换掉、新增和原地改写都要重新证明。
-            info = kept_files.db_path_for_root(root, family.scope).lstat()
-            with kept_files.read_leaf(root, family.scope) as db:
+            info = self.kept_files.db_path_for_root(root, family.scope).lstat()
+            with self.kept_files.read_leaf(root, family.scope) as db:
                 row = db.execute("SELECT changes,switched_ns FROM kept_families WHERE family=? AND enabled=1",
                                  (family.name,)).fetchone()
             if row is None:
@@ -1616,6 +1613,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             self._remember_scope(path, scope)
 
     def _read(self, path):
+        if path.parent in self.thread_directories and self.kept_files.active_ref(path):
+            return (yield from self._kept_thread_body(path))
         chunks = []
         for raw in self._chunks(path):
             chunks.append(raw)
@@ -1884,6 +1883,16 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def _directory_members(self, path, stamp, *, verifying=False):
         from ..user_space.directory_paging import _native_directory_supported, directory_page
 
+        if path in self.thread_directories and isinstance(stamp[3], tuple):
+            names, complete = _kept_directory_page(path, "*.json", after="", limit=RETENTION_SCAN_SLICE_ENTRIES)
+            if not complete:
+                raise _PinReadChanged(11, "thread directory grew past one page", str(path))
+            try:
+                for name in names:
+                    yield name, replace(self.kept_files.stat(path / name), st_mtime_ns=0)
+            except FileNotFoundError as exc:
+                raise _PinReadChanged(11, "thread disappeared during listing", str(path)) from exc
+            return
         filtered = path != self.workspace_inventory and self._filter_inventory(path)
         if _native_directory_supported():
             cursor, complete = {}, False
@@ -1948,22 +1957,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             self._remember_scope(path, "settled")
         elif stamp is not None:
             if stat.S_ISDIR(stamp[2]):
-                # 复列与单元列目录同一同步上限：整页取满，上限内整份复列只计末尾一个条目；超出上限的成员恢复逐个计量。
-                # 按成员跨切片复列时，活跃 owner 的目录在片间必然变化，核验永远走不完。
-                members = 0
-                with closing(self._entries(path, verifying=True)) as stream:
-                    while True:
-                        self.full_pages = True
-                        try:
-                            member, _directory = next(stream)
-                        except StopIteration:
-                            break
-                        finally:
-                            self.full_pages = False
-                        if members >= _PIN_DIRECTORY_SYNC_LIST_MEMBERS:
-                            yield 1
-                        if member is not None:
-                            members += 1
+                yield from self._listing(path, verifying=True)
             else:
                 for _ in self._chunks(path, verifying=True):
                     yield 1
@@ -2221,10 +2215,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             paths = (tuple(base / "work/state.json" for base in unit.primary) if unit.kind == "task"
                      else dict.fromkeys((*unit.primary, *unit.observed)))
             for path in paths:
-                from ..user_space import kept_files
-                if kept_files.active_ref(path) is not None:
+                if self.kept_files.active_ref(path) is not None:
                     try:
-                        st = kept_files.stat(path)
+                        st = self.kept_files.stat(path)
                     except FileNotFoundError:  # absent: kept_files 中热源已删除时按缺失跳过
                         continue
                     newest = max(newest, st.st_mtime_ns)
@@ -2560,7 +2553,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def _seed(self, seed):
         for key, unit in seed.units.items():
             state = unit.state
-            if state not in ("valid", "hot"):
+            if state not in ("valid", "hot") or isinstance(unit.extra, _ThreadPins) and unit.extra.retired:
                 continue
             aged = (unit.read_now is None or self.now < unit.read_now
                     or (self.now - unit.read_now).total_seconds() >= _DAY_SECONDS)
@@ -2587,10 +2580,6 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 copy.paths.add(path)
                 self.source_units[path] = (*self.source_units.get(path, ()), key)
         self.last_change = seed.last_change
-        self.pacing_invalidations.update(
-            (key, source) for key, source in seed.pacing_invalidations.items()
-            if key in self.units and self.units[key].state in ("stale", "hot")
-        )
         self.pacing_invalidations = {
             key: source for key, source in seed.pacing_invalidations.items()
             if key in self.units and self.units[key].state in ("stale", "hot")
@@ -3060,13 +3049,14 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     # LLM: 同步上限内整页列完只计一个条目，代次仍逐页与列完后核对；超出上限的成员恢复逐个计量，可跨切片。
     #   满页长只在同步取下一成员期间生效，交还预算前复位；列目录方法签名不变。
     # 函数用途: 读取目录单元的成员表。
-    def _listing(self, path):
-        from ..user_space import kept_files
-
-        if path in self.thread_directories and kept_files.active_dir(path):
-            return (yield from self._kept_threads(path))
-        members = []
-        with closing(self._entries(path)) as stream:
+    def _listing(self, path, *, verifying=False):
+        # 一页内沿用逐叶复核，跨页才把目录代次作为引用单元。
+        if not verifying and path in self.thread_directories and self.kept_files.active_dir(path):
+            self._check_parents(path)
+            if not _kept_directory_page(path, "*.json", after="", limit=RETENTION_SCAN_SLICE_ENTRIES)[1]:
+                return (yield from self._kept_threads(path))
+        members, count = [], 0
+        with closing(self._entries(path, verifying=verifying)) as stream:
             while True:
                 self.full_pages = True
                 try:
@@ -3075,11 +3065,14 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     break
                 finally:
                     self.full_pages = False
-                if len(members) >= _PIN_DIRECTORY_SYNC_LIST_MEMBERS:
+                if count >= _PIN_DIRECTORY_SYNC_LIST_MEMBERS:
                     yield 1
                 if member is not None:
-                    members.append((member if directory else _PinLeaf(path, member.name), directory))
-        yield 1
+                    count += 1
+                    if not verifying:
+                        members.append((member if directory else _PinLeaf(path, member.name), directory))
+        if not verifying:
+            yield 1
         return tuple(members)
 
     def _curator_tree(self, directory):
@@ -3247,9 +3240,24 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             raise _PinReadChanged(11, "completed task children changed", str(agents))
         pins.completed_task_children[base] = (generation, frozenset(children))
 
-    def _kept_threads(self, directory):
-        from ..user_space import kept_files
+    def _kept_thread_body(self, path):
+        found = self.kept_files.read_with_stat(path)
+        if found is None:
+            raise _PinReadChanged(11, "thread disappeared during scan", str(path))
+        raw, info = found
+        remaining = info.st_size
+        while remaining:
+            size = min(remaining, self.budget.max_bytes - self.budget.size)
+            self.budget.charge(size=size)
+            remaining -= size
+            if remaining:
+                yield
+        if self.reading_unit.kind == "thread":
+            self._remember(path, reference_pins._metadata_stamp(replace(info, st_mtime_ns=0)), None)
+            self.post_scopes[path] = "settled"
+        return raw
 
+    def _kept_threads(self, directory):
         self._check_parents(directory)
         stamp = self._stamp(directory)
         table = None
@@ -3259,7 +3267,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             source = hashlib.sha256(json.dumps((self.page_epoch, str(directory), stamp, after)).encode()).digest()
             saved = None
             if self.page_epoch != self.token:
-                with kept_files.read_leaf(pins.home, "user") as db:
+                with self.kept_files.read_leaf(pins.home, "user") as db:
                     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='retention_pin_steps'").fetchone():
                         saved = db.execute("SELECT digest,page FROM retention_pin_steps WHERE slot=? AND source=?",
                                            (self.page_slot, source)).fetchone()
@@ -3280,17 +3288,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 checkpoints = []
                 for name in names:
                     path = directory / name
-                    found = kept_files.read_with_stat(path)
-                    if found is None:
-                        raise _PinReadChanged(11, "thread disappeared during scan", str(path))
-                    raw, info = found
-                    remaining = info.st_size
-                    while remaining:
-                        size = min(remaining, self.budget.max_bytes - self.budget.size)
-                        self.budget.charge(size=size)
-                        remaining -= size
-                        if remaining:
-                            yield 0
+                    raw = yield from self._kept_thread_body(path)
                     seen += 1
                     self._remember_directory_position(directory, False, seen)
                     if thread_id := (yield from self._thread_row(pins, path, json.loads(raw.decode("utf-8")))):

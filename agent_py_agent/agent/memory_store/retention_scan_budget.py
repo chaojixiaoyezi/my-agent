@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 from ..settings.defaults import (
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
@@ -85,13 +86,6 @@ class _LoadedCursor(dict):
 
 
 # 只在原游标提交门内落本片完成的页。计划预览和执行复查都不写个人库。
-@dataclass
-class _PinPages:
-    root: Path
-    rows: list
-    retire: bool = False
-
-
 pin_pages = ContextVar("pin_pages", default=None)
 
 
@@ -100,7 +94,8 @@ def cursor_pass(home):
     from ..user_space import CoreStateIO
 
     path = Path(home.owner_data_dir) / "retention_scan_cursor.json"
-    with CoreStateIO.cursor.scope(path) as scope, pin_pages.set(_PinPages(Path(home.owner_home_dir), [])):
+    pending = SimpleNamespace(root=Path(home.owner_home_dir), rows=[], retire=False)
+    with CoreStateIO.cursor.scope(path) as scope, pin_pages.set(pending):
         yield scope
 
 

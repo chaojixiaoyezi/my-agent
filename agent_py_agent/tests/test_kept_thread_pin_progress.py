@@ -13,6 +13,7 @@ from agent_py_agent.agent.memory_store import retention_scan as scan
 from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_fr_compact_legacy_pointers import _owner
 
 
@@ -202,7 +203,7 @@ def _delete(home, targets):
     return counts
 
 
-def test_new_reference_in_an_already_scanned_page_survives_all_four_lanes(home, monkeypatch):
+def test_new_reference_in_an_already_scanned_page_survives_all_four_lanes(home, monkeypatch, request):
     from agent_py_agent.agent.user_space.owner_maintenance import (
         _lane_deletion_safe,
         _record_pin_pacing,
@@ -243,6 +244,8 @@ def test_new_reference_in_an_already_scanned_page_survives_all_four_lanes(home, 
     projection = scan._CURRENT_PIN_BUILDS[home.owner_home_dir]
     assert projection.value[0].protects(targets[2], [])
     assert len(projection.sources) < 128
+    # 到这一步已按实钟通过全局门。各通道沿用子代理合同的逻辑钟，只核实删除回执和磁盘结果。
+    request.getfixturevalue("product_clock")
     print(_delete(home, targets))
 
 
@@ -342,3 +345,33 @@ def test_only_intact_pages_of_the_same_generation_can_resume(home, change):
     assert ("new-body" in pins.ids) == (change == "body")
     with kept_files.read_leaf(root, "user") as db:
         assert db.execute("SELECT count(*) FROM retention_pin_steps").fetchone()[0] == 0
+
+
+def test_confirmed_removal_cannot_cover_a_write_in_the_same_thread_directory(home, monkeypatch):
+    from agent_py_agent.agent.memory_store.retention import apply_owner_retention
+
+    _fill(home, 1000)
+    root = home.owner_home_dir
+    expired = root / "conversations/threads/thread_000000.json"
+    row = json.loads(kept_files.read_with_stat(expired)[0])
+    instant = datetime.now(timezone.utc)
+    row["updated_at"] = instant.timestamp() - 400 * 86400
+    kept_files.write(expired, json.dumps(row).encode(), durable=False)
+    record = scan.record_retention_removals
+    writes = []
+
+    def after_delete(home, action, result, *, member=None):
+        if action.path == expired and result.status == "trashed":
+            writes.append(_thread(home, 1, ["between-remove-and-receipt"]))
+        record(home, action, result, member=member)
+
+    monkeypatch.setattr(scan, "record_retention_removals", after_delete)
+    for _ in range(512):
+        report = apply_owner_retention(home, now=instant)
+        assert not report.load_errors
+        if writes:
+            break
+    assert len(writes) == 1 and kept_files.read_with_stat(expired) is None
+    pins = _finish(home)
+    assert "between-remove-and-receipt" in pins.ids
+    assert len(scan._CURRENT_PIN_BUILDS[root].sources) < 128
