@@ -49,9 +49,11 @@ def test_a_blocking_open_still_reports_real_work(boot, monkeypatch):
     reported = []
     changed = threading.Event()
     usage = SimpleNamespace(ru_utime=7., ru_stime=3., ru_inblock=10)
+    worker = SimpleNamespace(ru_inblock=0)
     own = [0.]
     write = io.write_json_file_atomic
-    monkeypatch.setattr(resource, "getrusage", lambda who: usage)
+    monkeypatch.setattr(resource, "RUSAGE_THREAD", 1, raising=False)
+    monkeypatch.setattr(resource, "getrusage", lambda who: usage if who == resource.RUSAGE_SELF else worker)
     monkeypatch.setattr(run.time, "thread_time", lambda: own[0])
 
     def capture(path, payload, **kwargs):
@@ -61,6 +63,8 @@ def test_a_blocking_open_still_reports_real_work(boot, monkeypatch):
                 reported.append(payload)
                 own[0] += .1
                 usage.ru_utime += .1
+                worker.ru_inblock += 8
+                usage.ru_inblock += 8
                 if len(reported) == 2:
                     usage.ru_inblock += 25
                 if len(reported) == 3:
@@ -80,4 +84,5 @@ def test_a_blocking_open_still_reports_real_work(boot, monkeypatch):
     first, next_tick, resumed = reported[:3]
     assert first["starting_step"] == next_tick["starting_step"] == resumed["starting_step"]
     assert first["cpu_seconds"] == next_tick["cpu_seconds"] == resumed["cpu_seconds"]
+    assert next_tick["read_blocks"] == first["read_blocks"]
     assert resumed["read_blocks"] == first["read_blocks"] + 25

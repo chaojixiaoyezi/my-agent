@@ -47,6 +47,8 @@ class _StartingHeartbeat:
 
             usage = resource.getrusage(resource.RUSAGE_SELF)
             cpu, blocks = usage.ru_utime + usage.ru_stime, usage.ru_inblock
+            if reporting and hasattr(resource, "RUSAGE_THREAD"):
+                blocks -= resource.getrusage(resource.RUSAGE_THREAD).ru_inblock
         # 扣除报信线程本身，避免它靠写心跳一直给卡住的启动续期。
         if reporting:
             cpu -= time.thread_time()
