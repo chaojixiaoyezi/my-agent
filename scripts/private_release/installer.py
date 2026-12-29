@@ -974,6 +974,16 @@ def _adoption_blocks_old_resume(prefix: Path, error: BaseException | None) -> bo
     )
 
 
+def _current_release_has_data_modes(prefix: Path) -> bool:
+    try:
+        files = _update_json_object(prefix / "current/release.json").get("files")
+    except (OSError, ValueError):
+        # absent: 旧清单不可读，无法确认已收紧，仍按原流程检查旧数据。
+        return False
+    module = "/agent_py_agent/agent/common/offline_data_modes.py"
+    return isinstance(files, dict) and any(("/" + name).endswith((module, module + "c")) for name in files)
+
+
 def _current_release_dir(prefix: Path) -> Path | None:
     current = prefix / "current"
     try:
@@ -1142,7 +1152,11 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         record = json.loads(marker.read_text(encoding="utf-8"))
         state_path = prefix / ADOPTION_RECEIPT_FILENAME
         try:
-            if mode_update:
+            if mode_update and _current_release_has_data_modes(prefix):
+                if pinned is not None and not os.path.samestat((prefix / "data").lstat(), os.fstat(pinned)):
+                    raise ValueError("更新未收紧旧权限：原数据目录已变化。")
+                print("旧数据的权限上一版已收紧，这次不用再走全部文件", flush=True)
+            elif mode_update:
                 # 原接管盘点先按自身协议记录缺口；改模式是新版本发表前的准备，失败沿原激活/恢复义务处理。
                 from agent_py_agent.agent.common.offline_data_modes import (
                     tighten_offline_data_modes,
