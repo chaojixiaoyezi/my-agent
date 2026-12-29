@@ -5,20 +5,28 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..common.json_io import locked_json_path, read_json_object_report
+from ..common.json_io import (
+    _descriptor_matches_lock_path,
+    locked_json_path,
+    read_json_object_report,
+)
 from ..common.nofollow_fs import open_directory_beneath
+from ..io.sqlite_probe import sqlite_connections_locked_out
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..memory_store.retired_thread_journal import (
     RetiredThreadPage,
     iter_retired_threads,
     retired_thread_state,
 )
+from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
 from ..user_space.storage_lanes import (
     StorageLaneRequest,
     lane_cycle_generation,
@@ -243,6 +251,31 @@ def _sweep_spaces(work, root, tid, marks, *, preview):
     return "complete"
 
 
+@contextmanager
+def _ledger_write(request, ledger):
+    """只退本次补的空锁。排队写者拿到 flock 后仍会核对名字，旧锁不动。"""
+    lock = ledger.with_name(ledger.name + ".lock")
+    temporary = None
+
+    def birth(open_lock):
+        nonlocal temporary
+        existed, fd = request.run_write(lambda: (os.path.lexists(lock), open_lock()))
+        temporary = None if existed else fd
+        return fd
+
+    def retire():
+        with _Directory(lock.parent) as parent:
+            if not os.fstat(temporary).st_size and _descriptor_matches_lock_path(temporary, lock, directory_fd=parent.fd):
+                parent.unlink(lock.name)
+
+    with locked_json_path(ledger, blocking=False, birth_commit=birth):
+        try:
+            yield
+        finally:
+            if temporary is not None and os.name != "nt":
+                request.run_write(retire)
+
+
 # LLM: 锁出生前必须既有完整根又有到期叶；锁内重收根，不能用无锁观察授权删除。
 # 函数用途: 无变更零写门，有变更才在原账本锁下清扫活线程。
 def _live_thread(work, root, tid, thread):
@@ -394,14 +427,95 @@ def _latest_retirement(work, row, next_offset, cursor):
 _LIVE_SOURCES = ("conversations", "evidence", "archive", "segments")
 
 
-def _live_candidate(root, source, name):
+# 损坏副本没有固定尾名，借原目录页逐个处理。中断后散落的旁件也由同一页接管。
+_OFFSET_SIDE = re.compile(
+    r"\.(.+\.jsonl)\.offsets\.sqlite3((?:-wal|-shm)?\.damaged-[0-9a-fA-F]{32}|-wal|-shm|\.generation\.lock)"
+)
+
+
+def _offset_file(directory, name):
+    try:
+        info = directory.stamp(name)
+    except FileNotFoundError:  # absent: 旧线程也可能从来没有建过这个派生文件
+        return None
+    if not _regular(info):
+        raise OSError(f"检查点偏移文件不是单链接普通文件: {name}")
+    return info
+
+
+def _retire_offsets(work, directory, name):
+    """原账本来访只探一次主库，命中后在账本锁及原代次独占门内退役。"""
+    if name.endswith(".jsonl"):
+        ledger, extra = name, ""
+    elif match := _OFFSET_SIDE.fullmatch(name):
+        ledger, extra = match.groups()
+        if _offset_file(directory, ledger) is None:
+            return
+    else:
+        return
+    db = directory.path / ("." + ledger + ".offsets.sqlite3")
+    original = _offset_file(directory, db.name)
+    if original is None and not extra:
+        return
+    if original is not None and extra and ".damaged-" not in extra:
+        return  # 固定旁件随主库一起收，不从每个旁件重复进写门。
+    lock = db.with_name(db.name + ".generation.lock")
+
+    def erase():
+        existing = _offset_file(directory, lock.name)
+        retire_lock = existing is None
+        # EX 自带闲置连接排空。这里不签发恢复意图，否则忙库旁还会多出意图和锁。
+        with runtime_db_generation_guard(db, exclusive=True, create_intent=False) as fd:
+            try:
+                if not _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd):
+                    work.skip("offset_database_changed")
+                    return
+                with sqlite_connections_locked_out(db) if original is not None and os.name != "nt" else nullcontext():
+                    if _offset_file(directory, db.name) != original:
+                        work.skip("offset_database_changed")
+                        return
+                    # 主库最后删，杀在中途时下片仍可从它发现剩余成员。
+                    files = {db.name + suffix: _offset_file(directory, db.name + suffix)
+                             for suffix in ((extra,) if extra else ("-wal", "-shm"))}
+                    if not extra:
+                        files[db.name] = original
+                    for leaf, info in files.items():
+                        if info is None or leaf == lock.name:
+                            continue
+                        if directory.stamp(leaf) != info:
+                            work.skip("offset_database_changed")
+                            return
+                        directory.unlink(leaf)
+                        work.deleted += 1
+                        work.freed += info.st_size
+                retire_lock = retire_lock or not extra or extra == ".generation.lock"
+            finally:
+                if retire_lock and os.name != "nt" and _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd):
+                    directory.unlink(lock.name)
+                    if existing is not None:
+                        work.deleted += 1
+                        work.freed += existing.st_size
+
+    with _ledger_write(work.request, directory.path / ledger):
+        work.request.run_write(erase)
+
+
+def _live_candidate(work, root, source, name):
     """各来源按原优先级归并，已在前置来源发现的线程只做一次维护。"""
     if _LIVE_SOURCES[source] != 'segments':
         try:
             with _Directory(root / _LIVE_SOURCES[source]) as directory:
                 info = directory.stamp(name)
                 if source == 0:
-                    return name if name.endswith(".jsonl") and _regular(info) else None
+                    if _regular(info):
+                        try:
+                            _retire_offsets(work, directory, name)
+                        except (RuntimeDatabaseDeferred, BlockingIOError):
+                            work.skip("offset_database_busy")
+                        except OSError:
+                            work.error("offset_database_unverifiable", "conversations/" + name)
+                        return name if name.endswith(".jsonl") else None
+                    return None
                 if not stat.S_ISDIR(info.st_mode):
                     return None
         except FileNotFoundError:
@@ -477,8 +591,6 @@ def _delete_retired_entry(work, row, path, initial, directory, proof):
             if not _regular(current):
                 return False
             if path.name.startswith('.nodes.sqlite3') and not path.name.endswith('.lock'):
-                from ..runtime_db.recovery_guard import runtime_db_generation_guard
-
                 database = path.with_name('.nodes.sqlite3')
                 with runtime_db_generation_guard(database, exclusive=True):
                     parent.unlink(path.name)
@@ -742,7 +854,7 @@ def maintain_compact_reachability_lane(request: StorageLaneRequest) -> dict:
                         continue
                     work.items += visited
                     cursor["directory"] = resume
-                    name = _live_candidate(root, source, name) if name is not None else None
+                    name = _live_candidate(work, root, source, name) if name is not None else None
                     if name is None:
                         continue
                     cursor.update(after=name, thread_file=name)
