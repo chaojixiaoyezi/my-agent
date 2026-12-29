@@ -136,7 +136,12 @@ def _move_together(source: Path, destination: Path) -> None:
         target = Path(f"{destination}{suffix}")
         if _present(target):
             raise FileExistsError(f"抢救文件已存在，原件保留在 {part}，请核对 {target}")
-        os.rename(part, target)
+        try:
+            os.rename(part, target)
+        except FileNotFoundError:  # absent: 最后一个读者退出时 SQLite 可撤走派生的共享内存，WAL 和主文件仍必须搬妥
+            if suffix != "-shm" or _present(part):
+                raise
+            _LOGGER.info("GATEWAY_DATABASE_SHM_RELEASED path=%s", part)
     _sync_parent_directory(destination)
 
 
@@ -156,20 +161,29 @@ def _ended_by_itself(root: Path) -> bool:
     return isinstance(state, dict) and state.get("status") == "stopped"
 
 
-def _index_ends_match(conn):
-    """异常退出后核对按键翻页的两个入口。先截取各一页索引项，再按行号查表，不能扫完整个索引。"""
+def _probe_gateway_pages(conn):
+    """核对按键翻页的两端、行号中段及调度首项。两端行号分开定位，合写 min、max 会遍历全表。"""
     size = kept_files._LISTING_DEFAULT_PAGE_ROWS
-    return conn.execute("""
+    mismatch, queue, _ = conn.execute("""
         WITH first_keys AS (
             SELECT rowid AS id, family, key FROM kept_files INDEXED BY sqlite_autoindex_kept_files_1
             ORDER BY family, key LIMIT ?
         ), last_keys AS (
             SELECT rowid AS id, family, key FROM kept_files INDEXED BY sqlite_autoindex_kept_files_1
             ORDER BY family DESC, key DESC LIMIT ?
-        ), ends AS (SELECT * FROM first_keys UNION ALL SELECT * FROM last_keys)
-        SELECT 1 FROM ends LEFT JOIN kept_files AS original NOT INDEXED ON original.rowid=ends.id
-        WHERE original.family IS NOT ends.family OR original.key IS NOT ends.key LIMIT 1
-    """, (size, size)).fetchone() is None
+        ), ends AS (SELECT * FROM first_keys UNION ALL SELECT * FROM last_keys),
+        middle AS (SELECT revision FROM kept_files NOT INDEXED
+            WHERE rowid >= (SELECT min(rowid) FROM kept_files)/2 + (SELECT max(rowid) FROM kept_files)/2 - ?
+            ORDER BY rowid LIMIT ?)
+        SELECT EXISTS(SELECT 1 FROM ends LEFT JOIN kept_files AS original NOT INDEXED ON original.rowid=ends.id
+                      WHERE original.family IS NOT ends.family OR original.key IS NOT ends.key),
+               EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='gateway_ready_queue_order'),
+               (SELECT max(revision) FROM middle)
+    """, (size, size, size // 2, size)).fetchone()
+    if queue:
+        conn.execute("""SELECT due FROM gateway_record_lookup INDEXED BY gateway_ready_queue_order
+                        WHERE family='gateway_request_pending' AND history_wait=0 ORDER BY due LIMIT 1""").fetchone()
+    return not mismatch
 
 
 def _intact(db: Path, *, full: bool = False, opening: ExitStack | None = None) -> bool:
@@ -179,15 +193,8 @@ def _intact(db: Path, *, full: bool = False, opening: ExitStack | None = None) -
         try:
             # 表内自洽仍可能有未建索引的列改了名。编译列引用即可发现，无需把正文读出来。
             conn("SELECT family, key, body, mtime_ns, revision, pending FROM kept_files")
-            if full or not _index_ends_match(conn):
+            if full or not _probe_gateway_pages(conn):
                 return conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
-            # 从行号中段读一页正文目录。两端分别定位，合写 min、max 会遍历全表。
-            size = kept_files._LISTING_DEFAULT_PAGE_ROWS
-            conn.execute("""
-                SELECT revision FROM kept_files NOT INDEXED
-                WHERE rowid >= (SELECT min(rowid) FROM kept_files)/2 + (SELECT max(rowid) FROM kept_files)/2 - ?
-                ORDER BY rowid LIMIT ?
-            """, (size // 2, size)).fetchall()
             return True
         except UnicodeDecodeError:  # keep: SQLite 的报错里都带着坏字节，这就是目录页坏了，交给抢救
             return False
