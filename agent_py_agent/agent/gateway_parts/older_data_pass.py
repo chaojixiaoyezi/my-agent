@@ -245,7 +245,8 @@ class OlderDataPass:
             _LOGGER.error("OLDER_DATA_PASS_NOT_LISTED reason=%s: %.300s", type(exc).__name__, exc)
             return
         parts: tuple[_Part, ...] = (_needed_to_answer, _the_rest)
-        waiting = {part: deque(people) for part in parts}  # 每个人开口要等的那一排在前
+        # 同一人的两轮共用一个库。先交回前半轮的冷快照，后半轮才能写入并回填。
+        waiting = {_needed_to_answer: deque(people), _the_rest: deque()}
         long_ones, left, kinds, in_hand = set(), [], [], set()
         self._tell(f"status=before_opening people={len(people)} at_most_seconds={_BEFORE_OPENING_SECONDS}")
 
@@ -267,12 +268,17 @@ class OlderDataPass:
                 if finished is False and not leaving():
                     long_ones.add(one)
                     waiting[one[1]].append(one[0])
-                elif not finished:
+                    continue
+                if not finished:
                     left.append(one)
+                if one[1] is _needed_to_answer:
+                    waiting[_the_rest].append(one[0])
 
         # 函数用途: 此刻还没转完的活：排着的、没转成的、正在手上的。
         def not_finished() -> list[_Work]:
-            return [*((home, part) for part in parts for home in waiting[part].copy()), *left.copy(), *in_hand.copy()]
+            pending = [*((home, part) for part in parts for home in waiting[part].copy()), *in_hand.copy()]
+            # 到点交接时，前半轮还在排队或手上的人，后半轮也要一并交给后台。
+            return [*pending, *left.copy(), *((home, _the_rest) for home, part in pending if part is _needed_to_answer)]
 
         at_once = min(_PEOPLE_AT_ONCE_COUNT, max(1, (os.process_cpu_count() or 1) // 4))
         hands = DurableDaemonThreadPoolExecutor(at_once, thread_name_prefix="older-data")
