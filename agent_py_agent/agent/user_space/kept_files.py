@@ -4021,7 +4021,7 @@ def switch_family(
 
 
 # LLM: 切换那一刻没读成的旧文件（没有权限、内容坏）原件一直留在原处，后来能读了，改动时间仍早于切换时刻，和没删干净的残件长得一样。
-#   库里有这一行，才证明它接过，是残件。库里没有、切换以后又动过的（改了内容，或者刚改好权限）接进来；库里没有、也没动过的，
+#   已有行只和那一行比，读入到切换之间旧进程仍可能写入。库里没有、切换以后又动过的（改了内容，或者刚改好权限）接进来；库里没有、也没动过的，
 #   分不清是没接成，还是接过以后这条记录被删了：原件留着不动，记一条日志，既不删也不放回。
 # 函数用途: 切换以后又看到旧文件时逐份处理，返回接了几份；登记进 older 的提交以后收走，没登记的留在原处。
 def _merge_reappeared_rows_in_tx(
@@ -4036,13 +4036,20 @@ def _merge_reappeared_rows_in_tx(
         if row is None and _untouched_since(path, switched_ns):
             _LOGGER.error("OLDER_SOURCE_HELD source=%s reason=no_row_and_older_than_switch", path)
             continue
-        if row is not None and older.note_if_before(path, max(switched_ns, int(row[0]) + 1)):
-            continue  # 接过的残件，库里的就是它或者比它新：不用读，等着收走就行
+        if row is not None and older.note_if_before(path, row[0]):
+            continue  # 库里这一行严格更新，旧件不必重读。
         with older.one_source(path, conn):
             body = older.read(path)
             if body is None:
                 continue
-            save(conn, family, key, body, older.mtime_ns(path))
+            modified = older.mtime_ns(path)
+            if row is not None and modified <= row[0]:
+                if modified == row[0]:
+                    stored, = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
+                    if family.plain(stored) != body:
+                        raise ValueError(f"修改时间相同但正文不同，保留原件供核对 family={family.name} key={key}")
+                continue
+            save(conn, family, key, body, modified)
             updated += 1
     return updated
 

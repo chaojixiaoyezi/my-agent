@@ -133,9 +133,8 @@ def test_linked_installation(owner, part, capsys):
     assert wiring.markers(owner.root)[0] == "1"
 
 
-@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="已确认的收尾被回滚"),
-                   reason="旧件读完至打标之间写入的完成回执被下一次接管误判为残件")
-def test_claim_finished_while_taking_over(owner):
+@pytest.mark.parametrize("same_mtime", [False, True])
+def test_claim_finished_while_taking_over(owner, same_mtime):
     import subprocess
     import sys
 
@@ -148,6 +147,7 @@ def test_claim_finished_while_taking_over(owner):
     path = owner.store.storage.background_claim_path(owner.thread)
     assert path in export_person(owner.root)
     assert json.loads(path.read_bytes())["status"] == "running"
+    original_time = path.stat().st_mtime_ns
     family = kept_files.resolve_kept_path(path).family
 
     def old_writer(stage):
@@ -161,6 +161,9 @@ store = ConversationStore(Path(sys.argv[1]), initialize=False)
 result = store.claims.finish(dict(thread_id=sys.argv[2], claim_id=sys.argv[3], status="finished"))
 assert result["status"] == "finished"
 """, str(owner.store.storage.root), owner.thread, active["claim_id"]], check=True, timeout=30)
+            if same_mtime:
+                # 时间精度不足时，新、旧文件可以落在同一刻。
+                os.utime(path, ns=(original_time, original_time))
 
     switched = kept_files.switch_family(owner.root, family, _crash_hook=old_writer)
     assert switched == {"imported": 1, "removed": 0}
@@ -170,6 +173,8 @@ assert result["status"] == "finished"
     result = claims.load(owner.thread)
     assert result["claim_id"] == active["claim_id"]
     assert result["status"] == "finished" or path.exists(), "已确认的收尾被回滚且原件被删除"
+    if path.exists():
+        assert same_mtime and json.loads(path.read_bytes())["status"] == "finished"
 
 
 @pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="清扫丢失了新正文"),
