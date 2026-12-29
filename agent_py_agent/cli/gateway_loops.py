@@ -9406,7 +9406,9 @@ class _GatewayOwnerMaintenanceController:
 
                     config = getattr(self._base_agent, "config", None)
                     if getattr(self._base_agent, "runtime_path_resolution", None):
-                        from ..agent.gateway_parts.request_worker import _config_without_runtime_paths
+                        from ..agent.gateway_parts.request_worker import (
+                            _config_without_runtime_paths,
+                        )
 
                         # 宿主解析出的会话目录只属于宿主，作用域维护从本户目录发现会话。
                         config = _config_without_runtime_paths(self._base_agent)
