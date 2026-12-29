@@ -39,6 +39,7 @@ class _StartingHeartbeat:
     def __init__(self, boot):
         self.boot = boot
         self.progress = ("加载网关", "")
+        self.poll_start = self.poll_cpu = 0.
         self.done = threading.Event()
 
     def snapshot(self, *, reporting=False):
@@ -51,9 +52,9 @@ class _StartingHeartbeat:
             cpu, blocks = usage.ru_utime + usage.ru_stime, usage.ru_inblock
             if reporting and hasattr(resource, "RUSAGE_THREAD"):
                 blocks -= resource.getrusage(resource.RUSAGE_THREAD).ru_inblock
-        # 扣除报信线程本身，避免它靠写心跳一直给卡住的启动续期。
+        # 报信线程和等待工作线程时的主线程轮询都不能给卡住的启动续期。
         if reporting:
-            cpu -= time.thread_time()
+            cpu -= time.thread_time() + self.poll_cpu
         step, note = self.progress
         return {"status": "starting", "pid": self.boot.process_identity["pid"],
                 "started_at": self.boot.process_started_at, "process_identity": self.boot.process_identity,
@@ -105,9 +106,13 @@ class GatewayStartup:
     def pending_stop(self):
         return _startup_stop_request(self.paths, self.process_identity)
 
-    def check(self, *, paced=False, step="", note=""):
+    def check(self, *, paced=False, step="", note="", waiting=False):
         if self.serving or (paced and time.monotonic() < self.next_check):
             return
+        if waiting:
+            cpu = time.thread_time()
+            self.heartbeat.poll_start = self.heartbeat.poll_start or cpu
+            self.heartbeat.poll_cpu = cpu - self.heartbeat.poll_start
         if step or note:
             self.heartbeat.progress = (step or self.heartbeat.progress[0], note)
         self.next_check = time.monotonic() + 0.05

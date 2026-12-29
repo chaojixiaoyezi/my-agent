@@ -17,7 +17,7 @@ def startup_checks(check):
         startup_clock.check = previous
 
 
-def startup_checkpoint(note="", *, paced=False, step=""):
+def startup_checkpoint(note="", *, paced=False, step="", waiting=False):
     check = getattr(startup_clock, "check", None)
     if check is not None:
-        check(paced=paced, step=step, note=note)
+        check(paced=paced, step=step, note=note, waiting=waiting)

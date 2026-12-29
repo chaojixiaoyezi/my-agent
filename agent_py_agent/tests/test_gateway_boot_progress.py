@@ -107,6 +107,38 @@ def test_a_blocking_open_still_reports_real_work(boot, monkeypatch):
     assert resumed["read_blocks"] == first["read_blocks"] + 25
 
 
+@pytest.mark.skipif(os.name != "posix", reason="getrusage 是 POSIX 接口")
+def test_polling_workers_never_extends_their_deadline(boot, monkeypatch):
+    import resource
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.gateway_parts.status_rendering import StartupWatch
+    from agent_py_agent.cli.models import GatewayRunContext
+
+    pulses, deadlines = [], []
+    monkeypatch.setattr(run._StartingHeartbeat, "start", lambda heartbeat: pulses.append(heartbeat))
+
+    def wait_for_workers(checkpoint):
+        main = threading.current_thread()
+        watch = StartupWatch()
+        usage = SimpleNamespace(ru_utime=40., ru_stime=0., ru_inblock=0)
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as observer:
+            patch.setattr(resource, "getrusage", lambda _who: usage)
+            patch.setattr(run.time, "thread_time", lambda: poll if threading.current_thread() is main else 0.)
+            for i in range(281):
+                poll = 1 + i / 1000
+                usage.ru_utime = 40 + poll + (2 if i == 280 else 0)
+                checkpoint("等待工作线程")
+                if i % 20 == 0:
+                    sample = observer.submit(pulses[0].snapshot, reporting=True).result()
+                    deadlines.append(watch.observe(sample, i / 2))
+
+    monkeypatch.setattr(GatewayRunContext.older_data, "before_opening", wait_for_workers)
+    boot.interrupt = "bind"
+    assert boot.invoke("run") == 0
+    assert deadlines == [120] * 14 + [260]
+
+
 @pytest.mark.parametrize("case", ["slow", "expired", "replaced", "alive"])
 def test_handover_age_is_fixed_at_takeover_and_authority_rechecked(boot, monkeypatch, case):
     import time

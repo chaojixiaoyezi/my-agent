@@ -1943,7 +1943,7 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     try:
         requeued, pid = _cmd_gateway_run_setup(agent, paths, context=run_context, restart_marker=restart_marker)
         startup_checkpoint(step="接管旧数据")
-        run_context.older_data.before_opening(startup_checkpoint)
+        run_context.older_data.before_opening(partial(startup_checkpoint, waiting=True))
         startup_checkpoint(step="启动监听服务")
     except BaseException:
         if startup is not None:
