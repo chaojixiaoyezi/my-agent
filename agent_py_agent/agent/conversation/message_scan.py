@@ -2280,20 +2280,23 @@ def _hot_transcript_identity(path: Path, root: Path | None):
     return located.st_dev, located.st_ino
 
 
-# LLM: pending按旧/新已提交前缀选择唯一视图；只在同次打开内比较FD与路径设备号，读口不写修复。
-#   显式受信root时清单与prepared热文件都从root逐段no-follow读取；root=None保持原同目录读取。
-# 函数用途: 恢复固定大小的消息布局，拒绝不完整或跨线程的清单。
-def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=None):
+def _manifest_bytes(path, root):
+    if root is None:
+        return _read_local_manifest_bytes(path)
     from ..common.nofollow_fs import read_bytes_beneath
 
-    if root is None:
-        if manifest_absent_in_settled_dir(path):
-            return None
-        raw = _read_local_manifest_bytes(path)
-    else:
-        base, parts = _transcript_base(path, root)
-        manifest_parts = (*parts, path.with_suffix('.manifest.json').name)
-        raw = read_bytes_beneath(base, manifest_parts, max_bytes=65536, require_dir_fd=True)
+    base, parts = _transcript_base(path, root)
+    return read_bytes_beneath(base, (*parts, path.with_suffix('.manifest.json').name), max_bytes=65536, require_dir_fd=True)
+
+
+def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=None):
+    if root is None and manifest_absent_in_settled_dir(path):
+        return None
+    return _select_transcript_manifest(path, _manifest_bytes(path, root), root, read_budget)
+
+
+# 写锁内沿用本次打开的清单。未决轮转仍用热文件前缀选代，前缀有冲突时重新读取清单。
+def _select_transcript_manifest(path, raw, root, read_budget):
     if raw is None:
         return None
     try:
@@ -2310,11 +2313,7 @@ def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=Non
                                                      path=path, read_budget=read_budget)
                     new = _transcript_prefix_matches(handle, state['after'], path=path, read_budget=read_budget)
                     if old == new:
-                        latest_raw = (
-                            _read_local_manifest_bytes(path)
-                            if root is None
-                            else read_bytes_beneath(base, manifest_parts, max_bytes=65536, require_dir_fd=True)
-                        )
+                        latest_raw = _manifest_bytes(path, root)
                         if _descriptor_generation(handle) != source or latest_raw != raw:
                             raise message_source_changed(path.stem, 'pending transcript changed during selection',
                                                          invariant='stable_layout_during_snapshot_open')
@@ -2353,7 +2352,7 @@ def recover_transcript_transition(path: Path, *, prepared: PreparedMessageDedupe
     if verified is not None and state == verified:
         # 提交方已在锁外验证此前缀，持锁后接续的代次只允许追加。
         return state
-    selected = transcript_manifest(path)
+    selected = _select_transcript_manifest(path, raw, None, None)
     pending = state.get('phase') == 'prepared'
     if selected is None:
         selected = {'schema': 'conversation_transcript_segments.v1', 'thread_id': state['after']['thread_id'],

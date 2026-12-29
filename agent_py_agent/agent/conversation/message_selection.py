@@ -614,7 +614,7 @@ def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_mes
     selected: deque[MessageRowAddress] = deque(maxlen=retain_limit if retain_limit > 0 else None)
     from .transcript_coverage_proof import pending_coverage_entries
 
-    entries = pending_coverage_entries(exclude_message_ids, thread_id, index)
+    entries = pending_coverage_entries(exclude_message_ids, thread_id, index, manifest)
     with (nullcontext(hot_handle) if hot_handle is not None else path.open("rb", buffering=0)) as handle:
         candidates = []
         for item in entries:
