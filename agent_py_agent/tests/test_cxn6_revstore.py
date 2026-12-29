@@ -212,3 +212,58 @@ def test_run_changed_before_retirement(owner, monkeypatch):
         runs._page(owner)
     assert (any(p.is_file() and p.read_bytes() == latest for p in (target, staged))
             or pack.read_packed_run_file(target) == latest), "清扫丢失了新正文"
+
+
+@pytest.mark.parametrize("size", [45_000, 450_000])
+@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="枚举量随历史增长"),
+                   reason="1117 平铺展示目录每续一页都被 nsmallest 全部重新枚举")
+def test_legacy_display_page_cost(owner, monkeypatch, size):
+    from contextlib import closing
+
+    from agent_py_agent.agent.conversation.display_archive_maintenance import (
+        maintain_display_archives_lane,
+    )
+    from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
+
+    # 只计目录流消费的名字数。实际检查的页在磁盘上，其余名字惰性提供，不在共享盘建几十万目录。
+    base = owner.store.storage.root / "display_archives"
+    base.mkdir(exist_ok=True)
+    identity = base.stat()
+    scan = os.scandir
+    counts = []
+
+    def name(n):
+        return f"{n:012x}40008000000000000000"
+
+    for n in range(2):
+        folder = base / name(n)
+        folder.mkdir()
+        manifest = dict(schema=display.DISPLAY_ARCHIVE_SCHEMA, archive_id=folder.name,
+                        thread_id=owner.thread, page_count=1, row_count=1, char_count=1)
+        line = dict(kind="text", text=str(n), row_index=0, part_index=0, part_count=1)
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        (folder / "0.json").write_text(json.dumps({"rows": [line]}))
+
+    def entries():
+        for index in range(size):
+            counts[-1] += 1
+            yield SimpleNamespace(name=name(index))
+
+    def counted(directory):
+        if isinstance(directory, int) and os.path.samestat(identity, os.fstat(directory)):
+            return closing(entries())
+        return scan(directory)
+
+    monkeypatch.setattr(os, "scandir", counted)
+    cursor = {}
+    for _ in range(2):
+        counts.append(0)
+        receipt = maintain_display_archives_lane(StorageLaneRequest(
+            kind="display_archives", home=owner.home, now=time.time(), cursor=cursor,
+            budget=StorageLaneBudget(1, None, None), legal_hold=False,
+            include_global_indexes=False, pressure=None, commit=None,
+        ))
+        cursor = receipt["cursor"]
+    print(owner.channel, size, counts)
+    assert counts[0] > 0
+    assert max(counts) < size, f"枚举量随历史增长 {counts}"
