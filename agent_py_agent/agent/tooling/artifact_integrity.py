@@ -7,6 +7,7 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
+from ..common.nofollow_fs import NoFollowPathError, read_user_text
 from ..common.text_spans import html_elements, strip_tags
 
 
@@ -57,7 +58,9 @@ def check_artifact_integrity(request: ArtifactIntegrityCheckRequest) -> Artifact
         if not path.exists():
             return _decision("html", [_issue("artifact_missing", f"产物不存在: {path}")])
         try:
-            text = path.read_text(encoding="utf-8")
+            text = read_user_text(path)
+        except NoFollowPathError as exc:
+            return _decision("html", [_issue("artifact_path_unsafe", str(exc))])
         except UnicodeDecodeError:
             return _decision("html", [_issue("not_utf8_text", f"HTML 产物不是 UTF-8 文本: {path}")])
     else:

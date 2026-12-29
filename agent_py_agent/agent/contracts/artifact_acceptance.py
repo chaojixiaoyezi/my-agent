@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..common.nofollow_fs import NoFollowPathError, open_user_binary, read_user_text
 from .artifact_acceptance_models import (
     ArtifactAcceptanceReport,
     ArtifactAcceptanceRequest,
@@ -61,7 +62,7 @@ def validate_html_artifact(request: ArtifactAcceptanceRequest) -> ArtifactAccept
             location=str(path),
         )
         return ArtifactAcceptanceReport(ok=False, artifact_ref=str(path), findings=[finding])
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = read_user_text(path, errors="replace")
     refs = scan_html_refs(text)
     findings = _finding_records(
         [
@@ -79,6 +80,14 @@ def validate_html_artifact(request: ArtifactAcceptanceRequest) -> ArtifactAccept
 
 def validate_artifact(request: ArtifactAcceptanceRequest) -> ArtifactAcceptanceReport:
     path = Path(request.path)
+    try:
+        return _validate_artifact(request, path)
+    except NoFollowPathError as exc:
+        finding = ArtifactFinding("ARTIFACT_PATH_UNSAFE", "hard", str(exc), str(path))
+        return _report_with_finding(path, kind_for_path(path), finding)
+
+
+def _validate_artifact(request: ArtifactAcceptanceRequest, path: Path) -> ArtifactAcceptanceReport:
     if _outside_workspace(path, request.workspace_root):
         return _outside_workspace_report(path)
     if not path.exists():
@@ -176,7 +185,7 @@ def _missing_report(path: Path, *, kind: str) -> ArtifactAcceptanceReport:
 
 
 def _outside_workspace_report(path: Path) -> ArtifactAcceptanceReport:
-    finding = ArtifactFinding("ARTIFACT_PATH_OUTSIDE_WORKSPACE", "hard", "Artifact path is outside workspace_root.", str(path))
+    finding = ArtifactFinding("ARTIFACT_PATH_OUTSIDE_WORKSPACE", "hard", "产物路径或链接超出工作区，未读取，请选择工作区内的文件。", str(path))
     return ArtifactAcceptanceReport(ok=False, artifact_ref=str(path), artifact_kind=kind_for_path(path), findings=[finding])
 
 
@@ -372,7 +381,7 @@ def _validate_markdown(
     workspace_root: Path | None = None,
     reference_roots: tuple[Path | str, ...] = (),
 ) -> ArtifactAcceptanceReport:
-    text = path.read_text(encoding="utf-8", errors="replace")
+    text = read_user_text(path, errors="replace")
     if not text:
         finding = ArtifactFinding(code="ARTIFACT_EMPTY", severity="hard", message="Artifact is empty.")
         return _report_with_finding(path, "md", finding)
@@ -593,7 +602,7 @@ def binary_signature_finding(path: Path) -> ArtifactFinding | None:
     }.get(kind_for_path(path))
     if expected is None:
         return None
-    with path.open("rb") as handle:
+    with open_user_binary(path) as handle:
         data = handle.read(8)
     if any(data.startswith(signature) for signature in expected):
         return None

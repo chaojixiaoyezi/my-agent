@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..common.bounded_walk import bounded_walk
+from ..common.nofollow_fs import NoFollowPathError, open_user_binary, resolve_owner_path
 from ..common.text_spans import html_elements
 from ..common.value_parsing import sequence_strings
 
@@ -254,18 +255,17 @@ def unique_paths(paths: list[Path]) -> list[Path]:
         if resolved in seen:
             continue
         seen.add(resolved)
-        unique.append(resolved)
+        unique.append(path)
     return unique
 
 
-def small_text(path: Path, max_bytes: int = SMALL_TEXT_MAX_BYTES, *,
+def small_text(path: Path, max_bytes: int | None = SMALL_TEXT_MAX_BYTES, *,
                scan_result: StaticSiteCheckResult | None = None) -> str | None:
     try:
-        if path.stat().st_size <= max_bytes:
-            with path.open("rb", buffering=0) as source:
-                data = source.read(max_bytes + 1)
-            if len(data) <= max_bytes:
-                return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        with open_user_binary(path, buffering=0) as source:
+            data = source.read(-1 if max_bytes is None else max_bytes + 1)
+        if max_bytes is None or len(data) <= max_bytes:
+            return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     except OSError:
         pass
     if scan_result is not None:
@@ -455,7 +455,10 @@ def _object_property_names(body: str) -> set[str]:
 # 函数用途: 验证站点根存在、未越界且不处于宿主运行目录。
 def _resolve_site_root(test: dict[str, Any], workspace_root: Path) -> tuple[Path, str]:
     raw = str(test.get("site_root") or ".").strip()
-    workspace = workspace_root.expanduser().resolve()
+    try:
+        workspace = resolve_owner_path(workspace_root.expanduser())
+    except NoFollowPathError as exc:
+        return workspace_root, str(exc)
     candidate = Path(raw).expanduser()
     path = candidate.resolve() if candidate.is_absolute() else (workspace / candidate).resolve()
     try:
@@ -506,8 +509,7 @@ def _scan_options(test: dict[str, Any]) -> StaticSiteScanOptions:
 def _scan_html_file(request: StaticSiteHtmlScanRequest) -> None:
     result, path, site_root = request.result, request.path, request.site_root
     options, state = request.options, request.state
-    text = (path.read_text(encoding="utf-8", errors="replace") if options.max_html_bytes is None
-            else small_text(path, options.max_html_bytes, scan_result=result))
+    text = small_text(path, options.max_html_bytes, scan_result=result)
     if text is None:
         return
     if options.check_placeholders and _has_visible_template_placeholder(text):

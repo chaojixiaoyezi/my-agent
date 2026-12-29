@@ -11,6 +11,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import hashlib
+import io
 import os
 import secrets
 import stat
@@ -232,6 +233,17 @@ def private_file_parts(path: Path) -> tuple[Path, tuple[str, ...]]:
     home = owner_home_by_layout(target)
     root = target.parent if home is None else home.parent
     return root, target.relative_to(root).parts
+
+
+def open_user_binary(path: Path, *, buffering: int = -1):
+    """为项目文件保留个人目录内的链接，交给解析器的是已核对的流。"""
+    descriptor = open_private_regular(resolve_owner_path(path), os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0))
+    return os.fdopen(descriptor, "rb", buffering=buffering)
+
+
+def read_user_text(path: Path, *, encoding: str = "utf-8", errors: str = "strict") -> str:
+    with open_user_binary(path) as source, io.TextIOWrapper(source, encoding=encoding, errors=errors) as text:
+        return text.read()
 
 
 def private_file_digest(path: Path) -> tuple[str, int]:
@@ -1747,6 +1759,8 @@ __all__ = [
     "open_private_directory",
     "private_file_parts",
     "private_file_digest",
+    "open_user_binary",
+    "read_user_text",
     "resolve_owner_path",
     "open_private_regular",
     "open_readonly_file_beneath",

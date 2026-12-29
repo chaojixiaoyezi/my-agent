@@ -1,11 +1,12 @@
 
 from __future__ import annotations
 
-import os
 from itertools import islice
 from pathlib import Path
 from typing import Any
 
+from ..common.json_io import private_scandir
+from ..common.nofollow_fs import NoFollowPathError, open_user_binary, resolve_owner_path
 from .artifact_integrity import ArtifactIntegrityDecision, ArtifactIntegrityIssue
 
 _WEB_ASSET_SUFFIXES = frozenset({".html", ".htm", ".css", ".js", ".mjs", ".cjs"})
@@ -22,8 +23,11 @@ _STATIC_SITE_ISSUE_CODES = {
 
 
 def check_web_project_post_write(path: Path, workspace_root: Path) -> ArtifactIntegrityDecision:
-    target = Path(path).expanduser().resolve(strict=False)
-    workspace = Path(workspace_root).expanduser().resolve(strict=False)
+    try:
+        target = resolve_owner_path(Path(path).expanduser())
+        workspace = resolve_owner_path(Path(workspace_root).expanduser())
+    except NoFollowPathError as exc:
+        return ArtifactIntegrityDecision(ok=False, issues=[ArtifactIntegrityIssue("artifact_path_unsafe", str(exc))])
     if target.suffix.lower() not in _WEB_ASSET_SUFFIXES:
         return ArtifactIntegrityDecision(ok=True)
     site_root = _nearest_site_root(target, workspace)
@@ -48,11 +52,11 @@ def _is_server_side_template_project(target: Path, site_root: Path) -> bool:
     if any(part == "templates" for part in (*target.parts, *site_root.parts)):
         return True
     try:
-        with os.scandir(site_root) as entries:
-            html_files = (Path(entry.path) for entry in entries if entry.name.endswith(".html"))
+        with private_scandir(site_root) as entries:
+            html_files = (site_root / entry.name for entry in entries if entry.name.endswith(".html"))
             for html in islice(html_files, 20):
                 try:
-                    with html.open("rb", buffering=0) as source:
+                    with open_user_binary(html, buffering=0) as source:
                         raw = bytearray()
                         # UTF-8 每字符最多四字节；坏编码也不能令 ignore 解码无限读取。
                         for _ in range(4):
@@ -88,8 +92,6 @@ def _static_site_request(site_root: Path, workspace: Path) -> dict[str, object]:
 # LLM: 路径先 canonicalize，回溯不越过工作区且绝不把宿主根当站点；cjs 必须有 index 邻域。
 # 函数用途: 只在真正的项目范围定位静态站点，避免写脚本触发全 home 扫描。
 def _nearest_site_root(path: Path, workspace_root: Path) -> Path | None:
-    path = path.expanduser().resolve(strict=False)
-    workspace_root = workspace_root.expanduser().resolve(strict=False)
     try:
         path.relative_to(workspace_root)
     except ValueError:

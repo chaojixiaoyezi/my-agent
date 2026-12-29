@@ -7,6 +7,7 @@ from typing import Any
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
+from ...common.nofollow_fs import open_user_binary, read_user_text
 from ...common.text_spans import html_elements, strip_tags
 from ...common.value_parsing import sequence_strings
 from ..artifact_structured_contracts import _normalized_markdown_heading
@@ -252,14 +253,14 @@ class DocumentContentFacts:
 def extract_document_content_facts(path: Path) -> DocumentContentFacts:
     suffix = path.suffix.lower()
     if suffix in {".md", ".markdown"}:
-        return _markdown_facts(path.read_text(encoding="utf-8", errors="replace"))
+        return _markdown_facts(read_user_text(path, errors="replace"))
     if suffix in {".html", ".htm"}:
-        return _html_facts(path.read_text(encoding="utf-8", errors="replace"))
+        return _html_facts(read_user_text(path, errors="replace"))
     if suffix == ".docx":
         return _docx_facts(path)
     if suffix == ".pdf":
         return _pdf_facts(path)
-    return _text_facts(path.read_text(encoding="utf-8", errors="replace"))
+    return _text_facts(read_user_text(path, errors="replace"))
 
 
 def meaningful_char_count(text: str) -> int:
@@ -298,7 +299,7 @@ def _html_facts(text: str) -> DocumentContentFacts:
 
 
 def _docx_facts(path: Path) -> DocumentContentFacts:
-    with zipfile.ZipFile(path) as docx:
+    with open_user_binary(path) as source, zipfile.ZipFile(source) as docx:
         xml = docx.read("word/document.xml")
     root = ElementTree.fromstring(xml)
     ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
@@ -324,7 +325,8 @@ def _docx_facts(path: Path) -> DocumentContentFacts:
 
 
 def _pdf_facts(path: Path) -> DocumentContentFacts:
-    data = path.read_bytes()
+    with open_user_binary(path) as source:
+        data = source.read()
     page_count = data.count(b"/Type /Page")
     text = _pdf_text(data)
     return DocumentContentFacts(
