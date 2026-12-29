@@ -72,10 +72,11 @@ class ArtifactAcceptanceReport:
     recovery: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
+        denied = any(item.code in {"ARTIFACT_PATH_OUTSIDE_WORKSPACE", "ARTIFACT_PATH_UNSAFE"} for item in self.findings)
         payload = {
             "ok": self.ok,
             "artifact_ref": self.artifact_ref,
-            "artifact_ref_payload": artifact_ref_payload(self.artifact_ref, self.artifact_kind).to_dict(),
+            "artifact_ref_payload": artifact_ref_payload(self.artifact_ref, self.artifact_kind, read_file=not denied).to_dict(),
             "artifact_kind": self.artifact_kind,
             "findings": [item.to_dict() for item in self.findings],
         }
@@ -85,13 +86,15 @@ class ArtifactAcceptanceReport:
         return payload
 
 
-def artifact_ref_payload(path: str | Path, kind: str = "") -> ArtifactRef:
+def artifact_ref_payload(path: str | Path, kind: str = "", *, read_file: bool = True) -> ArtifactRef:
     artifact_path = Path(path)
-    try:
-        resolved = resolve_owner_path(artifact_path)
-        digest, size = private_file_digest(resolved)
-    except OSError:  # absent: 缺失或不可信的文件没有已核实的摘要和长度。
-        resolved, digest, size = artifact_path.absolute(), "", 0
+    resolved, digest, size = artifact_path.absolute(), "", 0
+    if read_file:
+        try:
+            resolved = resolve_owner_path(artifact_path)
+            digest, size = private_file_digest(resolved)
+        except OSError:  # absent: 缺失或不可信的文件没有已核实的摘要和长度。
+            resolved = artifact_path.absolute()
     suffix_kind = kind or kind_for_path(artifact_path)
     return ArtifactRef(
         artifact_id=_artifact_id(resolved, digest),

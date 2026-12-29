@@ -52,3 +52,15 @@ def test_site_and_project_metadata_ignore_untrusted_inputs(project):
     (project / "copy").unlink()
     (project / "linked.html").symlink_to(page)
     assert static_site_check.small_text(project / "linked.html") == "{{ item }}"
+
+
+def test_refused_report_does_not_reopen_a_reference(project):
+    authorized = project / "current"
+    authorized.mkdir()
+    path = project / "other.json"
+    path.write_text("{}", encoding="utf-8")
+    report = validate_artifact(ArtifactAcceptanceRequest(path, authorized))
+    assert report.findings[0].code == "ARTIFACT_PATH_OUTSIDE_WORKSPACE"
+    payload = report.to_dict()["artifact_ref_payload"]
+    assert not payload.get("hash") and not payload.get("size_bytes")
+    assert artifact_ref_payload(path).size_bytes == 2
