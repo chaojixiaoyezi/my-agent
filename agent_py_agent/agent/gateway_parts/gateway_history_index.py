@@ -473,17 +473,16 @@ class GatewayHistoryIndex:
 
     def _export_location(self, conn, row, size, offsets):
         if (row is None or row["export_path"] == "@history") and self._meta(conn, "compat") == "1":
-            current = offsets.get("@history")
-            if current is None:
-                current = self._export_end(conn, "@history", self.paths.history)
-            if current + size <= 256 * 1024:
-                if row is not None and row["export_path"] == "@history":
-                    return "@history", 0, "replace"
-                if row is None:
-                    count = int(self._meta(conn, "compat_count", "0"))
-                    if count < 128:
-                        self._set_meta(conn, "compat_count", count + 1)
-                        return "@history", current, "append"
+            # 兼容段满额后，文件长度只影响旧行更正。换件和截断仍由本批迁移核对。
+            if row is not None or (count := int(self._meta(conn, "compat_count", "0"))) < 128:
+                current = offsets.get("@history")
+                if current is None:
+                    current = self._export_end(conn, "@history", self.paths.history)
+                if current + size <= 256 * 1024:
+                    if row is not None:
+                        return "@history", 0, "replace"
+                    self._set_meta(conn, "compat_count", count + 1)
+                    return "@history", current, "append"
         export_path = f"history_segments/{_day_key(time.time())}.jsonl"
         offset = offsets.get(export_path)
         if offset is None:

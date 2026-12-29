@@ -11,6 +11,7 @@ from agent_py_agent.agent.gateway_parts import gateway_history_index as history
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.test_hist_question import _other_writer
 
 
 def _request_id(number):
@@ -131,3 +132,46 @@ def test_audit_once_and_export_by_row(batch, monkeypatch):
     assert not _waiting(index)
     print(size, "审计写句、旧版上界、导出二级索引、无冲突替换", len(inserts), upgrades, searches, replacements)
     assert (len(inserts), upgrades, searches, replacements) == (1, 0, 0, 0)
+
+
+def test_full_compat_export_skips_new_offsets(batch, monkeypatch):
+    index, keys, size = batch
+    legacy = index.paths.history
+    with index.connection() as db:
+        index._set_meta(db, "compat", 1)
+
+    def enqueue(start, stop):
+        with kept_files.transaction(index.paths.root):
+            return [_hold(index, number) for number in range(start, stop)]
+
+    expected = keys + enqueue(32, 128)
+    index.take()
+    assert [json.loads(line)["id"] for line in legacy.read_text().splitlines()] == expected
+    daily = enqueue(128, 160)
+    ends, measure = [], history._export_file_size
+
+    def observed(path):
+        if path == legacy:
+            ends.append(path)
+        return measure(path)
+
+    with monkeypatch.context() as watch, one_step():
+        watch.setattr(history, "_export_file_size", observed)
+        index.take()
+    rows = [json.loads(line)["id"] for path in sorted((index.paths.root / "history_segments").glob("*.jsonl"))
+            for line in path.read_text().splitlines()]
+    assert rows == daily
+    # 满额只排除新键。旧行更正仍须在原文件内替换，下步也要迁入另一进程换来的文件。
+    _hold(index, 0, correction=True)
+    enqueue(160, 191)
+    with one_step():
+        index.take()
+    rewritten = [json.loads(line) for line in legacy.read_text().splitlines()]
+    assert len(rewritten) == 128 and rewritten[-1]["id"] == keys[0] and rewritten[-1]["response"] == "已更新"
+    _other_writer(legacy, b'{"id":"other-writer","status":"done"}\n')
+    _hold(index, 191)
+    with one_step():
+        index.take()
+        assert index.get("other-writer")["status"] == "done"
+    print(size, "满额兼容文件查尾", len(ends))
+    assert not ends
