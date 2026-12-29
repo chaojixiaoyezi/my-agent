@@ -1245,7 +1245,7 @@ def _budgeted_discovery_actions(context: _RetentionScanContext) -> list[MemoryRe
 
 
 class _PinProjection(reference_pins.ReferencePinSnapshot):
-    """同一维护周期的可丢弃投影；游标只保存身份，重启/淘汰后从关闭状态重建。"""
+    """同一维护周期的引用投影。重启后按原变更号续读已提交线程页，其余来源重新验证。"""
 
     def __init__(self, context):
         super().__init__(context.home, context.conversation_roots, context.now, current_retention_pins,
@@ -1259,6 +1259,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.covered_roots = frozenset()
         self.committed_workspace_roots = (None, ())
         self.token = secrets.token_hex(16)
+        self.page_epoch, self.page_slot = self.token, 0
         self.lock = threading.Lock()
         self.settled = False
         self.steps = self._build(context.policy)
@@ -1462,12 +1463,6 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def _stamp(self, path):
         from ..user_space import kept_files
 
-        if kept_files.active_ref(path) is not None:
-            try:
-                st = kept_files.stat(path)
-            except FileNotFoundError:  # absent: kept_files 中记录不存在时返回 None 代次
-                return None
-            return (0, st.revision, stat.S_IFREG, st.st_size, 0, 0)
         if path in self.thread_directories and (managed := kept_files.active_dir(path)):
             root, family = managed
             kept_files.verify_directory_path(root, path)
@@ -2491,18 +2486,6 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     #   实际字节计入本片预算。只供接受自产变化使用；缺失返回(None, None, None)，由调用方决定是否登记。
     # 函数用途: 同步读取一个有界来源的完整字节，返回读前代次、正文与post作用域。
     def _read_now(self, path, limit):
-        from ..user_space import kept_files
-
-        if kept_files.active_ref(path) is not None:
-            self._check_parents(path)
-            found = kept_files.read_with_stat(path)
-            if found is None:
-                return None, None, None
-            raw, st = found
-            if st.st_size > limit:
-                raise OSError(27, "pin source exceeds the synchronous read bound", str(path))
-            self.budget.charge(size=len(raw))
-            return (0, st.revision, stat.S_IFREG, st.st_size, 0, 0), raw, "settled"
         self._check_parents(path)
         stamp = self._stamp(path)
         if stamp is None:
@@ -3265,34 +3248,66 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
 
         self._check_parents(directory)
         stamp = self._stamp(directory)
-        table = _ThreadPins()
+        table = None
         after, seen = "", 0
         while True:
-            names, complete = _kept_directory_page(
-                directory, "*.json", after=after, limit=RETENTION_SCAN_SLICE_ENTRIES)
             pins = _RetentionPins(Path(self.home.owner_home_dir))
-            for name in names:
-                path = directory / name
-                found = kept_files.read_with_stat(path)
-                if found is None:
-                    raise _PinReadChanged(11, "thread disappeared during scan", str(path))
-                raw, info = found
-                remaining = info.st_size
-                while remaining:
-                    size = min(remaining, self.budget.max_bytes - self.budget.size)
-                    self.budget.charge(size=size)
-                    remaining -= size
-                    if remaining:
-                        yield 0
-                seen += 1
+            source = hashlib.sha256(json.dumps((self.page_epoch, str(directory), stamp, after)).encode()).digest()
+            saved = None
+            if self.page_epoch != self.token:
+                with kept_files.read_leaf(pins.home, "user") as db:
+                    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='retention_pin_steps'").fetchone():
+                        saved = db.execute("SELECT digest,page FROM retention_pin_steps WHERE slot=? AND source=?",
+                                           (self.page_slot, source)).fetchone()
+            if saved:
+                digest, page = saved
+                if hashlib.sha256(source + page).digest() != digest:
+                    raise ValueError(f"thread proof page {self.page_slot} damaged in {directory}")
+                after, complete, seen, ids, paths, checkpoints = json.loads(page)
+                pins.ids.update(ids)
+                pins.paths.update(paths)
                 self._remember_directory_position(directory, False, seen)
-                yield from self._thread_row(pins, path, json.loads(raw.decode("utf-8")))
+                yield min(RETENTION_SCAN_SLICE_ENTRIES, self.budget.max_entries - self.budget.entries)
+            else:
+                names, complete = _kept_directory_page(
+                    directory, "*.json", after=after, limit=RETENTION_SCAN_SLICE_ENTRIES)
+                if not names:
+                    break
+                checkpoints = []
+                for name in names:
+                    path = directory / name
+                    found = kept_files.read_with_stat(path)
+                    if found is None:
+                        raise _PinReadChanged(11, "thread disappeared during scan", str(path))
+                    raw, info = found
+                    remaining = info.st_size
+                    while remaining:
+                        size = min(remaining, self.budget.max_bytes - self.budget.size)
+                        self.budget.charge(size=size)
+                        remaining -= size
+                        if remaining:
+                            yield 0
+                    seen += 1
+                    self._remember_directory_position(directory, False, seen)
+                    if thread_id := (yield from self._thread_row(pins, path, json.loads(raw.decode("utf-8")))):
+                        checkpoints.append(thread_id)
+                    after = name
             if self._stamp(directory) != stamp:
                 raise _PinReadChanged(11, "thread family changed during scan", str(directory))
+            pending = retention_scan_budget.pin_pages.get()
+            if self.context.discovery_context is not None and pending is not None and pending.root == pins.home:
+                if not saved:
+                    page = json.dumps((after, complete, seen, tuple(pins.ids), tuple(pins.paths.values), checkpoints)).encode()
+                    pending.rows.append((self.page_slot, source, hashlib.sha256(source + page).digest(), page))
+                self.page_slot += 1
+            # 线程代次不覆盖独立日志，恢复时同样要逐个绑定真实来源。
+            for thread_id in checkpoints:
+                yield from self._checkpoint_rows(pins, thread_id)
+            if table is None:
+                table = _ThreadPins()
             yield from table.put(pins)
             if complete:
                 break
-            after = names[-1]
             yield 1
         self._remember(directory, stamp, None)
         self.post_scopes[directory] = "settled"
@@ -3302,8 +3317,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         for row in self._rows(path, required=True):
             if row is None:
                 yield 1
-            else:
-                yield from self._thread_row(pins, path, row)
+            elif thread_id := (yield from self._thread_row(pins, path, row)):
+                yield from self._checkpoint_rows(pins, thread_id)
 
     def _thread_row(self, pins, path, row):
         if not isinstance(row, dict):
@@ -3313,14 +3328,16 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             raise ValueError("pin thread identity mismatches")
         yield from pins.collect_steps(row, path)
         yield 1
-        if thread.compact_checkpoint_id:
-            checkpoint = _PinLeaf(self.checkpoint, f"{thread.thread_id}.jsonl")
-            pins.paths.add(checkpoint.resolve(strict=False))
-            for item in self._rows(checkpoint, required=True):
-                if item is not None:
-                    yield from pins.collect_steps(item, checkpoint)
-                yield int(item is not None)
-                del item
+        return thread.thread_id if thread.compact_checkpoint_id else None
+
+    def _checkpoint_rows(self, pins, thread_id):
+        checkpoint = _PinLeaf(self.checkpoint, f"{thread_id}.jsonl")
+        pins.paths.add(checkpoint.resolve(strict=False))
+        for item in self._rows(checkpoint, required=True):
+            if item is not None:
+                yield from pins.collect_steps(item, checkpoint)
+            yield int(item is not None)
+            del item
 
     def _curator_run_unit(self, pins, path):
         for row in self._rows(path, required=True):
@@ -3400,8 +3417,12 @@ def _budgeted_pin_projection(context):
                 "sources": len(snapshot.sources), "slice_entries": snapshot.budget.entries,
                 "slice_bytes": snapshot.budget.size, "units": len(snapshot.units), "stale": stale, "hot": hot,
                 "pacing": snapshot.pacing(stale or hot),
+                **({"page_epoch": snapshot.page_epoch} if snapshot.page_slot or snapshot.page_epoch != snapshot.token else {}),
                 **({"changed": snapshot.last_change} if snapshot.last_change else {}),
             }
+            if continuation and snapshot.page_slot and (pending := retention_scan_budget.pin_pages.get()) is not None:
+                pending.retire = True
+                snapshot.page_slot -= 1
             snapshot._change_unreported = False  # The natural budget boundary may already have reported it.
     except (CandidateStoreCorruptError, OSError, sqlite3.Error, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         with _PIN_BUILDS_LOCK:
@@ -3491,6 +3512,7 @@ def _admit_pin_projection(context, owner, token):
                     _PIN_BUILDS[owner] = candidate
                     # 进程状态丢失后旧发现动作也丢失，保守重新发现；旧版无pin token的输入续点保持原合同。
                     if token is not None:
+                        candidate.page_epoch = context.scan_cursor[_PIN_CURSOR_KEY].get("page_epoch", candidate.token)
                         for key in tuple(context.scan_cursor):
                             if key == _PIN_CURSOR_KEY or key.startswith(("conversation:", "snapshot:")):
                                 context.scan_cursor.pop(key)

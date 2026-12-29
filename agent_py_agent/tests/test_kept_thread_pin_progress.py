@@ -113,6 +113,7 @@ def test_verified_directory_does_not_retain_or_sweep_individual_threads(home, co
     _thread(home, 0, ["published-edit"])
     assert "published-edit" in _finish(home).ids and "published-edit" not in pins.ids
 
+
 def test_publication_leaves_the_first_conversation_page_for_the_following_slice(home, monkeypatch):
     _fill(home, 1000)
     stamps = []
@@ -223,3 +224,50 @@ def test_new_reference_in_an_already_scanned_page_survives_all_four_lanes(home, 
     assert pins.protects(targets[2], [])
     assert len(scan._CURRENT_PIN_BUILDS[home.owner_home_dir].sources) < 128
     print(_delete(home, targets))
+
+
+def _persist(home):
+    service = CandidateService(home.owner_memory_candidates_jsonl)
+    with budgets.cursor_pass(home):
+        report = scan.build_retention_plan(home=home, candidates=service, scan_cursor=budgets.load_scan_cursor(home),
+                                           scan_budget=budgets.RetentionScanBudget.default())
+        assert not report.errors
+        budgets.save_scan_cursor(home, report.scan_cursor)
+    return report
+
+
+@pytest.mark.parametrize("count", [1000, 10000])
+def test_restart_does_not_parse_the_proven_prefix_again(home, count, monkeypatch):
+    _fill(home, count)
+    threads = home.owner_home_dir / "conversations/threads"
+    seen = []
+    read = kept_files.read_with_stat
+
+    def observe(path, **kwargs):
+        if path.parent == threads:
+            seen.append(path.name)
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(kept_files, "read_with_stat", observe)
+    for _ in range(count):
+        assert _persist(home).scan_partial
+        if len(seen) >= count // 2:
+            break
+    first = len(seen)
+    assert count // 2 <= first < count
+    scan.release_owner_pin_builds(home.owner_home_dir)
+    seen.clear()
+    for _ in range(count):
+        _persist(home)
+        if seen:
+            break
+    print("restart", count, first, seen[0])
+    assert int(seen[0][7:-5]) >= first - budgets.RETENTION_SCAN_SLICE_ENTRIES
+    for _ in range(count):
+        _persist(home)
+        ready = scan._CURRENT_PIN_BUILDS.get(home.owner_home_dir)
+        if ready and ready.value:
+            break
+    pins, complete = ready.value
+    assert complete and {"R-000000-0", f"R-{count-1:06}-7"} <= pins.ids
+    assert pins.paths.overlaps(home.owner_home_dir / "assets/ref-0.bin")
