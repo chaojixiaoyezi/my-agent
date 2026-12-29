@@ -158,34 +158,39 @@ def restore_owner_memory_seed(root: Path, owner: Path, path: Path) -> bool:
 
 def publish_owner_seed(path: Path, content: bytes) -> bool:
     """同目录完整写入、刷盘后原子发布；并发创建者先发布则放弃，绝不截短已有文件。"""
-    stage = path.with_name(f".{path.name}.{secrets.token_hex(16)}.seed")
     with _private_parent(path) as parent:
-        temporary = stage if parent is None else stage.name
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-        original = None
+        return publish_owner_seed_at(parent, path, content)
+
+
+def publish_owner_seed_at(parent: int | None, path: Path, content: bytes) -> bool:
+    """同批文件沿用初始化者已打开的父目录，发布成功后临时名已消失。"""
+    stage = path.with_name(f".{path.name}.{secrets.token_hex(16)}.seed")
+    temporary = stage if parent is None else stage.name
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    original = None
+    try:
         try:
-            try:
-                original = os.fstat(descriptor)
-                view = memoryview(content)
-                while view:
-                    count = os.write(descriptor, view)
-                    if not count:
-                        raise OSError(f"种子文件写入不完整，未发布：{path}")
-                    view = view[count:]
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            if not _same_stage(parent, stage, original):
-                raise NoFollowPathError(f"种子文件暂存名已变化，未发布：{path}")
-            try:
-                publish_exclusive(temporary, path if parent is None else path.name, directory=parent)
-                original = None
-            except FileExistsError:  # absent: 本次没有创建种子，保留先发布的文件。
-                return False
-            return True
+            original = os.fstat(descriptor)
+            view = memoryview(content)
+            while view:
+                count = os.write(descriptor, view)
+                if not count:
+                    raise OSError(f"种子文件写入不完整，未发布：{path}")
+                view = view[count:]
+            os.fsync(descriptor)
         finally:
-            if original is not None and _same_stage(parent, stage, original):
-                os.unlink(temporary, dir_fd=parent)
+            os.close(descriptor)
+        if not _same_stage(parent, stage, original):
+            raise NoFollowPathError(f"种子文件暂存名已变化，未发布：{path}")
+        try:
+            publish_exclusive(temporary, path if parent is None else path.name, directory=parent)
+            original = None
+        except FileExistsError:  # absent: 本次没有创建种子，保留先发布的文件。
+            return False
+        return True
+    finally:
+        if original is not None and _same_stage(parent, stage, original):
+            os.unlink(temporary, dir_fd=parent)
 
 
 def _owner_persona_seed(template_path: Path, default: str, owner_kind: object, index: int) -> str:

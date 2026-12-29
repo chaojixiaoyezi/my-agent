@@ -71,3 +71,35 @@ def test_persona_generation_not_loaded_from_shared_file(home):
 def test_archive_readback_requires_private_file(home):
     path = shared_name(home / "memory_archive/raw/log.jsonl")
     assert storage._read_tail_jsonl_text(path, min_bytes=256) is None
+
+
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_seed_batch_uses_one_open_parent(tmp_path, monkeypatch, provider):
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+
+    identity = OwnerIdentity.local_main() if provider == "local" else OwnerIdentity.provider_user(provider, "u")
+    open_file, close_file = os.open, os.close
+    parents, releases = [], []
+
+    def record(name, flags, *args, **kwargs):
+        fd = open_file(name, flags, *args, **kwargs)
+        if str(name).endswith(".seed"):
+            parents.append(kwargs.get("dir_fd"))
+        return fd
+
+    def release(fd):
+        if parents and parents[-1] == fd:
+            releases.append(len(parents))
+        close_file(fd)
+
+    with monkeypatch.context() as watch:
+        watch.setattr(os, "open", record)
+        watch.setattr(os, "close", release)
+        owner = ensure_owner_home(tmp_path, identity)
+    assert len(parents) > 1 and None not in parents
+    assert set(releases) == {len(parents)}
+    assert len(set(parents)) == 1
+    assert owner.permissions_json.stat().st_nlink == 1
+    before = owner.permissions_json.stat()
+    ensure_owner_home(tmp_path, identity)
+    assert os.path.samestat(before, owner.permissions_json.stat())
