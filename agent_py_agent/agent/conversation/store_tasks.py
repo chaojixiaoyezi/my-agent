@@ -1621,7 +1621,7 @@ class TaskStore:
         return link, error
 
     def context_report(self, thread_id: str, *, recent_limit: int = task_history.PAGE_SIZE,
-                       required_task_ids: Iterable[str] = ()):
+                       required_task_ids: Iterable[str] = (), include: Callable[[str], bool] | None = None):
         """热上下文只读近期、活动及显式身份；完整历史接口仍由list_report负责。"""
         thread = self._require_thread(thread_id)
         coverage = {'selection': 'recent_active_required', 'status': 'unknown', 'complete': False,
@@ -1648,6 +1648,8 @@ class TaskStore:
             selected = tuple(dict.fromkeys((*required,
                                            *((thread.workspace_task_id,) if thread.workspace_task_id else ()),
                                            *thread.active_task_ids, *recent)))
+            if include is not None:
+                selected = tuple(identifier for identifier in selected if include(identifier))
             links, errors = [], []
             for identifier, link, error in _read_task_links(self.storage, selected, window=True):
                 if link is not None and link.thread_id != thread_id:
@@ -1659,7 +1661,7 @@ class TaskStore:
                     links.append(link)
                 if error is not None:
                     errors.append(error)
-            complete = start == 0 and not errors
+            complete = start == 0 and not errors and include is None
             coverage.update(status='unknown' if errors else ('complete' if complete else 'window'),
                             complete=complete, history_complete=complete, history_positions=count,
                             recent_limit=limit, recent_from=start, selected_count=len(selected))

@@ -209,18 +209,14 @@ def persist_gateway_assistant_result(
     verification = getattr(result, "operation_verification", None)
     delivery_projection = project_user_reply(str(getattr(result, "response", "") or ""), finalized=True)
     channel_delivery = delivery_projection.to_dict()
-    identifiers = gateway_identifier_redactions(context, conversation, result=result)
-    # 整条最终回复走整条消息出口：对外通道脱敏过宿主绝对路径时末尾附一次说明（之后投递服务不会再附）。
-    public_content = redact_structured_identifiers(
-        project_message_paths_for_channel(
-            delivery_projection.content,
-            gateway_conversation_channel(context, conversation),
-            preserve_host_paths=gateway_request_preserves_host_paths(context.request),
-        ),
-        identifiers,
-        channel=gateway_conversation_channel(context, conversation),
-        preserve_host_paths=gateway_request_preserves_host_paths(context.request),
-    )
+    channel = gateway_conversation_channel(context, conversation)
+    preserve = gateway_request_preserves_host_paths(context.request)
+    projected = project_message_paths_for_channel(delivery_projection.content, channel, preserve_host_paths=preserve)
+    # 只为最终正文中确实出现的会话编号取标签。另有过程消息或需补总结时仍取整窗，供所有出口共用。
+    # absent: 没发过程回复的回合可以只投影终稿。
+    final_only = projected if projected and not getattr(result, "assistant_commentary_messages", None) else None
+    identifiers = gateway_identifier_redactions(context, conversation, result=result, final_only=final_only)
+    public_content = redact_structured_identifiers(projected, identifiers, channel=channel, preserve_host_paths=preserve)
     channel_delivery["content"] = public_content
     channel_delivery["operation_verification"] = public_operation_verification(verification)
     outcome = project_gateway_run_terminal_outcome(result, public_response=public_content, channel_delivery=channel_delivery)
@@ -235,14 +231,8 @@ def persist_gateway_assistant_result(
             delivery_projection = fallback_projection
             channel_delivery = delivery_projection.to_dict()
             public_content = redact_structured_identifiers(
-                project_message_paths_for_channel(
-                    delivery_projection.content,
-                    gateway_conversation_channel(context, conversation),
-                    preserve_host_paths=gateway_request_preserves_host_paths(context.request),
-                ),
-                identifiers,
-                channel=gateway_conversation_channel(context, conversation),
-                preserve_host_paths=gateway_request_preserves_host_paths(context.request),
+                project_message_paths_for_channel(delivery_projection.content, channel, preserve_host_paths=preserve),
+                identifiers, channel=channel, preserve_host_paths=preserve,
             )
             channel_delivery["content"] = public_content
             channel_delivery["operation_verification"] = public_operation_verification(verification)
@@ -473,6 +463,7 @@ def gateway_identifier_redactions(
     conversation: request_context.GatewayConversationContext,
     *,
     result: object | None = None,
+    final_only: str | None = None,
 ) -> tuple[tuple[object, str], ...]:
     pairs: list[tuple[object, str]] = [(context.request_id, "当前请求")]
     required_task_ids: list[str] = []
@@ -536,7 +527,8 @@ def gateway_identifier_redactions(
         key = (store, conversation.thread_id, required)
         links = known_record(gateway_identifier_redactions, key) if result is None else None
         if links is None:
-            links = store.tasks.context_report(conversation.thread_id, required_task_ids=required)[0]
+            include = None if final_only is None else lambda identifier: str(identifier).strip() in final_only
+            links = store.tasks.context_report(conversation.thread_id, required_task_ids=required, include=include)[0]
         for link in links:
             task_id = str(getattr(link, "task_id", "") or "").strip()
             if not task_id:
