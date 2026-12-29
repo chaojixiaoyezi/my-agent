@@ -50,7 +50,13 @@ from ..common.cancellation import (
     register_cancellation_callback,
 )
 from ..common.nofollow_fs import ensure_private_dir
-from ..common.process_spawn import AGENT_COMMAND_ENV, SpawnPopen, spawn_popen
+from ..common.process_spawn import (
+    AGENT_COMMAND_ENV,
+    TOOL_DEADLINE_MARGIN_SECONDS_ENV,
+    TOOL_DEADLINE_UNIX_ENV,
+    SpawnPopen,
+    spawn_popen,
+)
 from ..common.step_looks import step_real_path
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
@@ -131,8 +137,6 @@ _OWNER_SANDBOX_BOUNDARY_HINT = (
     "子代理用 capability_request 申请，主代理直接告诉用户需要什么访问权限。不要原样重试同一条越界命令。"
 )
 _ACCESS_MODE_RANK = {"restricted": 0, "workspace-write": 1, "full-access": 2}
-_TOOL_DEADLINE_UNIX_ENV = "MY_AGENT_TOOL_DEADLINE_UNIX"
-_TOOL_DEADLINE_MARGIN_SECONDS_ENV = "MY_AGENT_TOOL_DEADLINE_MARGIN_SECONDS"
 _WORK_AGENTS_RE = re.compile(r"work/agents(?:/|\b)", re.I)
 _TASKS_DIR_RE = re.compile(r"(?:^|(?<=[/'\";|&]))tasks/", re.I)
 _INTERNAL_AGENT_RUN_RE = re.compile(
@@ -334,7 +338,7 @@ def _timeout_from_params(params: dict[str, Any], default_timeout: int) -> int:
 
 
 def _apply_tool_deadline(timeout: int) -> int:
-    deadline = _float_env(_TOOL_DEADLINE_UNIX_ENV)
+    deadline = _float_env(TOOL_DEADLINE_UNIX_ENV)
     if deadline <= 0:
         return timeout
     remaining = deadline - time.time() - _tool_deadline_margin_seconds()
@@ -344,7 +348,7 @@ def _apply_tool_deadline(timeout: int) -> int:
 
 
 def _tool_deadline_margin_seconds() -> float:
-    margin = _float_env(_TOOL_DEADLINE_MARGIN_SECONDS_ENV)
+    margin = _float_env(TOOL_DEADLINE_MARGIN_SECONDS_ENV)
     return margin if margin >= 0 else 10.0
 
 
@@ -354,7 +358,7 @@ def _tool_deadline_margin_seconds() -> float:
 # 函数用途: 返回准入之后、启动之前本次命令可用的运行超时秒数。
 def _run_timeout_after_admission(budget: float) -> float:
     run_timeout = max(0.0, float(budget))
-    deadline = _float_env(_TOOL_DEADLINE_UNIX_ENV)
+    deadline = _float_env(TOOL_DEADLINE_UNIX_ENV)
     if deadline > 0:
         run_timeout = min(run_timeout, max(0.0, deadline - time.time() - _tool_deadline_margin_seconds()))
     return run_timeout
@@ -365,7 +369,7 @@ def _run_timeout_after_admission(budget: float) -> float:
 #   无关；截止未设置（或为 0）或预算本身为 0 时不检查，原语义不变。仍有余量时命令运行超时照旧按准入完成时算出的值。
 # 函数用途: 显式宿主截止在派发前已耗尽时拒绝启动前台命令。
 def _refuse_launch_after_host_deadline(budget: float) -> None:
-    deadline = _float_env(_TOOL_DEADLINE_UNIX_ENV)
+    deadline = _float_env(TOOL_DEADLINE_UNIX_ENV)
     if budget > 0 and deadline > 0 and deadline - time.time() - _tool_deadline_margin_seconds() <= 0:
         raise SubprocessAdmissionTimeout("Host tool deadline exhausted before launch")
 

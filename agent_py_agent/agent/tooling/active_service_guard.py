@@ -1,4 +1,4 @@
-"""阻止已核出生身份的运行服务被直接停止；仅覆盖明确支持的命令语法。
+"""按服务登记保护进程树清理中的网关，并拦截直接停止运行服务的命令。
 
 覆盖：任一命令段里的 kill（字面进程号、进程组、-1、执行时展开的目标）与
 my-agent / python -m agent_py_agent 的 gateway|adapter|supervisor stop|restart。不覆盖 pkill/killall
@@ -7,13 +7,17 @@ my-agent / python -m agent_py_agent 的 gateway|adapter|supervisor stop|restart�
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shlex
 from pathlib import Path
 
+from ..common.home_paths import resolve_my_agent_home
 from ..common.nofollow_fs import read_bytes_beneath
+from ..common.step_looks import step_real_directory
 from ..gateway_parts.daemon_metadata import process_identity_is_live
+from ..gateway_parts.gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
 
 _SERVICES = ('gateway', 'adapter', 'supervisor')
 _CLI_NAMES = frozenset({'my-agent', 'my_agent', 'agent_py_agent'})
@@ -78,6 +82,40 @@ def _process_group(pid: object) -> int | None:
         return None
 
 
+def _default_service_root(data_root: Path) -> Path:
+    return data_root / 'owners/local/main/workspace/runtime/services/gateway'
+
+
+def _live_service_identity(root: Path, name: str, *, state: bool = False) -> dict:
+    try:
+        limit = GATEWAY_STATE_MAX_BYTES if state else 65536
+        raw = read_bytes_beneath(root, (name,), max_bytes=limit, require_dir_fd=True)
+        record = json.loads(raw) if raw is not None else None
+        if not isinstance(record, dict):
+            return {}
+        identity = record.get("process_identity") if state else record
+        if process_identity_is_live(identity) is True and identity["pid"] == record.get("pid"):
+            return identity
+    # keep: SERVICE_RECORD_UNREADABLE 保留损坏的登记，其余身份仍逐份核验
+    except (OSError, ValueError, RecursionError, OverflowError) as exc:
+        logging.getLogger(__name__).warning("SERVICE_RECORD_UNREADABLE path=%s error=%s", root / name, exc)
+    return {}
+
+
+def gateway_signal_exclusions() -> tuple[set[int], set[int]]:
+    """换代时 PID 登记已属新进程，状态仍可能属于尚未退出的上一代。"""
+    # measured: 12-29 实跑独立会话的网关仍被父进程清理命中两次，守护进程日志与登记同目录。
+    log = os.environ.get("MY_AGENT_DAEMON_LOG_PATH")
+    root = step_real_directory(Path(log).parent) if log else _default_service_root(resolve_my_agent_home())
+    registration = _live_service_identity(root, "gateway.pid")
+    current = _live_service_identity(root, "gateway_state.json", state=True)
+    pids = {registration["pid"]} if registration.get("kind") == "my-agent-gateway" else set()
+    if current:
+        pids.add(current["pid"])
+    groups = {group for pid in pids if (group := _process_group(pid)) is not None}
+    return pids, groups
+
+
 # LLM: terminal_session 的 write 把 data 敲进交互 shell，回车后同样会执行；只看 start 的 command 会让
 #   `write data="kill <服务进程号>"` 绕过本闸门。
 # 函数用途: 取出一次 shell 类工具调用将要执行的命令文本（command 与 terminal_session 写入的 data）。
@@ -116,15 +154,10 @@ def active_service_stop_denial(command: str, *, data_root: Path,
     everything = 1 in groups
     if not targets and not groups and not unresolved and not services:
         return None
-    root = service_root if service_root is not None else Path(data_root) / 'owners' / 'local' / 'main' / 'workspace' / 'runtime' / 'services' / 'gateway'
+    root = service_root if service_root is not None else _default_service_root(Path(data_root))
     for role in _SERVICES:
-        try:
-            raw = read_bytes_beneath(root, (f'{role}.pid',), max_bytes=65536, require_dir_fd=True)
-            record = json.loads(raw)
-        except (OSError, ValueError, TypeError):
-            continue
-        if (not isinstance(record, dict) or record.get('kind') not in ({'my-agent-adapter', 'my-agent-gateway'} if role == 'adapter' else {f'my-agent-{role}'})
-                or process_identity_is_live(record) is not True):
+        record = _live_service_identity(root, f'{role}.pid')
+        if record.get('kind') not in (('my-agent-adapter', 'my-agent-gateway') if role == 'adapter' else (f'my-agent-{role}',)):
             continue
         pid = record.get('pid')
         if (role in services or everything or unresolved or pid in targets

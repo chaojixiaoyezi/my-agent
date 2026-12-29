@@ -30,6 +30,7 @@ from ..common.process_spawn import spawn_run
 from ..common.step_looks import after_external_change
 from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from ..common.subprocess_supervision import pidfd_signal_verified, pidfd_supported
+from .active_service_guard import gateway_signal_exclusions
 from .process_scope import ProcessAccessScope
 from .process_session_records import (
     MANAGED_PROCESS_SESSION_SCHEMAS,
@@ -1036,6 +1037,8 @@ def terminate_process_tree(
       后续同号 PID 被别的进程复用也不能把它记回 unresolved(2026-09-25 CI 复现)。
     Windows:taskkill /T /F 杀整棵进程树(/T 含子进程,/F 强制)。
     """
+    if pid == os.getpid():
+        return ProcessTerminationReceipt("protected_self", False, None, 0, (pid,), tree_observation_complete=False)
     if pid <= 0:
         return ProcessTerminationReceipt(
             "noop", False, None, 0, tree_observation_complete=False,
@@ -1097,7 +1100,10 @@ def terminate_process_tree(
     # 已证明消失的进程实例不再重查：PID 在宽限期后被新进程复用时，os.kill 探测会重新成功，
     # 但那已经是另一个实例；只有快照里同 PID 换了出生标识（根的新后代）才重新纳入核对。
     terminated: set[int] = set()
+    root_observed = pid in snapshot
     signalled = _signal_process_snapshot(snapshot, signal.SIGTERM)
+    if root_observed and pid not in snapshot:
+        return ProcessTerminationReceipt("protected_gateway", False, None, 0, (pid,), tree_observation_complete=False)
     grace = _KILL_GRACE_SECONDS if grace_seconds is None else max(0.0, grace_seconds)
     if deadline is not None:
         grace = min(grace, max(0.0, (deadline - time.monotonic()) / 2))
@@ -1913,7 +1919,7 @@ def settle_owned_posix_orphan_group(process: subprocess.Popen, deadline: float) 
                 pinned_group = zombie_identity[0] if zombie_identity is not None else None
             else:
                 pinned_group = os.getpgid(group)
-            if pinned_group != group or group == os.getpgrp():
+            if pinned_group != group or group == os.getpgrp() or group in gateway_signal_exclusions()[1]:
                 return False, True
             os.killpg(group, signal.SIGKILL)
         except PermissionError:
@@ -2173,7 +2179,7 @@ def _verify_birth_token_for_signal(pid: int, expected_birth_token: str) -> bool 
 #   身份不匹配或不可核验绝不发信号也不回退 os.kill；macOS/Windows 与旧核保持既有已核验路径。
 # 函数用途: 向仍存活的快照后代发送组和单PID信号，不给已退出的僵尸进程发信号。
 def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
-    """先信号各独立进程组，再逐个信号后代；绝不碰调用者自己的进程组。"""
+    """从本次清理快照剔除网关，再按组和后代发信号，绝不碰调用者自己的进程组。"""
     own_pid = os.getpid()
     try:
         own_pgid = os.getpgrp()
@@ -2181,13 +2187,21 @@ def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
         own_pgid = -1
     live = [(pid, token) for pid, token in snapshot.items()
             if pid != own_pid and _same_process(pid, token) and not _process_is_zombie(pid)]
+    if not live:
+        return False
+    # 命令超时时启动者可能还在，已 setsid 的网关仍是后代。同组的其他成员也不能授权整组信号。
+    gateways, gateway_groups = gateway_signal_exclusions()
+    # 不等待独立服务退出，也不把它写进下一轮要补杀的命令清单。
+    for gateway in gateways:
+        snapshot.pop(gateway, None)
+    live = [(pid, token) for pid, token in live if pid in snapshot]
     groups: set[int] = set()
     for pid, _token in live:
         try:
             pgid = os.getpgid(pid)
         except (ProcessLookupError, PermissionError, OSError):
             continue
-        if pgid > 0 and pgid != own_pgid:
+        if pgid > 0 and pgid != own_pgid and pgid not in gateway_groups:
             groups.add(pgid)
     sent = False
     for pgid in groups:

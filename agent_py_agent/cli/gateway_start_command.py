@@ -8,7 +8,13 @@ import sys
 import time
 from pathlib import Path
 
-from ..agent.common.process_spawn import spawn_popen
+from ..agent.common.process_spawn import (
+    AGENT_COMMAND_ENV,
+    RUNNER_SUBPROCESS_ENV,
+    TOOL_DEADLINE_MARGIN_SECONDS_ENV,
+    TOOL_DEADLINE_UNIX_ENV,
+    spawn_popen,
+)
 from ..agent.gateway_parts import daemon_control, daemon_metadata
 from ..agent.gateway_parts.daemon_control import (
     build_process_identity,
@@ -37,7 +43,7 @@ from ..agent.gateway_parts.status_rendering import wait_for_gateway_readiness
 from .common import ROOT
 from .common import make_agent as make_agent
 from .common import make_lightweight_cli_agent_context as make_lightweight_cli_agent_context
-from .gateway_host_guard import refuse_gateway_command
+from .gateway_host_guard import HOSTING_GATEWAY_PID_ENV, refuse_gateway_command
 from .gateway_host_guard import refuse_stopping_hosting_gateway as refuse_stopping_hosting_gateway
 from .models import GatewayStartOptions
 
@@ -103,10 +109,15 @@ def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
         apply_gateway_allocator_defaults,
         strip_free_threaded_tracemalloc,
     )
+    from ..agent.io.bounded_process_log import BOUNDED_STDIO_LIMIT_ENV, BOUNDED_STDIO_PATH_ENV
+    from ..agent.path_access_policy import HOST_STATE_READ_ONLY_ENV
 
     creationflags, start_new_session = _gateway_popen_options()
     environment = strip_free_threaded_tracemalloc(
         {**os.environ, "PYTHONSAFEPATH": "1", "MY_AGENT_DAEMON_LOG_PATH": str(paths.log)})
+    for name in (AGENT_COMMAND_ENV, HOST_STATE_READ_ONLY_ENV, HOSTING_GATEWAY_PID_ENV, RUNNER_SUBPROCESS_ENV,
+                 TOOL_DEADLINE_UNIX_ENV, TOOL_DEADLINE_MARGIN_SECONDS_ENV, BOUNDED_STDIO_PATH_ENV, BOUNDED_STDIO_LIMIT_ENV):
+        environment.pop(name, None)
     apply_gateway_allocator_defaults(environment)
     with paths.log.open("ab") as log_file:
         return spawn_popen(

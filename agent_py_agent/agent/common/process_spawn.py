@@ -29,6 +29,10 @@ from . import step_looks
 
 # 仅标记代理执行的命令，与宿主进程号、目录读写权限无关。
 AGENT_COMMAND_ENV = "MY_AGENT_COMMAND"
+# 派工和工具进程的上下文只随命令传递，网关换代时不继承。
+RUNNER_SUBPROCESS_ENV = "MY_AGENT_RUNNER_SUBPROCESS"
+TOOL_DEADLINE_UNIX_ENV = "MY_AGENT_TOOL_DEADLINE_UNIX"
+TOOL_DEADLINE_MARGIN_SECONDS_ENV = "MY_AGENT_TOOL_DEADLINE_MARGIN_SECONDS"
 
 # macOS <sys/syslimits.h> 的 OPEN_MAX：libc 的 posix_spawn 文件动作拒绝不小于它的 fd 号（与 RLIMIT_NOFILE 无关），用到时改走原 Popen。
 _DARWIN_OPEN_MAX_FILES = 10240
