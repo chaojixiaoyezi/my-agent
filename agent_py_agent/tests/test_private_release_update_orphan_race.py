@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -369,6 +370,34 @@ def test_only_exited_tasks_are_reported_when_another_stays_alive(race, capsys):
         installer.cleanup_orphan_background_processes(race.prefix, timeout=0)
     assert race.sent[-2][:2] == (FAKE_PID, signal.SIGKILL)
     assert capsys.readouterr().out.count('需要的话请重新拉起') == 1
+
+
+@pytest.mark.parametrize('count', [1, 10])
+def test_wait_only_checks_liveness_and_each_ancestor_is_sampled_once(race, monkeypatch, count):
+    python, original, reads = _installed(race), Path.open, Counter()
+
+    def track(path, *args, **kwargs):
+        if path.name in ('cmdline', 'stat'):
+            reads[path] += 1
+        return original(path, *args, **kwargs)
+
+    def stop(pid, sig):
+        if pid % 2 == 0 or sig == signal.SIGKILL:
+            _exit(race.proc, pid)
+
+    workers = [_proc_entry(race.proc, FAKE_PID + i, python, argv=['python3', '-m', 'agent_py_agent'])
+               for i in range(2 * count)]
+    race.on_signal = stop
+    monkeypatch.setattr(Path, 'open', track)
+    installer.cleanup_orphan_background_processes(race.prefix)
+    assert [reads[path / 'cmdline'] for path in workers] == [3, 4] * count
+    parents = [_proc_entry(race.proc, FAKE_PID + i, race.shell, ppid=FAKE_PID + i - 1, argv=['bash', '-c', 'other'])
+               for i in range(30, 38)]
+    for i in range(count):
+        _proc_entry(race.proc, FAKE_PID + 40 + i, python, ppid=FAKE_PID + 37, argv=['python3'])
+    reads.clear()
+    assert installer._settle_update_background(race.prefix) == ([], None)
+    assert [reads[path / 'stat'] for path in parents] == [count] * 8
 
 
 def test_sleeping_unowned_interactive_or_ancestor_wrappers_are_never_touched(race, monkeypatch):
