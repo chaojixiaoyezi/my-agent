@@ -6,7 +6,7 @@ import os
 import sqlite3
 import time
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +17,7 @@ from agent_py_agent.agent.runtime_db import runtime_archive as archive
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.user_space import storage_migration
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
 from agent_py_agent.tests import test_cxn6_warm as warm
 from agent_py_agent.tests.test_hist_people import _finish_links, _links
 
@@ -231,3 +232,41 @@ def test_scan_cost_for_dense_and_sparse_references(home, monkeypatch, count):
     assert dense["connect"] == sparse["connect"] == 1
     assert dense["open"] == sparse["open"]
     assert dense["refs"] == sparse["refs"] == 1
+
+
+@pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_warm")])
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_archive_uses_one_stack_through_linked_root(tmp_path, identity, count, monkeypatch):
+    prior, moved = tmp_path / "prior", tmp_path / "moved"
+    prior.mkdir(mode=0o700)
+    prior.rename(moved)
+    prior.symlink_to(moved, target_is_directory=True)
+    owner = ensure_owner_home(prior, identity)
+    assert owner.root == moved.resolve()
+    warm._seed(owner.home_dir, count)
+    calls = Counter()
+    connect = blobs.open_budgeted_sqlite
+
+    class MeasuredStack(ExitStack):
+        def __init__(self):
+            super().__init__()
+            calls["stacks"] += 1
+
+        def __exit__(self, *args):
+            calls["exits"] += 1
+            if not self._exit_callbacks:
+                calls["empty"] += 1
+            return super().__exit__(*args)
+
+    def count_open(*args, **kwargs):
+        calls["opens"] += 1
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(blobs, "ExitStack", MeasuredStack, raising=False)
+    monkeypatch.setattr(blobs, "open_budgeted_sqlite", count_open)
+    result = warm._slice(owner.home_dir, count)
+    print(owner.owner_id, count, "链接根归档", calls)
+    assert result["complete"] and result["rows"] == result["source_highwater"] == count
+    assert not result["domain_state"].get("missing_blobs")
+    assert calls["opens"] == 1
+    assert calls["stacks"] == calls["exits"] <= 1 and not calls["empty"]

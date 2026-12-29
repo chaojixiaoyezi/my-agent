@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -471,9 +471,9 @@ def _index(home, *, write=False, deadline=None):
     _check_slice_deadline(deadline)
     path = home.absolute().joinpath(*SEGMENTS, "index.sqlite3")
     held = None if write else step_looks.known_record(archive_result_reads, home.absolute())
-    with ExitStack() as resources:
+    with (ExitStack() if held is None else nullcontext(held)) as resources:
         def directory():
-            return (held or resources).enter_context(_projection_directory(path, read_only=True))
+            return resources.enter_context(_projection_directory(path, read_only=True))
 
         parent, verify = directory() if held is None else step_looks.once((_index, path), directory)
         if held is not None:
