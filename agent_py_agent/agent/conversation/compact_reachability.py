@@ -642,9 +642,13 @@ def _delete_retired_entry(work, path, initial, directory, *, ledger=None):
             if not _regular(current):
                 return False
             if path == ledger:
-                db = "." + ledger.name + ".offsets.sqlite3"
-                if _offset_file(parent, db) is not None and _exact_name(parent, db):
-                    raise _PendingOffsets(db)
+                # 主库先摘，中断后可能只剩旁件。仅在最终移除退休账本时复核，日常查看不探旁件。
+                for suffix in ("", "-wal", "-shm", ".generation.lock"):
+                    if os.name == "nt" and suffix == ".generation.lock":
+                        continue  # Windows 持锁期间无法摘锁，保留的锁锚不阻塞退休。
+                    leaf = "." + ledger.name + ".offsets.sqlite3" + suffix
+                    if _offset_file(parent, leaf) is not None and _exact_name(parent, leaf):
+                        raise _PendingOffsets(leaf)
             if path.name.startswith('.nodes.sqlite3') and not path.name.endswith('.lock'):
                 database = path.with_name('.nodes.sqlite3')
                 with runtime_db_generation_guard(database, exclusive=True):
