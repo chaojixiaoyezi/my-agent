@@ -3347,21 +3347,19 @@ def _budgeted_pin_projection(context):
             continuation = snapshot.phase == "discovery"
             snapshot.budget = context.scan_budget
             snapshot.context = context
-            stop, remaining = _PIN_MAINTENANCE_STOP.get(), _PIN_SLOT_QUANTUM_SLICE_COUNT
+            stop = _PIN_MAINTENANCE_STOP.get()
             try:
                 # 仅维护拍可用满既有轮转时间片，条目或字节先到界则原期限不动。
-                while True:
+                for slot in range(_PIN_SLOT_QUANTUM_SLICE_COUNT):
+                    if slot:
+                        snapshot.budget = replace(snapshot.budget, entries=0, size=0)
                     snapshot.slices += 1
                     before = snapshot.pacing(False)["progress"]
                     protection = snapshot.current(context.errors)
                     if (stop is None or stop.is_set() or protection is not None or snapshot.pacing_invalidations
                             or snapshot._change_unreported or snapshot.pacing(False)["progress"] <= before):
                         break
-                    if time.monotonic() < snapshot.budget.deadline:
-                        snapshot.budget = replace(snapshot.budget, entries=0, size=0)
-                    elif (remaining := remaining - 1):
-                        snapshot.budget = RetentionScanBudget.default(context.config)
-                    else:
+                    if retention_scan_budget.time.monotonic() >= snapshot.budget.deadline:
                         break
             finally:
                 # S2-3h：已发布投影同时登记给执行端；发现只随规划切片推进，本片结束即解除对本规划上下文的绑定，
