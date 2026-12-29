@@ -7,7 +7,13 @@ from unittest.mock import patch
 import pytest
 
 from agent_py_agent.agent.tooling.shell import _subprocess_text_env
-from agent_py_agent.cli import gateway_process, gateway_start_command, gateway_stop_command, parser, update
+from agent_py_agent.cli import (
+    gateway_process,
+    gateway_start_command,
+    gateway_stop_command,
+    parser,
+    update,
+)
 
 
 @pytest.mark.parametrize("args", [
@@ -32,6 +38,15 @@ def test_gateway_control_refused_before_reading_or_changing_service(args, admin,
     output = capsys.readouterr()
     assert not output.out and "restart_gateway" in output.err
     assert output.err.count("。") == 1 and output.err.endswith("。\n")
+
+
+@pytest.mark.parametrize("action", [["start"], ["restart"], ["stop", "--stop-background"]])
+def test_command_rejection_survives_invisible_host_config(action, tmp_path, capsys):
+    env = _subprocess_text_env(tmp_path / "owner", sandboxed=True)
+    with patch.dict(os.environ, env, clear=True):
+        assert parser.main(["--config", str(tmp_path / "hidden.yaml"), "gateway", *action]) == 2
+    output = capsys.readouterr()
+    assert not output.out and "restart_gateway" in output.err and len(output.err.splitlines()) == 1
 
 
 def test_command_may_check_offline_package_but_cannot_start_installer(tmp_path, capsys):

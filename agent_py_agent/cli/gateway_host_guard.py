@@ -15,8 +15,12 @@ _REFUSAL = (
 )
 
 
+def in_agent_command() -> bool:
+    return os.environ.get(AGENT_COMMAND_ENV) == "1"
+
+
 def refuse_gateway_command(*, offline_update: bool = False) -> bool:
-    if os.environ.get(AGENT_COMMAND_ENV) != "1":
+    if not in_agent_command():
         return False
     message = ("离线更新需要停服，本次未执行，请管理员在终端运行更新命令。" if offline_update else
                "代理命令不能启停网关，本次未执行，请在管理员主会话调用 restart_gateway 工具安排安全重启。")
@@ -45,6 +49,7 @@ def refuse_stopping_hosting_gateway(target_pid: int) -> bool:
 
 __all__ = [
     "HOSTING_GATEWAY_PID_ENV",
+    "in_agent_command",
     "mark_hosting_gateway_process",
     "refuse_gateway_command",
     "refuse_stopping_hosting_gateway",

@@ -184,7 +184,7 @@ def _interactive_command(argv: Sequence[str]) -> str:
         return "gateway status"
     if remaining[:2] == ["dev", "storage"]:
         return "storage"
-    return remaining[0] if remaining[0] in {"chat", "resume", "status", "storage"} else ""
+    return remaining[0] if remaining[0] in {"chat", "resume", "status", "storage", "gateway", "update"} else ""
 
 
 # LLM: 与路由预解析共用目录别名；只给无命令启动补chat，保留顶层显式目录字段与位置。
@@ -273,6 +273,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return args.func(args)
             except SystemExit as exc:
                 return int(exc.code or 0)
+
+        # 命令沙箱可能看不见宿主配置。先用内置参数树把停服操作交给原入口拒绝，其他命令照常加载扩展。
+        if interactive_command in {"gateway", "update"}:
+            from .gateway_host_guard import in_agent_command
+
+            if in_agent_command():
+                parser = build_parser(None)
+                try:
+                    args = parser.parse_args(effective_argv)
+                except SystemExit as exc:
+                    return int(exc.code or 0)
+                if ((args.command == "gateway" and args.gateway_command in {"start", "stop", "restart"})
+                        or (args.command == "update" and args.package and not args.check)):
+                    return args.func(args)
 
         from ..agent.extensions import load_extension_registry
         from ..agent.settings import load_config
