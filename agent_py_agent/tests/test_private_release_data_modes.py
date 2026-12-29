@@ -101,6 +101,19 @@ def test_update_walk_depends_on_replaced_release(old_install, tmp_path, monkeypa
     assert walk.call_count == 1 and mode(sample) == 0o644 and message not in capsys.readouterr().out
     walk.reset_mock()
     monkeypatch.setattr(installer, "__file__", str(tmp_path / "after/installer.py"))
+    replace = os.replace
+
+    def interrupt(src, dst, **kwargs):
+        if dst == prefix / "current":
+            raise KeyboardInterrupt
+        return replace(src, dst, **kwargs)
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(os, "replace", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            installer.main()
+    assert (prefix / "current").resolve().name == "with-modes"
+    assert walk.call_count == 0 and message in capsys.readouterr().out
     assert installer.main() == 0
     assert walk.call_count == 0
     assert capsys.readouterr().out.splitlines().count(message) == 1
