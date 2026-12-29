@@ -33,6 +33,7 @@ from ..common.nofollow_fs import (
 from ..common.opaque_id import validate_opaque_id
 from ..gateway_parts.io import locked_file_transition
 from ..io.verified_read_cache import registry_directory_key
+from ..path_access_policy import real_path
 from ..runtime_db.recovery_guard import sqlite_attempt_busy_timeout
 from ..runtime_db.schema import RuntimeWriteFence
 from ..runtime_errors import (
@@ -416,7 +417,7 @@ def _publication_guard(root: Path, *, blocking: bool):
         return
     import fcntl
 
-    resolved = Path(root).resolve(strict=True)
+    resolved = real_path(root, strict=True)
     with ExitStack() as stack:
         for path in (*reversed(resolved.parents), resolved):
             descriptor = open_directory_beneath(path, (), require_dir_fd=True)

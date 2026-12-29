@@ -205,12 +205,13 @@ def remove_script_drawer(owner_home: os.PathLike | str, script_id: str) -> bool:
 class ScriptStore(_AssetStore):
     # LLM: 项目根只来自显式宿主参数或同Owner运行栈，冷读不创建.agent，不从资产正文取权限。
     # 函数用途: 绑定脚本Owner写根、项目读取覆盖及全局只读来源。
-    def __init__(self, owner_home, *, extra_roots=(), is_admin: bool = False, workspace_root=None):
+    def __init__(self, owner_home, *, extra_roots=(), is_admin: bool = False, workspace_root=None, for_execution=False):
         from ..workflows.datasource_runtime import script_workspace_root
         if workspace_root is None:
             workspace_root = script_workspace_root(owner_home)
         super().__init__(owner_home, "scripts", "script.json", extra_roots=extra_roots, is_admin=is_admin,
                          workspace_root=workspace_root)
+        self._for_execution = for_execution
 
     @staticmethod
     def _project_record(record):
@@ -504,10 +505,13 @@ class ScriptStore(_AssetStore):
             return record
         from ..workflows.run_summary_spool import project
         metadata = dict(record.get('metadata', {}))
-        summary = project(self.owner_home, 'script', record['id'], RuntimeSummary.from_dict(record['runtime_summary']), metadata)
+        # 启动只消费定义，最新统计由本轮 ingest 在同一连接内合并并返回。公开查看仍现读聚合。
+        if not self._for_execution:
+            summary = project(self.owner_home, 'script', record['id'], RuntimeSummary.from_dict(record['runtime_summary']), metadata)
+            record = {**record, 'runtime_summary': summary.to_dict()}
         metadata.pop('_run_summary_spool', None)
         metadata.pop('_run_summary_generation', None)
-        return {**record, 'runtime_summary': summary.to_dict(), 'metadata': metadata}
+        return {**record, 'metadata': metadata}
 
     # LLM: 仅用于摘要来源选择，不供执行；并发事务中原子元数据版本可认领来源，但不恢复事务或写其目录。
     # 函数用途: 无锁读取完整安全元数据快照，保留原返回字段并有限重读原子替换。

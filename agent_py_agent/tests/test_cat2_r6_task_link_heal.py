@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common.json_io import locked_json_path
+from agent_py_agent.agent.conversation import store_tasks
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_tasks import TaskStore
@@ -72,14 +73,14 @@ def test_gc_never_quarantines_permission_errors_or_symlinks(case, monkeypatch, f
     if fault == "permission":
         raw = path.read_bytes() + b"\n"
         path.write_bytes(raw)
-        original_read = Path.read_text
+        original_read = store_tasks.read_private_text
 
-        def unreadable(target, *args, **kwargs):
+        def unreadable(target):
             if target == path:
                 raise PermissionError("simulated task link read error")
-            return original_read(target, *args, **kwargs)
+            return original_read(target)
 
-        monkeypatch.setattr(Path, "read_text", unreadable)
+        monkeypatch.setattr(store_tasks, "read_private_text", unreadable)
     else:
         raw = b"{broken"
         target = path.parent / "preserved-target"
@@ -198,24 +199,22 @@ def test_quarantine_rechecks_link_repaired_before_lock(case, monkeypatch):
 
 
 def test_ghost_prune_preserves_newly_active_id_and_concurrent_thread_fields(case, monkeypatch):
-    from agent_py_agent.agent.conversation import store_tasks as module
-
     _link(case, "old", "completed")
     _paged(case)
     case.store.storage.task_path("old").unlink()
     thread_path = case.store.storage.thread_path(case.thread.thread_id)
-    original = module.update_json_file_atomic
+    original = TaskStore._update_thread_file_atomic
     concurrent = []
 
-    def activate_before_update(path, updater, **kwargs):
+    def activate_before_update(tasks, path, updater, **kwargs):
         if path == thread_path and not concurrent:
             case.store.threads.update_atomic(case.thread.thread_id, lambda latest: replace(
                 latest, active_task_ids=("old",), title="并发保留标题", metadata={"keep": True},
                 updated_at=latest.updated_at + 1))
             concurrent.append(thread_path.read_bytes())
-        return original(path, updater, **kwargs)
+        return original(tasks, path, updater, **kwargs)
 
-    monkeypatch.setattr(module, "update_json_file_atomic", activate_before_update)
+    monkeypatch.setattr(TaskStore, "_update_thread_file_atomic", activate_before_update)
     assert case.store.gc_stale_ledger_records(now=time.time())["pruned_task_ids"] == 0
     assert concurrent and thread_path.read_bytes() == concurrent[0]
     latest = case.store.threads.require(case.thread.thread_id)

@@ -1027,7 +1027,8 @@ def maintain_gateway_history_lane(request) -> dict:
     while (not request.budget.exhausted(receipt["items"], receipt["bytes"])
            and not budget.exhausted(receipt["items"], receipt["bytes"])):
         report = request.run_write(lambda: index.maintenance_step(cutoff=request.now - days * 86400 if days > 0 else None))
-        receipt["cursor"] = {"retention_cursor": report["cursor"]}
+        if "cursor" in report:  # 补旧历史的片只报做了多少，清理的位置还没有动
+            receipt["cursor"] = {"retention_cursor": report["cursor"]}
         receipt["items"] += report["items"]
         receipt["bytes"] += report["bytes"]
         if report["complete"]:

@@ -19,7 +19,7 @@ def test_failed_existing_json_update_preserves_bytes_and_can_be_retried(tmp_path
     def advance(payload):
         return {**payload, "version": payload["version"] + 1}
 
-    def fail(target, _updater, *, require_existing, blocking):
+    def fail(target, _updater, *, require_existing, blocking, commit_scope):
         reached.append((target, require_existing, blocking))
         raise injected
 

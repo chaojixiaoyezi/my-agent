@@ -8,7 +8,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+from ..common import step_looks
+from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath, publish_exclusive
 from . import fr_export_state as journal
 from . import owner_state as state
 from . import storage_export as legacy
@@ -16,21 +17,27 @@ from . import storage_export as legacy
 
 @contextmanager
 def directory(source, relative, *, expected=None):
-    parts = tuple(relative.split('/')[:-1])
-    observed = []
-    state._legacy_source(source.root, relative, parents_only=True)
-    fd = open_directory_beneath(source.root, parts, require_dir_fd=True, observations=observed,
-                                expected_identities=expected)
-    try:
+    levels, chain, fd = [], (), None
+    with step_looks.managed_once(ExitStack) as stack:
+        for depth, name in enumerate((source.root, *relative.split('/')[:-1])):
+            slot, key = (directory, depth), (source.folders, chain, name)
+            child, info = journal.held(stack, slot, key, lambda: os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd), source.folders)
+            state._legacy_mode(info)
+            levels.append((fd, name, state._identity(info)))
+            fd, chain = child, (*chain, state._identity(info))
+        if expected is not None and chain != expected:
+            raise NoFollowPathError("managed directory identity changed")
+
         def check():
-            os.close(open_directory_beneath(source.root, parts, require_dir_fd=True,
-                                           expected_identities=tuple(observed)))
-            state._legacy_source(source.root, relative, parents=tuple(observed), parents_only=True)
-        check()
-        yield fd, tuple(observed), check
-        check()
-    finally:
-        os.close(fd)
+            for parent, name, identity in levels:
+                now = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                state._legacy_mode(now)
+                if state._identity(now) != identity or not stat.S_ISDIR(now.st_mode):
+                    raise NoFollowPathError("managed directory identity changed")
+
+        yield fd, chain, check
+        step_looks.once((directory, chain), check)
 
 
 def run_destinations(source, items, directories, *, publish):
@@ -43,12 +50,16 @@ def run_destinations(source, items, directories, *, publish):
             path = Path(run) / subdir
             parent, ancestors = parents[str(path.parent)]
             if publish and legacy._stat(parent, path.name) is None:
+                publish()
+                _check()
                 os.mkdir(path.name, 0o700, dir_fd=parent)
                 os.fsync(parent)
             fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-            stack.callback(os.close, fd)
+            (source.folders or stack).callback(os.close, fd)
             info = os.fstat(fd)
             state._legacy_mode(info)
+            if source.folders is not None:
+                step_looks.remember_record((directory, len(ancestors)), (source.folders, ancestors, path.name), (fd, info))
             parents[str(path)] = (fd, (*ancestors, state._identity(info)))
         return [(item, parents[str(Path(item.relative).parent)][1]) for item, _ in items]
 
@@ -107,7 +118,7 @@ def read_loose_output(source, relative):
         os.close(fd)
 
 
-def matches(fd, output):
+def matches(fd, output, previous=None):
     leaf = Path(output.relative).name
     initial = legacy._stat(fd, leaf)
     if initial is None:
@@ -117,7 +128,9 @@ def matches(fd, output):
             or output.mtime_ns is not None and initial.st_mtime_ns != output.mtime_ns):
         return False
     try:
-        return _unchanged_digest(fd, leaf, initial) == output.sha256
+        if previous is not None and _same_leaf(previous, initial):
+            return initial
+        return _unchanged_digest(fd, leaf, initial) == output.sha256 and initial
     # keep: EXPORT_DOMAIN_CONFLICT，读中身份变化，调用方记录冲突并保留原件。
     except NoFollowPathError:
         return False
@@ -126,7 +139,6 @@ def matches(fd, output):
 def install_output(source, output, identity, *, content, check):
     """Ledger writes bracket each material effect; 419 retry policy never claims an unregistered temp."""
     mark = source.watermark
-    check()
     if content is not None:
         body = content(source, output)
         journal.need(type(body) is bytes and len(body) == output.size and hashlib.sha256(body).hexdigest() == output.sha256,
@@ -141,7 +153,6 @@ def install_output(source, output, identity, *, content, check):
                    'destination': [asdict(output), [list(pair) for pair in chain]]}
         if old is None:
             old = 'prepared', initial
-            journal.put_intent(source, key, None, old)
         phase, saved = old
         journal.need(type(saved) is dict and saved.get('binding') == binding
                      and type(saved.get('attempt')) is int and 0 <= saved['attempt'] <= legacy._EXPORT_TEMP_RETRY_COUNT
@@ -151,7 +162,7 @@ def install_output(source, output, identity, *, content, check):
         def save(phase: str, fields: dict[str, object]) -> None:
             nonlocal old, saved
             data = {**saved, **fields}
-            journal.put_intent(source, key, old, (phase, data))
+            journal.put_intent(source, key, None if saved is initial else old, (phase, data))
             old, saved = (phase, data), data
 
         def conflict():
@@ -229,18 +240,23 @@ def install_output(source, output, identity, *, content, check):
                     stamp = list(state._stamp(info, body))
                 os.fsync(fd)
                 save('applied', {'stamp': stamp})
-                candidate = legacy._Candidate(temp, tuple(stamp), False, attempt)
+                del item  # 已落稳的新文件只留身份到批末，重入的旧暂名才要用原文核对。
+            break
+
+        def publish(exc_type, _exc, _traceback):
+            if exc_type is not None:
+                return
             check()
             verify()
-            legacy._check_temp(fd, item, candidate, links=1)
+            if scratch is not None:
+                legacy._check_temp(fd, item, candidate, links=1)
+            else:
+                legacy._require(_same_leaf(info, os.stat(temp, dir_fd=fd, follow_symlinks=False)), "TEMP_UNVERIFIED")
             try:
-                legacy._publish_new(fd, item, candidate)
-            except state.OwnerStateError as exc:
-                if exc.code == 'OWNER_STATE_EXPORT_TARGET_REAPPEARED':
-                    conflict()
-                raise
-            legacy._sync_directory(fd, verify)
-            if not matches(fd, output):
+                publish_exclusive(temp, Path(output.relative).name, directory=fd)
+            except FileExistsError:
                 conflict()
+            legacy._sync_directory(fd, verify)
             save('done', {})
-            return attempt
+        source.folders.push(publish)
+        return attempt
