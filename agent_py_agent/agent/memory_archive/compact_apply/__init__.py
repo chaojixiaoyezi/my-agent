@@ -39,7 +39,9 @@ from ...common.nofollow_fs import (
     NoFollowPathError,
     _portable_path,
     _supports_dir_fd,
+    open_private_regular,
     open_readonly_file_beneath,
+    private_file_parts,
 )
 from ...common.tool_output_paths import RunPackReadError, tool_output_index_paths_for_lookup
 from ...common.value_parsing import sequence_strings
@@ -522,7 +524,7 @@ def _finalize_apply_payload_unlocked(request: CompactApplyFinalizeRequest) -> No
 def _append_durable_record_unlocked(path: Path, record: dict[str, Any]) -> int:
     created = not path.exists()
     append_private_jsonl_records_unlocked(path, [record])
-    with path.open("rb+") as handle:
+    with os.fdopen(open_private_regular(path, os.O_RDWR), "rb+") as handle:
         os.fsync(handle.fileno())
         end = os.fstat(handle.fileno()).st_size
     if created:
@@ -617,7 +619,7 @@ def _validate_tool_index_window(workspace: Path, paths: Sequence[Path], marks: d
                 or any(type(value) is not int or value < 0 for value in mark)):
             raise IncompleteCompactSources("invalid_tool_index_mark")
         try:
-            with path.open("rb") as handle:
+            with os.fdopen(open_private_regular(path), "rb") as handle:
                 info = os.fstat(handle.fileno())
                 if mark != [0, 0, 0]:
                     if [info.st_dev, info.st_ino] != mark[:2] or info.st_size < mark[2]:
@@ -757,7 +759,7 @@ def _published_record(path: Path, record: dict[str, Any]) -> bool:
         return False
     metadata_path = path.with_name(f"{apply_id}.json")
     try:
-        with _open_compact_file(metadata_path.parent.resolve(), (metadata_path.name,)) as handle:
+        with _open_compact_file(*private_file_parts(metadata_path)) as handle:
             metadata = json.load(handle)
     except FileNotFoundError:
         return False
@@ -771,7 +773,7 @@ def _published_record(path: Path, record: dict[str, Any]) -> bool:
 def _iter_records_from_end(path: Path) -> Iterator[dict[str, Any]]:
     """从末尾定位一条前驱，分块跳过截断或无法解析的历史行。"""
     try:
-        with _open_compact_file(path.parent.resolve(), (path.name,)) as handle:
+        with _open_compact_file(*private_file_parts(path)) as handle:
             end = handle.seek(0, os.SEEK_END)
             fragments: list[bytes] = []
             while end:

@@ -30,15 +30,17 @@ from ..capability.persona_repository import (
 )
 from ..common.json_io import (
     _encode_text,
+    _read_raw_file_bytes,
     append_private_jsonl_records,
     append_private_jsonl_records_unlocked,
     locked_json_path,
     read_jsonl_objects_report,
+    read_private_text,
     seal_private_jsonl_tail_unlocked,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import write_bytes_atomic_beneath
+from ..common.nofollow_fs import ensure_private_dir, private_file_parts, tighten_private_dir, write_bytes_atomic_beneath
 from ..user_space.owner_policy import LearningExclusionEntry, append_learning_exclusions_locked
 from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange
 from .curator_lease import curator_lease_heartbeat, lease_exception_metadata, retire_curator_lease
@@ -306,7 +308,7 @@ def _read_version_snapshot(persona: PersonaRepository, row: dict[str, object]) -
     if path.is_symlink() or not path.is_file():
         return None
     try:
-        return path.read_text(encoding="utf-8")
+        return read_private_text(path)
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -784,7 +786,7 @@ def _read_record(directory: Path) -> dict | None:
     if not path.exists() or path.is_symlink() or not path.is_file():
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     return payload if isinstance(payload, dict) else None
@@ -942,7 +944,7 @@ def _ensure_snapshot(home_paths: object, directory: Path, migration_id: str) -> 
 # 函数用途: 校验已存在快照的清单与每个文件内容，不一致时抛出快照不可信错误。
 def _verify_snapshot_manifest(directory: Path, meta_path: Path) -> None:
     try:
-        payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(meta_path))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise AgentsCleanupError("AGENTS_CLEANUP_SNAPSHOT_TAMPERED") from exc
     files = payload.get("files") if isinstance(payload, dict) else None
@@ -961,7 +963,7 @@ def _verify_snapshot_file(snapshot_dir: Path, key: str, entry: object) -> None:
     if target.is_symlink() or not target.is_file():
         raise AgentsCleanupError("AGENTS_CLEANUP_SNAPSHOT_TAMPERED")
     try:
-        content = target.read_bytes()
+        content = _read_raw_file_bytes(target)
     except OSError as exc:
         raise AgentsCleanupError("AGENTS_CLEANUP_SNAPSHOT_TAMPERED") from exc
     if hashlib.sha256(content).hexdigest() != str(entry.get("sha256") or ""):
@@ -997,12 +999,12 @@ def _snapshot_sources(home_paths: object, directory: Path) -> dict[str, Path]:
 def _copy_snapshot_file(source: Path, target: Path, files: dict[str, object], key: str) -> None:
     if not source.name or source.is_symlink() or not source.is_file():
         return
-    content = source.read_bytes()
+    content = _read_raw_file_bytes(source)
     _reserve_migration_file(target, len(content))
     with locked_json_path(target):
-        write_bytes_atomic_beneath(target.parent, (target.name,), content)
+        write_bytes_atomic_beneath(*private_file_parts(target), content)
     digest = hashlib.sha256(content).hexdigest()
-    readback = target.read_bytes()
+    readback = _read_raw_file_bytes(target)
     if hashlib.sha256(readback).hexdigest() != digest:
         raise OSError(f"snapshot readback mismatch: {key}")
     files[key] = {"sha256": digest, "bytes": len(content)}
@@ -1040,7 +1042,7 @@ def _snapshot_entry_contents(directory: Path) -> dict[str, str]:
         return {}
     contents: dict[str, str] = {}
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_private_text(path)
     except (OSError, UnicodeDecodeError):
         return {}
     for line in text.splitlines():
@@ -1221,14 +1223,10 @@ def _migration_dir_for(owner_home: Path, migration_id: str) -> Path:
     return owner_home / "persona" / "migrations" / f"agents-migration-{migration_id}"
 
 
-# LLM: 专用目录按 0700 收敛；chmod 失败不阻断（后续文件写仍按 0600）。
-# 函数用途: 确保迁移目录存在并尽量收紧权限。
 def _ensure_dir(path: Path) -> None:
-    path.mkdir(parents=True, exist_ok=True)
-    try:
-        path.chmod(0o700)
-    except OSError:
-        pass
+    ensure_private_dir(path)
+    root, _ = private_file_parts(path)
+    tighten_private_dir(path, canonical_root=root)
 
 
 # 函数用途: 写事务记录到迁移目录（原子替换）。

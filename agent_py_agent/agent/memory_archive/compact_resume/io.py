@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from ...common.json_io import (
+    read_private_text,
     locked_json_path,
     read_json_object,
     read_json_object_report,
@@ -307,7 +308,7 @@ def _read_text_artifact(value: object, artifact_name: str) -> tuple[str, dict[st
     if not path.exists():
         return "", _artifact_load_error(artifact_name, path, FileNotFoundError(str(path)))
     try:
-        return path.read_text(encoding="utf-8"), None
+        return read_private_text(path), None
     except (OSError, UnicodeDecodeError) as exc:
         return "", _artifact_load_error(artifact_name, path, exc)
 

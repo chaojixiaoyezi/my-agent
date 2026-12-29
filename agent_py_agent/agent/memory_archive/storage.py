@@ -8,12 +8,14 @@ from ..common.json_io import (
     append_private_jsonl_records_unlocked,
     jsonl_lines,
     locked_json_path,
+    read_private_text,
     write_private_json_file_atomic,
     write_private_text_file_atomic,
 )
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
+    open_private_regular,
     open_readonly_file_beneath,
     open_verified_nofollow_directory,
 )
@@ -160,7 +162,7 @@ def _verify_records_exist(path: Path, records: list[dict[str, Any]], *, key: str
 # 函数用途: 读取大 JSONL 文件尾部有界窗口内的完整行文本。
 def _read_tail_jsonl_text(path: Path, *, min_bytes: int) -> str | None:
     try:
-        with path.open("rb") as handle:
+        with os.fdopen(open_private_regular(path), "rb") as handle:
             size = os.fstat(handle.fileno()).st_size
             if size <= 0:
                 return None
@@ -209,7 +211,7 @@ def _scan_verified_jsonl_lines(
 def _verify_json_file_payload(path: Path, *, expected: dict[str, Any]) -> None:
     """Ensure an authoritative JSON snapshot file can be read back exactly."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (OSError, json.JSONDecodeError) as exc:
         raise MemoryArchiveError(f"readback failed for snapshot file {path}: {exc}") from exc
     if _normalized_json(payload) != _normalized_json(expected):

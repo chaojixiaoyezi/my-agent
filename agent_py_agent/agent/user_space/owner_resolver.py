@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..common.json_io import _read_raw_file_bytes, private_directory, write_private_text_file_atomic_unlocked
 from ..common.nofollow_fs import ensure_private_dir
 from ..common.path_segments import safe_path_segment
 from ..io.verified_read_cache import resolve_directory_cached
@@ -447,14 +448,14 @@ def _upgrade_untouched_group_persona(result: OwnerHomeResult) -> None:
         strict=True,
     ):
         try:
-            if path.read_bytes() == old.encode("utf-8"):
-                path.write_text(new, encoding="utf-8")
+            if _read_raw_file_bytes(path) == old.encode("utf-8"):
+                write_private_text_file_atomic_unlocked(path, new)
         except (OSError, UnicodeDecodeError):
             continue
 
 
 # LLM: 种子文件只在「不存在」时创建，绝不覆盖（mc4-3107：并发 append 如学习排除名单先建文件时放弃写入）。
-#   先在同目录写完整私有临时文件并刷盘，再用 os.link 原子“仅在目标不存在时发布”：最终路径一出现即为完整 JSON，
+#   先在同目录写完整私有临时文件并刷盘，再用 publish_exclusive 原子“仅在目标不存在时发布”：最终路径一出现即为完整 JSON，
 #   写入/刷盘中途失败（如 ENOSPC）只留下自己的临时文件并清掉，下次初始化可重试，不会留下 0 字节或半截的最终文件。
 # 函数用途: 不存在时原子发布种子 JSON（不覆盖既有文件）。
 def _write_seed_json(path: Path, payload: dict[str, object]) -> None:
@@ -477,7 +478,7 @@ def _release_interrupted_seed_link(path: Path) -> None:
     if not stat.S_ISREG(target.st_mode) or target.st_nlink < 2:
         return
     prefix = "." + path.name + "."
-    with os.scandir(path.parent) as entries:
+    with private_directory(path.parent) as parent, os.scandir(path.parent if parent is None else parent) as entries:
         for entry in entries:
             if not (entry.name.startswith(prefix) and entry.name.endswith(".seed")):
                 continue
@@ -487,7 +488,7 @@ def _release_interrupted_seed_link(path: Path) -> None:
                 continue
             if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(entry.path)
+                    os.unlink(entry.path, dir_fd=parent)
 
 
 __all__ = [

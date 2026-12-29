@@ -18,8 +18,8 @@ from typing import Any
 from ..capability.agents_source_network import source_request_budget
 from ..common.bounded_read import read_at_most
 from ..common.cache_freshness import cache_entry_trustworthy
-from ..common.json_io import locked_json_path, write_private_text_file_atomic_unlocked
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.json_io import locked_json_path, private_scandir, read_private_text, write_private_text_file_atomic_unlocked
+from ..common.nofollow_fs import ensure_private_dir, open_private_regular, private_file_parts, unlink_file_beneath
 from ..common.opaque_id import validate_path_segment
 from ..common.step_looks import directory_without_links
 from ..path_access_policy import resolve_access_path
@@ -83,8 +83,7 @@ def _snapshot_path(home: Path, thread_id: str) -> Path:
     if not directory_without_links(directory):
         if any(path.is_symlink() for path in (home, home / "persona", directory)):
             raise ValueError("PERSONA_PREFIX_SYMLINK")
-        ensure_private_dir(home / "persona")
-        ensure_private_dir(directory)
+        ensure_private_dir(directory, canonical_root=home)
     path = directory / f"{name}.json"
     if path.is_symlink():
         raise ValueError("PERSONA_PREFIX_SYMLINK")
@@ -256,7 +255,7 @@ def _read_snapshot(path: Path, *, log_invalid: bool = True) -> dict | None:
 
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        descriptor = os.open(path, flags)
+        descriptor = open_private_regular(path, flags)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -493,7 +492,7 @@ def _expire_snapshots_locked(directory: Path, needles: list[str], admission, *,
 # 函数用途: 按名称顺序列出快照目录里的普通 *.json 文件，不跟随链接。
 def _snapshot_json_paths(directory: Path) -> list[Path]:
     try:
-        with os.scandir(directory) as entries:
+        with private_scandir(directory) as entries:
             names = [entry.name for entry in entries
                      if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False)]
     except (FileNotFoundError, NotADirectoryError):
@@ -552,7 +551,7 @@ def _read_persona_epoch_state(home: Path) -> _PersonaEpochState:
     try:
         if stat.S_ISLNK(path.lstat().st_mode):
             return _PersonaEpochState(0, 0, False, 0)
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
         return _PersonaEpochState(0, 0, False, 0)
     if not isinstance(payload, dict):
@@ -635,7 +634,7 @@ def _bump_persona_epoch(
 ) -> int:
     if any(part.is_symlink() for part in (home, home / "persona")):
         raise ValueError("PERSONA_PREFIX_SYMLINK")
-    ensure_private_dir(home / "persona")
+    ensure_private_dir(home / "persona", canonical_root=home)
     path = _persona_epoch_path(home)
     if path.is_symlink():
         raise ValueError("PERSONA_PREFIX_SYMLINK")
@@ -712,7 +711,7 @@ def _expire_snapshot_locked(path: Path, needles: list[str], admission, *,
             return False
         if admission is not None:
             admission.check([OwnerQuotaChange(path, None)])
-        path.unlink()
+        unlink_file_beneath(*private_file_parts(path), durable=False)
         _invalidate_snapshot_cache(path)
         return True
 

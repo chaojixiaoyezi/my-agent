@@ -64,7 +64,7 @@ from .common.capacity_profile import derived_cache_budget_bytes
 from .common.cleanup_calendar import DAY_SECONDS
 from .common.directory_lock import locked_private_directory
 from .common.home_paths import owner_run_storage_key
-from .common.json_io import LocalIOBudgetExpired, check_io_deadline
+from .common.json_io import LocalIOBudgetExpired, check_io_deadline, read_private_text
 from .common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
@@ -874,7 +874,7 @@ class _ActivityDiscovery:
             scheduled = None
             for relative in review.validation_paths(observed):
                 try:
-                    value = json.loads((target.home_dir / relative).read_text(encoding="utf-8"))
+                    value = json.loads(read_private_text(target.home_dir / relative))
                 except FileNotFoundError:
                     continue
                 if not isinstance(value, dict):
@@ -3064,7 +3064,7 @@ def _has_pending_memory_curator_work(
         return True
     state_path = owner_home / "memory" / "curator" / "state.json"
     try:
-        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(state_path))
         if not isinstance(payload, dict):
             return False
         state = _curator_models.MemoryCuratorState.from_dict(payload)
@@ -3234,7 +3234,7 @@ def _has_due_scheduler_fact(
     if not path.is_file():
         return False
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (OSError, UnicodeError, ValueError):
         # Keep a broken scheduler ledger visible to the owner worker so its
         # runtime health can report the failure instead of silently sleeping.
@@ -3933,7 +3933,7 @@ def _probe_subagent_page(owner_home: Path) -> tuple[bool, bool]:
 
 # 函数用途: 唤醒判定按原口径现读 state.json 并要求 JSON 对象；仅在解析缓存未命中或不可信时调用。
 def _read_wake_state(path: Path) -> dict[str, Any]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload = json.loads(read_private_text(path))
     if not isinstance(payload, dict):
         raise ValueError("state.json is not a JSON object")
     return payload
@@ -4426,7 +4426,7 @@ def _read_task_status_fields_verified(
     if cached is not None and cached[0] == before_fp and not link_hint:
         return (cached[1], cached[2]), True
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (OSError, UnicodeError, ValueError):
         return None, False
     if not isinstance(payload, dict):
@@ -5818,7 +5818,7 @@ def _filter_by_runtime_authority(
                         reason_code = "task_link_missing"
                     else:
                         try:
-                            raw = json.loads(link_path.read_text(encoding="utf-8"))
+                            raw = json.loads(read_private_text(link_path))
                             if not isinstance(raw, dict):
                                 reason_code = "task_link_corrupt"
                             else:
@@ -5931,7 +5931,7 @@ def _project_task_ledger_terminal(
         if link.status == "interrupted":
             return True  # 用户可恢复中断不是取消任务。
         ledger = owner_home / "data" / "scheduler" / "store.json"
-        if ledger.is_file() and task_id in json.loads(ledger.read_text(encoding="utf-8"))["runs"]:
+        if ledger.is_file() and task_id in json.loads(read_private_text(ledger))["runs"]:
             return True  # 重启收回了执行权的定时轮次还在调度账里：由调度重新领取并收口，不能当成取消。
         if _request_still_in_gateway(owner_home, repo.get_attempt(current["current_attempt_id"])):
             return True  # 重启打断的请求正排队等着续跑：由它自己接着做并收口，不能当成取消。
@@ -5978,7 +5978,7 @@ def _project_task_ledger_terminal_locked(
     if link_path is None or not link_path.is_file():
         return False
     try:
-        link_payload = json.loads(link_path.read_text(encoding="utf-8"))
+        link_payload = json.loads(read_private_text(link_path))
     except (OSError, UnicodeError, ValueError):
         return False
     if not isinstance(link_payload, dict):
@@ -6068,7 +6068,7 @@ def _task_root_for_link(owner_home: Path, link_payload: dict, task_id: str) -> P
 
 def _read_json_object_at(path: Path) -> dict[str, Any]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (OSError, UnicodeError, ValueError):
         return {}
     return payload if isinstance(payload, dict) else {}

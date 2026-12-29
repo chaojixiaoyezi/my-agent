@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.json_io import (
+    read_private_text,
     append_private_jsonl_records,
     jsonl_lines,
     locked_json_path,
@@ -246,7 +247,7 @@ def _last_message_signature(path: Path) -> tuple[object, ...] | None:
         return None
     try:
         # JSONL 记录边界只能是物理 LF：splitlines() 会在 U+0085/U+2028/U+2029 等合法正文字符处切开记录。
-        lines = jsonl_lines(path.read_text(encoding="utf-8"))
+        lines = jsonl_lines(read_private_text(path))
     except OSError:
         return None
     for line in reversed(lines):

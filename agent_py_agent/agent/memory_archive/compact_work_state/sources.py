@@ -19,7 +19,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Any
 
-from ...common.json_io import jsonl_lines
+from ...common.json_io import jsonl_lines, read_private_text
 from ...common.value_parsing import dedupe_strings
 from ...subagents.services.agent_run_state import (
     canonical_state_path_from_payload,
@@ -331,7 +331,7 @@ def _items_from_file(path: Path, json_keys: tuple[str, ...], *, reader: Callable
 def _items_from_markdown(path: Path, *, workspace: Path | None = None) -> list[str]:
     try:
         # JSONL 记录边界只能是物理 LF：splitlines() 会在 U+0085/U+2028/U+2029 等合法正文字符处切开记录。
-        text = read_scoped_fact_text(path, workspace) if workspace is not None else path.read_text(encoding="utf-8")
+        text = read_scoped_fact_text(path, workspace) if workspace is not None else read_private_text(path)
         lines = jsonl_lines(text)
     except (OSError, ValueError):
         return []
@@ -409,7 +409,7 @@ def _read_json_dict(path: Path, *, reader: Callable | None = None) -> dict[str, 
     try:
         if reader is not None:
             return reader(path)
-        payload = _task_json_payload(path) if path.name == "task.json" else json.loads(path.read_text(encoding="utf-8"))
+        payload = _task_json_payload(path) if path.name == "task.json" else json.loads(read_private_text(path))
     except (OSError, ValueError, TypeError):
         return {}
     return payload if isinstance(payload, dict) else {}

@@ -17,8 +17,8 @@ from pathlib import Path
 from ..common.home_paths import MyAgentHomePaths as MyAgentHomePaths
 from ..common.home_paths import home_paths as home_paths
 from ..common.home_paths import resolve_my_agent_home as resolve_my_agent_home
-from ..common.json_io import write_private_json_file_atomic
-from ..common.nofollow_fs import create_private_file_beneath, ensure_private_dir
+from ..common.json_io import _read_raw_file_bytes, read_private_text, write_private_json_file_atomic
+from ..common.nofollow_fs import create_private_file_beneath, ensure_private_dir, open_private_regular
 from ..common.step_looks import step_real_path
 from ..common.value_parsing import decode_json_document
 from .home_layout_v2 import v2_home_directories, v2_seed_files, v2_seed_jsons
@@ -195,7 +195,7 @@ def _write_seed_json(path: Path, payload: Mapping[str, object]) -> None:
         return
     content = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     try:
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        descriptor = open_private_regular(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     except FileExistsError:
         return
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
@@ -205,7 +205,7 @@ def _write_seed_json(path: Path, payload: Mapping[str, object]) -> None:
 def reset_damaged_quota(path: Path) -> None:
     """配额文件坏了（断电后空的或半截），这个人的定时轮次会全部停住。坏文件另存，换成新用户的默认配额；能读懂的设置一律不动。"""
     try:
-        raw = path.read_bytes()
+        raw = _read_raw_file_bytes(path)
     # absent: 现在读不到（属主或权限不对、磁盘报错）不等于内容坏了：文件不动，只有他自己的写入照旧被配额核验拒绝并说明原因
     except OSError as error:
         _LOGGER.warning("OWNER_QUOTA_UNREADABLE path=%s reason=%s 配额文件读不到，没有改动它；请检查文件的属主和权限", path, error)
@@ -215,8 +215,8 @@ def reset_damaged_quota(path: Path) -> None:
             raise ValueError("quota root is not an object")
     except ValueError as error:
         kept = path.with_name(f"{path.name}.damaged-{time.time_ns()}")
-        kept.touch(mode=0o600)
-        kept.write_bytes(raw)
+        with os.fdopen(open_private_regular(kept, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as handle:
+            handle.write(raw)
         write_private_json_file_atomic(path, default_quota_payload())
         _LOGGER.warning("OWNER_QUOTA_RESET path=%s kept_as=%s reason=%s 配额文件坏了，已另存并换成默认配额；原来单独设过的上限需要重设",
                         path, kept.name, error)
@@ -234,7 +234,7 @@ def _upgrade_default_quota_policy(paths: MyAgentHomePaths) -> None:
         "max_disk_mb": 102400,
     }
     try:
-        payload = json.loads(paths.owner_quota_json.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(paths.owner_quota_json))
         if payload == legacy_default:
             # 配额策略是宿主运行状态，私有落盘：目录缺失按 0700 建、文件出生 0600、原子替换。
             write_private_json_file_atomic(paths.owner_quota_json, default_quota_payload())
