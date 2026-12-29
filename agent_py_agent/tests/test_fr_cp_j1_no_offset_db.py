@@ -1,4 +1,4 @@
-"""New compact threads use the canonical ledger; legacy projections remain optional accelerators."""
+"""新旧线程都直接沿原账本读取检查点。"""
 from __future__ import annotations
 
 import hashlib
@@ -16,7 +16,6 @@ import pytest
 
 from agent_py_agent.agent.conversation import compact_checkpoint as cp
 from agent_py_agent.agent.conversation import compact_checkpoint_scan as scan
-from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
 
 
 def _files(root):
@@ -194,7 +193,6 @@ def test_exact_rollback_reader_without_offset_db(compacted, tmp_path, reader_sou
     # 退回前先把库里的记录（对话头等）写回旧文件；旧版自己不读库。
     owner_home = compacted.root.parent
     export_person(owner_home)
-    # The base still writes a projection. Both base and candidate must be readable *without* it.
     data = tmp_path / 'rollback-compact'
     shutil.copytree(compacted.root, data, ignore=shutil.ignore_patterns('*.offsets.sqlite3*'))
     expected = _readback(data, compacted.header, compacted.heads)
@@ -224,30 +222,6 @@ def _row(n, body_length=0):
 
 def _line(row):
     return (json.dumps(row, sort_keys=True) + '\n').encode()
-
-
-def test_valid_existing_projection_is_used_for_cold_read(tmp_path, monkeypatch):
-    path = tmp_path / 'fixture.jsonl'
-    row = _row(1)
-    path.write_bytes(_line(row))
-    # Model a genuine inherited projection with its own fixed snapshot; do not use an older writer.
-    store = CheckpointOffsetStore(path)
-    with store.connection() as conn, path.open('rb', buffering=0) as handle:
-        from agent_py_agent.agent.common.cache_freshness import cache_stat_signature
-
-        index = scan._scan_index(handle, cache_stat_signature(path.stat()), None, cp._validate_hot_checkpoint_row, conn)
-        store.publish(conn, index, cp._validate_hot_checkpoint_row)
-    used = []
-    original = CheckpointOffsetStore.lookup
-
-    def counted(*args):
-        used.append(args[1])
-        return original(*args)
-
-    monkeypatch.setattr(CheckpointOffsetStore, 'lookup', staticmethod(counted))
-    with scan.checkpoint_row_lookup(path, validator=cp._validate_hot_checkpoint_row) as lookup:
-        assert lookup('legacy-1') == row
-    assert used == ['legacy-1']
 
 
 def test_broken_summary_is_rejected_without_a_projection(tmp_path):
