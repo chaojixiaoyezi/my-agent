@@ -305,10 +305,13 @@ def read_user_text(path: Path, *, encoding: str = "utf-8", errors: str = "strict
 
 def private_file_digest(path: Path) -> tuple[str, int]:
     """摘要和长度来自同一份已打开的原件。"""
-    descriptor, opened = open_private_observed(path, os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0))
+    digest, size = hashlib.sha256(), 0
+    descriptor = open_private_regular(path, os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0))
     with os.fdopen(descriptor, "rb") as source:
-        size = (opened or os.fstat(descriptor)).st_size
-        return hashlib.file_digest(source, "sha256").hexdigest(), size
+        while chunk := source.read(256 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
 
 
 def resolve_owner_path(path: Path) -> Path:

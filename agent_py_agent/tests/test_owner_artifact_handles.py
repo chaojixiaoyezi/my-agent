@@ -182,3 +182,32 @@ def test_moved_workspace_has_one_verified_root(home, moved_project, mode):
         originals.capture_task_originals((pack, entry), expected, [("pkg", [_declaration(False)])])
         record = originals.load_task_originals(pack)["sub/doc.json"]
         assert record.copied and originals.original_copy_path(pack, record).read_bytes() == path.read_bytes()
+
+
+def test_registry_size_counts_the_stream_that_was_hashed(home, monkeypatch):
+    import io
+    import json
+
+    path = home / "project/notes.txt"
+    path.write_bytes(b"first")
+    original = path.stat()
+    open_stream = io.open
+    changed = []
+
+    def append_before_first_read(file, mode="r", *args, **kwargs):
+        stream = open_stream(file, mode, *args, **kwargs)
+        if mode == "rb" and os.path.samestat(os.fstat(stream.fileno()), original):
+            with open_stream(path, "ab") as writer:
+                writer.write(b"-second")
+            changed.append(stream.fileno())
+        return stream
+
+    with monkeypatch.context() as watch:
+        watch.setattr(io, "open", append_before_first_read)
+        record = register_artifact(ArtifactRegistration(workspace_root=path.parent, path=path))
+    assert len(changed) == 1
+    row = json.loads(registry_path(path.parent).read_text())
+    for item in (record.to_dict(), row):
+        assert item["status"] == "ready"
+        assert item["sha256"] == hashlib.sha256(b"first-second").hexdigest()
+        assert item["size_bytes"] == len(b"first-second")
