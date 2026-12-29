@@ -148,6 +148,40 @@ def test_event_connection_identity(tmp_path, kind, scale):
                 previous.execute("SELECT 1")
 
 
+def test_pending_scratch(tmp_path, kind, scale):
+    from agent_py_agent.agent.memory_store import retention_apply, retention_scan
+    from agent_py_agent.agent.memory_store.candidates import CandidateService
+    from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
+    from agent_py_agent.tests.test_memory_retention_phase2 import NOW, _complete_plan, old_file
+
+    home, _ = _event_store(tmp_path, kind, 177000 * scale)
+    candidates = CandidateService(home.owner_memory_candidates_jsonl)
+    service = MemoryRetentionService(home_paths=home, candidates=candidates)
+    for i in range(210 * scale):
+        key = f"run-{i:06d}"
+        work = home.owner_home_dir / "runs" / "2026-10-06" / key / "work"
+        old_file(work / "state.json", json.dumps(dict(task_id=key, run_id=key, status="DONE",
+                                                      updated_at=NOW.timestamp() - 20 * 86400)))
+        old_file(work / "tmp/old.txt")
+    plan = _complete_plan(service, now=NOW)
+    assert not plan.errors, plan.errors
+    assert len(plan.actions) == 210 * scale
+    # 清理已规划，执行前引用投影被回收，重新核查须跨片。
+    retention_scan.release_owner_pin_builds(home.owner_home_dir)
+    execute = retention_apply.execute_retention_plan
+    with patch.object(retention_apply, "_load_policy", wraps=retention_apply._load_policy) as read:
+        result = execute(home=home, candidates=candidates, plan=plan, now=NOW)
+    print(kind, scale, "引用未完时策略读取", read.call_count, flush=True)
+    assert read.call_count == 1 and result.scan_partial and not result.errors
+    assert [a.status for a in result.actions] == ["not_started"]
+    resumed = service.plan(now=NOW, scan_cursor=result.scan_cursor)
+    assert resumed.actions == plan.actions
+    first = plan.actions[0]
+    old_file(first.authority_path, json.dumps(dict(task_id=first.record_id, status="RUNNING")))
+    result = execute(home=home, candidates=candidates, plan=resumed, now=NOW)
+    assert result.actions[0].status == "state_changed" and (first.path / "old.txt").exists()
+
+
 def test_daily_events(tmp_path, kind, scale):
     count = 177000 * scale
     _, store = _event_store(tmp_path, kind, count)

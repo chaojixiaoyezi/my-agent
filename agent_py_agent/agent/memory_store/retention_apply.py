@@ -630,6 +630,9 @@ def _clear_scratch(home, action, now, *, allowed_external_roots=(), pin_snapshot
                 finally:
                     os.close(descriptor)
         return replace(action, status="deleted")
+    except ReferencePinScanPending:
+        # 本片的引用复核尚未结束，交给执行器保留当前动作及余下的队列。
+        raise
     except (OSError, NoFollowPathError):
         return replace(action, status="state_changed")
 
