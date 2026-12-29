@@ -632,7 +632,7 @@ def test_proc_stat_right_parenthesis_in_name_does_not_hide_tty(fake_install_proc
 
 def test_cleanup_without_safe_pid_handle_does_not_use_bare_kill(fake_install_proc, monkeypatch):
     case = fake_install_proc
-    _proc_entry(case.proc, 703, case.executable, argv=['python3', 'tools/fetch.py'])
+    _proc_entry(case.proc, 703, case.executable, argv=['python3', '-m', 'agent_py_agent'])
     monkeypatch.delattr(installer.os, 'pidfd_open', raising=False)
     # 无Python入口不等于没有Linux安全syscall；同时证明内核入口不可用，绝不申请真实PID句柄。
     syscall = Mock(return_value=-1)
@@ -656,7 +656,7 @@ def test_cleanup_does_not_signal_unowned_or_old_parent(fake_install_proc, monkey
     shared.write_text('synthetic shared task')
     parent = _proc_entry(case.proc, 701, shell, argv=['bash', str(shared), 'config.sh'])
     (parent / 'cwd').symlink_to(case.prefix)
-    child = _proc_entry(case.proc, 703, case.executable, ppid=701, argv=['python3'])
+    child = _proc_entry(case.proc, 703, case.executable, ppid=701, argv=['python3', '-m', 'agent_py_agent'])
     if parent_case == 'shared':
         (parent / 'cmdline').write_bytes(f'bash\0{shared}.sh\0'.encode())
     if parent_case == 'reparented':
@@ -711,7 +711,7 @@ def test_pidfd_identity_change_skips_signal_and_closes_handle(fake_install_proc,
 
     case = fake_install_proc
     entry = _proc_entry(case.proc, 703, case.executable, argv=['python3'])
-    identity = installer._process_identity(703)
+    identity = installer._orphan_identity(703)
     original_open = installer.os.pidfd_open
     handles = []
 
@@ -735,7 +735,7 @@ def test_pidfd_identity_change_skips_signal_and_closes_handle(fake_install_proc,
 
 def test_foreign_uid_interpreter_is_not_automatically_stopped(fake_install_proc, monkeypatch):
     case = fake_install_proc
-    _proc_entry(case.proc, 703, case.executable, argv=['python3'])
+    _proc_entry(case.proc, 703, case.executable, argv=['python3', '-m', 'agent_py_agent'])
     identity = installer._process_identity(703)
     monkeypatch.setattr(installer, '_process_identity', lambda _: (identity[0] + 1, *identity[1:]))
     sent = []
@@ -1089,7 +1089,7 @@ def test_prepare_runtime_removes_all_python3_managed_markers_only_from_copy(tmp_
 def c4_signal_case(fake_install_proc, monkeypatch):
     case = fake_install_proc
     _proc_entry(case.proc, 703, case.executable, argv=['python3'])
-    case.identity, case.opened = installer._process_identity(703), []
+    case.identity, case.opened = installer._orphan_identity(703), []
     original_open = installer.os.pidfd_open
 
     # LLM: 捕获真实临时FD，调用后用fstat验证已关闭；不向内核申请真实进程pidfd。
@@ -1165,7 +1165,7 @@ def test_c4_pidfd_open_syscall_fallback_when_os_pidfd_open_missing(fake_install_
 
     case = fake_install_proc
     _proc_entry(case.proc, 703, case.executable, argv=['python3'])
-    identity = installer._process_identity(703)
+    identity = installer._orphan_identity(703)
     monkeypatch.delattr(installer.os, 'pidfd_open', raising=False)
     monkeypatch.delattr(signal, 'pidfd_send_signal', raising=False)
     monkeypatch.setattr(sys, 'platform', 'linux')

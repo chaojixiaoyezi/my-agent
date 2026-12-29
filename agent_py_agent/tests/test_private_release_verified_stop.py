@@ -218,6 +218,8 @@ def _use_fake_orphan_discovery(svc, monkeypatch):
     monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', _CLEANUP)
     monkeypatch.setattr(installer, 'inspect_active_processes', inspect)
     monkeypatch.setattr(installer, '_process_details', details)
+    monkeypatch.setattr(installer, '_process_parent_tty', lambda pid: (1, svc.kernel_identity(pid)[3]))
+    monkeypatch.setattr(installer, '_process_argv', lambda pid: [b'python3', b'-m', b'agent_py_agent'])
     monkeypatch.setattr(installer, '_installer_ancestors', lambda: {810, 811})
     monkeypatch.setattr(installer, '_wrapper_identity', lambda *_: None)
     monkeypatch.setattr(installer, '_sleeping_wrapper_targets', lambda *_: {})

@@ -134,6 +134,15 @@ def _installed(case):
     return python
 
 
+def _monitor(case, pid, python, parent):
+    # 外部循环启动的是本安装内的脚本。相对参数需要真实 cwd 和文件才能证明归属。
+    script = case.prefix / 'tools/monitor.py'
+    script.parent.mkdir(exist_ok=True)
+    script.touch()
+    return _proc_entry(case.proc, pid, python, ppid=parent, cwd=case.prefix,
+                       argv=['python3', 'tools/monitor.py', '--quiet'])
+
+
 # LLM: 只替换main在停服务前后的外部依赖；install保持真实，以观察锁内沉降与current切换。
 # 函数用途: 以 --update 驱动main，停服务替身在返回前执行race_window（模拟窗口内新出现的进程）。
 def _drive_update(case, monkeypatch, race_window, events):
@@ -182,6 +191,104 @@ def test_sleeping_owned_wrapper_without_child_is_stopped_through_pidfd(race, cap
     assert f'已清理本安装休眠包装脚本：PID {FAKE_PID + 1} PPID {FAKE_PID + 90} (bash {script})' in out
 
 
+def test_borrowed_python_survives_cleanup_and_settle(race, capsys):
+    python = _installed(race)
+    outside = race.tmp / 'web server.py'
+    outside.touch()
+    (race.prefix / 'data/link').symlink_to(outside)
+    foreign = [[str(python), str(outside), '长' * 250], [str(python), '-m', 'uvicorn', 'other.app'],
+               ['python3', 'data/link'], ['python3', str(race.prefix / 'data')]]
+    for offset, argv in enumerate(foreign):
+        _proc_entry(race.proc, FAKE_PID + offset, python, argv=argv, cwd=race.prefix)
+    for offset, role in enumerate(('gateway', 'adapter'), 10):
+        _proc_entry(race.proc, FAKE_PID + offset, python, argv=['python3', '-m', 'agent_py_agent', role, 'run'])
+    (_proc_entry(race.proc, FAKE_PID + 12, python) / 'cmdline').unlink()
+
+    def exit_together(pid, sig):
+        _exit(race.proc, pid)
+        _exit(race.proc, FAKE_PID)  # 外部程序恰好自行退出。
+
+    race.on_signal = exit_together
+    installer.cleanup_orphan_background_processes(race.prefix, timeout=0)
+    assert race.opened == [FAKE_PID + i for i in (10, 11, 12)]
+    lines = capsys.readouterr().out.splitlines()
+    for offset, argv in enumerate(foreign):
+        assert (f"没有停 PID {FAKE_PID + offset}：{' '.join(argv)[:200]}。它用着本安装自带的 Python，"
+                "但不是 my-agent 的程序；它会继续用旧版目录，方便时请自己重启它。") in lines
+    assert installer._settle_update_background(race.prefix) == ([], None)
+    assert race.clock.slept == 0 and len(race.sent) == 3
+
+
+def test_busy_error_only_names_the_terminal_client(race):
+    python = _installed(race)
+    for i, tty in enumerate((0, 34816)):
+        _proc_entry(race.proc, FAKE_PID + i, python, tty=tty, argv=[str(python), '-m', 'other.app'])
+    with pytest.raises(ValueError, match=f'交互进程再更新：PID {FAKE_PID + 1}'):
+        installer.assert_interactive_processes_exited(race.prefix)
+    with pytest.raises(ValueError) as error:
+        installer.install(_bundle(race.tmp / 'new', 'new'), race.prefix, settle_background_on_update=True)
+    assert f'活动 PID: [{FAKE_PID + 1}]' in str(error.value) and str(FAKE_PID) not in str(error.value)
+    assert race.opened == [] and race.clock.slept == 0
+
+
+@pytest.mark.parametrize('wrapper', [False, True])
+def test_only_eight_ancestors_can_prove_a_child_belongs(race, wrapper):
+    python = _installed(race)
+    script = race.prefix / 'run.sh'
+    script.touch()
+    argv = ['bash', str(script)] if wrapper else ['python3', '-m', 'agent_py_agent']
+    _proc_entry(race.proc, FAKE_PID, race.shell if wrapper else python, argv=argv)
+    for i in range(1, 10):
+        _proc_entry(race.proc, FAKE_PID + i, python if i >= 8 else race.shell, ppid=FAKE_PID + i - 1,
+                    argv=['python3'] if i >= 8 else ['bash', '-c', 'other'])
+    installer.cleanup_orphan_background_processes(race.prefix, timeout=0)
+    assert set(race.opened) == {FAKE_PID, FAKE_PID + 8}
+
+
+@pytest.mark.parametrize('already_running', [False, True])
+def test_foreign_at_switch_does_not_delay_the_update(race, monkeypatch, capsys, already_running):
+    python = _installed(race)
+    events = []
+
+    def window():
+        _proc_entry(race.proc, FAKE_PID, python, argv=[str(python), '-m', 'uvicorn', 'other.app'])
+
+    if already_running:
+        window()
+    _drive_update(race, monkeypatch, (lambda: None) if already_running else window, events)
+    assert installer.main() == 0 and (race.prefix / 'current').resolve().name == 'test.2'
+    assert race.opened == [] and race.clock.slept == 0
+    assert capsys.readouterr().out.count(f'没有停 PID {FAKE_PID}：') == 1
+    assert [event for event, _ in events] == ['stop', 'restore']
+
+
+def test_cleanup_rechecks_when_a_pid_is_reused_by_a_borrower(race, monkeypatch):
+    python = _installed(race)
+    entry = _proc_entry(race.proc, FAKE_PID, python, argv=['python3', '-m', 'agent_py_agent'])
+    old = installer.inspect_active_processes(race.prefix)
+    _exit(race.proc, FAKE_PID)
+    entry.rename(race.proc / 'exited')
+    _proc_entry(race.proc, FAKE_PID, python, argv=[str(python), '-m', 'other.app'], starttime=99)
+    monkeypatch.setattr(installer, 'inspect_active_processes', lambda _: old)
+    assert installer.cleanup_orphan_background_processes(race.prefix, timeout=0) == []
+    assert not race.opened
+
+
+def test_same_python_exec_after_pidfd_open_gets_no_signal(race, monkeypatch):
+    python = _installed(race)
+    entry = _proc_entry(race.proc, FAKE_PID, python, argv=['python3', '-m', 'agent_py_agent'])
+    open_pidfd = installer._open_pidfd
+
+    def change_command(pid):
+        fd = open_pidfd(pid)
+        (entry / 'cmdline').write_bytes(b'python3\0-m\0other.app\0')
+        return fd
+
+    monkeypatch.setattr(installer, '_open_pidfd', change_command)
+    assert installer.cleanup_orphan_background_processes(race.prefix, timeout=0) == []
+    assert race.sent == [] and installer._settle_update_background(race.prefix) == ([], None)
+
+
 def test_sleeping_unowned_interactive_or_ancestor_wrappers_are_never_touched(race, monkeypatch):
     case = race
     owned = case.prefix / 'data/monitor_loop.sh'
@@ -219,8 +326,7 @@ def test_update_transient_child_in_race_window_settles_inside_lock(race, monkeyp
     def spawn_transient():
         # 外部周期任务(PPID不在本安装)恰在停服务后拉起一个0.25秒就退出的本安装解释器脚本（短于单轮0.5秒自然等待）。
         _proc_entry(case.proc, FAKE_PID + 90, case.shell, argv=['bash', str(case.tmp / 'cron_loop.sh')])
-        _proc_entry(case.proc, FAKE_PID + 10, python, ppid=FAKE_PID + 90,
-                    argv=['python3', 'tools/monitor.py', '--quiet'])
+        _monitor(case, FAKE_PID + 10, python, FAKE_PID + 90)
         exit_at = case.clock.now + 0.25
         held = []
 
@@ -271,7 +377,7 @@ def test_direct_install_default_still_fails_immediately_with_legacy_prefix(race)
     case = race
     python = _installed(case)
     _proc_entry(case.proc, FAKE_PID + 90, case.shell, argv=['bash', '/srv/jobs/cron_loop.sh'])
-    _proc_entry(case.proc, FAKE_PID + 30, python, ppid=FAKE_PID + 90, argv=['python3', 'tools/monitor.py', '--quiet'])
+    _monitor(case, FAKE_PID + 30, python, FAKE_PID + 90)
     with pytest.raises(ValueError) as error:
         installer.install(_bundle(case.tmp / 'v2', 'test.2'), case.prefix)
     text = str(error.value)
@@ -285,7 +391,7 @@ def test_settle_never_waits_for_or_signals_interactive_process(race):
     case = race
     python = _installed(case)
     _proc_entry(case.proc, FAKE_PID + 40, python, tty=34816, argv=['python3', '-m', 'agent_py_agent'])
-    _proc_entry(case.proc, FAKE_PID + 41, python, argv=['python3', 'tools/monitor.py', '--quiet'])
+    _monitor(case, FAKE_PID + 41, python, 1)
     with pytest.raises(ValueError) as error:
         installer.install(_bundle(case.tmp / 'v2', 'test.2'), case.prefix, settle_background_on_update=True)
     assert str(error.value).startswith(f'{LEGACY_BUSY_PREFIX}[{FAKE_PID + 40}, {FAKE_PID + 41}]')
@@ -302,7 +408,7 @@ def test_update_persistent_unowned_respawning_child_rolls_back_with_actionable_e
     children = []
 
     def spawn(pid):
-        _proc_entry(case.proc, pid, python, ppid=parent, argv=['python3', 'tools/monitor.py', '--quiet'])
+        _monitor(case, pid, python, parent)
         children.append(pid)
 
     def respawn(pid, sig):
