@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.conversation import task_promotion
 from agent_py_agent.agent.conversation.display_archive import (
     archive_display_rows,
     read_display_archive_page,
@@ -31,26 +33,51 @@ from agent_py_agent.tests.test_storage_enabled import _finish, _seed
 KEPT_VIEW = False
 
 
-_READ_PAGE = """
+_RELEASES = ("1626f8f7b1a8c9c43f34fed8631aae9dfa36d4f8", R1208)
+
+_READ_BACK = """
 import json, sys
 from pathlib import Path
 from types import SimpleNamespace
 from agent_py_agent.agent.conversation import display_archive as old
+from agent_py_agent.cli import resume_loop
 
 assert Path(old.__file__).resolve().is_relative_to(Path.cwd())
-for channel, root, ref in json.load(sys.stdin):
+assert Path(resume_loop.__file__).resolve().is_relative_to(Path.cwd())
+results = {}
+for channel, root, ref, task_root in json.load(sys.stdin):
     store = SimpleNamespace(storage=SimpleNamespace(root=Path(root)))
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=Path(root).parent))
+    facts = resume_loop._load_task_facts(agent, task_root)
+    results[channel] = {"task": facts and facts["task_id"]}
     try:
         page = old.read_display_archive_page(store, ref, 1)
     except old.DisplayArchiveError as exc:
-        print(channel, exc.code)
+        results[channel]["page"] = exc.code
     else:
-        print(channel, "".join(row["text"] for row in page["rows"]))
+        results[channel]["page"] = "".join(row["text"] for row in page["rows"])
+print(json.dumps(results))
 """
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="导回已交接，旧版却无法打开未过期的展示原文")
-def test_handoff_keeps_display_pages_readable(tmp_path, monkeypatch, capsys):
+@pytest.fixture(scope="module")
+def old_reads(tmp_path_factory):
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    with pytest.MonkeyPatch.context() as patch, redirect_stdout(StringIO()) as output:
+        records = _handoff(tmp_path_factory.mktemp("handoff"), patch, output)
+    seen = {}
+    with FrozenReaders() as readers:
+        for release in _RELEASES:
+            tree, env = readers._tree(release)
+            proc = subprocess.run([sys.executable, "-B", "-c", _READ_BACK], cwd=tree, env=env,
+                                  input=json.dumps(records), text=True, capture_output=True, check=True, timeout=90)
+            seen[release[:9]] = json.loads(proc.stdout)
+    return seen
+
+
+def _handoff(tmp_path, monkeypatch, output):
     # 只借用安装身份、停服和进程盘点替身。启用真实迁移域，两个会话共用一次全户交接。
     domains = storage_control.ENABLED
     ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
@@ -64,26 +91,35 @@ def test_handoff_keeps_display_pages_readable(tmp_path, monkeypatch, capsys):
     records = []
     for channel, owner in paths.items():
         store, thread = _store(owner, channel, owners[channel])
-        ref = archive_display_rows(SimpleNamespace(conversation_store=store), thread_id=thread,
-                                   rows=[{"text": "文" * 12000 + channel}])
+        key = f"read-{channel}"
+        params = RunParams(source="gateway", request_id=key, run_id=key, task_id=key,
+                           root_user_prompt="整理来信", task_attributes={"conversation_thread_id": thread})
+        agent = SimpleNamespace(conversation_store=store, home_paths=owner, config=SimpleNamespace(),
+                                root=owner.owner_home_dir / "workspace", _current_run_params=params,
+                                subagent_run_ids_for_request=lambda task_id: ())
+        link = task_promotion.promote_conversation_task_for_run(agent, params)
+        assert link.task_path and _load_task_facts(agent, link.task_path)["task_id"] == key
+        ref = archive_display_rows(agent, thread_id=thread, rows=[{"text": "文" * 12000 + channel}])
         assert read_display_archive_page(store, ref, 1)["rows"][0]["text"] == channel
-        records.append((channel, str(store.storage.root), ref))
+        records.append((channel, str(store.storage.root), ref, link.task_path))
     result = wiring.main(["storage", "export-back", "--all", "--json"])
-    receipt = json.loads(capsys.readouterr().out.splitlines()[-1])
-    if result or (receipt["step"], receipt["reason"]) != ("handoff", "ok"):
-        pytest.fail(str(receipt))
+    receipt = json.loads(output.getvalue().splitlines()[-1])
+    assert result == 0 and (receipt["step"], receipt["reason"]) == ("handoff", "ok"), receipt
     with storage_control.snapshot(ctx.home) as db:
-        if storage_control.read(db, "handoff")["owners"] != 2:
-            pytest.fail("两户没有完成同一次导回")
-    releases = ("1626f8f7b1a8c9c43f34fed8631aae9dfa36d4f8", R1208)
-    seen = {}
-    with FrozenReaders() as readers:
-        for release in releases:
-            tree, env = readers._tree(release)
-            proc = subprocess.run([sys.executable, "-B", "-c", _READ_PAGE], cwd=tree, env=env,
-                                  input=json.dumps(records), text=True, capture_output=True, check=True, timeout=90)
-            seen[release[:9]] = proc.stdout.splitlines()
-    assert seen == {r[:9]: ["local local", "feishu feishu"] for r in releases}
+        assert storage_control.read(db, "handoff")["owners"] == 2
+    return records
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="导回已交接，旧版却无法打开未过期的展示原文")
+def test_handoff_keeps_display_pages_readable(old_reads):
+    seen = {release: [row["page"] for row in data.values()] for release, data in old_reads.items()}
+    assert seen == {r[:9]: ["local", "feishu"] for r in _RELEASES}
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="首次工具调用省掉任务卡，导回后旧版无法直接续跑")
+def test_handoff_keeps_first_workspace_resumable(old_reads):
+    seen = {release: [row["task"] for row in data.values()] for release, data in old_reads.items()}
+    assert seen == {r[:9]: ["read-local", "read-feishu"] for r in _RELEASES}
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
