@@ -217,7 +217,7 @@ def remove(thread_path: Path, thread, task_id: str) -> None:
 
 
 def page(thread_path: Path, thread, *, cursor: int = 0, limit: int = PAGE_SIZE, allow_incomplete: bool = False,
-         with_positions: bool = False, once_per_step: bool = False):
+         with_positions: bool = False, once_per_step: bool = False, include=None):
     """返回 (ids, next_cursor)，游标是稳定物理位置；None表示已到末尾。"""
     if type(cursor) is not int or cursor < 0 or type(limit) is not int or not 0 < limit <= PAGE_SIZE:
         raise ValueError('任务历史分页需要非负游标及1至128的页大小')
@@ -229,12 +229,16 @@ def page(thread_path: Path, thread, *, cursor: int = 0, limit: int = PAGE_SIZE, 
     if manifest is None:
         ids = thread.task_ids[cursor:cursor + limit]
         end = cursor + len(ids)
-        return (tuple(enumerate(ids, cursor)) if with_positions else ids), end if end < len(thread.task_ids) else None
-    return _page_rows(root, manifest, cursor, limit, with_positions, once_per_step, {})
+        if include is not None:
+            ids = tuple((slot, key) if with_positions else key for slot, key in enumerate(ids, cursor) if include(key))
+        elif with_positions:
+            ids = tuple(enumerate(ids, cursor))
+        return ids, end if end < len(thread.task_ids) else None
+    return _page_rows(root, manifest, cursor, limit, with_positions, once_per_step, {}, include=include)
 
 
 # 函数用途: 从同一份清单取页，已读成员仍按位置、代次和删除标记核对。
-def _page_rows(root, manifest, cursor, limit, with_positions, once_per_step, known, *, displayed=(), tail=None):
+def _page_rows(root, manifest, cursor, limit, with_positions, once_per_step, known, *, displayed=(), tail=None, include=None):
     count = manifest['count']
     stop = min(count, cursor + limit)
     result = []
@@ -247,6 +251,9 @@ def _page_rows(root, manifest, cursor, limit, with_positions, once_per_step, kno
             raise ValueError('任务历史分页缺失')
         end = min(stop, (number + 1) * PAGE_SIZE)
         chunk = tuple(enumerate(rows[position % PAGE_SIZE:position % PAGE_SIZE + end - position], position))
+        # 先按原页号和位置裁窗，只查询调用方会使用的成员。保留原位置核对代次和删除标记。
+        if include is not None:
+            chunk = tuple(pair for pair in chunk if include(pair[1]))
         records = {key: known[key] if key in known else _read(root, _member_parts(key), once_per_step=once_per_step)
                    for _, key in chunk if key not in displayed}
         missing = [identifier for identifier, record in records.items() if record is None]

@@ -1644,12 +1644,12 @@ class TaskStore:
                 raise FileNotFoundError('线程历史索引被删除，已知窗口仍可继续新任务但完整历史不可证明')
             count = manifest['count'] if manifest is not None else len(thread.task_ids)
             start = max(0, count - limit)
-            recent = task_history.page(path, thread, cursor=start, limit=limit, once_per_step=True)[0] if limit and tasked else ()
-            selected = tuple(dict.fromkeys((*required,
-                                           *((thread.workspace_task_id,) if thread.workspace_task_id else ()),
-                                           *thread.active_task_ids, *recent)))
+            recent = task_history.page(path, thread, cursor=start, limit=limit, once_per_step=True,
+                                       include=include)[0] if limit and tasked else ()
+            pinned = (*required, *((thread.workspace_task_id,) if thread.workspace_task_id else ()), *thread.active_task_ids)
             if include is not None:
-                selected = tuple(identifier for identifier in selected if include(identifier))
+                pinned = tuple(identifier for identifier in pinned if include(identifier))
+            selected = tuple(dict.fromkeys((*pinned, *recent)))
             links, errors = [], []
             for identifier, link, error in _read_task_links(self.storage, selected, window=True):
                 if link is not None and link.thread_id != thread_id:
