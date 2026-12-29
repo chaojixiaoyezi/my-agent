@@ -262,7 +262,7 @@ def unique_paths(paths: list[Path]) -> list[Path]:
 def small_text(path: Path, max_bytes: int | None = SMALL_TEXT_MAX_BYTES, *,
                scan_result: StaticSiteCheckResult | None = None) -> str | None:
     try:
-        with open_user_binary(path, buffering=0) as source:
+        with open_user_binary(path, buffering=0, max_bytes=max_bytes) as source:
             data = source.read(-1 if max_bytes is None else max_bytes + 1)
         if max_bytes is None or len(data) <= max_bytes:
             return data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")

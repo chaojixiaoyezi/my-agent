@@ -11,12 +11,13 @@ import hashlib
 import json
 import os
 import re
+import stat
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from ..common.nofollow_fs import open_private_regular, resolve_owner_path
+from ..common.nofollow_fs import open_private_observed, open_private_regular, resolve_owner_path
 
 # 宿主认识、能做字段比对的格式名。
 FIELD_MATCH_FORMAT_JSON = "json"
@@ -121,9 +122,9 @@ def file_readable(path: Path, field_match: object) -> bool:
 # 函数用途: 在字节上限内把文件解析成 JSON，失败返回 None。
 def _json_document(path: Path) -> object:
     try:
-        if path.is_symlink() or not path.is_file():
+        if not stat.S_ISREG((info := path.lstat()).st_mode) or info.st_size > MAX_FIELD_MATCH_FILE_BYTES:
             return None
-        with os.fdopen(open_private_regular(path), "rb") as handle:
+        with os.fdopen(open_private_observed(path, os.O_RDONLY, info)[0], "rb") as handle:
             data = handle.read(MAX_FIELD_MATCH_FILE_BYTES + 1)
         return json.loads(data) if len(data) <= MAX_FIELD_MATCH_FILE_BYTES else None
     except (OSError, ValueError, RecursionError):

@@ -81,3 +81,83 @@ def test_unread_local_script_prevents_a_complete_site_check(project):
         assert outcome.result.scan_coverage["unread_files"] == [str(script)]
     retained.unlink()
     assert "getElementById:notfound" in check(options, project).result.missing_dom_id_hits
+
+
+def test_project_facts_probe_missing_files_once(project, monkeypatch):
+    from agent_py_agent.agent.verification.project_facts import project_facts_for
+
+    (project / ".git").mkdir()
+    calls = []
+
+    def count(call):
+        def counted(path, *args, **kwargs):
+            calls.append((str(path), call.__name__))
+            return call(path, *args, **kwargs)
+        return counted
+
+    with monkeypatch.context() as watch:
+        watch.setattr(os, "stat", count(os.stat))
+        watch.setattr(os, "lstat", count(os.lstat))
+        assert project_facts_for(project).verify_commands == ()
+        print(project.name, "project_facts_for", len(calls))
+        counts = []
+        for depth in (1, 10):
+            path = project.joinpath(*(["src"] * depth), "Makefile")
+            calls.clear()
+            assert not _read_small(path)
+            counts.append(len(calls))
+        print("missing", counts)
+    assert counts == [1, 1]
+    (project / "Makefile").write_text("test:\n")
+    assert "make test" in project_facts_for(project).verify_commands
+
+
+@pytest.mark.parametrize("reader", ["site", "facts", "json"])
+def test_size_limit_rejects_before_read_and_checks_growth(project, monkeypatch, reader):
+    import io
+
+    from agent_py_agent.agent.capability import pack_verification_matching as matching
+    from agent_py_agent.agent.verification import project_facts
+
+    read, limit = {
+        "site": (static_site_check.small_text, static_site_check.SMALL_TEXT_MAX_BYTES),
+        "facts": (_read_small, project_facts._MAX_FACT_FILE_BYTES),
+        "json": (matching._json_document, matching.MAX_FIELD_MATCH_FILE_BYTES),
+    }[reader]
+    path = project / "sample.json"
+    path.write_bytes(b'{"version":1}')
+    identity = path.stat()
+    original = io.open
+    delivered = []
+    grow = False
+
+    def watch_stream(file, mode="r", *args, **kwargs):
+        stream = original(file, mode, *args, **kwargs)
+        if mode == "rb" and os.path.samestat(os.fstat(stream.fileno()), identity):
+            if grow:
+                with original(path, "ab") as writer:
+                    writer.write(b" " * (limit + 1))
+            receive = stream.read
+
+            def observed(size=-1):
+                data = receive(size)
+                delivered.append(len(data))
+                return data
+
+            stream.read = observed
+        return stream
+
+    monkeypatch.setattr(io, "open", watch_stream)
+    for factor in (1, 10):
+        with path.open("wb") as writer:
+            writer.truncate(factor * (limit + 1))
+        assert not read(path)
+    print(reader, limit, delivered)
+    assert delivered == []
+    path.write_bytes(b'{"version":1}')
+    grow = True
+    assert not read(path)
+    assert delivered == [limit + 1]
+    grow = False
+    path.write_bytes(b'{"version":2}')
+    assert read(path) == ({"version": 2} if reader == "json" else '{"version":2}')

@@ -292,9 +292,12 @@ def private_file_parts(path: Path) -> tuple[Path, tuple[str, ...]]:
     return root, target.relative_to(root).parts
 
 
-def open_user_binary(path: Path, *, buffering: int = -1):
+def open_user_binary(path: Path, *, buffering: int = -1, max_bytes: int | None = None):
     """为项目文件保留个人目录内的链接，交给解析器的是已核对的流。"""
-    descriptor = open_private_regular(resolve_owner_path(path), os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0))
+    info = path.stat() if max_bytes is not None else None
+    if info is not None and info.st_size > max_bytes:
+        raise OSError(errno.EFBIG, "文件超过读取上限", path)
+    descriptor, _ = open_private_observed(resolve_owner_path(path), os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0), info)
     return os.fdopen(descriptor, "rb", buffering=buffering)
 
 

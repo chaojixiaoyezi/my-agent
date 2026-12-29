@@ -248,7 +248,7 @@ def _verify_commands(root: Path) -> list[str]:
 
 def _read_small(path: Path) -> str:
     try:
-        with open_user_binary(path) as source:
+        with open_user_binary(path, max_bytes=_MAX_FACT_FILE_BYTES) as source:
             data = source.read(_MAX_FACT_FILE_BYTES + 1)
         return data.decode("utf-8", errors="replace") if len(data) <= _MAX_FACT_FILE_BYTES else ""
     except OSError:
