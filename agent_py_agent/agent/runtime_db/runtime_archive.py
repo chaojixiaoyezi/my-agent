@@ -1062,8 +1062,9 @@ def scan_legacy_missing_blobs_slice(owner_root: Path, *, scan_state: object, rev
             break
         if v_seg is not None:
             incomplete.update(v_seg.incomplete_bodies)
+            # 暂存期间恢复的正文会与原缺口并进同一段，仍须比对热引用。
             full.update((rid, ref) for rid, ref in v_seg.verified_blobs.items()
-                        if bisect_right(starts, rid) - bisect_left(ends, rid) > 1)
+                        if rid in v_seg.incomplete_bodies or bisect_right(starts, rid) - bisect_left(ends, rid) > 1)
         idx += 1
     wanted = incomplete | {rid for rid, _ in full}
     if wanted:

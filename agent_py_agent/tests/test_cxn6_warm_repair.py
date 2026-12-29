@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as wake
 from agent_py_agent.agent.common import cache_freshness
+from agent_py_agent.agent.runtime_db import runtime_archive as archive
+from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.user_space import storage_migration
 from agent_py_agent.tests import test_cxn6_warm as warm
 from agent_py_agent.tests.test_hist_people import _finish_links, _links
 
@@ -56,3 +62,79 @@ def test_shared_retirement_budget_preserves_in_place_recovery(home, monkeypatch,
     _links(home, wake.STORAGE_LANE_SLICE_ENTRIES + 1)
     assert finish() is states.SETTLED
     assert wake._closed_links(home, folder, folder.lstat()).complete
+
+
+def _scan(home, monkeypatch, *, revision=1, state=None, budget=8 << 20):
+    original = RuntimeRepository._runtime_connection
+    returned = 0
+
+    @contextmanager
+    def measure(repo, *args, **kwargs):
+        with original(repo, *args, **kwargs) as db:
+            previous = db.row_factory
+
+            def observe(cursor, row):
+                nonlocal returned
+                if any(col[0] == "blob_ref" for col in cursor.description):
+                    returned += 1
+                return previous(cursor, row)
+
+            db.row_factory = observe
+            try:
+                yield db
+            finally:
+                db.row_factory = previous
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RuntimeRepository, "_runtime_connection", measure)
+        progress, missing = archive.scan_legacy_missing_blobs_slice(
+            home, scan_state=state, revision=revision, manifest_id=[revision],
+            max_bytes=budget, deadline=float("inf"))
+    return progress, missing, returned
+
+
+def _next_runtime_slice(home):
+    # 外源变化时每域可以先交还一片，再继续原来的轮转。
+    for _ in range(2 * len(storage_migration.DOMAIN_ORDER)):
+        receipt = storage_migration.run_storage_migration_slice(
+            home, max_rows=128, max_bytes=8 << 20, slice_seconds=5, cpu_budget=1,
+            cold_segment_period="day", cold_segment_max_bytes=50 << 20)
+        if receipt.get("reason") == "foreground":
+            assert receipt["yielded"]
+            continue
+        assert receipt["error"] is None, receipt
+        if receipt["domain"] == "runtime":
+            return receipt
+    pytest.fail("轮转一圈没有到达运行域")
+
+
+def test_same_segment_recovery_is_not_packed_twice(home, monkeypatch):
+    warm._seed(home, 1_000)
+    _, blob = warm._external(0)
+    with blobs._index(home, write=True) as db, db:
+        row = db.execute("SELECT * FROM blobs WHERE sha256=?", (blob.digest,)).fetchone()
+        db.execute("DELETE FROM blobs WHERE sha256=?", (blob.digest,))
+    assert _next_runtime_slice(home)["rows"] == 128
+    # 首片已经记缺，等原索引恢复，由迁移器将补件并入同一个尚未封口的日段。
+    with blobs._index(home, write=True) as db, db:
+        db.execute("INSERT INTO blobs VALUES(?,?,?,?,?,?,?,?)", tuple(row))
+    for _ in range(10):
+        if _next_runtime_slice(home)["complete"]:
+            break
+    segment, = archive.load_runtime_archive_view(home).segments
+    assert segment["rows"] == 1_001
+    proof, error, _, deferred = archive.verify_runtime_segment_slice(home, segment)
+    assert not deferred and error is None
+    assert 1 in proof.incomplete_bodies and proof.verified_blobs[1] == blob.ref
+    scan, missing, returned = _scan(home, monkeypatch)
+    following = _next_runtime_slice(home)
+    counts = [s["rows"] for s in archive.load_runtime_archive_view(home).segments]
+    print(home.name, "同段缺口", list(missing), "再封行数", following["rows"], counts, "热引用", returned)
+    assert scan["done"] and (missing, following["rows"], counts) == ({}, 0, [1_001])
+    assert returned <= 1
+
+    # 仅同一行的相同热引用可以抵消缺口。
+    other = warm._external(1)[1].ref
+    with closing(sqlite3.connect(home / "runtime.db")) as db, db:
+        db.execute("UPDATE tool_operation_result_blobs SET blob_ref=? WHERE operation_id='op-0000'", (other,))
+    assert _scan(home, monkeypatch, revision=2)[1] == {"1": other}
