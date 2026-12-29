@@ -503,44 +503,41 @@ def stop_gateway(supervisor, timeout: float | None = None, *, expected_identity:
             return process_identity_is_live(expected_identity) is False
         if missing_pid and raw is None:
             return True
-        live, residual_pid, residual_identity = _standalone_state_identity_status(supervisor)
+        live, pid, identity = _standalone_state_identity_status(supervisor)
         if live is not True or missing_pid:
             return live is False
-        if stalled and residual_identity != expected_identity:
+    else:
+        pid = report.pid
+        record = read_pid_record_report(supervisor._paths.pid)
+        value = record.payload or {}
+        identity = {key: value.get(key) for key in ("host_id", "pid", "start_time")}
+        if record.load_error or value.get("kind") != "my-agent-gateway" or identity["pid"] != pid:
             return False
-        if _wait_gateway_exit(supervisor, residual_pid, residual_identity, timeout):
-            return True
-        if process_identity_is_live(residual_identity) is not True or (stalled and not _still_stalled(supervisor, stalled)):
-            return False
-        terminate_pid(residual_pid)
-        if _wait_gateway_exit(supervisor, residual_pid, residual_identity, 5):
-            return True
-        return _force_stop_gateway(supervisor, residual_pid, residual_identity, stalled)
-    record = read_pid_record_report(supervisor._paths.pid)
-    value = record.payload or {}
-    identity = {key: value.get(key) for key in ("host_id", "pid", "start_time")}
-    if record.load_error or value.get("kind") != "my-agent-gateway" or identity["pid"] != report.pid:
-        return False
     if expected_identity is not None and identity != expected_identity:
         return False
-    if process_identity_is_live(identity) is not True:
-        return False
-    if _write_supervisor_stop_request(supervisor, report.pid, identity, stalled) is None:
-        return False
-    if _wait_gateway_exit(supervisor, report.pid, identity, timeout):
+    if report.pid is not None:
+        if (process_identity_is_live(identity) is not True
+                or _write_supervisor_stop_request(supervisor, pid, identity, stalled) is None):
+            return False
+    if _wait_gateway_exit(supervisor, pid, identity, timeout):
         return True
-    if process_identity_is_live(identity) is not True:
-        supervisor._log_error("原Gateway身份变化或不可核验，拒绝向该PID发送TERM。")
+    if report.pid is not None:
+        if (not _may_signal(supervisor, identity, stalled)
+                or _capture_unresponsive_gateway_diagnostics(supervisor, pid, identity) is False):
+            return False
+    if not _may_signal(supervisor, identity, stalled):
         return False
-    if _capture_unresponsive_gateway_diagnostics(supervisor, report.pid, identity) is False:
-        return False
-    if process_identity_is_live(identity) is not True:
-        supervisor._log_error("原Gateway诊断后身份变化或不可核验，拒绝向该PID发送TERM。")
-        return False
-    terminate_pid(report.pid)
-    if _wait_gateway_exit(supervisor, report.pid, identity, 5):
+    terminate_pid(pid)
+    if _wait_gateway_exit(supervisor, pid, identity, 5):
         return True
-    return _force_stop_gateway(supervisor, report.pid, identity)
+    return _force_stop_gateway(supervisor, pid, identity, stalled)
+
+
+def _may_signal(supervisor, identity, stalled):
+    if (stalled and not _still_stalled(supervisor, stalled)) or process_identity_is_live(identity) is not True:
+        supervisor._log_warn("原网关身份或停滞条件已无法确认，未继续发送信号。请核对网关状态。")
+        return False
+    return True
 
 
 # LLM: 当前process_control/io无强停原语；POSIX用SIGKILL，缺失时用Windows TerminateProcess对应的SIGTERM；调用者仍须核原代。
@@ -552,8 +549,7 @@ def kill_pid(pid: int) -> None:
 # LLM: TERM失败后重核完整旧身份；使用跨平台强停，物理退出不等于业务排空。
 # 函数用途: 仅同代目标升级强停，确认退出后再清旧代文件。
 def _force_stop_gateway(supervisor, pid: int, identity: dict, stalled=()) -> bool:
-    if process_identity_is_live(identity) is not True or (stalled and not _still_stalled(supervisor, stalled)):
-        supervisor._log_error("原Gateway身份变化或不可核验，拒绝向该PID发送KILL。")
+    if not _may_signal(supervisor, identity, stalled):
         return False
     supervisor._log_warn(f"原Gateway(pid={pid})在SIGTERM后未退出，已核验同代身份并升级强制终止。")
     try:

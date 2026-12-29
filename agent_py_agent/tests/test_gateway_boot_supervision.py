@@ -333,6 +333,43 @@ def test_residual_identity_and_progress_are_rechecked_before_term(stopping, monk
     assert not job.paths.stop_request.exists()
 
 
+@pytest.mark.parametrize("signal", ["diagnostic", "TERM", "KILL"])
+def test_registered_gateway_resuming_after_stop_request_is_not_signalled_again(stopping, monkeypatch, signal):
+    job = stopping
+    sv._run_health_check(job.monitor, 0)
+    job.clock.seconds = 120
+    expected = [("wait", 120, True)]
+    wait = sv.wait_for_pid_exit
+
+    def moved(pid, timeout):
+        result = wait(pid, timeout)
+        job.progress(read_blocks=222)
+        return result
+
+    def diagnose(supervisor, pid, identity):
+        assert signal != "diagnostic"
+        assert pid == job.pid and identity == job.identity
+        job.opened()
+        return True
+
+    def resume(pid):
+        assert pid == job.pid
+        job.events.append(("TERM", job.clock.seconds))
+        job.progress(read_blocks=500)
+
+    if signal == "diagnostic":
+        monkeypatch.setattr(sv, "wait_for_pid_exit", moved)
+    if signal != "KILL":
+        monkeypatch.setattr(sv, "_capture_unresponsive_gateway_diagnostics", diagnose)
+    else:
+        monkeypatch.setattr(sv, "terminate_pid", resume)
+        expected.extend([("TERM", 125), ("wait", 125, True)])
+    sv._run_health_check(job.monitor, 2)
+    assert job.events == expected
+    assert job.births == [job.pid]
+    assert job.monitor._is_gateway_healthy() == (signal == "TERM")
+
+
 @pytest.mark.parametrize("damage", ["malformed", "regression", "missing", "old_step"])
 def test_old_samples_and_missing_counters_never_extend_start(stopping, damage):
     job = stopping
