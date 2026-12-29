@@ -507,9 +507,9 @@ def _live_candidate(work, root, source, name):
                     if _regular(info):
                         try:
                             _retire_offsets(work, directory, name)
-                        except (RuntimeDatabaseDeferred, BlockingIOError):
+                        except (RuntimeDatabaseDeferred, BlockingIOError):  # keep: 记 offset_database_busy，留待原读者退出
                             work.skip("offset_database_busy")
-                        except OSError:
+                        except OSError:  # keep: 记 offset_database_unverifiable，未能核验或摘除的文件留到下一轮
                             work.error("offset_database_unverifiable", "conversations/" + name)
                         return name if name.endswith(".jsonl") else None
                     return None
