@@ -221,6 +221,41 @@ def test_join_waits_for_running_unless_stop_targets_the_birth(boot, slow, phase,
     assert slow.now == 7 and paths.stop_request.exists() and not slow.births
 
 
+@pytest.mark.parametrize("seconds", [7, 70])
+def test_timeout_is_not_reclassified_by_one_more_read(boot, slow, monkeypatch, seconds, capsys):
+    slow.exact = True
+    reads, read = [], status.read_json_snapshot
+
+    def observe(path, **kwargs):
+        report = read(path, **kwargs)
+        if path == boot.paths.heartbeat:
+            reads.append(slow.now)
+            if slow.now == seconds:
+                slow.opens = seconds
+                slow.manual()
+        return report
+
+    monkeypatch.setattr(status, "read_json_snapshot", observe)
+    monkeypatch.setattr(start, "read_json_snapshot", observe, raising=False)
+    result = boot.invoke("start", "--ready-timeout", str(seconds))
+    output = capsys.readouterr()
+    print("时限", seconds, "读取", len(reads), "截止轮", reads.count(seconds), output.err.splitlines()[-1])
+    assert result == 2 and "reason=GATEWAY_START_TIMEOUT" in output.err and "GATEWAY_READY" not in output.err
+    assert reads.count(seconds) == 1
+
+
+def test_join_preserves_the_exit_seen_on_the_second_poll(boot, slow, monkeypatch, capsys):
+    slow.manual()
+
+    def exit_during_wait(interval):
+        slow.now += interval
+        boot.paths.pid.unlink()
+
+    monkeypatch.setattr(slow, "sleep", exit_during_wait)
+    assert boot.invoke("start", "--ready-timeout", "7") == 2
+    assert "GATEWAY_PROCESS_EXITED" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("outer", [True, False])
 def test_linked_runtime_root_still_checks_the_state_file_and_owner_boundary(boot, slow, tmp_path, outer):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root

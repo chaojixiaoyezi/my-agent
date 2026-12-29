@@ -146,6 +146,12 @@ def _wait_for_gateway_start_ready(paths: GatewayPaths, process, *, timeout: floa
         paths, timeout, process=process, not_before=spawned_at, follow_startup=follow_startup,
         on_observation=lambda view: progress.show(view.starting),
     )
+    if not outcome.ready:
+        if outcome.reason == REASON_GATEWAY_START_TIMEOUT:
+            print("等待超时，网关仍在启动，无需再次启动。可用 my-agent gateway status 查看。", file=sys.stderr)
+        else:
+            print("gateway started but did not become ready before timeout", file=sys.stderr)
+        print(f"  readiness={outcome.state} reason={outcome.reason} pid={outcome.pid}", file=sys.stderr)
     return outcome.ready
 
 
@@ -281,12 +287,4 @@ def _await_start(cli, agent, paths, requested, pid, process=None, spawned_at=0.0
     print(f"gateway starting pid={pid}")
     print(f"state: {paths.state}")
     print(f"log: {paths.log}")
-    if not ready:
-        outcome = cli.wait_for_gateway_readiness(paths, 0.0, process=process, not_before=spawned_at)
-        if outcome.reason == REASON_GATEWAY_START_TIMEOUT:
-            print("等待超时，网关仍在启动，无需再次启动。可用 my-agent gateway status 查看。", file=sys.stderr)
-        else:
-            print("gateway started but did not become ready before timeout", file=sys.stderr)
-        print(f"  readiness={outcome.state} reason={outcome.reason} pid={pid}", file=sys.stderr)
-        return 2
-    return 0
+    return 0 if ready else 2

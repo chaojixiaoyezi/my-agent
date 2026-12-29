@@ -1102,7 +1102,6 @@ def test_cmd_gateway_start_failure_keeps_exit_code_two_with_typed_reason(tmp_pat
          patch("agent_py_agent.cli.gateway_process.get_running_pid", return_value=None), \
          patch("agent_py_agent.cli.gateway_start_command.build_process_identity",
                return_value={"pid": 99999, "host_id": "test-host", "start_time": None}), \
-         patch("agent_py_agent.cli.gateway_process._wait_for_gateway_start_ready", return_value=False), \
          patch("subprocess.Popen", return_value=mock_process):
         result = cmd_gateway_start(args)
 
