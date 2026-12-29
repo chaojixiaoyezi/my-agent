@@ -21,7 +21,7 @@ from ..common.json_io import (
     locked_json_path,
     read_json_object_report,
 )
-from ..common.nofollow_fs import open_directory_beneath
+from ..common.nofollow_fs import _openat_file, _tightened_lock, open_directory_beneath
 from ..io.sqlite_probe import sqlite_connections_locked_out
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..memory_store.retired_thread_journal import (
@@ -260,11 +260,23 @@ def _ledger_write(request, ledger):
     lock = ledger.with_name(ledger.name + ".lock")
     temporary = None
 
-    def birth(open_lock):
+    def open_at_parent():
         nonlocal temporary
-        existed, fd = request.run_write(lambda: (os.path.lexists(lock), open_lock()))
-        temporary = None if existed else fd
-        return fd
+        # flock 后发现换代会重开，只有最终那次排他新建才能授权摘锁。
+        temporary = None
+        with _Directory(lock.parent) as parent:
+            try:
+                return _tightened_lock(_openat_file(parent.fd, lock.name, os.O_RDWR, 0o600))
+            except FileNotFoundError:  # absent: 打开时无锁，按原权限排他新建
+                flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                try:
+                    temporary = os.open(lock.name, flags, 0o600, dir_fd=parent.fd)
+                except FileExistsError as exc:
+                    raise BlockingIOError(f"另一写者刚创建账本锁 {lock.name}") from exc
+                return temporary
+
+    def birth(open_lock):
+        return request.run_write(open_lock if os.name == "nt" else open_at_parent)
 
     def retire():
         with _Directory(lock.parent) as parent:
@@ -275,7 +287,7 @@ def _ledger_write(request, ledger):
         try:
             yield
         finally:
-            if temporary is not None and os.name != "nt":
+            if temporary is not None:
                 request.run_write(retire)
 
 
