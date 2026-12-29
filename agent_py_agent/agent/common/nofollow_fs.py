@@ -225,6 +225,23 @@ def read_text_beneath(
     return decode(content) if content is not None else None
 
 
+def private_file_parts(path: Path) -> tuple[Path, tuple[str, ...]]:
+    """受管文件从个人目录入口开始核对，入口以上保留部署时的链接。"""
+    target = path.absolute()
+    home = owner_home_by_layout(target)
+    root = target.parent if home is None else home.parent
+    return root, target.relative_to(root).parts
+
+
+def resolve_owner_path(path: Path) -> Path:
+    """用户文件允许个人目录内的别名。解析只选名字，内容仍须从受管句柄读取。"""
+    home = owner_home_by_layout(path.absolute())
+    target = path.resolve()
+    if home is not None and not target.is_relative_to(home) and not target.is_relative_to(home.parent.resolve() / home.name):
+        raise NoFollowPathError(f"路径或链接离开个人目录，未访问文件，请改用本人目录内的路径：{path}")
+    return target
+
+
 # LLM: 个人目录里的文件夹，命令改得到：从这个人的目录起逐级不跟链接，中途换成指向别处的链接就拒绝。
 #   数据根怎么到达都行；个人目录以外（配置、日志、网关状态）命令写不到，运维可以挪走后留一个链接，照系统的走法。
 # 函数用途: 打开私有文件所在的文件夹，返回的句柄交调用方关闭。
@@ -1362,7 +1379,7 @@ def _reopen_observed_directory(
 def _openat_directory(parent_fd: int, name: str, *, observations: list[tuple[int, int]] | None = None) -> int:
     before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode):
-        raise NoFollowPathError("managed path contains a non-directory or symlink component")
+        raise NoFollowPathError(f"目录 {name} 是链接或不是目录，未访问文件，请改用真实目录")
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(name, flags, dir_fd=parent_fd)
     try:
@@ -1414,7 +1431,7 @@ def _require_regular_leaf(parent_fd: int, name: str, before: os.stat_result) -> 
         return
     # Linux 可能在路径查找后、复制 stat 元数据前完成原子替换。
     transient = stat.S_ISREG(before.st_mode) and before.st_nlink == 0 and _leaf_replaced(parent_fd, name)
-    error = NoFollowPathError("managed file is not a regular file", transient_open_race=transient)
+    error = NoFollowPathError(f"文件 {name} 是链接或不是普通文件，未打开，请改用普通文件", transient_open_race=transient)
     error.unlinked_during_open = stat.S_ISREG(before.st_mode) and before.st_nlink == 0 and not transient
     raise error
 
@@ -1716,6 +1733,8 @@ __all__ = [
     "list_names_beneath",
     "open_directory_beneath",
     "open_private_directory",
+    "private_file_parts",
+    "resolve_owner_path",
     "open_private_regular",
     "open_readonly_file_beneath",
     "publish_exclusive",

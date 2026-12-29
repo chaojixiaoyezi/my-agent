@@ -29,7 +29,7 @@ from urllib.parse import quote
 
 from ..common.authenticated_http import NoAuthenticatedRedirect
 from ..common.authenticated_http import open_authenticated_request as _open_authenticated_request
-from ..common.nofollow_fs import write_bytes_atomic_beneath
+from ..common.nofollow_fs import private_file_parts, resolve_owner_path, write_bytes_atomic_beneath
 from ..common.strict_json import decode_strict_json, load_strict_json
 from ..conversation.channels import UrgentOutcome, urgent_reason_text
 from ..gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
@@ -474,7 +474,7 @@ def _upload_feishu(path: Path, kind: str, fields: dict[str, str], token: str) ->
     from ..common.nofollow_fs import read_bytes_beneath
 
     max_bytes = MAX_IMAGE_BYTES if kind == "image" else MAX_FILE_BYTES
-    absolute = path.parent.resolve(strict=True) / path.name
+    absolute = resolve_owner_path(path.parent) / path.name
     blob = read_bytes_beneath(Path(absolute.anchor), absolute.parts[1:], max_bytes=max_bytes, require_dir_fd=True)
     return _upload_feishu_bytes(blob, path.name, kind, fields, token) if blob is not None else None
 
@@ -787,7 +787,7 @@ def _fetch_media_to_dir(
     if not blob:
         return None
     name = safe_media_filename(message_id, media, key, suffix)
-    write_bytes_atomic_beneath(dest_dir, (name,), blob)
+    write_bytes_atomic_beneath(*private_file_parts(dest_dir / name), blob)
     return name
 
 
