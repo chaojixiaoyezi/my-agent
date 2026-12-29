@@ -179,7 +179,8 @@ def execute_retention_plan(
                 ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError, RetentionPolicyChangedError):
             raise
         except ReferencePinScanPending as exc:
-            # 本片没有删除该目标；保留原动作供下一维护轮重新验证，不能伪装失败或空引用。
+            # 未删除的动作下片复核。只有来源真坏时才带回原诊断，正常分片没有错误。
+            errors.extend(exc.errors)
             results.append(replace(action, status="not_started", reason=str(exc)))
             scan_partial = True
             break

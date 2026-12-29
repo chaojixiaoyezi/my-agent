@@ -148,6 +148,26 @@ def test_event_connection_identity(tmp_path, kind, scale):
                 previous.execute("SELECT 1")
 
 
+def test_pin_source_error(tmp_path, kind, scale, monkeypatch):
+    from agent_py_agent.agent.memory_store import retention_apply, retention_scan_budget
+    from agent_py_agent.agent.memory_store.candidates import CandidateService
+    from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
+    from agent_py_agent.tests.test_memory_retention_phase2 import NOW, _complete_plan, old_file
+
+    home, _ = _event_store(tmp_path, kind, 177000 * scale)
+    # 按原条目和字节上限读到损坏的候选来源，排除共享主机的墙钟抖动。
+    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    candidates = CandidateService(home.owner_memory_candidates_jsonl)
+    service = MemoryRetentionService(home_paths=home, candidates=candidates)
+    evidence = old_file(home.owner_tasks_dir / "2026-10-01/sample/tmp/x", "keep")
+    plan = _complete_plan(service, now=NOW)
+    old_file(candidates.path, "{broken\n")
+    result = retention_apply.execute_retention_plan(home=home, candidates=candidates, plan=plan, now=NOW)
+    assert evidence.read_text() == "keep"
+    assert [e.error_code for e in result.errors] == ["MEMORY_RETENTION_CANDIDATES_UNREADABLE"]
+    assert result.scan_partial and result.actions[0].status == "not_started"
+
+
 def test_pending_scratch(tmp_path, kind, scale):
     from agent_py_agent.agent.memory_store import retention_apply, retention_scan
     from agent_py_agent.agent.memory_store.candidates import CandidateService
