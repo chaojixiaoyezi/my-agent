@@ -29,10 +29,10 @@ from agent_py_agent.tests import test_hist_index as history
 from agent_py_agent.tests import test_hist_quiet as quiet
 from agent_py_agent.tests import test_s2_1_event_segment_proofs as segments
 from agent_py_agent.tests import test_stage12_task_call_packing as calls
-from agent_py_agent.tests.test_m1_post_storm_quiet import BOTH
+from agent_py_agent.tests import test_subagent_provider_429_resilience as provider
+from agent_py_agent.tests.test_m1_post_storm_quiet import BOTH, _owner
 from agent_py_agent.tests.test_next_idle_events import _event_store
 from agent_py_agent.tests.test_rf_w2_provider_supply_redispatch import _attempt, _fake_start
-from agent_py_agent.tests.test_subagent_provider_429_resilience import _scoped_failed_run
 
 pytestmark = BOTH
 
@@ -43,10 +43,58 @@ def scale(request, monkeypatch):
     return request.param
 
 
+def _supply(tmp_path, kind, parent):
+    agent, *_ = _owner(tmp_path, kind)
+    with patch.object(provider, "SimpleAgent", return_value=agent):
+        result = provider._scoped_failed_run(
+            tmp_path, channel="tui" if kind == "main" else "feishu", parent_status=parent, limit=6)
+    assert Path(result[1].workspace).is_relative_to(agent.home_paths.owner_home_dir)
+    return result
+
+
+@pytest.mark.parametrize("case", ["reopen", "refresh", None, "unavailable", True])
+def test_review(tmp_path, kind, case, monkeypatch):
+    from agent_py_agent.agent.conversation.killed_turns import _reopen_if_unanswered
+    from agent_py_agent.agent.conversation.models import WakeSignal
+
+    shell, manager, store, thread, task = _supply(tmp_path, kind, "completed" if case == "reopen" else "cancelled")
+    monkeypatch.setattr(model_profiles, "model_catalog_generation", lambda _: "same")
+    starts = []
+    bg, start = _fake_start(manager, starts)
+    monkeypatch.setattr(bg, "auto_start_tasks", start)
+    def end(value):
+        return manager.mutate(task.id, lambda row: setattr(row, "ended_at", value))
+    end(time.time()-86401 if case in ("reopen", "refresh") else case)
+    decide = sweep.conversation_lifecycle_decisions
+    def change(agent, tasks):
+        decisions = decide(agent, tasks)
+        end(time.time()-3600)
+        return decisions
+    if case == "refresh":
+        monkeypatch.setattr(sweep, "conversation_lifecycle_decisions", change)
+    run = sweep.redispatch_provider_supply_failures
+    run(shell)
+    assert not starts
+    if case == "reopen":
+        parent = task.attributes["conversation_task_id"]
+        link = next(t for t in store.tasks.list(thread.thread_id) if t.task_id == parent)
+        wake = WakeSignal("wake", thread.thread_id, reason="subagent_runner_finished")
+        assert _reopen_if_unanswered(shell, {"attempt_id": "a", "started_at": 1}, link, [wake])
+        run(shell)
+        assert starts == [[task.id]]
+    else:
+        assert [row.id for row in manager.persistence.supply_failures_report().runs] == [task.id]
+    monkeypatch.setattr(sweep, "conversation_lifecycle_decisions", decide)
+    if case == "reopen":
+        store.tasks.update_status(dict(task_id=parent, status="cancelled", expected_status="active"))
+    end(time.time()-86401)
+    run(shell)
+    assert not manager.persistence.supply_failures_report().runs
+
+
 @pytest.mark.parametrize("age", [pytest.param(3600, id="one-hour"), pytest.param(86400, id="exactly-one-day")])
 def test_closed_supply(tmp_path, kind, scale, age, monkeypatch):
-    agent, manager, store, _, task = _scoped_failed_run(
-        tmp_path, channel="tui" if kind == "main" else "feishu", parent_status="cancelled", limit=6)
+    agent, manager, store, _, task = _supply(tmp_path, kind, "cancelled")
     task = manager.mutate(task.id, lambda row: setattr(row, "ended_at", time.time()))
     monkeypatch.setattr(model_profiles, "model_catalog_generation", lambda _: "same")
     starts, parent = [], task.attributes["conversation_task_id"]

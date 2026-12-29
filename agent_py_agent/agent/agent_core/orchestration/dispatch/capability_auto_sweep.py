@@ -576,7 +576,6 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     exhausted: list[Any] = []
     # run_id -> 本 run 自身失败终态投影出的会话关联状态；其余门全部放行后才在启动前 CAS 重开。
     reopen: dict[str, str] = {}
-    closed = []
     # 运行结束后一天内仍可能补报，此时只拦重派，保留复检资格。
     closed_before = time.time() - DAY_SECONDS
     waiting = 0
@@ -587,9 +586,12 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
         if not decision.allowed:
             closed_status = _own_failure_link_status(task, decision)
             if not closed_status:
-                if (task.id in stamps and decision.reason in {"parent_link_closed", "run_link_closed"}
-                        and 0 < task.ended_at < closed_before):
-                    closed.append((task.id, stamps[task.id]))
+                # 汇总中断等恢复路径能单独重开父级，不能据此永久排除子运行。
+                if task.id in stamps and (decision.parent_status == "cancelled" or decision.task_status == "cancelled"):
+                    if type(task.ended_at) not in (int, float):
+                        _LOGGER.warning("SUPPLY_END_INVALID run_id=%s ended_at=%.80r", task.id, task.ended_at)
+                    elif 0 < task.ended_at < closed_before:
+                        manager.persistence.exclude_closed_supply_failure(task, stamps[task.id])
                 continue
             reopen[str(task.id)] = closed_status
         waiting += 1
@@ -600,9 +602,6 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
         elif _provider_retry_budget_exhausted(task, policy):
             exhausted.append(task)
             waiting -= 1
-    if closed:
-        # 只签收原代次。人工重启重新发布运行时，旧签收随索引成员一起撤销。
-        manager.persistence.run_index.exclude_supply_failures(closed)
     summary["provider_supply_waiting"] = waiting
     if exhausted:
         summary["provider_supply_budget_exhausted"] = _record_provider_budget_exhausted(manager, exhausted, policy)
