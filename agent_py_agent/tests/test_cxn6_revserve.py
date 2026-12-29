@@ -3,6 +3,7 @@
 import json
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,8 @@ from agent_py_agent.agent.conversation.display_archive import (
     archive_display_rows,
     read_display_archive_page,
 )
+from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.agent.user_space import storage_control
 from agent_py_agent.agent.user_space.fr_export_old import FrozenReaders
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -28,6 +31,7 @@ from agent_py_agent.agent.user_space.run_workspace import (
 from agent_py_agent.cli.resume_loop import _load_task_facts
 from agent_py_agent.tests import test_storage_wiring as wiring
 from agent_py_agent.tests.test_fr_monitor_run_pack import R1208, _store
+from agent_py_agent.tests.test_scheduler_service import _create
 from agent_py_agent.tests.test_storage_enabled import _finish, _seed
 
 KEPT_VIEW = False
@@ -143,3 +147,44 @@ def test_resume_through_linked_data_root(tmp_path, channel):
         pytest.fail("原目录未就绪")
     facts = _load_task_facts(agent, str(alias))
     assert facts and facts["task_id"] == "letter"
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="监控目录移走后，新建监控一直等旧目录的历史证明")
+def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel):
+    base = ensure_my_agent_home(tmp_path.resolve() / "home")
+    who = OwnerIdentity.local_main() if channel == "local" else OwnerIdentity.provider_user("feishu", "ou_monitor")
+    home = home_paths_with_owner(base, ensure_owner_home(base.root, who))
+    store, thread = _store(home, channel, who)
+    root = home.owner_home_dir / "data" / "scheduler"
+
+    def open_service():
+        repo = SchedulerRepository(root, owner_provider=home.owner_provider, owner_kind=home.owner_kind,
+                                   owner_id=home.owner_id, conversation_store=store)
+        return SchedulerService(repo, conversation_store=store, monitor_jitter_window_seconds=0)
+
+    def publish(service):
+        for _ in range(16):
+            service.prepare_tick_slice(now=1010, deadline=time.monotonic() + 1, limit=16, direct_history=True)
+            if store.wakes.pending():
+                break
+        return [wake.metadata["scheduler_job_id"] for wake in store.wakes.pending()]
+
+    service = open_service()
+    _create(service.repository, thread, name="first")
+    service.enqueue_ready_runs(now=1000)
+    signal, = store.wakes.pending()
+    claim = service.claim_wake(signal, lease_seconds=60, now=1001).claim
+    service.finish(claim, status="done", response="完成", delivery_status="sent", now=1002)
+    store.wakes.mark_handled(signal.wake_signal_id, now=1003)
+    if not service.repository.history_path.is_file() or store.wakes.pending():
+        pytest.fail("上一监控未结清")
+
+    root.rename(tmp_path / "old")
+    service.prepare_tick_slice(now=1004, deadline=time.monotonic() + 1, limit=16, direct_history=True)
+    second = _create(service.repository, thread, name="second")
+    published = publish(service)
+    # 原地重开同一份账本作对照，不能补写旧历史或重新创建任务。
+    if not published and publish(open_service()) != [second["job_id"]]:
+        pytest.fail("重开后同一到期记录也未发出")
+    assert published == [second["job_id"]]
