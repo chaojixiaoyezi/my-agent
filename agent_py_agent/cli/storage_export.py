@@ -982,6 +982,15 @@ def rollback(args, *, prefix=None, expected=None):
             frozen = batch.freeze(roots, fence=fence)
         # 从此只允许原交接流程。即使 handoff 已清 pending 后才抛错，也不重启。
         can_restore = False
+        short_bodies, summary = {}, export.ExportSummary()
+        if not isinstance(frozen, batch.NoExport):
+            saved, specs = frozen
+            if any(s.file_domains for s in specs):
+                batch.export_file_domains(specs, fence, capacity_plan.fr_plans, summary)
+        for entry in control.ENABLED:
+            for project in entry.handoff:
+                for owner in seen_owners:
+                    kept_exported |= bool(project(owner, check_backup_handoff))
         if isinstance(frozen, batch.NoExport):
             confirm_scope()
             fence.check()
@@ -996,8 +1005,6 @@ def rollback(args, *, prefix=None, expected=None):
             outcome = "handed_off" if frozen.receipt is not None else "nothing_to_export"
             _emit(args, "handoff", outcome, receipt=frozen.receipt, next_step=_next_step(services))
             return 0
-        saved, specs = frozen
-        short_bodies, summary = {}, export.ExportSummary()
 
         def restoring():
             nonlocal step, reason
@@ -1005,8 +1012,6 @@ def rollback(args, *, prefix=None, expected=None):
             _emit(args, step, short_bodies=short_bodies)
             step, reason = "restore", "restore_failed"
 
-        if any(s.file_domains for s in specs):
-            batch.export_file_domains(specs, fence, capacity_plan.fr_plans, summary)
         count = export.export_back(specs, sealed=True, fence=fence, before_restore=restoring,
                                    short_bodies=short_bodies, summary=summary)
         if count != len(specs) or step != "restore":

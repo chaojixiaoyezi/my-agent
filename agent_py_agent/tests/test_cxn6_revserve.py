@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -26,11 +27,13 @@ from agent_py_agent.agent.user_space.owner_resolver import (
 )
 from agent_py_agent.agent.user_space.run_workspace import (
     EnsureRunWorkspaceRequest,
+    FinishRunWorkspaceRequest,
     ensure_run_workspace,
+    finish_run_workspace,
 )
 from agent_py_agent.cli.resume_loop import _load_task_facts
 from agent_py_agent.tests import test_storage_wiring as wiring
-from agent_py_agent.tests.test_fr_monitor_run_pack import R1208, _store
+from agent_py_agent.tests.test_fr_monitor_run_pack import R1208, _page, _store
 from agent_py_agent.tests.test_scheduler_service import _create
 from agent_py_agent.tests.test_storage_enabled import _finish, _seed
 
@@ -81,7 +84,7 @@ def old_reads(tmp_path_factory):
     return seen
 
 
-def _handoff(tmp_path, monkeypatch, output):
+def _activated_owners(tmp_path, monkeypatch):
     # 只借用安装身份、停服和进程盘点替身。启用真实迁移域，两个会话共用一次全户交接。
     domains = storage_control.ENABLED
     ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
@@ -92,16 +95,26 @@ def _handoff(tmp_path, monkeypatch, output):
     for owner in paths.values():
         _seed(owner.owner_home_dir)
     _finish(ctx.runner)
+    return paths, owners
+
+
+def _first_run(owner, channel, identity, key):
+    store, thread = _store(owner, channel, identity)
+    params = RunParams(source="gateway", request_id=key, run_id=key, task_id=key,
+                       root_user_prompt="整理来信", task_attributes={"conversation_thread_id": thread})
+    agent = SimpleNamespace(conversation_store=store, home_paths=owner, config=SimpleNamespace(),
+                            root=owner.owner_home_dir / "workspace", _current_run_params=params,
+                            subagent_run_ids_for_request=lambda task_id: ())
+    link = task_promotion.promote_conversation_task_for_run(agent, params)
+    return agent, params, link, store, thread
+
+
+def _handoff(tmp_path, monkeypatch, output):
+    paths, owners = _activated_owners(tmp_path, monkeypatch)
     records = []
     for channel, owner in paths.items():
-        store, thread = _store(owner, channel, owners[channel])
         key = f"read-{channel}"
-        params = RunParams(source="gateway", request_id=key, run_id=key, task_id=key,
-                           root_user_prompt="整理来信", task_attributes={"conversation_thread_id": thread})
-        agent = SimpleNamespace(conversation_store=store, home_paths=owner, config=SimpleNamespace(),
-                                root=owner.owner_home_dir / "workspace", _current_run_params=params,
-                                subagent_run_ids_for_request=lambda task_id: ())
-        link = task_promotion.promote_conversation_task_for_run(agent, params)
+        agent, _, link, store, thread = _first_run(owner, channel, owners[channel], key)
         assert link.task_path and _load_task_facts(agent, link.task_path)["task_id"] == key
         ref = archive_display_rows(agent, thread_id=thread, rows=[{"text": "文" * 12000 + channel}])
         assert read_display_archive_page(store, ref, 1)["rows"][0]["text"] == channel
@@ -109,7 +122,7 @@ def _handoff(tmp_path, monkeypatch, output):
     result = wiring.main(["storage", "export-back", "--all", "--json"])
     receipt = json.loads(output.getvalue().splitlines()[-1])
     assert result == 0 and (receipt["step"], receipt["reason"]) == ("handoff", "ok"), receipt
-    with storage_control.snapshot(ctx.home) as db:
+    with storage_control.snapshot(paths["local"].root) as db:
         assert storage_control.read(db, "handoff")["owners"] == 2
     return records
 
@@ -120,10 +133,48 @@ def test_handoff_keeps_display_pages_readable(old_reads):
     assert seen == {r[:9]: ["local", "feishu"] for r in _RELEASES}
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="首次工具调用省掉任务卡，导回后旧版无法直接续跑")
 def test_handoff_keeps_first_workspace_resumable(old_reads):
     seen = {release: [row["task"] for row in data.values()] for release, data in old_reads.items()}
     assert seen == {r[:9]: ["read-local", "read-feishu"] for r in _RELEASES}
+
+
+def test_handoff_restores_packed_cards_once(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common import nofollow_fs
+
+    paths, owners = _activated_owners(tmp_path, monkeypatch)
+    cards = []
+    for channel, owner in paths.items():
+        key = f"packed-{channel}"
+        agent, params, link, _, _ = _first_run(owner, channel, owners[channel], key)
+        root = Path(link.task_path)
+        assert task_promotion.complete_current_conversation_task(
+            agent, params.task_attributes, source="gateway", current_task_id=key)
+        assert finish_run_workspace(FinishRunWorkspaceRequest(root=root, request_id=key, task_id=key, run_id=key))
+        assert not (root / "work/task.yaml").exists()
+        assert _page(SimpleNamespace(home=owner))["packed_runs"] == 1 and not root.exists()
+        cards.append((root / "work/task.yaml", key))
+
+    # 第一户落盘后打断本次交接。重入应只补另一户，保留已发表的卡片。
+    command = ["storage", "export-back", "--all"]
+    write = nofollow_fs.write_chunks_atomic_beneath
+
+    def interrupt(owner, parts, chunks, **options):
+        write(owner, parts, chunks, **options)
+        if parts[-1] == "task.yaml":
+            raise InterruptedError("第一张任务卡已发表")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(nofollow_fs, "write_chunks_atomic_beneath", interrupt)
+        assert wiring.main(command) == 1
+    existing, = [card for card, _ in cards if card.exists()]
+    before = existing.stat()
+    assert wiring.main(command) == 0
+    assert existing.stat().st_ino == before.st_ino
+    for card, key in cards:
+        assert card.is_file() and f'task_id: "{key}"' in card.read_text()
+    stamps = [card.stat().st_ino for card, _ in cards]
+    assert wiring.main(command) == 0
+    assert [card.stat().st_ino for card, _ in cards] == stamps
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
