@@ -677,9 +677,9 @@ def _operator_home(base, parts, *, optional):
     if not base.is_absolute() or ".." in base.parts:
         raise ValueError("storage_inventory_unknown")
     parents = []
-    path = base
+    path = base = base.resolve(strict=True)
     with ExitStack() as stack:
-        for part in parts:
+        for index, part in enumerate(parts):
             path /= part
             fd, verify = stack.enter_context(_projection_directory(
                 path, read_only=True, require_private_directory=False))
@@ -691,6 +691,16 @@ def _operator_home(base, parts, *, optional):
                 if not optional:
                     raise ValueError("storage_inventory_unknown")
                 return "", (tuple(parents), None), ()
+            if stat.S_ISLNK(info.st_mode):
+                # 这里只查安装配置。沿物理路径复用同一套目录和正文核验，停服前还要认得原链接。
+                target = path.resolve(strict=True)
+                rest = parts[index + 1:]
+                value, evidence, service = _operator_home(
+                    target if rest else target.parent, rest or (target.name,), optional=optional and bool(rest))
+                if (not os.path.samestat(info, os.stat(part, dir_fd=fd, follow_symlinks=False))
+                        or path.resolve(strict=True) != target):
+                    raise ValueError("storage_inventory_unknown")
+                return value, (tuple(parents), (info.st_dev, info.st_ino), target, evidence), service
             if part != parts[-1] and (not stat.S_ISDIR(info.st_mode)
                                       or info.st_uid != os.geteuid() or info.st_mode & 0o022):
                 raise ValueError("storage_inventory_unknown")
@@ -732,7 +742,7 @@ def package_scope(prefix: Path | None, config_path=None):
     from ..agent.io.readonly_sqlite import _projection_directory
 
     if prefix is not None:
-        default = prefix / "data"
+        default = (prefix / "data").resolve()
         value, evidence, service = _operator_home(prefix, ("data", "config", "agent_config.yaml"), optional=True)
         env = {"MY_AGENT_HOME": str(default)}
     else:
@@ -745,8 +755,9 @@ def package_scope(prefix: Path | None, config_path=None):
         default, env = None, None
     selected = configured_home_root(SimpleNamespace(my_agent_home=value), env=env)
     root = Path(selected or "~/.my-agent").expanduser()
-    if not root.is_absolute() or ".." in root.parts or resolve_my_agent_home(selected, env=env) != root:
+    if not root.is_absolute() or ".." in root.parts:
         raise ValueError("storage_inventory_unknown")
+    root = resolve_my_agent_home(selected, env=env)
     if root == default:
         return OperatorScope((root,), evidence, service)
     with _projection_directory(root / "runtime.db", read_only=True, require_private_directory=False) as (fd, verify):

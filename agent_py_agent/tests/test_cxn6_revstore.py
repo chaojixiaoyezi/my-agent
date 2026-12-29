@@ -108,8 +108,6 @@ def test_old_monitor_after_export(owner):
 
 
 @pytest.mark.parametrize("part", ["data", "config", "agent_config.yaml"])
-@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="正常链接被拒"),
-                   reason="停服前的安装盘点拒绝户根上方指向原目录或原文件的链接")
 def test_linked_installation(owner, part, capsys):
     from agent_py_agent.cli.storage_export import package_scope
 
@@ -131,6 +129,34 @@ def test_linked_installation(owner, part, capsys):
         assert last["reason"] == "install_unverified" and last["gateway"] == "unchanged", last
         raise AssertionError(f"正常链接被拒 {part} {last['code']}")
     assert wiring.markers(owner.root)[0] == "1"
+
+
+def test_linked_config_is_rechecked_before_stopping(owner, monkeypatch):
+    from agent_py_agent.cli import storage_export
+
+    prefix = owner.ctx.prefix
+    alias = prefix / "home-alias"
+    alias.symlink_to(owner.ctx.home, target_is_directory=True)
+    config = owner.ctx.home / "config" / "agent_config.yaml"
+    config.parent.mkdir(mode=0o700, exist_ok=True)
+    for name in ("first.yaml", "second.yaml"):
+        (prefix / name).write_text(f'my_agent_home: "{alias}"\n', encoding="utf-8")
+    config.symlink_to(prefix / "first.yaml")
+    _activate(owner)
+    expected = storage_export.package_scope(prefix)
+    assert expected.roots == (owner.ctx.home,)
+    check = storage_export._capacity_check
+
+    def replace_after_inventory(scope, **options):
+        result = check(scope, **options)
+        config.unlink()
+        config.symlink_to(prefix / "second.yaml")
+        return result
+
+    monkeypatch.setattr(storage_export, "_capacity_check", replace_after_inventory)
+    assert wiring.main(["storage", "export-back", "--all", "--json"]) == 1
+    assert storage_export.package_scope(prefix) != expected
+    assert "fast_stop" not in owner.ctx.events and wiring.markers(owner.root)[0] == "3"
 
 
 @pytest.mark.parametrize("same_mtime", [False, True])
