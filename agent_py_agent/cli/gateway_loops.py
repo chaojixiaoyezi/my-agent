@@ -9446,7 +9446,7 @@ class _GatewayOwnerMaintenanceController:
             next_due = self._recheck_due(owner_home, current)
         if next_due and len(self._priority) < _OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT:
             self._priority[key] = identity
-            if due is False:
+            if reports[-1].status == "not_due":
                 self._maintenance_rechecks.add(key)
 
     def _advance_scheduler_history(self, home, *, publish_status=False) -> bool:

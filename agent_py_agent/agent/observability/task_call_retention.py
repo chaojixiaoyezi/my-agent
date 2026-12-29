@@ -2394,11 +2394,13 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink, remaining,
     if not advance_unlink:
         if 'file' in state:
             names = [state['file']['name']]
+            result['scanned'] = 1
         else:
             # 同页沿用目录句柄和已提交的封段回执。第一个待打包的原件仍独占本笔事务。
             names = []
 
             def check(fd, name):
+                result['scanned'] += 1
                 if not (_META.fullmatch(name) or _ROUNDS.fullmatch(name)):
                     return
                 prior = db.execute('SELECT stamp FROM legacy WHERE name=?', (name,)).fetchone()
@@ -2414,11 +2416,14 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink, remaining,
                         return
                 names.append(name)
 
-            page, scan, done = directory_page(owner, _LEGACY, state.get('scan', {}), remaining,
-                                              visit=check, deadline=deadline, should_yield=lambda: bool(names))
-            result['scanned'] = len(page)
+            # 开库耗尽时间时仍办首个已准入项，此后逐项让步。
+            def pause():
+                return bool(names) or (result['scanned'] and time.monotonic() >= deadline)
+
+            _, scan, done = directory_page(owner, _LEGACY, state.get('scan', {}), remaining,
+                                           visit=check, should_yield=pause)
             state = {'scan': scan, 'directory_done': done}
-        if names and (_META.fullmatch(names[0]) or _ROUNDS.fullmatch(names[0])):
+        if names:
             name = names[0]
             db.execute('SAVEPOINT candidate')
             try:
@@ -2451,6 +2456,7 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink, remaining,
                 db.execute("DELETE FROM progress WHERE key='legacy'")
             result['complete'] = True
             return result
+        result['scanned'] = 1
         name = receipt['name']
         version = [name, receipt['stamp']]
         if state.get('verify_file') != version:
@@ -2468,7 +2474,6 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink, remaining,
             state['after'] = name
     if state != previous:
         db.execute("INSERT OR REPLACE INTO progress VALUES ('legacy',?)", (json.dumps(state),))
-    result['scanned'] = max(1, result['scanned'])
     return result
 
 

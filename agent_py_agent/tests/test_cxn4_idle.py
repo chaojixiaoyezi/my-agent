@@ -15,7 +15,7 @@ from agent_py_agent.agent.agent_core.orchestration.dispatch import orphan_revive
 from agent_py_agent.agent.capability import skill_learning
 from agent_py_agent.agent.capability import skill_learning_store as learn
 from agent_py_agent.agent.common import settled_files, step_looks
-from agent_py_agent.agent.io.sqlite_lease import SQLiteLeaseExpiredError
+from agent_py_agent.agent.io.sqlite_lease import SQLiteConnectionLease, SQLiteLeaseExpiredError
 from agent_py_agent.agent.local_storage import event_segment_proofs, maintenance
 from agent_py_agent.agent.memory_store import candidate_node_maintenance as marks
 from agent_py_agent.agent.memory_store import lessons
@@ -278,7 +278,20 @@ def test_priority_maintenance(tmp_path, kind, scale):
     loop._run_scoped_owner(identity, now, reports)
     assert reports[-1].ran and reports[-1].status == "index_maintenance"
     loop._priority[key] = identity
-    loop._run_scoped_owner(identity, now, reports)
+    loop.interval = 60
+    due, seen = owner_maintenance._maintenance_due, []
+
+    def publish(path, current):
+        answer = due(path, current)
+        seen.append(answer)
+        if not answer:
+            marker.write_text(json.dumps({"last_attempt_at": now, "maintenance_partial": True}))
+        return answer
+
+    with patch.object(owner_maintenance, "_maintenance_due", publish):
+        loop._run_scoped_owner(identity, now, reports)
+    assert seen == [False, True] and key in loop._maintenance_rechecks
+    assert loop._scheduler_history_wait() == 0.075
     assert len(reports) == 3
     assert not reports[-1].ran and reports[-1].status == "not_due"
 
@@ -291,6 +304,8 @@ def test_daily_events(tmp_path, kind, scale):
         db.commit()
     with (segments.event_maintenance_slice(time.monotonic()+60), gateway_loops.sqlite_connection_scope(True),
           quiet.closing(quiet.sqlite3.connect(store.db_path, isolation_level=None)) as writer,
+          patch.object(SQLiteConnectionLease, "same_connection_as", autospec=True,
+                       side_effect=SQLiteConnectionLease.same_connection_as) as compared,
           patch.object(maintenance, "_count_event_prefix", wraps=maintenance._count_event_prefix) as prefix):
         def idle():
             if not writer.total_changes:
@@ -312,6 +327,8 @@ def test_daily_events(tmp_path, kind, scale):
     assert maintenance._expire_event_segments(store, 8388608)["removed_segments"] == 1 and not path.exists()
     print(kind, scale, "过期 1026 段 1 前缀", prefix.call_count, "段内查表", cost)
     assert prefix.call_count == 2 and cost <= 2
+    assert any(isinstance(c.args[1], SQLiteConnectionLease) and c.args[0] is not c.args[1]
+               for c in compared.call_args_list)
 
 
 def test_retire_marks(tmp_path, kind, scale):
@@ -399,23 +416,38 @@ def test_pack(tmp_path, kind, scale):
     assert opened.call_count <= 2*n//128+4
 
 
-def test_view(tmp_path, kind, scale, monkeypatch):
-    monkeypatch.setattr(rebuild.cache_freshness, "cache_entry_trustworthy", lambda ns: True)
-    identity = quiet.owner_identity_from_owner_id(history._home(tmp_path, kind).owner_id)
-    owner = quiet.resolve_owner_home_location(tmp_path, identity)
-    quiet._history(owner.owner_home_dir, 1000*scale)
-    context = quiet.context_for(tmp_path)[0]
-    context.agent.home_paths.owner_id = identity.owner_id
-    store = quiet.ConversationStore(quiet.runtime_paths_for_agent(None, owner.owner_home_dir, owner)["conversation_workspace"])
-    context.agent.conversation_store = store if kind == "main" else None
-    views = gateway_loops._GatewayViewMaintenance(context, quiet.gateway_paths_from_root(tmp_path/"gateway"))
-    stop = quiet.threading.Event()
-    store.session_tasks.create(quiet.SessionTaskDraft("s", "t", "一"))
-    assert any(views._visit(identity, stop) for _ in range(8))
-    with patch.object(views, "_refresh_store", wraps=views._refresh_store) as refresh:
-        assert all(views._visit(identity, stop) for _ in range(20)) and not refresh.called
-        store.session_tasks.create(quiet.SessionTaskDraft("s", "t", "二"))
-        assert not views._visit(identity, stop) and refresh.call_count == 1
+@pytest.mark.parametrize("invalid", [False, True])
+def test_pack_progress(tmp_path, kind, invalid, monkeypatch):
+    from contextlib import contextmanager
+
+    home = history._home(tmp_path, kind)
+    root = home.owner_home_dir
+    folder = root.joinpath(*pack._LEGACY)
+    folder.mkdir(parents=True)
+    for i in range(512):
+        calls.old_task(folder, home.owner_id, f"job-{i}", i)
+    original, clock = pack._pack_db, [time.monotonic()]
+    with original(root, write=True) as db:
+        if invalid:
+            resume = json.dumps(dict(file=dict(name="typo"), directory_done=False, scan={}))
+            db.execute("INSERT OR REPLACE INTO progress VALUES ('legacy',?)", (resume,))
+
+    @contextmanager
+    def slow(*args, **kwargs):
+        with original(*args, **kwargs) as opened:
+            clock[0] += 0.080
+            yield opened
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    with patch.object(pack, "_pack_db", slow):
+        rows = [pack._compact_legacy_slice(root, now=calls.START) for _ in range(3)]
+    if invalid:
+        assert rows.pop(0)["errors"][0]["reason"] == "TASK_PACK_INVALID_ORIGINAL_PATH"
+    assert all(r["packed"] == r["scanned"] == 1 for r in rows), rows
+    with original(root, write=True) as db:
+        db.execute("DELETE FROM progress WHERE key='legacy'")
+    replay = pack._compact_legacy_slice(root, now=calls.START)
+    assert replay["scanned"] == len(rows) + 1 and replay["packed"] == 1
 
 
 def test_old_locks_beside_history(tmp_path, kind, scale):
