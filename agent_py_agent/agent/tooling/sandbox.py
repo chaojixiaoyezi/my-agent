@@ -38,6 +38,8 @@ if not _IS_RESOURCE_LAUNCHER:
     from collections import OrderedDict
     from collections.abc import Iterable, Sequence
 
+    from ..common.home_paths import sandbox_tmp_parts
+    from ..common.nofollow_fs import open_directory_beneath
     from ..common.process_spawn import spawn_run
     from ..path_access_policy import (
         HOST_STATE_LOCK_SUFFIX,
@@ -46,6 +48,7 @@ if not _IS_RESOURCE_LAUNCHER:
         owner_home_containing,
         persona_mount_protection_snapshot,
         persona_sandbox_root,
+        task_root_containing,
         validate_persona_configuration,
         validate_persona_source_identity,
     )
@@ -364,11 +367,40 @@ class SandboxSpec:
 # LLM: 仅投影原底图既定的/tmp源，不创建目录或授予权限；人格核验必须与发出的同一scratch挂载匹配。
 # 函数用途: 统一临时区源路径的选择，避免构造器与权威根遮蔽判定各算一套。
 def _bwrap_tmp_root(spec: SandboxSpec) -> Path:
-    if spec.write_roots:
-        return Path(spec.write_roots[0]) / ".sandbox-tmp"
-    if spec.write_roots is not None:
-        return Path(spec.owner_home) / "tmp" / ".sandbox-tmp"
-    return spec.workspace / ".sandbox-tmp"
+    home = Path(spec.owner_home)
+    work = Path(spec.write_roots[0]) if spec.write_roots else spec.workspace
+    task = task_root_containing(work, home) if work.is_relative_to(home) else None
+    if task is not None:
+        return task.joinpath(*sandbox_tmp_parts(work.relative_to(task), task=True))
+    return home.joinpath(*sandbox_tmp_parts(work.absolute(), task=False))
+
+
+def _prepare_bwrap_tmp(spec: SandboxSpec) -> tuple[Path, Path]:
+    """数据根允许经链接访问，从个人目录这一段起只接受真实目录。"""
+    home = Path(spec.owner_home)
+    target = _bwrap_tmp_root(spec)
+    try:
+        parent = home.parent.resolve(strict=True)
+        parts = target.relative_to(home.parent).parts
+        os.close(open_directory_beneath(parent, parts, create=True, require_dir_fd=True))
+    except (OSError, ValueError) as exc:
+        raise SandboxUnavailable(
+            f"SANDBOX_TMP_UNAVAILABLE: 命令未启动，检查临时目录 {target} 各级是否为可访问的真实目录：{exc}"
+        ) from exc
+    return target, parent.joinpath(*parts)
+
+
+def _protect_bwrap_tmp(argv: list[str], target: Path, canonical: Path) -> None:
+    """宽写根下固定可改名的祖先。只覆盖已有同源视图，保留同级目录的写权限。"""
+    mounts = _mount_snapshot(argv)
+    for container in dict.fromkeys((target.parent, canonical.parent)):
+        mount = _effective_mount(container, mounts)
+        if mount is None or not mount.writable or mount.source != mount.target:
+            continue
+        ancestors = {path for path in container.parents
+                     if path != mount.target and path.is_relative_to(mount.target)}
+        _append_persona_ancestors(argv, ancestors)
+        argv.extend(("--ro-bind", str(container), str(container)))
 
 
 # LLM: 这是 bwrap 文件系统/进程隔离策略的唯一 argv 构造点。owner_home 和已授权
@@ -423,20 +455,8 @@ def _build_bwrap_base_argv(spec: SandboxSpec) -> list[str]:
         *_proc_mount_args(),
         "--dev", "/dev",
     ]
-    # 持久 /tmp：owner-scoped 沙箱把临时目录 bind 到任务工作区的隐藏目录，
-    # 模型下载的源码/依赖跨命令、跨请求保留。tmpfs 时 pip download 成功但
-    # 下一请求源码消失，模型不知道丢了还谎称源码已备好（真机铁证 2026-08-08
-    # celery/scrapy→Go 复刻）。rm -rf /tmp 只清任务区 .sandbox-tmp，
-    # 沙箱隔离与写边界不变。
-    # SANDBOX-01/02 真机: tmp 根必须落在任务本地目录——此前用 spec.workspace
-    # (项目目录)导致①项目目录被 .sandbox-tmp 污染②任务收口无从发布产物。
-    # process boundary 只在 canonical task_work_dir 属于 allowed_write_roots 时把它
-    # 排在首位；Attempt sandbox 必须保留该顺序，再追加当前 cwd/staging。
-    # 因而 write_roots[0] 是任务 work，而不是更深的项目目录或 output。
-    # 无 write_roots(单租户 full_access)时保持 workspace 目录(旧行为, /tmp 即宿主)。
-    # 显式空写根仍只使用框架owner/tmp，不在只读cwd创建临时区。
-    tmp_root = _bwrap_tmp_root(spec)
-    tmp_root.mkdir(parents=True, exist_ok=True)
+    # 首写根决定临时区归属，项目子目录切换不改变任务的 /tmp。旧工作区中的同名链接完全不碰。
+    tmp_root, canonical_tmp = _prepare_bwrap_tmp(spec)
     argv += ["--bind", str(tmp_root), "/tmp"]
     for ro in _SYSTEM_RO_ROOTS:
         if Path(ro).exists():
@@ -480,6 +500,7 @@ def _build_bwrap_base_argv(spec: SandboxSpec) -> list[str]:
     _append_write_scope_mounts(argv, write_roots, spec.write_scope_denied_roots)
     # Broad owner-home write access must not include host-authoritative policy and ledgers.
     # Apply these mounts after writable roots so the more specific read-only paths win.
+    _protect_bwrap_tmp(argv, tmp_root, canonical_tmp)
     _append_readonly_mounts(argv, spec.read_only_paths)
     # 无论 owner home 当前是 rw 还是 ro，都把需要真人确认的长期人格文件明确覆盖成
     # 只读挂载。update_persona 在宿主进程执行，不走 shell，确认后的正式写入仍可完成。

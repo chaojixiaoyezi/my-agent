@@ -98,7 +98,9 @@ def test_hide_home_preserves_explicit_public_workspace_and_write_roots(protected
 
 def test_tmp_namespace_parent_preserves_source_denial_and_business_write(protected):
     p = protected
-    source = p.home / '.sandbox-tmp/branch/rules.bin'
+    spec = sandbox.SandboxSpec(owner_home=p.home, workspace=p.home, write_roots=(p.home,),
+        protected_persona_root=p.home, bwrap_path='/fake/bwrap')
+    source = sandbox._bwrap_tmp_root(spec) / 'branch/rules.bin'
     source.parent.mkdir(parents=True)
     source.write_bytes(p.before)
     chain = [(node.stat().st_dev, node.stat().st_ino) for node in (*reversed(source.parents), source)]
@@ -106,8 +108,7 @@ def test_tmp_namespace_parent_preserves_source_denial_and_business_write(protect
     p.control.write_text(json.dumps(dict(p.record, value=str(source), identity=identity)))
     denied = source.parent / 'denied'
     denied.mkdir()
-    spec = sandbox.SandboxSpec(owner_home=p.home, workspace=p.home, write_roots=(p.home,),
-        write_scope_denied_roots=(denied,), protected_persona_root=p.home, bwrap_path='/fake/bwrap')
+    spec = replace(spec, write_scope_denied_roots=(denied,))
     argv = sandbox.build_bwrap_argv(spec)
     assert view(argv, Path('/tmp/branch/rules.bin'))[0] == '--ro-bind'
     assert view(argv, Path('/tmp/branch/output.txt'))[0] == '--bind'

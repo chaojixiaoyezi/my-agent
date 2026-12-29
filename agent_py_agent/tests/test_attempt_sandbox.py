@@ -276,8 +276,8 @@ def test_linux_attempt_tmp_stays_outside_project_cwd(tmp_path, monkeypatch):
     from agent_py_agent.agent.tooling.sandbox import SandboxReadiness
 
     owner = tmp_path / "owner"
-    task_work = owner / "tasks" / "t1" / "work"
-    task_output = owner / "tasks" / "t1" / "output"
+    task_work = owner / "tasks" / "2026-12-29" / "t1" / "work"
+    task_output = task_work.parent / "output"
     project = task_work / "project"
     for path in (owner, task_work, task_output, project):
         path.mkdir(parents=True, exist_ok=True)
@@ -300,7 +300,8 @@ def test_linux_attempt_tmp_stays_outside_project_cwd(tmp_path, monkeypatch):
         for index, item in enumerate(argv)
         if item == "--bind"
     }
-    assert (str(task_work / ".sandbox-tmp"), "/tmp") in bind_pairs
+    assert (str(task_work.parent / "tmp/.sandbox-tmp/work"), "/tmp") in bind_pairs
+    assert not (task_work / ".sandbox-tmp").exists()
     assert (str(project / ".sandbox-tmp"), "/tmp") not in bind_pairs
 
 
