@@ -199,7 +199,9 @@ def _read_day(root, archive_id, thread_id, index):
     try:
         with _fdopen_owned(open_private_regular(_day_path(root, day)), buffering=0) as source:
             info = os.fstat(source.fileno())
-            if info.st_nlink != 1 or offset + size > info.st_size:
+            if info.st_nlink == 0:
+                raise FileNotFoundError("展示日文件已移除")
+            if info.st_nlink > 1 or offset + size > info.st_size:
                 raise ValueError("记录已截断")
             source.seek(offset)
             data = source.read(min(size, 65536))

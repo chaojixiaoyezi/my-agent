@@ -380,3 +380,29 @@ def test_interrupted_export_temporaries_expire_with_archive(owners, owner):
     os.utime(folder, (NOW - 15 * DAY,) * 2)
     row = maintenance.maintain_display_archives_lane(request(home, {"root": str(root)}))
     assert row["deleted_items"] == 1 and not row["errors"] and not folder.exists()
+
+
+@pytest.mark.parametrize("owner", [0, 1], ids=["tui", "feishu"])
+def test_day_expiring_during_open_reports_expired(owners, owner, monkeypatch):
+    home, roots = owners[owner]
+    root = roots[owner]
+    ref = write_archive(root, age=15)
+    open_regular = archive.open_private_regular
+
+    def expire_after_open(path):
+        fd = open_regular(path)
+        try:
+            row = maintenance.maintain_display_archives_lane(request(home, {"root": str(root)}))
+            assert row["deleted_items"] == 1 and os.fstat(fd).st_nlink == 0
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive, "open_private_regular", expire_after_open)
+        with pytest.raises(archive.DisplayArchiveError) as during:
+            archive.read_display_archive_page(store(root), ref, 0)
+    with pytest.raises(archive.DisplayArchiveError) as after:
+        archive.read_display_archive_page(store(root), ref, 0)
+    assert during.value.code == after.value.code == "DISPLAY_ARCHIVE_EXPIRED"
