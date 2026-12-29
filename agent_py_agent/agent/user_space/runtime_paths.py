@@ -64,6 +64,23 @@ def resolve_runtime_paths_for_agent(config: Any, root: Path, home: Any | None) -
     )
 
 
+def configured_owner_home(config):
+    from ..common.configured_home import configured_home_root
+    from ..common.home_paths import home_paths
+    from .owner_resolver import owner_identity_from_config, resolve_owner_home
+
+    base = home_paths(configured_home_root(config))
+    return base, resolve_owner_home(base.root, owner_identity_from_config(config))
+
+
+def runtime_paths_for_config(config) -> dict[str, Path]:
+    """CLI 与未携带守护日志路径的清理进程共用同一个服务目录选择。"""
+    from .owner_resolver import home_paths_with_owner
+
+    base, owner = configured_owner_home(config)
+    return runtime_paths_for_agent(config, owner.home_dir, home_paths_with_owner(base, owner))
+
+
 def runtime_paths_for_agent(config: Any, root: Path, home: Any | None) -> dict[str, Path]:
     return resolve_runtime_paths_for_agent(config, root, home).paths
 

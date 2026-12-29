@@ -14,9 +14,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from ..common.home_paths import resolve_my_agent_home
 from ..common.nofollow_fs import read_bytes_beneath
-from ..common.step_looks import step_real_directory
 from ..gateway_parts.daemon_metadata import (
     _darwin_kernel_birth_format,
     complete_process_identity,
@@ -109,11 +107,8 @@ def _service_identity(root: Path, name: str, *, state: bool = False) -> tuple[di
     return {}, False
 
 
-def gateway_signal_exclusions() -> tuple[dict[int, bool], set[int]]:
+def registered_gateways(root: Path) -> tuple[dict[int, bool], set[int]]:
     """换代时 PID 登记已属新进程，状态仍可能属于尚未退出的上一代。"""
-    # measured: 12-29 实跑独立会话的网关仍被父进程清理命中两次，守护进程日志与登记同目录。
-    log = os.environ.get("MY_AGENT_DAEMON_LOG_PATH")
-    root = step_real_directory(Path(log).parent) if log else _default_service_root(resolve_my_agent_home())
     registration, verified = _service_identity(root, "gateway.pid")
     current, running = _service_identity(root, "gateway_state.json", state=True)
     pids = {registration["pid"]: verified} if registration.get("kind") == "my-agent-gateway" else {}

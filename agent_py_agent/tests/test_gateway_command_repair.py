@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from contextlib import closing, contextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -191,3 +192,43 @@ def test_gateway_birth_reuses_libproc_binding_but_observes_new_instance():
                     current = daemon_metadata._darwin_proc_birth_token(second.pid)
                     assert current and current != observed
             assert load.call_count == 0
+
+
+@pytest.mark.parametrize("relative", [True, False])
+def test_no_daemon_log_uses_configured_gateway_workspace(tmp_path, monkeypatch, relative):
+    home = Path(os.environ["MY_AGENT_HOME"])
+    owner = home / "owners/local/main/workspace"
+    workspace = (owner if relative else home) / "gateway-custom"
+    workspace.mkdir(parents=True)
+    config = tmp_path / "active.yaml"
+    config.write_text(f"my_agent_home: {home}\ngateway_workspace: {workspace.name if relative else workspace}\n"
+                      "gateway_port: 0\nmodel_backend: echo\n")
+    linked_config = tmp_path / "current.yaml"
+    linked_config.symlink_to(config)
+    monkeypatch.setenv("MY_AGENT_CONFIG", str(linked_config))
+    monkeypatch.delenv("MY_AGENT_DAEMON_LOG_PATH", raising=False)
+    with _worker() as child:
+        _register(gateway_paths_from_root(workspace), child.pid)
+        receipt = registry.terminate_process_tree(child.pid, None, expected_birth_token=_token(child.pid))
+        assert child.poll() is None
+        assert not receipt.confirmed and receipt.method == "protected_gateway"
+
+
+def test_one_step_reuses_directory_but_checks_new_gateway_each_time(tmp_path, monkeypatch):
+    from agent_py_agent.agent import settings
+    from agent_py_agent.agent.common.step_looks import one_step
+
+    config = tmp_path / "test.yaml"
+    monkeypatch.setenv("MY_AGENT_CONFIG", str(config))
+    monkeypatch.delenv("MY_AGENT_DAEMON_LOG_PATH", raising=False)
+    with _worker() as child:
+        for count in (1, 10):
+            root = tmp_path / str(count)
+            root.mkdir()
+            config.write_text(f"gateway_workspace: {root}\nmodel_backend: echo\n")
+            with one_step(), patch.object(settings, "load_config", wraps=settings.load_config) as loaded:
+                assert child.pid not in registry.gateway_signal_exclusions()[0]
+                _register(gateway_paths_from_root(root), child.pid)
+                for _ in range(count):
+                    assert child.pid in registry.gateway_signal_exclusions()[0]
+                assert loaded.call_count == 1

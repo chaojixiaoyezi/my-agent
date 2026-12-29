@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path, PureWindowsPath
 
+from ..agent.user_space.runtime_paths import configured_owner_home, runtime_paths_for_config as runtime_paths_for_config
+
 # LLM: This module is the dependency-light authority for CLI workspace-root normalization. Keep
 # it free of Agent/Core imports so lightweight clients and full agents resolve identical roots;
 # owner helpers are imported lazily only when the default root is requested.
@@ -47,32 +49,8 @@ def explicit_workspace_roots(args, *, initializing: bool = False) -> list[Path]:
 # explicit workspace must derive the same canonical owner home without creating it here.
 # 函数用途: 返回当前结构化 owner 的默认工作目录，让从 /root 或任意项目启动的 TUI 都先回到自己的家。
 def owner_home_workspace_root(config) -> Path:
-    from ..agent.user_space.home_layout import home_paths
-    from ..agent.user_space.home_root import configured_home_root
-    from ..agent.user_space.owner_resolver import owner_identity_from_config, resolve_owner_home
-
-    base = home_paths(configured_home_root(config))
-    owner = resolve_owner_home(base.root, owner_identity_from_config(config))
+    _base, owner = configured_owner_home(config)
     return owner.home_dir.resolve(strict=False)
-
-
-# LLM: CLI 也要拿到运行时权威路径：进程 cwd 与配置默认值都不是所有者事实，Agent 启动时会把同一份值
-#   注入 config。这里只做定位，不创建目录、不读任何内容。
-# 函数用途: 返回当前 owner 的运行时路径字典（键与 agent 启动时注入 config 的字段一一对应）。
-def runtime_paths_for_config(config) -> dict[str, Path]:
-    from ..agent.user_space.home_layout import home_paths
-    from ..agent.user_space.home_root import configured_home_root
-    from ..agent.user_space.owner_resolver import (
-        home_paths_with_owner,
-        owner_identity_from_config,
-        resolve_owner_home,
-    )
-    from ..agent.user_space.runtime_paths import runtime_paths_for_agent
-
-    base = home_paths(configured_home_root(config))
-    owner = resolve_owner_home(base.root, owner_identity_from_config(config))
-    scoped = home_paths_with_owner(base, owner)
-    return runtime_paths_for_agent(config, owner.home_dir, scoped)
 
 
 # LLM: 声明不授权限；本机管理员在workspace-write/full-access可绑定安全外部项目，restricted/workspace-only与普通owner仅限家内；不写文件。

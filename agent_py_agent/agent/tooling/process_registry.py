@@ -26,11 +26,12 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from weakref import WeakSet, WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
+from ..common.config_paths import DEFAULT_CONFIG, default_config_path
 from ..common.process_spawn import spawn_run
-from ..common.step_looks import after_external_change
+from ..common.step_looks import after_external_change, once, step_real_directory
 from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from ..common.subprocess_supervision import pidfd_signal_verified, pidfd_supported
-from .active_service_guard import gateway_signal_exclusions
+from .active_service_guard import registered_gateways
 from .process_scope import ProcessAccessScope
 from .process_session_records import (
     MANAGED_PROCESS_SESSION_SCHEMAS,
@@ -1015,6 +1016,27 @@ def finish_foreground_process(
         return None, None
     termination = terminate_process_tree(proc.pid, proc, expected_birth_token=expected_birth_token or "")
     return proc.poll(), termination
+
+
+def _configured_gateway_root(path: Path) -> Path:
+    from ..settings import load_config
+    from ..settings.defaults import default_agent_config
+    from ..user_space.runtime_paths import runtime_paths_for_config
+
+    config = default_agent_config() if path == DEFAULT_CONFIG else load_config(path)
+    return step_real_directory(runtime_paths_for_config(config)["gateway_workspace"])
+
+
+def gateway_signal_exclusions() -> tuple[dict[int, bool], set[int]]:
+    """只共享本步的目录解析，每次发信号前重读两份登记。"""
+    # measured: 12-29 实跑独立会话的网关仍被父进程清理命中两次，守护进程日志与登记同目录。
+    log = os.environ.get("MY_AGENT_DAEMON_LOG_PATH")
+    if log:
+        root = step_real_directory(Path(log).parent)
+    else:
+        path = default_config_path()
+        root = once((_configured_gateway_root, path), lambda: _configured_gateway_root(path))
+    return registered_gateways(root)
 
 
 # LLM: 原唯一终止入口强制本次新鲜关系再核启动指纹；不消费只读TTL缓存选信号目标，未知/不匹配均不能发信号。
