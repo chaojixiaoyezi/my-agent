@@ -24,10 +24,17 @@ def history_root(thread_path: Path) -> Path:
     return thread_path.parent / 'task_history' / thread_path.stem
 
 
-def _read(root: Path, parts: tuple[str, ...], *, once_per_step: bool = False):
+def _read(root: Path, parts: tuple[str, ...], *, once_per_step: bool = False, unpaged: bool = False):
     # once_per_step 只给展示用；线程锁内读了要改回去的必须直接读。
-    raw = (step_looks.once(str(root.joinpath(*parts)), lambda: read_bytes_beneath(root, parts)) if once_per_step
-           else read_bytes_beneath(root, parts))
+    def read():
+        if unpaged:
+            try:
+                root.lstat()
+            except FileNotFoundError:  # absent: 未分页的会话尚无目录，发表首张清单时会使这个结果失效
+                return None
+        return read_bytes_beneath(root, parts)
+
+    raw = step_looks.once(str(root.joinpath(*parts)), read) if once_per_step else read()
     if raw is None:
         return None
     value = json.loads(raw)
@@ -48,7 +55,8 @@ def _read(root: Path, parts: tuple[str, ...], *, once_per_step: bool = False):
 # LLM: 线程记录说已经有索引，这一步里记住的却是“没有”或“还没建完”：多半是别的线程刚建好。现在再看一眼仍然这样，才照着下结论。
 # 函数用途: 这个会话的历史索引清单；没建过索引的会话是 None。
 def read_manifest(root: Path, thread, *, once_per_step: bool = False):
-    manifest = _read(root, ('index.json',), once_per_step=once_per_step)
+    manifest = _read(root, ('index.json',), once_per_step=once_per_step,
+                     unpaged=once_per_step and thread.task_history_version == 0)
     if once_per_step and (thread.task_history_version == 1 if manifest is None else manifest.get('incomplete')):
         step_looks.forget_file(root / 'index.json')
         manifest = _read(root, ('index.json',), once_per_step=True)

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common import step_looks
+from agent_py_agent.agent.common.json_io import locked_json_path
+from agent_py_agent.agent.conversation import task_history
 from agent_py_agent.agent.conversation.models import ThreadTaskLink
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import request_context as context
@@ -137,3 +139,38 @@ def test_final_reply_checks_only_relevant_window(account, size, monkeypatch):
     assert messages == ["这次不引用历史任务。", "查看 当前监控", "继续 当前监控", "处理完毕"]
     print(thread.owner_id, size, "开场和回复", first, last)
     assert (first, last) == (32, 0)
+
+
+@pytest.mark.parametrize("size", [4500, 45000])
+def test_first_task_page_is_immediately_visible(account, size, monkeypatch):
+    root, store, thread = account
+    thread, links = _seed(root, store, thread, size)
+    path = store.storage.thread_path(thread.thread_id)
+    directory = task_history.history_root(path)
+    opened, read = [], task_history.read_bytes_beneath
+
+    def observed(base, parts):
+        if base == directory:
+            opened.append(parts)
+        return read(base, parts)
+
+    def visible():
+        rows, errors, warnings, _ = store.tasks.context_report(thread.thread_id)
+        assert not errors and not warnings
+        return [link.task_id for link in rows]
+
+    ids = [link.task_id for link in links]
+    with step_looks.one_step():
+        with monkeypatch.context() as counter:
+            counter.setattr(task_history, "read_bytes_beneath", observed)
+            assert visible() == ids
+        with locked_json_path(path):
+            task_history.initialize(path, thread)
+            task_history.remove(path, thread, ids[-1])
+        assert visible() == ids[:-1]
+    member = directory.joinpath(*task_history._member_parts(ids[-2]))
+    _other_writer(member, json.dumps(dict(json.loads(member.read_bytes()), removed=True)).encode())
+    with step_looks.one_step():
+        assert visible() == ids[:-2]
+    print(thread.owner_id, size, "无分页目录时读页", len(opened))
+    assert not opened

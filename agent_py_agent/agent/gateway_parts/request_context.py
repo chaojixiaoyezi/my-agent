@@ -73,8 +73,8 @@ from ..memory_store.learning_exclusions import (
     curator_learning_exclusions,
     thread_is_excluded,
 )
-from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..path_access_policy import owner_home_by_layout
+from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import request_binding, request_history
 from .history_ledger import (
