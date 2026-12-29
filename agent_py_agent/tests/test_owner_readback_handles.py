@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.memory_archive import storage
 from agent_py_agent.agent.prompting_parts import thread_persona
 
@@ -17,15 +18,11 @@ def test_plain_question_handles(tmp_path, monkeypatch, scope, n):
     archive = home / "memory_archive/audit/2026-01-01.jsonl"
     archive.parent.mkdir(parents=True)
     archive.write_bytes(b'{"event_id":"old","value":"unchanged"}\n' * n)
-    snapshot = home / "persona/thread_prefix/thread.json"
-    snapshot.parent.mkdir(parents=True)
-    sections = dict(agents="", soul="", user="x" * n, diagnostics="")
-    snapshot.write_text(json.dumps(dict(schema_version=1, epoch={}, sections=sections)))
     calls = []
 
     def count(func):
         def wrap(path, *args, **kwargs):
-            if isinstance(path, (str, Path)) and Path(path).name in (archive.name, snapshot.name):
+            if isinstance(path, (str, Path)) and Path(path).name == archive.name:
                 calls.append((Path(path).name, func.__name__))
             return func(path, *args, **kwargs)
         return wrap
@@ -35,28 +32,67 @@ def test_plain_question_handles(tmp_path, monkeypatch, scope, n):
         for module, name in [(os, "open"), (io, "open"), (os, "lstat")]:
             watch.setattr(module, name, count(getattr(module, name)))
         storage._append_verified_jsonl_records(archive, [record], key="event_id")
-        assert thread_persona._read_snapshot_cached(snapshot)["sections"] == sections
     print(scope, n, calls)
     assert calls.count((archive.name, "open")) == 1
-    assert calls.count((snapshot.name, "lstat")) <= 2
     with pytest.raises(storage.MemoryArchiveError):
         storage._verify_records_exist(archive, [{**record, "value": "不同"}], key="event_id")
-    snapshot.unlink()
-    assert thread_persona._read_snapshot_cached(snapshot) is None
-
     write = os.write
+    later = {**record, "event_id": "later"}
 
     def move_after_write(fd, content):
         written = write(fd, content)
         if os.path.samestat(os.fstat(fd), archive.stat()):
             archive.rename(archive.with_suffix(".previous"))
-            archive.write_text(json.dumps(record) + "\n")
+            archive.write_text(json.dumps(later) + "\n")
         return written
 
     monkeypatch.setattr(os, "write", move_after_write)
-    with pytest.raises(storage.MemoryArchiveError):
-        storage._append_verified_jsonl_records(archive, [record], key="event_id")
+    with pytest.raises(storage.MemoryArchiveError) as exc:
+        storage._append_verified_jsonl_records(archive, [later], key="event_id")
+    assert json.loads(archive.with_suffix(".previous").read_bytes().splitlines()[-1]) == later
+    assert isinstance(exc.value.__cause__, nofollow_fs.NoFollowPathError)
+    assert all(text in str(exc.value) for text in ("已追加", "未确认", "核对原件", str(archive)))
+    archive.unlink()
+    assert storage._read_tail_jsonl_text(archive, min_bytes=4096) is None
 
+
+@pytest.mark.parametrize("scope", ["owners/local/main", "owners/providers/feishu/users/u"])
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_snapshot_uses_leaf_and_descriptor_metadata(tmp_path, monkeypatch, scope, n):
+    snapshot = tmp_path / scope / "persona/thread_prefix/thread.json"
+    snapshot.parent.mkdir(parents=True)
+    sections = dict(agents="", soul="", user="x" * n, diagnostics="")
+    snapshot.write_text(json.dumps(dict(schema_version=1, epoch={}, sections=sections)))
+    checked, opened, repeated = [], [], []
+    lstat, fstat = os.lstat, os.fstat
+
+    def inspect_leaf(path, *args, **kwargs):
+        metadata = lstat(path, *args, **kwargs)
+        if path == snapshot:
+            checked.append(metadata)
+        return metadata
+
+    def observe(path, flags, observed=None):
+        fd, info = nofollow_fs.open_private_observed(path, flags, observed)
+        opened.append((fd, observed, info))
+        return fd, info
+
+    def inspect_fd(fd):
+        if opened and fd == opened[0][0]:
+            repeated.append(fd)
+        return fstat(fd)
+
+    with monkeypatch.context() as watch:
+        watch.setattr(os, "lstat", inspect_leaf)
+        watch.setattr(os, "fstat", inspect_fd)
+        watch.setattr(thread_persona, "open_private_observed", observe, raising=False)
+        assert thread_persona._read_snapshot_cached(snapshot)["sections"] == sections
+    print(scope, n, len(checked), len(opened), len(repeated))
+    assert len(checked) == 2 and len(opened) == 1
+    assert opened[0][1] is checked[0] and opened[0][2] is not None
+    assert not repeated
+    snapshot.unlink()
+    assert thread_persona._read_snapshot_cached(snapshot) is None
 
 
 @pytest.mark.parametrize("scope", ["owners/local/main", "owners/providers/feishu/groups/g"])
@@ -117,7 +153,10 @@ def test_refused_snapshot_only_skips_the_prefix(tmp_path, channel, caplog):
     from agent_py_agent.agent.gateway_parts import request_worker
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths
     from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
-    from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
+    from agent_py_agent.agent.gateway_parts.request_client import (
+        GatewayAskParams,
+        submit_gateway_ask,
+    )
     from agent_py_agent.agent.settings import AgentConfig
     from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home

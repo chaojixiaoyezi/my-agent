@@ -161,7 +161,7 @@ def _verify_records_exist(path: Path, records: list[dict[str, Any]], *, key: str
 
 
 # LLM: 从文件尾部有界切片读取；仅当 start > 0 时丢弃首段残行并保证切在物理 LF 之后（不破坏多字节 UTF-8），
-#   当 start == 0 时完整保留第 0 行；失败时返回 None 由调用方抛 MemoryArchiveError，不做全文件读取回退。
+#   当 start == 0 时完整保留第 0 行。独立读取失败返回 None，写后读取失败须保留已追加的事实和原因。
 # 函数用途: 读取大 JSONL 文件尾部有界窗口内的完整行文本。
 def _read_tail_jsonl_text(path: Path, *, min_bytes: int, appended=None) -> str | None:
     try:
@@ -175,7 +175,10 @@ def _read_tail_jsonl_text(path: Path, *, min_bytes: int, appended=None) -> str |
             start = max(0, size - max(0, int(min_bytes)))
             handle.seek(start)
             raw = handle.read(size - start)
-    except OSError:
+    except OSError as exc:
+        if appended is not None:
+            reason = str(exc) if isinstance(exc, NoFollowPathError) else f"已追加但回读未确认，请核对原件 {path}（{exc}）"
+            raise MemoryArchiveError(f"readback failed {reason}") from exc
         return None
     if start > 0:
         first_nl = raw.find(b"\n")
