@@ -5,6 +5,7 @@ from __future__ import annotations
 
 """Gateway daemon metadata helpers shared by PID and process identity checks."""
 
+import ctypes
 import errno
 import functools
 import hashlib
@@ -141,7 +142,19 @@ def _get_process_start_time(pid: int) -> int | str | None:
     返回原 lstart 字符串（macOS 直接读取内核）。无法观测时返回 None。
     """
     if sys.platform == "win32":
-        return None
+        from ..common.heartbeat import _windows_process_api
+
+        kernel = _windows_process_api()
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            created, exited, system, user = (ctypes.c_uint64() for _ in range(4))
+            ok = kernel.GetProcessTimes(ctypes.c_void_p(handle), ctypes.byref(created), ctypes.byref(exited),
+                                        ctypes.byref(system), ctypes.byref(user))
+            return created.value if ok else None
+        finally:
+            kernel.CloseHandle(handle)
     if sys.platform == "darwin":
         with _PROCESS_START_CACHE_LOCK:
             return _darwin_start_time(int(pid))

@@ -1073,7 +1073,38 @@ def terminate_process_tree(
             return unresolved_root("identity_changed", 0)
         if pid == os.getpid():
             return unresolved_root("protected_self", 0)
-        return _terminate_windows_tree(pid, proc, deadline=deadline)
+        def protected(verified):
+            token = expected_birth_token or capture_process_birth_token(pid)
+            return unresolved_root("protected_gateway" if verified else "identity_unavailable",
+                                   1, token, complete=bool(token and verified))
+
+        gateways, _ = gateway_signal_exclusions()
+        if pid in gateways:
+            return protected(gateways[pid])
+        if gateways:
+            # taskkill /T 不能跳过子树。沿本次父表上溯，弹出已查边也能终止复用 PID 形成的环。
+            parents, observed = _read_ps_relation_map("ppid")
+            if not observed or not gateways.keys() <= parents.keys():
+                return unresolved_root("identity_unavailable", 1, expected_birth_token)
+            for member in gateways:
+                while member in parents:
+                    member = parents.pop(member)
+                    if member == pid:
+                        return unresolved_root("protected_gateway", 1, expected_birth_token)
+        try:
+            return _terminate_windows_tree(pid, proc, deadline=deadline)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOGGER.warning("TASKKILL_FAILED pid=%s error=%s", pid, exc)
+        if proc is not None:
+            gateways, _ = gateway_signal_exclusions()
+            if pid in gateways:
+                return protected(gateways[pid])
+            try:
+                proc.kill()
+                return unresolved_root("popen.kill", 1, expected_birth_token)
+            except OSError as exc:
+                _LOGGER.warning("PROCESS_KILL_FAILED pid=%s error=%s", pid, exc)
+        return unresolved_root("taskkill/T/F", 1, expected_birth_token)
     snapshot, complete = _fresh_process_tree_snapshot(pid)
     if expected_birth_token is not None:
         if not snapshot.get(pid):
@@ -1126,69 +1157,28 @@ def terminate_process_tree(
     if deadline is not None:
         final_grace = min(final_grace, max(0, deadline - time.monotonic()))
     _wait_process_snapshot_gone(snapshot, proc, final_grace, terminated)
-    unresolved_pairs = tuple(
-        (member, token) for member, token in snapshot.items()
-        if member not in terminated and not _process_instance_terminated(member, token)
+    unresolved = {member: token for member, token in snapshot.items()
+                  if member not in terminated and not _process_instance_terminated(member, token)}
+    instances = tuple({"pid": member, "birth_token": token} for member, token in unresolved.items() if token)
+    # 有存活成员缺出生标识时，后续不能按裸 PID 核销。
+    complete = bool(complete) and len(instances) == len(unresolved)
+    code = proc.poll() if proc is not None else None
+    confirmed = complete and not unresolved and (proc is None or code is not None)
+    return ProcessTerminationReceipt(method, confirmed, code, len(snapshot), tuple(unresolved),
+                                     tree_observation_complete=complete, unresolved_instances=instances)
+
+
+def _terminate_windows_tree(pid: int, proc: subprocess.Popen | None, *, deadline: float | None) -> ProcessTerminationReceipt:
+    """仅在 taskkill 成功且直接子进程已回收时确认。"""
+    result = spawn_run(
+        ["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True,
+        timeout=10 if deadline is None else min(10, max(0, deadline - time.monotonic())),
     )
-    unresolved = tuple(member for member, _token in unresolved_pairs)
-    unresolved_instances = tuple(
-        {"pid": member, "birth_token": token}
-        for member, token in unresolved_pairs
-        if token
-    )
-    # 若仍有存活后代缺失出生标识，则本次树观察不能视为具备可跨重试核销的完整证明。
-    observation_complete = bool(complete) and all(bool(token) for _member, token in unresolved_pairs)
-    return_code = proc.poll() if proc is not None else None
-    confirmed = observation_complete and not unresolved and (proc is None or return_code is not None)
-    return ProcessTerminationReceipt(
-        method,
-        confirmed,
-        return_code,
-        len(snapshot),
-        unresolved,
-        tree_observation_complete=observation_complete,
-        unresolved_instances=unresolved_instances,
-    )
-
-
-# LLM: Windows 仅在 taskkill /T /F 成功且直接子进程已回收时确认；单独 Popen.kill 不能证明后代退出。
-# 函数用途: 调用系统进程树终止工具并核对返回码，失败时尽力终止直接子进程但保留未确认结果。
-def _terminate_windows_tree(
-    pid: int, proc: subprocess.Popen | None, *, deadline: float | None = None
-) -> ProcessTerminationReceipt:
-    try:
-        result = spawn_run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            text=True,
-            timeout=10 if deadline is None else min(10, max(0, deadline - time.monotonic())),
-        )
-        if proc is not None:
-            proc.wait(timeout=2 if deadline is None else min(2, max(0, deadline - time.monotonic())))
-        code = proc.poll() if proc is not None else None
-        confirmed = result.returncode == 0 and proc is not None and code is not None
-        return ProcessTerminationReceipt(
-            "taskkill/T/F",
-            confirmed,
-            code,
-            1,
-            () if confirmed else (pid,),
-            tree_observation_complete=confirmed,
-        )
-    except (OSError, subprocess.SubprocessError):
-        _safe_popen_kill(proc)
-        return ProcessTerminationReceipt(
-            "popen.kill", False, None, 1, (pid,), tree_observation_complete=False,
-        )
-
-
-def _safe_popen_kill(proc: subprocess.Popen | None) -> None:
-    if proc is None:
-        return
-    try:
-        proc.kill()
-    except OSError:
-        pass
+    timeout = 2 if deadline is None else min(2, max(0, deadline - time.monotonic()))
+    code = proc.wait(timeout=timeout) if proc is not None else None
+    confirmed = result.returncode == 0 and code is not None
+    return ProcessTerminationReceipt("taskkill/T/F", confirmed, code, 1, () if confirmed else (pid,),
+                                     tree_observation_complete=confirmed)
 
 
 class _ProcessTree(dict[int, str]):
@@ -1227,20 +1217,15 @@ def _process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
     for child, parent in parents.items():
         children.setdefault(parent, []).append(child)
     complete = complete and group_complete
-    ordered: list[int] = []
+    snapshot = _ProcessTree(root_pid)
     pending = [root_pid, *group_members]
-    seen: set[int] = set()
     while pending:
         current = pending.pop()
-        if current <= 0 or current in seen:
+        if current <= 0 or current in snapshot:
             continue
-        seen.add(current)
-        ordered.append(current)
-        pending.extend(children.get(current, ()))
-    snapshot = _ProcessTree(root_pid)
-    for current in ordered:
         snapshot[current] = capture_process_birth_token(current)
         snapshot.parents[current] = parents.get(current, 0)
+        pending.extend(children.get(current, ()))
     complete = complete and all(token or _process_instance_terminated(pid, "") for pid, token in snapshot.items())
     return snapshot, complete
 
@@ -1560,9 +1545,13 @@ def _ps_relation_map(relation: str) -> tuple[dict[int, int], bool]:
 # LLM: 采集失败与坏行保留不完整，不把旧缓存补成成功；关闭stdin并仅为子进程固定C环境。
 # 函数用途: 保留原ps父/组表命令和各自空表完整性合同，集中解析一次观察。
 def _read_ps_relation_map(relation: str) -> tuple[dict[int, int], bool]:
+    argv = ["ps", "-axo", f"pid=,{relation}="]
+    if os.name == "nt":
+        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }']
     try:
         completed = spawn_run(
-            ["ps", "-axo", f"pid=,{relation}="], stdin=subprocess.DEVNULL,
+            argv, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=1, check=False,
             env={**os.environ, "LC_ALL": "C"},
         )

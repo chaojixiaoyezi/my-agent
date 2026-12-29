@@ -92,14 +92,15 @@ def _default_service_root(data_root: Path) -> Path:
 def _service_identity(root: Path, name: str, *, state: bool = False) -> tuple[dict, bool]:
     try:
         # 活网关的状态写入上限为 16 KiB，沿用服务登记的 64 KiB 读取边界。
-        raw = read_bytes_beneath(root, (name,), max_bytes=65536, require_dir_fd=True)
+        raw = read_bytes_beneath(root, (name,), max_bytes=65536, require_dir_fd=os.name != "nt")
         record = json.loads(raw) if raw is not None else None
         identity = record.get("process_identity") if state and isinstance(record, dict) else record
         if complete_process_identity(identity) and identity["pid"] == record.get("pid") and identity["host_id"] == process_host_id():
-            if process_identity_is_live(identity) is True:
+            live = process_identity_is_live(identity)
+            if live is True:
                 return identity, True
             # 旧的本地时间无法证明时区相同。只保留未知，不授予同代身份。
-            if sys.platform == "darwin" and not _darwin_kernel_birth_format(identity["start_time"]):
+            if live is None or sys.platform == "darwin" and not _darwin_kernel_birth_format(identity["start_time"]):
                 return identity, False
     # keep: SERVICE_RECORD_UNREADABLE 保留损坏的登记，其余身份仍逐份核验
     except (OSError, ValueError, RecursionError, OverflowError) as exc:

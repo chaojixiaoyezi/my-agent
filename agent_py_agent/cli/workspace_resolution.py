@@ -2,7 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path, PureWindowsPath
 
-from ..agent.user_space.runtime_paths import configured_owner_home, runtime_paths_for_config as runtime_paths_for_config
+from ..agent.user_space.runtime_paths import configured_owner_home
+from ..agent.user_space.runtime_paths import runtime_paths_for_config as runtime_paths_for_config
 
 # LLM: This module is the dependency-light authority for CLI workspace-root normalization. Keep
 # it free of Agent/Core imports so lightweight clients and full agents resolve identical roots;

@@ -135,13 +135,16 @@ def test_bad_pid_cannot_disable_live_gateway_state(tmp_path, monkeypatch, caplog
         assert "SERVICE_RECORD_UNREADABLE" in caplog.text and "gateway.pid" in caplog.text
 
 
-@pytest.mark.parametrize(("token", "status"), [
-    ("kernel:1:000000", "identity_changed"), ("", "identity_unavailable"), (None, "protected_self"),
-])
-def test_self_protection_respects_birth_evidence_without_claiming_signal(token, status):
+def test_self_protection_respects_birth_evidence_without_claiming_signal():
     pid = os.getpid()
-    with patch.object(registry, "_fresh_process_tree_snapshot") as snapshot:
-        result = terminate_pid_with_escalation(pid, expected_birth_token=registry.capture_process_birth_token(pid) if token is None else token)
+    current = registry.capture_process_birth_token(pid)
+    assert current
+    # 同一进程依次遇到旧令牌、空令牌和正确令牌。任何一步都不能展开自身的任务树。
+    with patch.object(registry, "_fresh_process_tree_snapshot", wraps=registry._fresh_process_tree_snapshot) as snapshot, \
+         patch.object(registry, "_signal_process_snapshot", return_value=False) as send:
+        results = [terminate_pid_with_escalation(pid, expected_birth_token=token)
+                   for token in ("kernel:1:000000", "", current)]
+    assert [item["status"] for item in results] == ["identity_changed", "identity_unavailable", "protected_self"]
+    assert all(not item["exited"] and not item["escalated"] for item in results)
     snapshot.assert_not_called()
-    assert result["status"] == status
-    assert not result["exited"] and not result["escalated"]
+    send.assert_not_called()

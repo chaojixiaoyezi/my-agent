@@ -227,8 +227,111 @@ def test_one_step_reuses_directory_but_checks_new_gateway_each_time(tmp_path, mo
             root.mkdir()
             config.write_text(f"gateway_workspace: {root}\nmodel_backend: echo\n")
             with one_step(), patch.object(settings, "load_config", wraps=settings.load_config) as loaded:
-                assert child.pid not in registry.gateway_signal_exclusions()[0]
-                _register(gateway_paths_from_root(root), child.pid)
+                paths = gateway_paths_from_root(root)
+                token = _token(child.pid)
+                _register(paths, child.pid)
                 for _ in range(count):
-                    assert child.pid in registry.gateway_signal_exclusions()[0]
+                    receipt = registry.terminate_process_tree(child.pid, None, expected_birth_token=token)
+                    assert receipt.method == "protected_gateway"
                 assert loaded.call_count == 1
+                paths.pid.unlink()
+                assert child.pid not in registry.gateway_signal_exclusions()[0]
+
+
+@pytest.mark.parametrize("target", ["launcher", "gateway"])
+def test_windows_dispatch_cannot_taskkill_registered_gateway(service, monkeypatch, target):
+    script = "import os,signal,sys;signal.alarm(60);print(os.getpid());sys.stdin.read()"
+    with _worker(_spawn(script)) as launcher:
+        server = int(launcher.stdout.readline())
+        _register(service, server)
+        root = launcher.pid if target == "launcher" else server
+        token = _token(root)
+        monkeypatch.setattr(registry, "_IS_WINDOWS", True)
+        run = registry.spawn_run
+        sent = []
+
+        def observe(argv, **kwargs):
+            if argv[0] == "taskkill":
+                sent.append(argv)
+                return subprocess.CompletedProcess(argv, 0)
+            return run(argv, **kwargs)
+
+        monkeypatch.setattr(registry, "spawn_run", observe)
+        receipt = registry.terminate_process_tree(root, None, expected_birth_token=token)
+        assert not sent and not receipt.confirmed
+        assert receipt.method == "protected_gateway"
+
+
+def test_recheck_gateway_when_taskkill_fails(service, monkeypatch):
+    with _worker() as child:
+        token = _token(child.pid)
+        monkeypatch.setattr(registry, "_IS_WINDOWS", True)
+
+        def taskkill(argv, **kwargs):
+            assert argv[:2] == ["taskkill", "/PID"]
+            _register(service, child.pid)
+            raise OSError("termination was not dispatched")
+
+        monkeypatch.setattr(registry, "spawn_run", taskkill)
+        with patch.object(child, "kill", wraps=child.kill) as direct:
+            receipt = registry.terminate_process_tree(child.pid, child, expected_birth_token=token)
+        direct.assert_not_called()
+        assert child.poll() is None
+        assert receipt.method == "protected_gateway" and not receipt.confirmed
+        assert receipt.unresolved_instances == ({"pid": child.pid, "birth_token": token},)
+
+
+def test_windows_gateway_reads_verified_creation_time_and_closes_handle(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from agent_py_agent.agent.common import heartbeat
+
+    kernel = Mock()
+    handle = 2**34 + 9
+    kernel.OpenProcess.return_value = handle
+
+    def times(h, created, exited, system, user):
+        assert h.value == handle
+        ctypes.cast(created, ctypes.POINTER(ctypes.c_uint64))[0] = 133000000000000000
+        return True
+
+    kernel.GetProcessTimes.side_effect = times
+    monkeypatch.setattr(heartbeat, "_windows_process_api", lambda: kernel)
+    monkeypatch.setattr(daemon_metadata, "sys", SimpleNamespace(platform="win32"))
+    assert daemon_metadata._get_process_start_time(42) == 133000000000000000
+    kernel.CloseHandle.assert_called_once_with(handle)
+    kernel.GetProcessTimes.side_effect = None
+    kernel.GetProcessTimes.return_value = False
+    assert daemon_metadata._get_process_start_time(42) is None
+    assert kernel.CloseHandle.call_count == 2
+    kernel.OpenProcess.return_value = 0
+    assert daemon_metadata._get_process_start_time(42) is None
+    assert kernel.CloseHandle.call_count == 2
+
+
+def test_windows_parent_observation_must_be_complete_but_does_not_block_other_trees(service, monkeypatch):
+    from types import SimpleNamespace
+
+    with _worker() as server, _worker() as unrelated:
+        _register(service, server.pid)
+        token = _token(unrelated.pid)
+        rows = []
+        sent = []
+
+        def dispatch(argv, **kwargs):
+            if argv[0] == "taskkill":
+                sent.append(argv)
+                return subprocess.CompletedProcess(argv, 0)
+            assert argv[0] == "powershell.exe"
+            return subprocess.CompletedProcess(argv, 0, stdout="".join(rows))
+
+        monkeypatch.setattr(registry, "_IS_WINDOWS", True)
+        monkeypatch.setattr(registry, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+        monkeypatch.setattr(registry, "spawn_run", dispatch)
+        result = registry.terminate_process_tree(unrelated.pid, None, expected_birth_token=token)
+        assert result.method == "identity_unavailable" and not sent
+        rows.extend(f"{child.pid} {os.getpid()}\n" for child in (server, unrelated))
+        result = registry.terminate_process_tree(unrelated.pid, None, expected_birth_token=token)
+        assert result.method == "taskkill/T/F"
+        assert sent == [["taskkill", "/PID", str(unrelated.pid), "/T", "/F"]]
