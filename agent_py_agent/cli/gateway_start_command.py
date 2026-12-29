@@ -37,6 +37,7 @@ from ..agent.gateway_parts.status_rendering import wait_for_gateway_readiness
 from .common import ROOT
 from .common import make_agent as make_agent
 from .common import make_lightweight_cli_agent_context as make_lightweight_cli_agent_context
+from .gateway_host_guard import refuse_gateway_command
 from .gateway_host_guard import refuse_stopping_hosting_gateway as refuse_stopping_hosting_gateway
 from .models import GatewayStartOptions
 
@@ -223,6 +224,8 @@ def run_gateway_start(args, cli) -> int:
     """轻命令与宿主内重启共用原启动顺序；宿主仍提供自己的依赖和进程观察。"""
     from .common import frozen_gateway_arguments
 
+    if refuse_gateway_command():
+        return 2
     args = frozen_gateway_arguments(args)
     agent = cli.make_lightweight_cli_agent_context(args, factory=cli.make_agent)
     paths = cli.gateway_paths(agent)

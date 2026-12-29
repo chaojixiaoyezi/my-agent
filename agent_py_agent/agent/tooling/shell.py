@@ -50,7 +50,7 @@ from ..common.cancellation import (
     register_cancellation_callback,
 )
 from ..common.nofollow_fs import ensure_private_dir
-from ..common.process_spawn import SpawnPopen, spawn_popen
+from ..common.process_spawn import AGENT_COMMAND_ENV, SpawnPopen, spawn_popen
 from ..common.step_looks import step_real_path
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
@@ -576,6 +576,7 @@ def _subprocess_text_env(
     from ._subprocess_env_scrub import scrub_subprocess_env
 
     env = scrub_subprocess_env(env, host_credential_env_names=host_credential_env_names)
+    env[AGENT_COMMAND_ENV] = "1"
     if str(owner_home or "").strip():
         env["TMPDIR"] = "/tmp"
         env["XDG_CACHE_HOME"] = "/tmp/.cache"

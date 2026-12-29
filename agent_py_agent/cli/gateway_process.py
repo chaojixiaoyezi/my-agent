@@ -143,6 +143,7 @@ from ..agent.settings.config_io import format_config_parse_diagnostic
 from . import gateway_restart_handover
 from .common import ROOT, make_agent, make_lightweight_cli_agent_context
 from .gateway_host_guard import mark_hosting_gateway_process as mark_hosting_gateway_process
+from .gateway_host_guard import refuse_gateway_command
 from .gateway_host_guard import refuse_stopping_hosting_gateway as refuse_stopping_hosting_gateway
 from .gateway_loops import (
     GATEWAY_HEARTBEAT_INTERVAL_SECONDS,
@@ -2430,6 +2431,8 @@ def _background_processes_for_stop(agent) -> tuple[list, list]:
 #   改动须同步 test_gateway_commands.py 与 test_gateway_safe_restart.py。
 # 函数用途: 终端重启 Gateway：默认立即先停后起，--drain 先排空再换进程。
 def cmd_gateway_restart(args) -> int:
+    if refuse_gateway_command():
+        return 2
     args._defer_mcp_connect = True
     from .common import frozen_gateway_arguments
 

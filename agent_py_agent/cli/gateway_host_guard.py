@@ -1,13 +1,10 @@
-# LLM: 托管身份只来自 Gateway 服务进程启动时写进自身环境的进程号，工具、后台命令和 runner 子进程自然继承；
-# 不解析命令文本或模型正文。只拦“停止/重启托管自己的那台 Gateway”，别的 Gateway 进程号不同照常放行。
-# 已知边界：直接 kill 进程号或调用 HTTP /stop 不经过这里。需要重启时走 restart_gateway 工具 / /restart 的安全重启。
-# 环境变量名的唯一定义在 agent/gateway_parts/restart_service。改动时同步 test_gateway_host_guard.py。
-# 模块用途: 防止 Gateway 托管的工具进程执行 gateway stop/restart/start --force，把正在执行它的对话回合切断。
+"""命令工具不能控制网关寿命，其他托管进程仍按原宿主 PID 防止自停。"""
 from __future__ import annotations
 
 import os
 import sys
 
+from ..agent.common.process_spawn import AGENT_COMMAND_ENV
 from ..agent.gateway_parts.restart_service import HOSTING_GATEWAY_PID_ENV
 
 _REFUSAL = (
@@ -16,6 +13,15 @@ _REFUSAL = (
     "在下一次请求时直接生效，不需要重启 Gateway。确实需要重启时，管理员会话请改用 restart_gateway 工具"
     "安排安全重启（先排空在跑的回合和工具再换进程，完成后会通知你继续）；其他会话请告诉用户由管理员用 /restart 处理。"
 )
+
+
+def refuse_gateway_command(*, offline_update: bool = False) -> bool:
+    if os.environ.get(AGENT_COMMAND_ENV) != "1":
+        return False
+    message = ("离线更新需要停服，本次未执行，请管理员在终端运行更新命令。" if offline_update else
+               "代理命令不能启停网关，本次未执行，请在管理员主会话调用 restart_gateway 工具安排安全重启。")
+    print(message, file=sys.stderr)
+    return True
 
 
 # LLM: 只在 Gateway 服务进程入口调用一次；覆盖从父进程继承的旧值，保证子进程只指向当前托管者。
@@ -40,5 +46,6 @@ def refuse_stopping_hosting_gateway(target_pid: int) -> bool:
 __all__ = [
     "HOSTING_GATEWAY_PID_ENV",
     "mark_hosting_gateway_process",
+    "refuse_gateway_command",
     "refuse_stopping_hosting_gateway",
 ]

@@ -30,7 +30,11 @@ def cmd_update(args, *, rehearsal=None) -> int:
 
         return rehearse_rollback(getattr(args, "package", None), rehearsal)
     if package := getattr(args, "package", None):
+        from .gateway_host_guard import refuse_gateway_command
+
         check_only = bool(getattr(args, "check", False))
+        if not check_only and refuse_gateway_command(offline_update=True):
+            return 2
         reported = False
         capacity = ""
 

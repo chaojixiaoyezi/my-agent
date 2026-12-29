@@ -27,6 +27,9 @@ from typing import Any
 
 from . import step_looks
 
+# 仅标记代理执行的命令，与宿主进程号、目录读写权限无关。
+AGENT_COMMAND_ENV = "MY_AGENT_COMMAND"
+
 # macOS <sys/syslimits.h> 的 OPEN_MAX：libc 的 posix_spawn 文件动作拒绝不小于它的 fd 号（与 RLIMIT_NOFILE 无关），用到时改走原 Popen。
 _DARWIN_OPEN_MAX_FILES = 10240
 # 查找候选可执行文件时跳过、继续试下一个的 errno（与 _posixsubprocess 的 exec 循环相同）。
