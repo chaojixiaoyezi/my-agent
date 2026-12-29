@@ -177,9 +177,8 @@ assert result["status"] == "finished"
         assert same_mtime and json.loads(path.read_bytes())["status"] == "finished"
 
 
-@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="清扫丢失了新正文"),
-                   reason="运行移入暂存前发生改写，删除先停手，残件清扫却只认已发表的旧清单")
-def test_run_changed_before_retirement(owner, monkeypatch):
+@pytest.mark.parametrize("preserve_metadata", [False, True])
+def test_run_changed_before_retirement(owner, monkeypatch, preserve_metadata):
     from agent_py_agent.agent.user_space import run_dir_pack as pack
     from agent_py_agent.tests import test_fr_monitor_run_pack as runs
 
@@ -188,16 +187,20 @@ def test_run_changed_before_retirement(owner, monkeypatch):
     work = owner.works[task]
     target = work / "task.yaml"
     original = target.read_bytes()
-    latest = original + b"\n# additional note\n"
+    modified = target.stat().st_mtime_ns
+    latest = original.replace(b"blue", b"gold") if preserve_metadata else original + b"\n# additional note\n"
+    assert latest != original
     moved = []
     rename = os.rename
 
     def before_move(source, dest, **options):
         if source == work.parent.name:
             # 读写者已经打开运行里的文件，恰在目录身份复核后保存。
-            with target.open("ab") as writer:
-                writer.write(latest[len(original):])
+            with target.open("r+b" if preserve_metadata else "ab") as writer:
+                writer.write(latest if preserve_metadata else latest[len(original):])
                 writer.flush()
+                if preserve_metadata:
+                    os.utime(writer.fileno(), ns=(modified, modified))
                 os.fsync(writer.fileno())
             rename(source, dest, **options)
             staged = owner.root.joinpath(*pack._STAGING, dest, "work", target.name)
