@@ -145,7 +145,6 @@ from .common import ROOT, make_agent, make_lightweight_cli_agent_context
 from .gateway_host_guard import mark_hosting_gateway_process as mark_hosting_gateway_process
 from .gateway_host_guard import refuse_stopping_hosting_gateway as refuse_stopping_hosting_gateway
 from .gateway_loops import (
-    GATEWAY_HEARTBEAT_INTERVAL_SECONDS,
     _gateway_background_main_loop,
     _gateway_heartbeat_loop,
     _gateway_request_loop,
@@ -534,7 +533,7 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
         write_pid_record(paths.pid, process_identity=starting["process_identity"], started_at=starting["started_at"])
         write_json_file_atomic(paths.state, starting)
     else:
-        boot.publish(starting)
+        boot.publish({**starting, **boot.heartbeat.snapshot()})
     print(f"[gateway-run] status=starting pid={pid}", flush=True)
     return requeued, pid
 
@@ -762,6 +761,7 @@ def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=N
                 binding.set_result(router if router and router._stop_executor else None)
             request = replace(request, http_server=http_server)
             if boot is not None:
+                boot.preparation.close()
                 stop_event.startup_stop = stop_event.startup_stop or boot.pending_stop()
                 if stop_event.startup_stop:
                     stop_event.set()
@@ -800,6 +800,8 @@ def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=N
             startup.ready_callback.set_result(publish_recovery_completion)
     except BaseException:
         # HTTP单次启动失败时仍收回已出生的循环；完成通知只能在本代ready之后调用。
+        if boot is not None:
+            boot.preparation.close()
         _cmd_gateway_run_cleanup(GatewayRunCleanupRequest(context, pid, stop_event, heartbeat_thread,
             request_thread, background_thread, http_server, termination_status="failed", termination_reason="startup_failed"))
         raise
@@ -1904,25 +1906,6 @@ def _heal_runtime_db_before_agent(args) -> None:
               f"events_error={receipt.events_error or '-'}", file=sys.stderr)
 
 
-# LLM: 心跳线程要到开门才起。守望连着几次看不到新鲜心跳就会停掉网关重启，那样旧数据永远转不完；它认得“还在启动”的心跳。
-# 函数用途: 开门以前转旧数据的时候，按心跳的节奏报“还在启动”和做到了哪里，顺便看有没有人要取消这次启动。
-class _StartingHeartbeat:
-    def __init__(self, context, agent, pid):
-        self._context, self._agent, self._pid = context, agent, pid
-        self._next_at = 0.0
-
-    def checkpoint(self, progress: str) -> None:
-        startup_checkpoint()
-        if time.monotonic() < self._next_at:
-            return
-        self._next_at = time.monotonic() + GATEWAY_HEARTBEAT_INTERVAL_SECONDS
-        try:
-            _write_gateway_heartbeat(self._context.paths, self._agent, status="starting", pid=self._pid,
-                                     context=self._context, starting_note=progress)
-        except (OSError, ValueError, TypeError) as exc:  # keep: 和心跳线程一样，写不成只记日志，下一拍再写
-            _print_gateway_loop_error("gateway_heartbeat.write", "heartbeat", exc)
-
-
 # LLM: 入口先调进程级GIL间隔；正常停止末端同锁记录stop-v1，不自证physicalquiet，旧宿主死亡由后继fresh核。
 # 函数用途: 保持原认证、恢复、循环与收尾顺序，并保存本代真实身份。
 def _run_standalone_gateway(args, lifecycle) -> int:
@@ -1936,7 +1919,7 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         agent = make_agent(args)
     if boot is not None:
         boot.agent = agent
-        boot.check()
+        boot.check(step="核对本机凭据")
     paths = gateway_paths(agent)
     if boot is not None and boot.paths.root != paths.root:
         raise RuntimeError("服务目录与本次启动记录不一致，未接管其他目录。可稍后重试或取消。")
@@ -1948,18 +1931,19 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     except (GatewayLocalCredentialRequired, AuthConfigurationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    startup_checkpoint()
+    startup_checkpoint(step="核对审批配置")
     for diagnostic in deployment_approval_migration_diagnostics(
         workspace_root=agent.root, home_root=agent.home_paths.root,
     ):
         print(format_config_parse_diagnostic(diagnostic), file=sys.stderr)
-    startup_checkpoint()
+    startup_checkpoint(step="恢复未完成请求")
     restart_marker = take_restart_marker(paths)
     startup = getattr(run_context, "startup_recovery", None)
     try:
         requeued, pid = _cmd_gateway_run_setup(agent, paths, context=run_context, restart_marker=restart_marker)
-        startup_checkpoint()
-        run_context.older_data.before_opening(_StartingHeartbeat(run_context, agent, pid).checkpoint)
+        startup_checkpoint(step="接管旧数据")
+        run_context.older_data.before_opening(startup_checkpoint)
+        startup_checkpoint(step="启动监听服务")
     except BaseException:
         if startup is not None:
             startup.scan.close()

@@ -63,7 +63,7 @@ class _RescueCounts:
         )
 
 
-def open_gateway_records(root: Path) -> None:
+def open_gateway_records(root: Path, *, clean_stop: bool | None = None) -> None:
     """单实例启动锁内接好共享记录。只有新库的导入已经落盘，坏件才从待接名字转为永久留存。"""
     root = Path(root)
     db = kept_files.db_path_for_root(root, "gateway")
@@ -77,7 +77,9 @@ def open_gateway_records(root: Path) -> None:
         try:
             # 等正式连接接手再关探针，否则异常退出留下的 WAL 会被 SQLite 从头重放两次。
             with ExitStack() as opening:
-                if _ended_by_itself(root) or not _present(db) or _intact(db, opening=opening):
+                if clean_stop is None:
+                    clean_stop = _ended_by_itself(root)
+                if clean_stop or not _present(db) or _intact(db, opening=opening):
                     kept_files.enable_gateway_on_startup(root)
                     return
         except sqlite3.DatabaseError as error:

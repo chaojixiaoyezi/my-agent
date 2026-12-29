@@ -477,34 +477,43 @@ def test_a_mark_that_cannot_be_written_does_not_keep_the_door_shut(homes, monkey
     assert OlderDataPass(gateway, owners, main, print)._is_done(older_data_pass._EVERYBODY_DONE)
 
 
-def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_be_written(tmp_path, monkeypatch, capsys):
-    from agent_py_agent.agent.common.startup_checkpoint import startup_checks
-    from agent_py_agent.cli import gateway_process
+def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_be_written(tmp_path, monkeypatch, caplog):
+    from agent_py_agent.agent.common.startup_checkpoint import startup_checkpoint, startup_checks
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.cli import gateway_run_command as run
 
     clock, said, broken = [100.0], [], []
 
-    def heartbeat(paths, agent, **facts):
+    def heartbeat(path, facts):
         if broken:
             raise OSError(28, "No space left on device")
         said.append((clock[0], facts["status"], facts["pid"], facts["starting_note"]))
 
-    monkeypatch.setattr(gateway_process, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(gateway_process, "_write_gateway_heartbeat", heartbeat)
-    starting = gateway_process._StartingHeartbeat(SimpleNamespace(paths=None), None, 77)
-    for n in range(50):  # 每半秒看一次，十秒报一次
-        starting.checkpoint(f"做完了 {n} 步")
-        clock[0] += 0.5
+    monkeypatch.setattr(run.io, "write_json_file_atomic", heartbeat)
+    boot = run.GatewayStartup(gateway_paths_from_root(tmp_path), None, {"pid": 77}, None)
+    starting = boot.heartbeat
+
+    def wait(seconds):
+        for _ in range(int(seconds * 2)):
+            clock[0] += .5
+            startup_checkpoint(f"做完了 {int((clock[0] - 100) * 2)} 步")
+        return clock[0] >= 125
+
+    monkeypatch.setattr(starting.done, "wait", wait)
+    with startup_checks(boot.check):
+        startup_checkpoint("做完了 0 步")
+        starting.write()
+        starting.run()
     assert said == [(100.0, "starting", 77, "做完了 0 步"), (110.0, "starting", 77, "做完了 20 步"), (120.0, "starting", 77, "做完了 40 步")]
     broken.append(True)
-    clock[0] += 20
-    starting.checkpoint("")
-    assert "No space left" in "".join(capsys.readouterr())
+    starting.write()
+    assert "No space left" in caplog.text
 
-    def called_off(paced=False):
+    def called_off(**kwargs):
         raise KeyboardInterrupt
 
     with startup_checks(called_off), pytest.raises(KeyboardInterrupt):
-        starting.checkpoint("")
+        startup_checkpoint("")
 
 
 def test_who_waits_for_the_start_sees_how_far_it_is(tmp_path, capsys):

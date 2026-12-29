@@ -187,7 +187,7 @@ from .gateway_loop_backoff import (
     LoopErrorBackoff,
 )
 from .gateway_planner_ready import OwnerReadiness, OwnerSchedulers
-from .models import GatewayRunContext
+from .models import GATEWAY_HEARTBEAT_INTERVAL_SECONDS, GatewayRunContext
 
 if TYPE_CHECKING:
     from ..agent.core import SimpleAgent
@@ -10654,10 +10654,6 @@ class _RecoverThrottle:
         self._next_at = min(self._next_at, time.monotonic() + delay)
 
 
-# 网关文件心跳与单请求续租拆开；十秒仍短于进程心跳的十五秒存活观察窗。
-GATEWAY_HEARTBEAT_INTERVAL_SECONDS = 10.0
-
-
 # LLM: 心跳文件写入循环：写失败只记日志不退出；
 #   载荷字段与代际锚点见 _write_gateway_heartbeat。
 # 函数用途: Gateway 主进程的心跳线程主体，stop_event 置位后退出。
@@ -10729,7 +10725,6 @@ def _write_gateway_heartbeat(
     pid: int,
     context: GatewayRunContext | None = None,
     queue_stats=None,
-    starting_note: str = "",
 ) -> None:
     from ..agent.gateway_parts.io import GatewayQueueStats
 
@@ -10792,8 +10787,6 @@ def _write_gateway_heartbeat(
             "request_counts": counts,
             "queue_ages": ages,
             "queue_stats_sampled_at": sampled_at,
-            # 开门以前在忙什么，等着它就绪的命令会显示出来。
-            **({"starting_note": starting_note} if starting_note else {}),
             # 两层限流在飞快照(全局 total + 每用户计数):压测/排障看"谁占着坑"。
             "inflight": admission.snapshot(),
             # 派发线程存活与最近一次 tick：有 pending 却没人派发时，先看这里而不是只看 pending 数。

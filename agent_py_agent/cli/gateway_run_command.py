@@ -5,25 +5,72 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 
+from ..agent.common.nofollow_fs import write_bytes_atomic_beneath
 from ..agent.common.startup_checkpoint import startup_checks
 from ..agent.gateway_parts import daemon_control as dc
 from ..agent.gateway_parts import daemon_metadata as metadata
+from ..agent.gateway_parts import io
 from ..agent.gateway_parts.gateway_state_bounds import fit_or_refuse
 from ..agent.gateway_parts.io import read_json_snapshot, update_json_file_atomic
-from ..agent.gateway_parts.restart_service import measure_restart_startup
+from ..agent.gateway_parts.loop_threads import start_gateway_loop_thread
+from ..agent.gateway_parts.restart_service import measure_restart_startup, restart_completed_path
 from ..agent.gateway_parts.restart_service import restart_startup_timing as restart_startup_timing
 from ..agent.gateway_parts.standalone_lifecycle import StandaloneLifecycleUnavailable
 from .gateway_host_guard import mark_hosting_gateway_process as mark_hosting_gateway_process
 from .gateway_start_command import _clear_gateway_stop_request
+from .models import GATEWAY_HEARTBEAT_INTERVAL_SECONDS
 
 
 class _StartupStopped(BaseException):
     """像 KeyboardInterrupt 一样越过可降级的启动错误，只在启动作用域统一收尾。"""
+
+
+class _StartingHeartbeat:
+    """主线程可能还卡在导入或 SQLite 内。只在启动期间按原心跳节奏采样。"""
+
+    def __init__(self, boot):
+        self.boot = boot
+        self.progress = ("加载网关", "")
+        self.done = threading.Event()
+
+    def snapshot(self, *, reporting=False):
+        if os.name == "nt":
+            cpu, blocks = time.process_time(), None
+        else:
+            import resource
+
+            usage = resource.getrusage(resource.RUSAGE_SELF)
+            cpu, blocks = usage.ru_utime + usage.ru_stime, usage.ru_inblock
+        # 扣除报信线程本身，避免它靠写心跳一直给卡住的启动续期。
+        if reporting:
+            cpu -= time.thread_time()
+        step, note = self.progress
+        return {"status": "starting", "pid": self.boot.process_identity["pid"],
+                "started_at": self.boot.process_started_at, "process_identity": self.boot.process_identity,
+                "starting_step": step, "starting_note": note, "cpu_seconds": round(cpu, 2),
+                "read_blocks": blocks, "updated_at": time.time()}
+
+    def write(self, *, reporting=False):
+        try:
+            io.write_json_file_atomic(self.boot.paths.heartbeat, self.snapshot(reporting=reporting))
+        except (OSError, ValueError, TypeError) as exc:  # keep: 沿原心跳节奏继续报告，不阻断启动
+            logging.getLogger(__name__).warning("GATEWAY_START_HEARTBEAT_WRITE path=%s reason=%s", self.boot.paths.heartbeat, exc)
+
+    def start(self):
+        self.write()
+        thread = start_gateway_loop_thread("gateway-starting", self.run)
+        self.boot.preparation.callback(thread.join)
+        self.boot.preparation.callback(self.done.set)
+
+    def run(self):
+        while not self.done.wait(GATEWAY_HEARTBEAT_INTERVAL_SECONDS):
+            self.write(reporting=True)
 
 
 class GatewayStartup:
@@ -35,6 +82,7 @@ class GatewayStartup:
         self.process_identity = identity
         self.process_started_at = time.time()
         self.registration = dc.starting_pid_record(identity, self.process_started_at)
+        self.original = before
         self.before = json.loads(before) if before is not None else {}
         self.owns_state = False
         self.next_check = 0.0
@@ -42,6 +90,7 @@ class GatewayStartup:
         self.request = None
         self.serving = False
         self.preparation = ExitStack()
+        self.heartbeat = _StartingHeartbeat(self)
 
     def require_owned(self):
         self.lifecycle.require_held()
@@ -59,9 +108,11 @@ class GatewayStartup:
             return request
         return None
 
-    def check(self, *, paced=False):
+    def check(self, *, paced=False, step="", note=""):
         if self.serving or (paced and time.monotonic() < self.next_check):
             return
+        if step or note:
+            self.heartbeat.progress = (step or self.heartbeat.progress[0], note)
         self.next_check = time.monotonic() + 0.05
         self.request = self.pending_stop()
         if self.request:
@@ -99,7 +150,6 @@ class GatewayStartup:
 
     def ready(self):
         self.require_owned()
-        self.preparation.close()
         dc.finish_gateway_start(self.paths.pid, self.registration, ready=True)
         self.registration = self.before = self.agent = None
 
@@ -110,6 +160,14 @@ class GatewayStartup:
                     close = getattr(getattr(self.agent, "tools", None), "close_mcp_clients", None)
                     if close is not None:
                         close()
+                    if self.owns_state and self.before["status"] == "starting":
+                        with io.locked_file_transition(self.paths.state):
+                            self.require_owned()
+                            if read_json_snapshot(self.paths.state).payload == self.before:
+                                if self.original is None:
+                                    self.paths.state.unlink()
+                                else:
+                                    write_bytes_atomic_beneath(self.paths.root, (self.paths.state.name,), self.original)
             finally:
                 dc.finish_gateway_start(self.paths.pid, self.registration)
 
@@ -227,26 +285,31 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
                 with boot.preparation:
                     boot.preparation.enter_context(startup_checks(boot.check))
                     boot.check()
+                    boot.heartbeat.start()
+                    frozen = args._gateway_frozen_config
+                    stack.enter_context(io.gateway_startup_retirement_scope(
+                        paths, lifecycle, recheck_inventory=lambda home: host.recheck_stop_inventory(paths, frozen, home),
+                    ))
+                    clean_stop = boot.before.get("status") == "stopped"
+                    # 更新交接须用旧 state 与完成标记配对，消费前只用本代 PID 和心跳报告。
+                    if not os.path.lexists(restart_completed_path(paths)):
+                        boot.publish(boot.heartbeat.snapshot())
                     with measure_restart_startup("import"):
                         host = load_host() if load_host is not None else cli
                     boot.check()
-                    frozen = args._gateway_frozen_config
                     host._apply_sqlite_capacity_limits(frozen)
                     host._apply_capacity_auto(frozen)
                     host._install_health_meters()
                     from ..agent.common.capacity_profile import gateway_hosted_scope
-                    from ..agent.gateway_parts.io import gateway_startup_retirement_scope
                     from ..agent.user_space.gateway_db_rescue import open_gateway_records
 
                     stack.enter_context(gateway_hosted_scope())
-                    open_gateway_records(paths.root)
-                    stack.enter_context(gateway_startup_retirement_scope(
-                        paths, lifecycle, recheck_inventory=partial(host.recheck_stop_inventory, paths, frozen),
-                    ))
-                    boot.check()
+                    boot.check(step="打开网关数据库")
+                    open_gateway_records(paths.root, clean_stop=clean_stop)
+                    boot.check(step="核对运行库恢复标记")
                     with measure_restart_startup("db_open"):
                         host._heal_runtime_db_before_agent(args)
-                    boot.check()
+                    boot.check(step="初始化助手")
                     with host.gateway_memory_tracing(frozen) as memory_tracing:
                         args._gateway_memory_trace = memory_tracing
                         from ..agent.concurrency.work_item_pool import gateway_work_item_retirement
