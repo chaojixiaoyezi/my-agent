@@ -22,16 +22,21 @@ def test_legacy_log_scanned_once_without_db_probes(tmp_path, rows):
             probes.append(name)
         return stat(name, *args, **kwargs)
 
-    with patch.object(os, "lstat", counted), patch.object(
-        scan, "_checkpoint_byte_rows", wraps=scan._checkpoint_byte_rows
-    ) as scans:
+    starts, read_rows = [], scan._checkpoint_byte_rows
+
+    def observe(handle, through):
+        starts.append(handle.tell())
+        return read_rows(handle, through)
+
+    with patch.object(os, "lstat", counted), patch.object(scan, "_checkpoint_byte_rows", observe):
         for i in range(10):
             with scan.checkpoint_row_lookup(path) as lookup:
                 assert lookup(str(i))["generation"] == i + 1
-        assert scans.call_count == 1
+        assert starts == [0]
+        previous_eof = path.stat().st_size
         with path.open("ab") as out:
             out.write(b'{"checkpoint_id":"tail"}\n')
         with scan.checkpoint_row_lookup(path) as lookup:
             assert lookup("tail") == {"checkpoint_id": "tail"}
-        assert scans.call_count == 2
+        assert starts == [0, previous_eof]
     assert len(probes) == 0
