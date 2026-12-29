@@ -172,3 +172,43 @@ assert result["status"] == "finished"
     result = claims.load(owner.thread)
     assert result["claim_id"] == active["claim_id"]
     assert result["status"] == "finished" or path.exists(), "已确认的收尾被回滚且原件被删除"
+
+
+@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="清扫丢失了新正文"),
+                   reason="运行移入暂存前发生改写，删除先停手，残件清扫却只认已发表的旧清单")
+def test_run_changed_before_retirement(owner, monkeypatch):
+    from agent_py_agent.agent.user_space import run_dir_pack as pack
+    from agent_py_agent.tests import test_fr_monitor_run_pack as runs
+
+    _activate(owner)
+    task = monitor._run(owner, 1, workspace=True)
+    work = owner.works[task]
+    target = work / "task.yaml"
+    original = target.read_bytes()
+    latest = original + b"\n# additional note\n"
+    moved = []
+    rename = os.rename
+
+    def before_move(source, dest, **options):
+        if source == work.parent.name:
+            # 读写者已经打开运行里的文件，恰在目录身份复核后保存。
+            with target.open("ab") as writer:
+                writer.write(latest[len(original):])
+                writer.flush()
+                os.fsync(writer.fileno())
+            rename(source, dest, **options)
+            staged = owner.root.joinpath(*pack._STAGING, dest, "work", target.name)
+            assert staged.read_bytes() == latest
+            moved.append(staged)
+            return None
+        return rename(source, dest, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "rename", before_move)
+        runs._page(owner)
+    assert len(moved) == 1
+    staged, = moved
+    if staged.exists():
+        runs._page(owner)
+    assert (any(p.is_file() and p.read_bytes() == latest for p in (target, staged))
+            or pack.read_packed_run_file(target) == latest), "清扫丢失了新正文"
