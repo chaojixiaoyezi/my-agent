@@ -1032,14 +1032,14 @@ def scan_legacy_missing_blobs_slice(owner_root: Path, *, scan_state: object, rev
         for segment in view.segments:
             first, last = segment.get("first_offset"), segment.get("end_offset")
             bounds.append((first, last) if type(first) is int and type(last) is int else None)
-        candidates = [view.segments[i] for i, in conn.execute(
+        candidates = [i for i, in conn.execute(
             "SELECT s.key FROM json_each(?) s WHERE s.value IS NULL OR EXISTS ("
             "SELECT 1 FROM tool_operations t CROSS JOIN tool_operation_result_blobs b ON b.operation_id=t.operation_id "
             "WHERE t.rowid BETWEEN max(1,json_extract(s.value,'$[0]')) AND json_extract(s.value,'$[1]') "
             "AND b.blob_ref GLOB 'sha256:*') ORDER BY s.key", (json.dumps(bounds),))]
-    # 只有重叠段可能在另一段再次出现同一行（包括补封先于缺口的旧清单）。无界段覆盖所有正行号。
-    starts = sorted(pair[0] if pair else 1 for pair in bounds)
-    ends = sorted(pair[1] for pair in bounds if pair)
+    # 只统计候选段，避免倒置的空区间从别的段扣掉一次覆盖。无界段覆盖所有正行号。
+    starts = sorted(bounds[i][0] if bounds[i] else 1 for i in candidates)
+    ends = sorted(bounds[i][1] for i in candidates if bounds[i])
     if (isinstance(scan_state, dict) and scan_state.get("rev") == revision
             and scan_state.get("manifest") == manifest_id and not scan_state.get("done")):
         idx = max(0, int(scan_state.get("next_idx") or 0))
@@ -1055,7 +1055,7 @@ def scan_legacy_missing_blobs_slice(owner_root: Path, *, scan_state: object, rev
     while idx < len(candidates):
         rem_bytes = max(0, max_bytes - bytes_used)
         v_seg, _v_err, bytes_read, deferred = verify_runtime_segment_slice(
-            owner_root, candidates[idx], max_bytes=rem_bytes, deadline=deadline,
+            owner_root, view.segments[candidates[idx]], max_bytes=rem_bytes, deadline=deadline,
         )
         bytes_used += bytes_read
         if deferred:

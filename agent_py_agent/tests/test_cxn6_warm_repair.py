@@ -138,3 +138,28 @@ def test_same_segment_recovery_is_not_packed_twice(home, monkeypatch):
     with closing(sqlite3.connect(home / "runtime.db")) as db, db:
         db.execute("UPDATE tool_operation_result_blobs SET blob_ref=? WHERE operation_id='op-0000'", (other,))
     assert _scan(home, monkeypatch, revision=2)[1] == {"1": other}
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_reversed_range_cannot_cancel_prior_backfill(home, monkeypatch, count):
+    warm._seed(home, count)
+    segments = warm._cold_rows(home, count, backfill=True)
+    path = storage_migration.manifest_path(home)
+    manifest = json.loads(path.read_bytes())
+    manifest["domains"]["runtime"]["sealed_segments"].append({
+        **segments[-1], "relative_path": "data/runtime/archive/2026-01/broken.jsonl", "end_offset": 0})
+    path.write_text(json.dumps(manifest))
+    # 先看到补件。大档将首片限制在补件的段尾，后续从序列化后的旧游标继续。
+    budget = 8 << 20 if count == 1_000 else segments[0]["bytes"]
+    scan, missing, returned = _scan(home, monkeypatch, budget=budget)
+    first = scan.get("verified_full")
+    for _ in range(10):
+        if scan["done"]:
+            break
+        scan, missing, reads = _scan(home, monkeypatch, state=json.loads(json.dumps(scan)))
+        returned += reads
+    print(home.name, count, "跨段补件", first, "仍缺", list(missing), "热引用", returned)
+    assert scan["done"] and missing == {str(count): warm._external(count - 1)[1].ref}
+    if count > 1_000:
+        assert first == [1]
+    assert returned <= len(segments)
