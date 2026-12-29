@@ -208,10 +208,12 @@ def test_pin_source_error(tmp_path, kind, scale, monkeypatch):
     candidates = CandidateService(home.owner_memory_candidates_jsonl)
     service = MemoryRetentionService(home_paths=home, candidates=candidates)
     evidence = old_file(home.owner_tasks_dir / "2026-10-01/sample/tmp/x", "keep")
+    independent = old_file(home.owner_tmp_dir / "unrelated.tmp")
     plan = _complete_plan(service, now=NOW)
+    assert plan.actions[0].category == "task_tmp"
     old_file(candidates.path, "{broken\n")
     result = retention_apply.execute_retention_plan(home=home, candidates=candidates, plan=plan, now=NOW)
-    assert evidence.read_text() == "keep"
+    assert evidence.read_text() == "keep" and not independent.exists()
     assert [e.error_code for e in result.errors] == ["MEMORY_RETENTION_CANDIDATES_UNREADABLE"]
     assert result.scan_partial and result.actions[0].status == "not_started"
 
@@ -440,3 +442,24 @@ def test_old_locks_beside_history(tmp_path, kind, scale):
     assert live.exists() and task_history.contains(path, thread, ids[-1])
     print(kind, scale, "清旧锁列目录", listing.call_count, flush=True)
     assert listing.call_count == 1
+
+
+def test_workspace_change(tmp_path, kind, monkeypatch):
+    home = history._home(tmp_path, kind)
+    history._seed(home, 1000)
+    monkeypatch.setattr(rebuild.cache_freshness, "cache_entry_trustworthy", lambda ns: True)
+    check = rebuild._check_workspace
+    def publish(scoped, phase, row, location, *args):
+        ok = check(scoped, phase, row, location, *args)
+        if phase == 0 and row["task_id"] == "t0":
+            path = location.path
+            draft = path.with_suffix(".new")
+            draft.write_text(json.dumps(dict(json.loads(path.read_bytes()), run_status="failed")))
+            draft.replace(path)
+        return ok
+
+    monkeypatch.setattr(rebuild, "_check_workspace", publish)
+    with step_looks.one_step(), patch.object(rebuild, "read_bytes_beneath", wraps=rebuild.read_bytes_beneath) as read:
+        assert history._page(home, {}, limit=6000)["complete"]
+    assert history._status(home, "t0", 1) == "failed"
+    assert read.call_count == 1002

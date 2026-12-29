@@ -183,6 +183,8 @@ def execute_retention_plan(
             errors.extend(exc.errors)
             results.append(replace(action, status="not_started", reason=str(exc)))
             scan_partial = True
+            if exc.errors:
+                continue
             break
         except Exception as exc:  # noqa: BLE001 - one failed target is reported without hiding later independent targets.
             result = replace(
