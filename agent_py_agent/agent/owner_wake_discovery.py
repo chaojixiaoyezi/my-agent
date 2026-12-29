@@ -4151,7 +4151,7 @@ def _scan_entry_path(root: Path, name: str, mode: str) -> Path:
 # 函数用途: 一次stat读取状态与物理指纹，缺失或竞态返回需下轮重查的投影。
 def _directory_record(path: Path, mode: str, previous=None, *, link_hint=False) -> tuple[Any, ...]:
     try:
-        st = path.stat()
+        st = path.stat() if mode == "flat" else path.lstat()
     except OSError:
         return None, None
     fp = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
@@ -4417,7 +4417,7 @@ def _read_task_status_fields_verified(
     path: Path, *, stat_result=None, cache_active=True, link_hint=False,
 ) -> tuple[tuple[Any, ...] | None, bool]:
     try:
-        before_st = path.stat() if stat_result is None else stat_result
+        before_st = path.lstat() if stat_result is None else stat_result
     except OSError:
         return None, False
     before_fp = (before_st.st_ino, before_st.st_size, before_st.st_mtime_ns, before_st.st_ctime_ns)
@@ -4426,7 +4426,8 @@ def _read_task_status_fields_verified(
     if cached is not None and cached[0] == before_fp and not link_hint:
         return (cached[1], cached[2]), True
     try:
-        payload = json.loads(read_private_text(path))
+        with os.fdopen(nofollow_fs.open_private_observed(path, os.O_RDONLY, before_st)[0], encoding="utf-8") as source:
+            payload = json.load(source)
     except (OSError, UnicodeError, ValueError):
         return None, False
     if not isinstance(payload, dict):
@@ -4434,7 +4435,7 @@ def _read_task_status_fields_verified(
     task_id = str(payload.get("task_id") or "").strip()
     status = str(payload.get("status") or "").strip()
     try:
-        after_st = path.stat()
+        after_st = path.lstat()
     except OSError:
         after_st = None
     verified = False

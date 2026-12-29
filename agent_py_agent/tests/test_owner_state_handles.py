@@ -103,3 +103,35 @@ def test_seed_batch_uses_one_open_parent(tmp_path, monkeypatch, provider):
     before = owner.permissions_json.stat()
     ensure_owner_home(tmp_path, identity)
     assert os.path.samestat(before, owner.permissions_json.stat())
+
+
+@pytest.mark.parametrize("n", [1000, 10000])
+def test_status_scan_reuses_stat_but_rechecks_after_read(home, n, monkeypatch):
+    import io
+
+    path = home / "tasks/d/task/work/state.json"
+    path.parent.mkdir(parents=True)
+    path.write_text('{"task_id":"tid","status":"running","payload":"' + "x" * n + '"}')
+    before = path.lstat()
+    calls = []
+
+    def count(function, label):
+        def counted(*args, **kwargs):
+            calls.append(label)
+            return function(*args, **kwargs)
+        return counted
+
+    read = owner_wake_discovery._read_task_status_fields_verified
+    with monkeypatch.context() as watch:
+        for name in ("lstat", "stat", "open", "fstat"):
+            watch.setattr(os, name, count(getattr(os, name), name))
+        watch.setattr(io, "open", count(io.open, "stream"))
+        assert read(path, stat_result=before, cache_active=False) == (("tid", "running"), True)
+    print(home.name, n, calls)
+    assert calls.count("lstat") + calls.count("stat") == 1
+    assert "open" in calls and "fstat" in calls
+    path.write_text('{"task_id":"tid","status":"done"}')
+    assert read(path, stat_result=before) == (("tid", "done"), False)
+    assert read(path) == (("tid", "done"), True)
+    os.link(path, path.with_suffix(".copy"))
+    assert read(path, stat_result=path.lstat()) == (None, False)
