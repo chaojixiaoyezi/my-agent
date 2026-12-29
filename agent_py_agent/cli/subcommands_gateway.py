@@ -51,9 +51,9 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
     gateway_start = gateway_sub.add_parser("start", help="启动后台 gateway")
     gateway_start.add_argument("--force", action="store_true", help="已有 gateway 运行时先尝试停止再启动")
     gateway_start.add_argument(
-        "--ready-timeout",
+        "--ready-timeout", "--timeout",
         type=float,
-        help="等待就绪的秒数，默认使用配置 gateway_ready_timeout_seconds；冷启动慢可显式加长",
+        help="指定等待就绪的最长秒数。默认确认启动后从最后一次进展等 120 秒",
     )
     gateway_start.set_defaults(func=deferred_cli_handler(".gateway_start_command", "cmd_gateway_start"))
 
@@ -109,7 +109,7 @@ def _add_gateway_restart_and_logs(gateway_sub):
     gateway_restart.add_argument(
         "--ready-timeout",
         type=float,
-        help="先停后起时等待新进程就绪的秒数，优先级高于 --timeout 与配置；冷启动慢时用它避免假失败",
+        help="指定接班进程启动的最长等待秒数，优先于 --timeout。默认从最后一次进展等 120 秒",
     )
     gateway_restart.add_argument(
         "--drain",

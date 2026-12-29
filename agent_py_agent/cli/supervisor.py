@@ -33,6 +33,7 @@ from ..agent.gateway_parts import gateway_running as gateway_running
 from ..agent.gateway_parts.daemon_control import get_running_pid_report
 from ..agent.gateway_parts.io import write_json_file_atomic
 from ..agent.gateway_parts.paths import GatewayPaths
+from ..agent.gateway_parts.status_rendering import StartupProgress
 from ..agent.gateway_parts.supervisor import (
     GatewaySupervisor,
     clear_maintenance_lock,
@@ -277,16 +278,19 @@ def _wait_for_gateway_ready(paths, agent, timeout: float = 30.0) -> tuple[int, b
     print("等待 gateway 就绪...")
     supervisor = GatewaySupervisor(agent.config.config_path, agent=agent)
     supervisor._paths = paths
+    progress = StartupProgress()
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         if supervisor._is_gateway_healthy():
             report = get_running_pid_report(paths.pid, cleanup_stale=False)
             if report.pid is not None and report.load_error is None:
                 return report.pid, True
         if supervisor.gateway_is_still_starting():
             deadline = supervisor._startup.deadline
+            progress.show(supervisor._starting)
+        if time.monotonic() >= deadline:
+            return None
         time.sleep(1.0)
-    return None
 
 
 # LLM: daemon启动确认只认本次Popen同PID且真实生年代已验的supervisor记录；旧数字PID不能冒充成功。

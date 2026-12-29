@@ -517,16 +517,17 @@ def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_b
 
 
 def test_who_waits_for_the_start_sees_how_far_it_is(tmp_path, capsys):
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.cli.gateway_start_command import _StartingProgress
+    from agent_py_agent.agent.gateway_parts.status_rendering import StartupProgress, starting_sample
 
-    paths = gateway_paths_from_root(tmp_path)
-    progress = _StartingProgress(paths, 77)
-    progress.show(None)  # 还没有心跳
+    identity = {"host_id": "test", "pid": 77, "start_time": "this-birth"}
+    record = {**identity, "kind": "my-agent-gateway"}
+    progress = StartupProgress()
+    progress.show({})  # 还没有心跳
     for pid, note in ((76, "上一个网关的"), (77, "共 28 步，做完了 3 步"), (77, "共 28 步，做完了 3 步"), (77, "共 28 步，做完了 9 步"), (77, None)):
-        paths.heartbeat.write_text(json.dumps({"pid": pid, "status": "starting", **({"starting_note": note} if note else {})}))
-        progress.show(None)
-    assert capsys.readouterr().out.splitlines() == ["共 28 步，做完了 3 步", "共 28 步，做完了 9 步"]
+        pulse = {"pid": pid, "process_identity": identity, "status": "starting", "starting_note": note}
+        progress.show(starting_sample(record, {}, pulse, identity))
+    assert capsys.readouterr().err.splitlines() == [
+        "网关正在启动：共 28 步，做完了 3 步，已 0 秒", "网关正在启动：共 28 步，做完了 9 步，已 0 秒"]
 
 
 @pytest.mark.parametrize("starts_for, opens_at, waited", [
@@ -541,6 +542,7 @@ def test_both_waits_last_until_the_door_is_open_however_long_the_gateway_is_star
 
     class Watch:
         _stop_requested, _paths = False, SimpleNamespace(pid="pid")
+        _starting = {"starting_step": "接管旧数据"}
 
         def __init__(self, *_args, **_kwargs):
             pass

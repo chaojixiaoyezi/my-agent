@@ -33,7 +33,11 @@ from ..agent.gateway_parts.process_control import (
 from ..agent.gateway_parts.process_control import (
     wait_for_pid_exit as wait_for_pid_exit,
 )
-from ..agent.gateway_parts.status_rendering import wait_for_gateway_readiness
+from ..agent.gateway_parts.status_rendering import (
+    REASON_GATEWAY_START_TIMEOUT,
+    StartupProgress,
+    wait_for_gateway_readiness,
+)
 from .common import ROOT
 from .common import make_agent as make_agent
 from .common import make_lightweight_cli_agent_context as make_lightweight_cli_agent_context
@@ -124,38 +128,17 @@ def _write_gateway_start_files(paths, *, pid: int, command: list[str], spawned_a
     seed_gateway_pid_record(paths.pid, build_process_identity(pid), command, spawned_at)
 
 
-# 函数用途: 网关开门以前要忙几分钟时，把它自己报的进展显示给正在等的人；同一句只显示一次。
-class _StartingProgress:
-    def __init__(self, paths: GatewayPaths, pid: int):
-        self._paths, self._pid, self._shown = paths, pid, ""
-
-    def show(self, _readiness: object) -> None:
-        heartbeat = read_json_snapshot(self._paths.heartbeat, context="gateway.start.progress").payload
-        note = heartbeat.get("starting_note")
-        if heartbeat.get("pid") == self._pid and isinstance(note, str) and note not in ("", self._shown):
-            print(note, flush=True)
-            self._shown = note
-
-
-# LLM: cmd_gateway_start 的就绪等待复用唯一权威：子进程存活事实来自 spawn 方 poll()，代际下界是本函数
-#   记录的时刻。预算、发布顺序与返回语义不变——就绪 True，子进程先死或超时 False（cmd_gateway_start
-#   统一映射成退出码 2）；具体失败分型由 status_rendering 的 state/reason 提供。
-# 函数用途: 在给定秒数内等待本次 spawn 的子进程真正发布 running 记录。
-def _wait_for_gateway_start_ready(paths: GatewayPaths, process, *, timeout: float, spawned_at: float = 0.0) -> bool:
+def _wait_for_gateway_start_ready(paths: GatewayPaths, process, *, timeout: float, spawned_at: float = 0.0,
+                                  follow_startup: bool = False) -> bool:
+    progress = StartupProgress()
     outcome = wait_for_gateway_readiness(
-        paths,
-        timeout,
-        process=process,
-        not_before=spawned_at,
-        on_observation=_StartingProgress(paths, process.pid).show,
+        paths, timeout, process=process, not_before=spawned_at, follow_startup=follow_startup,
+        on_observation=lambda view: progress.show(view.starting),
     )
     return outcome.ready
 
 
-# LLM: 就绪预算必须可被调用方显式加长：默认 3 秒对冷启动（大 owner home、索引重建、排水刚结束）
-# 太短，会让"进程其实正在起来"被报成启动失败（exit 2）。显式值优先于配置默认值，配置默认值
-# 优先于内置 3 秒；这里只决定等多久，不改变就绪判据本身。
-# 函数用途: 解析本次 gateway start/restart 的就绪等待预算秒数。
+# 未观察到本代启动前采用原配置。显式时限从开始等待算起，不随进展延期。
 def _gateway_ready_budget_seconds(agent: object, requested: object) -> float:
     config = getattr(agent, "config", None)
     fallback = float(getattr(config, "gateway_ready_timeout_seconds", 3) or 3)
@@ -227,6 +210,14 @@ def run_gateway_start(args, cli) -> int:
     agent = cli.make_lightweight_cli_agent_context(args, factory=cli.make_agent)
     paths = cli.gateway_paths(agent)
     set_aside_records_of_gone_gateway(paths)
+    requested = getattr(args, "ready_timeout", None)
+
+    def existing_gateway(pid, record):
+        if record.get("status") == "starting" and not (paths.stop_request.exists() and
+                daemon_control.stop_request_targets_process(read_json_snapshot(paths.stop_request).payload, record)):
+            return _await_start(cli, agent, paths, requested, pid)
+        return _report_existing(paths, pid, record)
+
     if args.force and cli._refuse_retired_gateway_replacement(paths):
         return 2
     paths.root.mkdir(parents=True, exist_ok=True)
@@ -237,7 +228,7 @@ def run_gateway_start(args, cli) -> int:
         if args.force and cli.refuse_stopping_hosting_gateway(pid):
             return 2
         if not args.force or record.get("status") == "starting":
-            return _report_existing(paths, pid, record)
+            return existing_gateway(pid, record)
         if record != (snapshot or {}):
             print("启动记录已变化，已保留新记录，未强制重启。可稍后重试或取消。", file=sys.stderr)
             return 2
@@ -262,28 +253,29 @@ def run_gateway_start(args, cli) -> int:
         except daemon_control.GatewayStartUnverified as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        if existing:
-            return _report_existing(paths, existing["pid"], existing)
-        spawned_at = time.time()
-        process = cli._spawn_gateway_process(paths, command, cwd=ROOT.parent)
-        publish(daemon_control.gateway_seed_record(build_process_identity(process.pid), command, spawned_at))
+        if not existing:
+            spawned_at = time.time()
+            process = cli._spawn_gateway_process(paths, command, cwd=ROOT.parent)
+            publish(daemon_control.gateway_seed_record(build_process_identity(process.pid), command, spawned_at))
+    if existing:
+        return existing_gateway(existing["pid"], existing)
+    return _await_start(cli, agent, paths, requested, process.pid, process, spawned_at)
+
+
+def _await_start(cli, agent, paths, requested, pid, process=None, spawned_at=0.0):
     ready = cli._wait_for_gateway_start_ready(
-        paths,
-        process,
-        timeout=cli._gateway_ready_budget_seconds(agent, getattr(args, "ready_timeout", None)),
-        spawned_at=spawned_at,
+        paths, process, timeout=cli._gateway_ready_budget_seconds(agent, requested),
+        spawned_at=spawned_at, follow_startup=requested is None,
     )
-    print(f"gateway starting pid={process.pid}")
+    print(f"gateway starting pid={pid}")
     print(f"state: {paths.state}")
     print(f"log: {paths.log}")
     if not ready:
-        # 失败必须分型：超时（可能仍在启动）、子进程已退出、服务自身发布 failed 对用户呈现不同 reason，
-        # 但退出码语义保持不变，仍是 2。
         outcome = cli.wait_for_gateway_readiness(paths, 0.0, process=process, not_before=spawned_at)
-        print("gateway started but did not become ready before timeout", file=sys.stderr)
-        print(
-            f"  readiness={outcome.state} reason={outcome.reason} pid={process.pid}",
-            file=sys.stderr,
-        )
+        if outcome.reason == REASON_GATEWAY_START_TIMEOUT:
+            print("等待超时，网关仍在启动，无需再次启动。可用 my-agent gateway status 查看。", file=sys.stderr)
+        else:
+            print("gateway started but did not become ready before timeout", file=sys.stderr)
+        print(f"  readiness={outcome.state} reason={outcome.reason} pid={pid}", file=sys.stderr)
         return 2
     return 0

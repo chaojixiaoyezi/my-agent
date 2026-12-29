@@ -309,7 +309,7 @@ class TestCmdGatewayRestart:
         assert mock_stop.call_args.args[0].kill is True
         start_args = mock_start.call_args.args[0]
         assert start_args.config == "agent_config.yaml"
-        assert start_args.force is True
+        assert start_args.force is False  # 停止已经执行过，保留刚由监护者拉起的健康接班者
 
     def test_gateway_restart_with_stopped_gateway(self, tmp_path: Path):
         """重启已停止的 gateway。"""

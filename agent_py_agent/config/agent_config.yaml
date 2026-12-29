@@ -713,8 +713,8 @@ owner_maintenance_scan_interval_seconds: 60
 owner_maintenance_pin_stall_retry_count: 3
 # 磁盘级 owner 唤醒发现整轮扫完后的休眠间隔（秒），30~86400，默认 120 与原行为一致。定时器提示常开，到期唤醒不靠这轮扫描，可调大（Cell 模板为 1800），扫描只做一致性兜底。改动需重启 Gateway。
 background_owner_wake_rescan_seconds: 120
-# CLI/TUI 等待 Gateway 就绪的最长秒数。TUI 会先显示连接状态再后台探测；默认 3 秒，
-# 避免 Gateway 未启动时让用户面对长时间空白或无响应。
+# CLI/TUI 等待 Gateway 的初始秒数。确认本机正在启动后，每次进展再等 120 秒。
+# 命令行显式指定的等待时限优先，远程连接仍使用本项时限。
 gateway_ready_timeout_seconds: 3
 # Gateway 安全重启（restart_gateway 工具、/restart）和离线更新共用排空期限。
 # 到期保留可核实的原恢复标记并报告剩余工作，新进程冷启动另计。保存后重启 Gateway 生效。

@@ -50,7 +50,13 @@ from .standalone_sources import (
     check_standalone_sources,
     has_retired_gateway_role,
 )
-from .status_rendering import GATEWAY_STALE_SECONDS, StartupWatch, _iso_timestamp, gateway_snapshot_readiness, starting_sample
+from .status_rendering import (
+    GATEWAY_STALE_SECONDS,
+    StartupWatch,
+    _iso_timestamp,
+    gateway_snapshot_readiness,
+    starting_sample,
+)
 
 # 计划重启等待旧实例交接的宽限秒数。
 PLANNED_RESTART_HANDOVER_GRACE_SECONDS = 180.0
@@ -445,12 +451,11 @@ def _spawn_gateway_process(supervisor, cmd: list[str], creationflags: int, start
         )
 
 
-# LLM: 原120秒预算内静音预期未就绪；超时再记录一次原因，ready仍核原child出生，不以PID充成功。
-# 函数用途: 等Gateway自己的身份、running记录和dispatcher心跳同时成立，失败只返回未就绪。
+# 临界一次先核实是否已就绪或有新进展，再判断是否连续 120 秒没有工作。
 def _wait_for_gateway_start(supervisor, process) -> int | None:
     first_deadline = deadline = time.monotonic() + GATEWAY_STALE_SECONDS
     attempt = 0
-    while time.monotonic() < (first_deadline if supervisor._stop_requested else deadline):
+    while True:
         if process.poll() is not None:
             _observe_supervisor_failure(supervisor, "gateway_start_child_exited")
             supervisor._log_error("Gateway子进程在就绪前已退出。")
@@ -461,6 +466,8 @@ def _wait_for_gateway_start(supervisor, process) -> int | None:
                 return complete_gateway_start(supervisor, process, report.pid)
         if supervisor.gateway_is_still_starting():
             deadline = supervisor._startup.deadline
+        if time.monotonic() >= (first_deadline if supervisor._stop_requested else deadline):
+            break
         time.sleep(min(0.5, 0.05 * (2 ** min(attempt, 4))))
         attempt += 1
     supervisor._is_gateway_healthy(quiet_unconfirmed=False)

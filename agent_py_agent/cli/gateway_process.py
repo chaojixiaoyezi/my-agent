@@ -2427,8 +2427,10 @@ def cmd_gateway_restart(args) -> int:
     set_aside_records_of_gone_gateway(paths)
     if _refuse_retired_gateway_replacement(paths):
         return 2
+    explicit_ready = getattr(args, "ready_timeout", None)
+    ready_timeout = explicit_ready if explicit_ready is not None else args.timeout
     if getattr(args, "drain", False) is True and getattr(args, "force", False) is not True:
-        safe_code = safe_restart_from_cli(agent, paths)
+        safe_code = safe_restart_from_cli(agent, paths, ready_timeout)
         if safe_code is not None:
             return safe_code
     stop_args = argparse.Namespace(
@@ -2443,11 +2445,11 @@ def cmd_gateway_restart(args) -> int:
     stop_code = cmd_gateway_stop(stop_args)
     if stop_code not in {0}:
         return stop_code
-    explicit_ready = getattr(args, "ready_timeout", None)
     start_args = argparse.Namespace(
         config=args.config,
-        force=True,
-        ready_timeout=explicit_ready if explicit_ready is not None else args.timeout,
+        # 旧代已经停过，间隙里由监护者启动的接班者只需等就绪。
+        force=False,
+        ready_timeout=ready_timeout,
     )
     return cmd_gateway_start(start_args)
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2234,
+  "count": 2233,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -17452,14 +17452,6 @@
       "description": "owner 唤醒发现整轮磁盘扫描结束后休眠 120 秒再扫下一轮"
     },
     {
-      "name": "GATEWAY_HEARTBEAT_INTERVAL_SECONDS",
-      "file": "agent_py_agent/cli/gateway_loops.py",
-      "value": 10.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "网关文件心跳与单请求续租拆开；十秒仍短于进程心跳的十五秒存活观察窗。"
-    },
-    {
       "name": "GATEWAY_PARKED_RECOVERY_SWEEP_SECONDS",
       "file": "agent_py_agent/cli/gateway_loops.py",
       "value": 2.0,
@@ -17740,14 +17732,6 @@
       "description": "重启交接等待前任进程退出最多 60 秒，超时按异常处理"
     },
     {
-      "name": "_STARTUP_WAIT_SECONDS",
-      "file": "agent_py_agent/cli/gateway_restart_handover.py",
-      "value": 120.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "旧进程退出（或新进程号出现）后等待接班就绪的独立时限 120 秒，与排空预算分开计时。"
-    },
-    {
       "name": "STOP_BUDGET_SECONDS",
       "file": "agent_py_agent/cli/gateway_stop_command.py",
       "value": 15.0,
@@ -17842,6 +17826,14 @@
       "unit": "个",
       "category": "其它",
       "description": "memory-route 默认最多返回 5 条，--limit 优先"
+    },
+    {
+      "name": "GATEWAY_HEARTBEAT_INTERVAL_SECONDS",
+      "file": "agent_py_agent/cli/models.py",
+      "value": 10.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "启动和运行共用同一心跳节奏，短于进程心跳的十五秒存活观察窗。"
     },
     {
       "name": "_PACKAGE_HEAD_SIZE_BYTES",

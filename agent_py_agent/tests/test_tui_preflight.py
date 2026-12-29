@@ -367,7 +367,7 @@ def test_preflight_waits_through_starting_and_prepares_only_when_ready(tmp_path:
     assert prepared_at_state == ["running"]
     assert workers == ["worker"]
     assert application.result is None
-    assert any("启动中" in text for text in notices)
+    assert any("网关正在启动：" in text and "，已 " in text and " 秒" in text for text in notices)
 
 
 # LLM: 真失败分型之一：进程消退必须立刻以退出码 2 结束，而不是等到超时才报"未就绪"。
