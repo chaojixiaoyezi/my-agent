@@ -127,7 +127,6 @@ def _handoff(tmp_path, monkeypatch, output):
     return records
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="导回已交接，旧版却无法打开未过期的展示原文")
 def test_handoff_keeps_display_pages_readable(old_reads):
     seen = {release: [row["page"] for row in data.values()] for release, data in old_reads.items()}
     assert seen == {r[:9]: ["local", "feishu"] for r in _RELEASES}
