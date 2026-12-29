@@ -17,7 +17,6 @@ from ..common.home_paths import resolve_my_agent_home
 from ..common.nofollow_fs import read_bytes_beneath
 from ..common.step_looks import step_real_directory
 from ..gateway_parts.daemon_metadata import process_identity_is_live
-from ..gateway_parts.gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
 
 _SERVICES = ('gateway', 'adapter', 'supervisor')
 _CLI_NAMES = frozenset({'my-agent', 'my_agent', 'agent_py_agent'})
@@ -88,8 +87,8 @@ def _default_service_root(data_root: Path) -> Path:
 
 def _live_service_identity(root: Path, name: str, *, state: bool = False) -> dict:
     try:
-        limit = GATEWAY_STATE_MAX_BYTES if state else 65536
-        raw = read_bytes_beneath(root, (name,), max_bytes=limit, require_dir_fd=True)
+        # 活网关的状态写入上限为 16 KiB，沿用服务登记的 64 KiB 读取边界。
+        raw = read_bytes_beneath(root, (name,), max_bytes=65536, require_dir_fd=True)
         record = json.loads(raw) if raw is not None else None
         if not isinstance(record, dict):
             return {}
