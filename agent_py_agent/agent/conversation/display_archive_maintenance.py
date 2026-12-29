@@ -13,7 +13,8 @@ from ..common.nofollow_fs import open_directory_beneath
 from ..common.sharded_dir_routing import is_hex_bucket_name
 from .display_archive import _ARCHIVE_ID, _EPOCH
 
-_LEAF = re.compile(r"(?:manifest|pages_bundle|0|[1-9][0-9]*)\.json|\.(?:manifest|pages_bundle)\.json\.[0-9a-f]{32}\.tmp")
+_LEAF = re.compile(r"(?:manifest|pages_bundle|0|[1-9][0-9]*)\.json|\.(?:manifest|pages_bundle)\.json\.[0-9a-f]{32}\.tmp|"
+                   r"\.(?:manifest|0|[1-9][0-9]*)\.json\.tmp-[0-9a-f]{32}")
 _CURSOR_FILE = ".display_archives.cursor.json"
 
 

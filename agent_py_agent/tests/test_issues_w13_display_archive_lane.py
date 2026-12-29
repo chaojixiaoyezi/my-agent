@@ -367,3 +367,16 @@ def test_old_folder_cost_and_cursor_after_interruption(owners):
             assert row["items"] <= 128 and not row["errors"]
             cursor = row["cursor"]
     assert not empty.exists() and not folder.exists() and not obsolete.exists()
+
+
+@pytest.mark.parametrize("owner", [0, 1], ids=["tui", "feishu"])
+def test_interrupted_export_temporaries_expire_with_archive(owners, owner):
+    home, roots = owners[owner]
+    root = roots[owner]
+    _, folder = legacy_archive(root / "display_archives")
+    # 模拟停服导回在原子替换前被杀，临时页和清单沿用私有写入器的命名。
+    for name in ("0", "manifest"):
+        (folder / f".{name}.json.tmp-{'a' * 32}").touch()
+    os.utime(folder, (NOW - 15 * DAY,) * 2)
+    row = maintenance.maintain_display_archives_lane(request(home, {"root": str(root)}))
+    assert row["deleted_items"] == 1 and not row["errors"] and not folder.exists()

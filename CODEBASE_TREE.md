@@ -3966,7 +3966,7 @@ agent_py_agent/
 |   |   |-- background_transcript.py  # 后台 main/child 的有界 typed 过程事件环与共用工具审批 sink
 |   |   |-- background_history.py     # 后台完整展示块快照，随 canonical final 保存并用于恢复重基
 |   |   |-- display_checkpoint.py     # canonical逐块公开过程校验/写入、恢复未知占位与显示去重
-|   |   |-- display_archive.py        # 公开原文按 UTC 日追加，按引用定位分页，兼读旧目录
+|   |   |-- display_archive.py        # 公开原文按 UTC 日追加，按引用定位分页，兼读旧目录，停服导回时重建旧页
 |   |   |-- auxiliary_model_call.py   # 会话辅助模型调用的统一账、退避、并发闸；独立压缩用量持久结算
 |   |   |-- decision_service.py       # 可选决策阶段预算、设置/身份复核和建议返回，不执行业务动作
 |   |   |-- decision_policy.py        # 有界连接/点位冷却与同进程设置取消通知，不拥有 worker 或持久状态
