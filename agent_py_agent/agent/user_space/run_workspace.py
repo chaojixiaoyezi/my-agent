@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import stat
 import time
 import uuid
@@ -557,9 +558,14 @@ def export_task_cards(owner: Path, check: Callable[[], None]) -> int:
         if _valid_since(day) is None:
             continue
         for key in fs.list_names_beneath(owner, ("runs", day)):
+            if not re.fullmatch(r"[0-9a-f]{24}", key):
+                continue
             parts = ("runs", day, key, "work")
             card = (*parts, "task.yaml")
-            if key.startswith(".") or fs.inspect_file_snapshot_beneath(owner, card) is not None:
+            try:
+                if fs.inspect_file_snapshot_beneath(owner, card) is not None:
+                    continue
+            except FileNotFoundError:  # absent: 首绑在创建 work 前退出，保留原预约。
                 continue
             work = owner.joinpath(*parts)
             ws = _activation_identity(work / "run_workspace.json")

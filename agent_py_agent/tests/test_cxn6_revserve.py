@@ -425,3 +425,50 @@ def test_moved_project_keeps_controls_on_the_right_turn(tmp_path, project_gatewa
         channel="chat", channel_user_id="local-agent", channel_conversation_id=session)
     assert current.thread_id == reset.details["thread_id"] != original.thread_id
     assert current.cwd == str(moved) and current.last_user_request_id == result["id"]
+
+
+@pytest.mark.parametrize("leftover", ["interrupted", "notes"])
+def test_handoff_preserves_other_entries_between_runs(tmp_path, monkeypatch, leftover):
+    from agent_py_agent.agent.user_space.run_workspace import first_run_root
+
+    paths, owners = _activated_owners(tmp_path, monkeypatch)
+    cards = _missing_cards(paths, owners)
+    owner = paths["feishu"].owner_home_dir
+    when = time.time()
+    root = first_run_root(owner, "interrupted", when)
+    if leftover == "interrupted":
+        # 真实创建入口在第一次 mkdir 后退出，空预约仍归原来的运行所有。
+        script = """
+import os, sys
+from pathlib import Path
+from agent_py_agent.agent.user_space.run_workspace import first_run_root, create_run_directory
+owner = Path(sys.argv[1])
+root = first_run_root(owner, 'interrupted', float(sys.argv[2]))
+mkdir = os.mkdir
+def stop_before_work(name, *args, **kwargs):
+    if name == 'work':
+        os._exit(67)
+    return mkdir(name, *args, **kwargs)
+os.mkdir = stop_before_work
+create_run_directory(root, owner=owner, task_id='interrupted', run_id='interrupted')
+"""
+        process = subprocess.run([sys.executable, "-B", "-c", script, str(owner), str(when)], timeout=90)
+        assert process.returncode == 67 and root.is_dir() and not list(root.iterdir())
+        entry = root
+    else:
+        entry = root.parent / "notes.txt"
+        entry.write_text("保留")
+    before = entry.stat()
+    assert wiring.main(["storage", "export-back", "--all", "--json"]) == 0
+    assert entry.stat().st_ino == before.st_ino
+    assert not list(root.iterdir()) if entry == root else entry.read_text() == "保留"
+    assert all(card.is_file() for card in cards)
+
+
+def _missing_cards(paths, owners):
+    cards = []
+    for channel, owner in paths.items():
+        _, _, link, _, _ = _first_run(owner, channel, owners[channel], f"card-{channel}")
+        cards.append(Path(link.task_path) / "work/task.yaml")
+    assert not any(card.exists() for card in cards)
+    return cards
