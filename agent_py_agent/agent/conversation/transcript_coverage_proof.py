@@ -179,11 +179,14 @@ def _verify_proof_bytes(raw, thread_id, index):
 
 # LLM: 只有校验通过且根与检查点相同的证明可以跳过覆盖前缀；用其最后一个已覆盖 ID 继续核查索引。
 # 函数用途: 按原顺序返回证明内未覆盖条目和证明后的追加行，证明不成立时保留原完整选择路径。
-def pending_coverage_entries(coverage, thread_id, index):
+def pending_coverage_entries(coverage, thread_id, index, manifest):
     root = getattr(getattr(coverage, 'index', None), 'root', None)
     checkpoint_id = getattr(coverage, 'checkpoint_id', None)
     if root is None or not checkpoint_id:
         return index.entries
+    # 同一检查点刚切走的前缀已不在热段。封印窗口含全部覆盖时，直接从热行排除已覆盖的边界。
+    if manifest and manifest.get('checkpoint_id') == checkpoint_id and coverage.complete:
+        return (entry for entry in index.entries if entry.message_id not in coverage.recent_set)
     # 覆盖全在内存窗口里时，没有证明也不用查段库；它只省工作，不为它排队等别的会话提交。
     verified = _verified_proof(root, thread_id, index, timeout=0 if coverage.complete else 5.0)
     if (verified is None or verified[0]['checkpoint_id'] != checkpoint_id

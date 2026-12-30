@@ -73,6 +73,7 @@ from ..memory_store.learning_exclusions import (
     curator_learning_exclusions,
     thread_is_excluded,
 )
+from ..path_access_policy import owner_home_by_layout
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from . import request_binding, request_history
@@ -2279,12 +2280,15 @@ def _gateway_workspace_link_active(link: object) -> bool:
 
 
 # 旧任务目录经常已经退役。先看完整路径，存在时才共用上级核对，部署根别名仍须排除户内换链。
-def _existing_gateway_workspace_path(value: object) -> str:
+def _existing_gateway_workspace_path(value: object, *, exclude: Path | None = None) -> str:
     text = str(value or "").strip()
     if not text:
         return ""
     try:
         target = Path(text).expanduser()
+        # 户内运行记录即使存在也不展示，换链也过不了下方的户内检查。含上跳的路径仍按实际位置判断。
+        if exclude is not None and ".." not in target.parts and target.is_relative_to(exclude):
+            return ""
         info = entry(target)
         if info is None or not (stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
             return ""
@@ -2334,6 +2338,7 @@ def _gateway_recent_task_workspaces(
     rows: list[dict[str, str]] = []
     seen_paths: set[str] = set()
     run_root = _existing_gateway_workspace_path(owner_run_root)
+    internal = Path(run_root) if run_root and owner_home_by_layout(Path(run_root)) == owner_home else None
     ordered = sorted(
         links,
         key=lambda link: (
@@ -2349,7 +2354,7 @@ def _gateway_recent_task_workspaces(
             continue
         if str(getattr(link, "cancellation_scope", "") or "").strip().lower() == "detached":
             continue
-        task_path = _existing_gateway_workspace_path(getattr(link, "task_path", ""))
+        task_path = _existing_gateway_workspace_path(link.task_path, exclude=internal)
         if not task_path or task_path == current_path or task_path in seen_paths:
             continue
         if not path_is_within(Path(task_path), owner_home):

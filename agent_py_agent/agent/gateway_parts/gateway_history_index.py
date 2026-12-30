@@ -458,6 +458,8 @@ class GatewayHistoryIndex:
             if mode == "replace":
                 break
             offsets[export_path] = offset + entry.size
+        # 本批请求号互异，审计索引在同一事务内按原顺序写一次，避免逐行生成语句日志。
+        self._audit_keys(conn, [(entry.request_id, entry.payload) for entry, changed in staged if changed])
         return staged
 
     def _history_row(self, conn, request_id):
@@ -465,24 +467,22 @@ class GatewayHistoryIndex:
 
     def _stage_export(self, conn, entry, row, export_path, offset, mode):
         self._publish(conn, entry.request_id, existing_rowid=row["rowid"] if row is not None else None,
-                      upgrade_upper=self._upgrade_upper(conn))
+                      upgrade_upper=self._upgrade_upper(conn) if row is not None else 0)
         conn.execute("INSERT INTO history VALUES (?,?,?,'live',0,1,?,?,?) ON CONFLICT(request_id) DO UPDATE SET body=excluded.body,digest=excluded.digest,origin='live',conflict=0,export_pending=1,export_path=excluded.export_path,export_offset=excluded.export_offset,export_mode=excluded.export_mode",
                      (entry.request_id, entry.body, entry.digest, export_path, offset, mode))
-        self._audit_key(conn, entry.request_id, entry.payload)
 
     def _export_location(self, conn, row, size, offsets):
         if (row is None or row["export_path"] == "@history") and self._meta(conn, "compat") == "1":
-            current = offsets.get("@history")
-            if current is None:
-                current = self._export_end(conn, "@history", self.paths.history)
-            if current + size <= 256 * 1024:
-                if row is not None and row["export_path"] == "@history":
-                    return "@history", 0, "replace"
-                if row is None:
-                    count = int(self._meta(conn, "compat_count", "0"))
-                    if count < 128:
-                        self._set_meta(conn, "compat_count", count + 1)
-                        return "@history", current, "append"
+            # 兼容段满额后，文件长度只影响旧行更正。换件和截断仍由本批迁移核对。
+            if row is not None or (count := int(self._meta(conn, "compat_count", "0"))) < 128:
+                current = offsets.get("@history")
+                if current is None:
+                    current = self._export_end(conn, "@history", self.paths.history)
+                if current + size <= 256 * 1024:
+                    if row is not None:
+                        return "@history", 0, "replace"
+                    self._set_meta(conn, "compat_count", count + 1)
+                    return "@history", current, "append"
         export_path = f"history_segments/{_day_key(time.time())}.jsonl"
         offset = offsets.get(export_path)
         if offset is None:
@@ -533,7 +533,7 @@ class GatewayHistoryIndex:
 
     def _flush_pending(self, conn) -> int:
         # 顺序沿持久位置，确保同一文件的前缀先于后续意图发表。返回这次发表的行数。
-        rows = conn.execute("SELECT * FROM history WHERE export_pending=1 "
+        rows = conn.execute("SELECT rowid,* FROM history WHERE export_pending=1 "
                             "ORDER BY export_path,export_offset,request_id LIMIT ?", (_BATCH_LIMIT,)).fetchall()
         for path, pending in groupby(rows, key=lambda row: row["export_path"]):
             group = list(pending)
@@ -634,7 +634,8 @@ class GatewayHistoryIndex:
         self._set_meta(conn, "cursor", size)
 
     def _clear_export(self, conn, row):
-        conn.execute("UPDATE history SET export_pending=0 WHERE request_id=? AND digest=?", (row["request_id"], row["digest"]))
+        conn.execute("UPDATE history SET export_pending=0 WHERE rowid=? AND request_id=? AND digest=?",
+                     (row["rowid"], row["request_id"], row["digest"]))
 
     # LLM: 固定预算持久化游标，重开对象/进程仍继续；只迁移原文件，不阻塞新请求。
     # 函数用途: 对旧JSONL执行一次可恢复的有界迁移。
@@ -672,7 +673,7 @@ class GatewayHistoryIndex:
             "conflict=0,export_path=excluded.export_path,export_offset=excluded.export_offset",
             (request_id, body, digest, export_path, offset),
         )
-        self._audit_key(conn, request_id, payload)
+        self._audit_keys(conn, [(request_id, payload)])
 
     def _restore_terminal_row(self, conn, payload, offsets, *, cutoff):
         request_id = str(payload.get("id") or payload.get("request_id") or "").strip()
@@ -689,6 +690,7 @@ class GatewayHistoryIndex:
         entry = _Append(request_id, payload, body, len(encoded) + 1, digest)
         export_path, offset, mode = self._export_location(conn, row, entry.size, offsets)
         self._stage_export(conn, entry, row, export_path, offset, mode)
+        self._audit_keys(conn, [(request_id, payload)])
         offsets[export_path] = offset + entry.size
 
     @staticmethod
@@ -822,10 +824,26 @@ class GatewayHistoryIndex:
         self._publish(conn, request_id, existing_rowid=row["rowid"] if row is not None else None,
                       upgrade_upper=self._upgrade_upper(conn))
         conn.execute("INSERT INTO history(request_id,body,digest,origin) VALUES (?,?,?,'legacy') ON CONFLICT(request_id) DO UPDATE SET body=excluded.body,digest=excluded.digest,conflict=1 WHERE history.origin='legacy'", (request_id, body, digest))
-        self._audit_key(conn, request_id, payload)
+        self._audit_keys(conn, [(request_id, payload)])
 
-    def _audit_key(self, conn, request_id, payload):
+    def _audit_keys(self, conn, records):
         """白名单键与原历史同事务更新；不形成第二终态权威。"""
+        if not records:
+            return
+        write = "INSERT OR REPLACE"
+        if len(records) > 1:
+            # 写事务内只查这一批键。全新时整笔失败就回滚，SQLite 不必为替换再留语句日志。
+            marks = ",".join("?" * len(records))
+            prior = conn.execute(f"SELECT 1 FROM audit_keys WHERE request_id IN ({marks}) LIMIT 1",
+                                 tuple(key for key, _ in records)).fetchone()
+            if prior is None:
+                write = "INSERT OR ROLLBACK"
+        groups = ",".join(["(?,?,?,?,?,?,?)"] * len(records))
+        conn.execute(f"{write} INTO audit_keys VALUES " + groups,
+                     tuple(value for key, payload in records for value in self._audit_values(key, payload)))
+
+    @staticmethod
+    def _audit_values(request_id, payload):
         owner = _record_owner(payload, {})
         entry = _outcome_entry(payload, 0, owner)
         terminal = payload.get("terminal_response") if isinstance(payload.get("terminal_response"), dict) else {}
@@ -835,9 +853,8 @@ class GatewayHistoryIndex:
         except OverflowError:
             stamp = 0
         claim = payload.get("conversation_claim") if isinstance(payload.get("conversation_claim"), dict) else {}
-        conn.execute("INSERT OR REPLACE INTO audit_keys VALUES (?,?,?,?,?,?,?)",
-                     (request_id, owner, str(claim.get("thread_id") or payload.get("thread_id") or ""),
-                      stamp, entry["status"], entry["error_code"], entry["channel"]))
+        return (request_id, owner, str(claim.get("thread_id") or payload.get("thread_id") or ""),
+                stamp, entry["status"], entry["error_code"], entry["channel"])
 
     def _backfill_audit_step(self, conn, *, limit):
         # 旧版可自行推进 audit_cursor，发布序号覆盖需要独立记账。
@@ -857,7 +874,7 @@ class GatewayHistoryIndex:
             try:
                 if len(row["body"]) >= 262145:
                     raise ValueError("audit_projection_source_exceeds_slice")
-                self._audit_key(conn, row["request_id"], json.loads(row["body"]))
+                self._audit_keys(conn, [(row["request_id"], json.loads(row["body"]))])
             except (ValueError, TypeError, AttributeError, OverflowError):
                 self._set_meta(conn, "audit_error_rowid", row["rowid"])
                 self._set_meta(conn, "audit_error_code", "audit_projection_row_invalid_or_oversized")
