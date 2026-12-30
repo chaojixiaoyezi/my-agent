@@ -750,3 +750,33 @@ def test_new_session_follows_its_inherited_project(tmp_path, project_gateway, mo
     assert current.thread_id == successor.thread_id and current.cwd == str(moved)
     assert current.last_user_request_id == answers[-1][1]["id"]
     assert threads.require(original.thread_id).cwd == original.cwd
+
+
+def test_gateway_checks_existing_roots_before_binding(tmp_path, project_gateway, monkeypatch):
+    agent, project, client, ask = project_gateway
+    session = "additional-root"
+    _, first = ask(session, "核对项目")
+    assert first["ok"]
+    threads = agent.conversation_store.threads
+    original, = threads.list()
+    attempted = []
+    bind = threads._bind_existing
+
+    def observe(thread_id, request, **options):
+        attempted.append(thread_id)
+        return bind(thread_id, request, **options)
+
+    monkeypatch.setattr(threads, "_bind_existing", observe)
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    client.workspace_roots.append(extra)
+    _, refused = ask(session, "核对新根目录")
+    assert refused["error_code"] == "GATEWAY_WORKSPACE_INVALID"
+    assert not attempted
+    assert threads.require(original.thread_id) == original
+    client.workspace_roots.pop()
+    moved = project.rename(tmp_path / "continued")
+    project.symlink_to(moved, target_is_directory=True)
+    _, continued = ask(session, "沿用原项目")
+    assert continued["ok"] and attempted[0] == original.thread_id
+    assert threads.require(original.thread_id).cwd == str(moved)

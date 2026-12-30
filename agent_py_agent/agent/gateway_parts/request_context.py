@@ -1719,7 +1719,7 @@ def revalidated_request_workspace(agent, request: dict, *, thread=None):
     )
 
 
-def _same_moved_workspace(inputs, record, thread):
+def _same_moved_workspace(inputs, record, thread, *, precheck=False):
     """只在新受理与原线程路径不同时，逐根核对上次受理身份和原路径现在的落点。"""
     from ..common.opaque_id import is_opaque_id
     from ..tooling.registry_workspace import read_workspace_ref
@@ -1731,6 +1731,14 @@ def _same_moved_workspace(inputs, record, thread):
     if (not thread.cwd or not inputs.request_id or not thread.owner_id
             or thread.owner_id != request.get("owner_id") or thread.owner_id != inputs.agent.home_paths.owner_id):
         return False
+    roots = list(thread.runtime_workspace_roots or (thread.cwd,))
+
+    def current_paths_match():
+        revalidate_gateway_workspace_receipt(inputs.agent, record, request={"workspace": {"cwd": thread.cwd, "roots": roots}})
+        return True
+
+    if precheck:
+        return current_paths_match()
     prior = thread.last_user_request_id
     binding = None
     keys = ("channel", "channel_user_id", "channel_conversation_id")
@@ -1767,15 +1775,13 @@ def _same_moved_workspace(inputs, record, thread):
         if not isinstance(source, dict) or [source.get(key, "") for key in keys] != binding:
             return False
     old = saved.prepared_request.get(GATEWAY_WORKSPACE_RECEIPT_KEY)
-    roots = list(thread.runtime_workspace_roots or (thread.cwd,))
     if not isinstance(old, dict) or old.get("workspace_path") != thread.cwd or old.get("workspace_roots") != roots:
         return False
     previous = read_workspace_ref(old.get("workspace_ref"))
     if (previous is None or previous.roots != tuple(dict.fromkeys(map(Path, (thread.cwd, *roots))))
             or previous.root_identities != read_workspace_ref(record["workspace_ref"]).root_identities):
         return False
-    revalidate_gateway_workspace_receipt(inputs.agent, record, request={"workspace": {"cwd": thread.cwd, "roots": roots}})
-    return True
+    return current_paths_match()
 
 
 # LLM: 与控制入口共用workspace_scope；真实用户request在等待车道前记活动（不用等的随用户消息一起记），同request重复加载不增代，
@@ -1828,6 +1834,11 @@ def _load_gateway_thread(
             thread = store.threads.record_user_activity(thread.thread_id, request_id=inputs.request_id, **validate)
         return thread, None
     try:
+        if allow_initial_workspace:
+            # 先核对候选户和路径，原受理回执留给锁内最新线程核一次。
+            validate_existing["precheck_existing"] = partial(
+                require_gateway_workspace_thread, receipt, allow_metadata_unbound=True,
+                confirm_move=partial(confirm_move, precheck=True))
         thread = store.threads.get_or_create(
             {
                 **initial_verbose_settings(getattr(inputs.agent, "config", None), inputs.request, channel=str(spec.get("channel") or "")),
