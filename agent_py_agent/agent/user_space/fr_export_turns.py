@@ -211,7 +211,10 @@ def page(source, stage, cursor):
                             ThreadTaskLink.from_dict(after_link)
                         except (ValueError, TypeError, OverflowError) as exc:
                             raise journal.Refusal('RUN_SOURCE_UNREADABLE', name, relative=key) from exc
-                        if any(after_link.get(k) != before.get(k) for k in ('task_id', 'thread_id', 'created_at', 'pack_origin')):
+                        # 1208 改状态会丢弃它不认识的打包标记，晋升绑定的路径则必须相同。
+                        if (any(after_link.get(k) != before.get(k) for k in ('task_id', 'thread_id', 'created_at'))
+                                or after_link.get('task_path', '') != before.get('task_path', '')
+                                or 'pack_origin' in after_link and after_link['pack_origin'] != before.get('pack_origin')):
                             raise journal.Refusal('CONFLICT', name, relative=key)
                         return Page((current,), key, already_present=True)
                 return Page((output,), record[0])

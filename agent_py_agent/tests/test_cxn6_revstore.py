@@ -458,3 +458,35 @@ def test_unreadable_loose_task_stops_before_shutdown(owner, capsys):
     assert result["domain"] == "run_task" and result["code"] == "EXPORT_DOMAIN_RUN_SOURCE_UNREADABLE"
     assert str(task.relative_to(owner.root)) in json.dumps(result)
     assert task.read_bytes() == before and not member.exists()
+
+
+releases = monitor.releases
+
+
+def _reactivate(owner):
+    from agent_py_agent.agent.user_space import storage_activation
+    owner.ctx.runner = storage_activation.Activation(owner.ctx.home)
+    _activate(owner)
+
+
+def test_promoted_task_cancelled_on_1208(owner, releases):
+    from agent_py_agent.tests.test_turn_pack_rollback import _promote
+
+    _activate(owner)
+    task = "promoted-task"
+    _promote(owner, owner.store, owner.thread, task)
+    with owner.store.tasks.transition_guard(task):
+        owner.store.tasks.update_status({"task_id": task, "status": "completed"})
+    _pack_tasks(owner, time.time() + 7200)
+    path = owner.store.storage.task_path(task)
+    assert not path.exists()
+    _export(owner)
+    owner.kept = False
+    result = monitor._old(releases["1208"], owner, "stop", ids=[task], now=time.time())
+    assert result["late"] == "cancelled"
+    saved = path.read_bytes()
+    assert "pack_origin" not in json.loads(saved)
+    _reactivate(owner)
+    assert owner.store.tasks.load(task).status == "cancelled"
+    _export(owner)
+    assert path.read_bytes() == saved
