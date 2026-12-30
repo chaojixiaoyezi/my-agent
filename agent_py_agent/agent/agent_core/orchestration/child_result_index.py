@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...common.text_file_window import artifact_stats as _artifact_stats
+from ...common.nofollow_fs import open_readonly_file_beneath, regular_file_exists_beneath
+from ...memory_archive import agent_run_workspace as _run_ws
 from ...model_visible_refs import current_model_ref, current_model_ref_list
+from ...path_access_policy import PathAccessPolicy, owner_home_by_layout
 from ...runtime_errors import runtime_error_report
 from ...subagents.context_bundle_contracts import declared_output_refs
 from ...subagents.models import SUBAGENT_ENDED_STATUSES, TaskStatus, task_status_in
@@ -28,8 +31,7 @@ class ChildResultNodeRefs:
 
 def child_result_index(agent: object, tasks: list[object]) -> list[dict[str, object]]:
     """Return refs-first child delivery rows without reading artifact bodies."""
-    del agent
-    return [_child_result_row(task) for task in tasks if _task_text(task, "id")]
+    return [_child_result_row(agent, task) for task in tasks if _task_text(task, "id")]
 
 
 # LLM: Internal tree projections and lifecycle payloads share the same refs-first
@@ -40,12 +42,19 @@ def child_result_index_from_nodes(nodes: list[dict[str, object]]) -> list[dict[s
     return [_child_result_node_row(node) for node in nodes if str(node.get("run_id") or "").strip()]
 
 
-def _child_result_row(task: object) -> dict[str, object]:
+def _child_result_row(agent: object, task: object) -> dict[str, object]:
+    mgr = agent.subagents if "subagents" in dir(agent) else None
+    owner_home = str((mgr.owner_scope_root or mgr.owner_home_dir) if "owner_home_dir" in dir(mgr) else "")
+    grants = (str(p) for g in (task.capability_grants if "capability_grants" in dir(task) and task.capability_grants else ())
+              for p in (g.path_scope if "path_scope" in dir(g) and g.path_scope else ()))
+    scope = _artifact_scope(owner_home, (_task_text(task, "task_workspace_dir"), _task_text(task, "output_json")),
+                            (*(task.allowed_write_roots if "allowed_write_roots" in dir(task) and task.allowed_write_roots else ()), *grants,
+                             str(mgr.workspace_root if "workspace_root" in dir(mgr) and mgr.workspace_root else "")))
     attrs = _task_attrs(task)
     artifacts = _artifact_registry_refs(task)
     expected_outputs = declared_output_refs(task)
-    output_payload, output_error = _output_payload(task)
-    primary_artifact_refs = _primary_artifact_refs(output_payload, artifacts, expected_outputs)
+    output_payload, output_error = _output_payload(task, owner_home)
+    primary_artifact_refs = _primary_artifact_refs(output_payload, artifacts, expected_outputs, scope)
     status = _task_text(task, "status")
     row: dict[str, object] = {
         "run_id": _task_text(task, "id"),
@@ -57,7 +66,7 @@ def _child_result_row(task: object) -> dict[str, object]:
         "work_scope_key": str(attrs.get("work_scope_key") or ""),
         "expected_outputs": expected_outputs,
         "primary_artifact_refs": primary_artifact_refs,
-        "primary_artifact_stats": _artifact_stats(primary_artifact_refs),
+        "primary_artifact_stats": _safe_artifact_stats(primary_artifact_refs, scope),
         "artifact_registry_refs": artifacts,
         "read_order": _read_order(primary_artifact_refs, ""),
         "task_root": current_model_ref(_task_text(task, "task_workspace_dir")),
@@ -70,7 +79,10 @@ def _child_result_row(task: object) -> dict[str, object]:
 # LLM: 文件报告仅在规范终态且文件确实存在时可读；实际产物优先，绝不回退到恢复摘要。
 # 函数用途: 将节点转为交付行，保留真实进度，不让父级读取尚未生成的内部占位报告。
 def _child_result_node_row(node: dict[str, object]) -> dict[str, object]:
-    refs = _child_node_refs(node)
+    ws = _dict_field(node, "workspace_refs")
+    hints = tuple(str(ws.get(k) or "") for k in ("owner_workspace_dir", "task_root", "agent_work_dir", "final_report"))
+    scope = _artifact_scope("", hints, hints[:1])
+    refs = _child_node_refs(node, scope)
     status = str(node.get("status") or "").strip()
     return {
         "run_id": str(node.get("run_id") or "").strip(),
@@ -82,7 +94,7 @@ def _child_result_node_row(node: dict[str, object]) -> dict[str, object]:
         "work_scope_key": str(node.get("work_scope_key") or "").strip(),
         "expected_outputs": refs.expected_outputs,
         "primary_artifact_refs": refs.primary_refs,
-        "primary_artifact_stats": _artifact_stats(refs.primary_refs),
+        "primary_artifact_stats": _safe_artifact_stats(refs.primary_refs, scope),
         "artifact_registry_refs": _current_registry_refs(refs.registry_refs),
         "read_order": _read_order(refs.primary_refs, refs.final_report_ref),
         "task_root": current_model_ref(refs.workspace_refs.get("task_root")),
@@ -101,15 +113,15 @@ def _child_result_node_row(node: dict[str, object]) -> dict[str, object]:
 
 # LLM: 报告路径只来自规范 workspace_refs；不拼接目录、不读取正文、不从自然语言判终态。
 # 函数用途: 提取真实产物和可读终态报告，恢复文件继续留在宿主自己的快照中。
-def _child_node_refs(node: dict[str, object]) -> ChildResultNodeRefs:
+def _child_node_refs(node: dict[str, object], scope: tuple[Path | None, tuple[Path, ...]] = (None, ())) -> ChildResultNodeRefs:
     registry_refs = _dict_list(node.get("artifact_registry_refs"))
     artifact_refs = _string_items(node.get("artifact_refs"))
     expected_outputs = _node_expected_outputs(node)
     workspace_refs = _dict_field(node, "workspace_refs")
     progress_layer = _dict_field(node, "progress_layer")
-    primary_refs = _node_primary_refs(registry_refs, artifact_refs, expected_outputs)
+    primary_refs = _node_primary_refs(registry_refs, artifact_refs, expected_outputs, scope)
     report = current_model_ref(workspace_refs.get("final_report"))
-    report_ready = task_status_in(node.get("status"), SUBAGENT_ENDED_STATUSES) and _looks_like_existing_path(report)
+    report_ready = task_status_in(node.get("status"), SUBAGENT_ENDED_STATUSES) and _looks_like_existing_path(report, str(workspace_refs.get("task_root") or ""), str(scope[0] or ""))
     return ChildResultNodeRefs(
         registry_refs=registry_refs,
         expected_outputs=expected_outputs,
@@ -120,14 +132,11 @@ def _child_node_refs(node: dict[str, object]) -> ChildResultNodeRefs:
     )
 
 
-def _node_primary_refs(
-    registry_refs: list[dict[str, object]],
-    artifact_refs: list[str],
-    expected_outputs: list[str],
-) -> list[str]:
+def _node_primary_refs(registry_refs: list[dict[str, object]], artifact_refs: list[str], expected_outputs: list[str],
+                       scope: tuple[Path | None, tuple[Path, ...]] = (None, ())) -> list[str]:
     primary_refs = [ref for item in registry_refs if (ref := current_model_ref(item.get("path")))]
     primary_refs.extend(current_model_ref_list(artifact_refs))
-    primary_refs.extend(ref for ref in expected_outputs if _looks_like_existing_path(ref))
+    primary_refs.extend(ref for ref in expected_outputs if (r := _resolve_artifact(ref, scope)) and regular_file_exists_beneath(*r))
     return list(dict.fromkeys(primary_refs))
 
 
@@ -169,11 +178,8 @@ def _read_order(
     return list(dict.fromkeys(refs))
 
 
-def _primary_artifact_refs(
-    output: dict[str, object],
-    artifacts: list[dict[str, object]],
-    expected_outputs: list[str],
-) -> list[str]:
+def _primary_artifact_refs(output: dict[str, object], artifacts: list[dict[str, object]], expected_outputs: list[str],
+                           scope: tuple[Path | None, tuple[Path, ...]] = (None, ())) -> list[str]:
     refs: list[str] = []
     for row in artifacts:
         path = current_model_ref(row.get("path"))
@@ -181,7 +187,7 @@ def _primary_artifact_refs(
             refs.append(path)
     refs.extend(_artifact_paths_from_output(output))
     for path in expected_outputs:
-        if _looks_like_existing_path(path):
+        if (r := _resolve_artifact(path, scope)) and regular_file_exists_beneath(*r):
             refs.append(path)
     return list(dict.fromkeys(refs))
 
@@ -220,13 +226,14 @@ def _artifact_registry_refs(task: object, *, limit: int = 12) -> list[dict[str, 
     return rows
 
 
-def _output_payload(task: object) -> tuple[dict[str, object], BaseException | None]:
-    path = Path(_task_text(task, "output_json"))
-    if not path.is_file():
+def _output_payload(task: object, owner_home: str = "") -> tuple[dict[str, object], BaseException | None]:
+    if not (raw_path := _task_text(task, "output_json")):
         return {}, None
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        if (raw := _run_ws.read_agent_run_bytes_nofollow(raw_path, task_root=_task_text(task, "task_workspace_dir"), owner_home=owner_home)) is None:
+            return {}, None
+        value = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return {}, exc
     return (value if isinstance(value, dict) else {}), None
 
@@ -241,14 +248,52 @@ def _task_text(task: object, field: str) -> str:
     return value if isinstance(value, str) else str(value or "").strip()
 
 
-def _looks_like_existing_path(value: str) -> bool:
-    text = str(value or "").strip()
-    if not text:
-        return False
+def _looks_like_existing_path(value: str, task_root: str = "", owner_home: str = "") -> bool:
     try:
-        return Path(text).expanduser().is_file()
-    except OSError:
+        return bool(str(value or "").strip()) and regular_file_exists_beneath(
+            *_run_ws.resolve_agent_run_subpath(Path(value).expanduser(), task_root=task_root, owner_home=owner_home))
+    except (OSError, ValueError):  # absent: 越界链接或无效终态报告路径按不存在处理
         return False
+
+
+def _artifact_scope(owner_home: str, hints: tuple[str, ...], extras: tuple[str, ...]) -> tuple[Path | None, tuple[Path, ...]]:
+    home = Path(os.path.abspath(owner_home)) if owner_home.strip() else next(
+        (found for raw in hints if raw.strip() and (found := owner_home_by_layout(Path(os.path.abspath(raw)))) is not None), None)
+    roots = [Path(os.path.realpath(c)) for raw in extras if str(raw or "").strip()
+             and owner_home_by_layout(c := Path(os.path.abspath(Path(str(raw)).expanduser()))) is None
+             and (home is None or (c != home and not c.is_relative_to(home)))]
+    return home, tuple(r for r in roots if owner_home_by_layout(r) is None)
+
+
+def _resolve_artifact(raw: str, scope: tuple[Path | None, tuple[Path, ...]]) -> tuple[Path, tuple[str, ...]] | None:
+    if not str(raw or "").strip():
+        return None
+    abs_path = Path(os.path.abspath(Path(str(raw).strip()).expanduser()))
+    person, real = scope[0] or owner_home_by_layout(abs_path), Path(os.path.realpath(abs_path))
+    if person is None or os.path.islink(person):
+        return (real.parent, (real.name,)) if person is None else None
+    if real != (rh := Path(os.path.realpath(person))) and real.is_relative_to(rh):
+        return (rh, real.relative_to(rh).parts) if PathAccessPolicy.from_values(owner_scope_root=rh).check(real).allowed else None
+    return next(((r.parent, (r.name,)) if real == r else (r, real.relative_to(r).parts) for r in scope[1] if real == r or real.is_relative_to(r)), None)
+
+
+def _safe_artifact_stats(paths: list[str], scope: tuple[Path | None, tuple[Path, ...]]) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    for raw in paths:
+        if (resolved := _resolve_artifact(raw, scope)) is None:
+            continue
+        try:
+            with os.fdopen(open_readonly_file_beneath(*resolved), "rb") as stream:
+                row, data = {"path": str(raw), "size_bytes": os.fstat(stream.fileno()).st_size}, stream.read()
+        except (OSError, ValueError):  # absent: 产物缺失或非普通单链接文件时跳过统计
+            continue
+        try:
+            text = data.decode("utf-8")
+            row.update(line_count=len(text.splitlines()), char_count=len(text))
+        except UnicodeDecodeError:  # absent: 二进制产物仅保留字节大小不统计文本行列数
+            pass
+        rows.append(row)
+    return rows
 
 
 def _dict_list(value: object) -> list[dict[str, object]]:

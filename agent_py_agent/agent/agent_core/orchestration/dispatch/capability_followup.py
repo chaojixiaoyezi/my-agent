@@ -189,14 +189,18 @@ def _record_grant_wake_error(agent: Any, run_id: str, exc: BaseException) -> Non
 
 def _task_next_actions(task: Any) -> list[str]:
     import json
-    from pathlib import Path
+
+    from ....memory_archive.agent_run_workspace import read_agent_run_bytes_nofollow
 
     path = str(getattr(task, "next_actions_json", "") or "").strip()
     if not path:
         return []
     try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    except Exception as exc:
+        raw = read_agent_run_bytes_nofollow(path, task_root=str(task.task_workspace_dir if "task_workspace_dir" in dir(task) else ""))
+        if raw is None:
+            raise FileNotFoundError(f"未找到后续动作文件: {path}")
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
         report = runtime_error_report(exc, context="dispatch_capability_followup.next_actions.load")
         return [
             "next_actions_load_error="
