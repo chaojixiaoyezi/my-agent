@@ -1,8 +1,9 @@
-"""公开展示副本按 UTC 日追加。旧目录只读，两种布局均不参与模型输入或终答恢复。"""
+"""公开展示副本按 UTC 日追加，停服导回才写旧目录。两种布局均不参与模型输入或终答恢复。"""
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
@@ -13,8 +14,9 @@ from datetime import date, timedelta
 from io import BytesIO
 from pathlib import Path
 from time import time
+from types import SimpleNamespace
 
-from ..common import hot_json
+from ..common import hot_json, nofollow_fs
 from ..common.bounded_read import read_at_most
 from ..common.nofollow_fs import (
     _supports_dir_fd,
@@ -109,8 +111,11 @@ def archive_display_rows(agent: object, *, thread_id: str, rows: Iterable[Mappin
         os.close(fd)
     if not 0 <= offset < 1 << 44:
         raise OSError("展示归档偏移超出引用范围")
-    archive_id = f"{day:04x}{len(record):08x}0{offset:011x}{key}"
-    return {"schema": DISPLAY_ARCHIVE_SCHEMA, "archive_id": archive_id, **counts}
+    return _day_reference(day, len(record), offset, key, counts)
+
+
+def _day_reference(day, size, offset, key, counts):
+    return {"schema": DISPLAY_ARCHIVE_SCHEMA, "archive_id": f"{day:04x}{size:08x}0{offset:011x}{key}", **counts}
 
 
 def read_display_archive_page(store: object, reference: object, page_index: object) -> dict[str, object]:
@@ -127,31 +132,86 @@ def read_display_archive_page(store: object, reference: object, page_index: obje
             "page_count": count, "has_previous": page_index > 0, "has_next": page_index + 1 < count}
 
 
+def _day_index(raw, day, offset):
+    header = json.loads(raw)
+    sizes, count = header["page_bytes"], header["page_count"]
+    if (header["schema"] != "display_day.v1" or type(count) is not int or count < 1
+            or not isinstance(sizes, list) or count != len(sizes)
+            or any(type(n) is not int or not 0 < n <= _MAX_PAGE_BYTES for n in sizes)
+            or any(type(header[k]) is not int or header[k] < 0 for k in ("row_count", "char_count"))
+            or not re.fullmatch("[0-9a-f]{8}", header["key"])):
+        raise ValueError("索引与记录不符")
+    counts = {k: header[k] for k in ("thread_id", "page_count", "row_count", "char_count")}
+    return _day_reference(day, len(raw) + sum(sizes), offset, header["key"], counts), sizes
+
+
+def export_display_days(owner, check):
+    """停服导回按原引用逐页写回。清单最后发表，重做时保留旧版已接手的目录。"""
+    from ..user_space.storage_lanes import owner_conversation_roots
+
+    written = 0
+    for root in owner_conversation_roots(SimpleNamespace(owner_home_dir=owner, owner_workspace_dir=owner / "workspace")):
+        parts = root.relative_to(owner).parts
+        for name in nofollow_fs.list_names_beneath(owner, (*parts, "display_days")):
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.pages", name):
+                with _fdopen_owned(open_private_regular(root / "display_days" / name)) as stream:
+                    written += _export_day(owner, parts, name, stream, check)
+    return written
+
+
+def _export_day(owner, parts, name, stream, check):
+    written, manifest = 0, None
+    # 短写可能没留下换行，下一份完整表头仍从自己的实际偏移开始。
+    while line := stream.readline(2 * (1 << 20)):
+        start = line.rfind(b'{"schema":"display_day.v1",')
+        try:
+            if start >= 0:
+                day = (date.fromisoformat(name[:10]) - _EPOCH).days
+                ref, sizes = _day_index(line[start:], day, stream.tell() - len(line) + start)
+                key, _ = validate_display_archive_reference(ref)
+                dest = (*parts, "display_archives", hex_prefix_bucket(key), key)
+                target = (*dest, "manifest.json")
+                manifest = None if nofollow_fs.regular_file_exists_beneath(owner, target) else target
+                index = 0
+                continue
+            if manifest is None:
+                continue
+            if len(line) != sizes[index] or not line.endswith(b"\n"):
+                raise ValueError("展示页已截断")
+            _validate_page_rows(json.loads(line))
+        except (ValueError, KeyError, TypeError, RecursionError) as exc:  # keep: 坏副本不发表清单，原件不动，其余记录仍导回。
+            logging.getLogger(__name__).warning("跳过损坏的展示副本 %s@%d: %s", name, stream.tell(), exc)
+            manifest = None
+            continue
+        nofollow_fs.write_chunks_atomic_beneath(owner, (*dest, f"{index}.json"), (b'{"rows":', line[:-1], b'}'), before_replace=check)
+        index += 1
+        if index == len(sizes):
+            nofollow_fs.write_chunks_atomic_beneath(owner, manifest, (_line(ref)[:-1],), before_replace=check)
+            manifest = None
+            written += 1
+    return written
+
+
 def _read_day(root, archive_id, thread_id, index):
     day = int(archive_id[:4], 16)
     size = int(archive_id[4:12], 16)
     offset = int(archive_id[13:24], 16)
     try:
-        with os.fdopen(open_private_regular(_day_path(root, day)), "rb", buffering=0) as source:
+        with _fdopen_owned(open_private_regular(_day_path(root, day)), buffering=0) as source:
             info = os.fstat(source.fileno())
-            if info.st_nlink != 1 or offset + size > info.st_size:
+            if info.st_nlink == 0:
+                raise FileNotFoundError("展示日文件已移除")
+            if info.st_nlink > 1 or offset + size > info.st_size:
                 raise ValueError("记录已截断")
             source.seek(offset)
             data = source.read(min(size, 65536))
             if b"\n" not in data and size > 65536:
                 data += source.read(min(size, 1 << 20) - len(data))
             start = data.index(b"\n") + 1
-            header = json.loads(data[:start])
-            sizes = header["page_bytes"]
-            count = header["page_count"]
-            if (header["schema"] != "display_day.v1" or header["key"] != archive_id[24:]
-                    or header["thread_id"] != thread_id or type(count) is not int or count < 1
-                    or not isinstance(sizes, list) or count != len(sizes)
-                    or any(type(n) is not int or not 0 < n <= _MAX_PAGE_BYTES for n in sizes)
-                    or start + sum(sizes) != size
-                    or any(type(header[k]) is not int or header[k] < 0 for k in ("row_count", "char_count"))):
+            ref, sizes = _day_index(data[:start], day, offset)
+            if ref["archive_id"] != archive_id or ref["thread_id"] != thread_id:
                 raise ValueError("索引与记录不符")
-            if index >= count:
+            if index >= len(sizes):
                 raise DisplayArchiveError("DISPLAY_PAGE_INVALID", "原文页码超出范围。")
             start += sum(sizes[:index])
             length = sizes[index]
@@ -162,8 +222,7 @@ def _read_day(root, archive_id, thread_id, index):
                 raw = source.read(length)
             if len(raw) != length or raw.find(b"\n") != length - 1:
                 raise ValueError("页已截断")
-            return {"schema": DISPLAY_ARCHIVE_SCHEMA, "archive_id": archive_id, "thread_id": thread_id,
-                    "page_count": count, "row_count": header["row_count"], "char_count": header["char_count"]}, json.loads(raw)
+            return ref, json.loads(raw)
     except FileNotFoundError as exc:
         if day + 15 <= int(time() // 86400):
             raise DisplayArchiveError("DISPLAY_ARCHIVE_EXPIRED", "展示原文已按保留策略过期，请保留现有预览。") from exc
@@ -266,9 +325,9 @@ def _read_json_bounded(path: Path, maximum: int) -> dict:
 
 
 # LLM: 成功返回后所有权仅归文件对象；构造抛错时本层关闭裸FD，不二次关闭成功封装的资源。
-def _fdopen_owned(descriptor: int):
+def _fdopen_owned(descriptor: int, *, buffering: int = -1):
     try:
-        return os.fdopen(descriptor, "rb")
+        return os.fdopen(descriptor, "rb", buffering=buffering)
     except BaseException:
         os.close(descriptor)
         raise

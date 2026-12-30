@@ -199,7 +199,7 @@ THREAD = _readers(
 )
 
 # 引用只用来定位展示原文。conversations/display_days 按天一个文件，14 天后整天删除。
-# 下列旧版只找 display_archives，遇到新引用仍返回原文不可读取。
+# 下列旧版只找 display_archives，停服导回时按原引用逐页写回该目录。
 MESSAGE = _readers(
     """
     agent/conversation/display_archive.py

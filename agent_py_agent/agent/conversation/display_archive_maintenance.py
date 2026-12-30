@@ -7,13 +7,16 @@ import stat
 from contextlib import contextmanager, nullcontext
 from datetime import date
 from heapq import nsmallest
+from itertools import islice
 from pathlib import Path
 
+from ..common.bounded_walk import directory_page
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.sharded_dir_routing import is_hex_bucket_name
 from .display_archive import _ARCHIVE_ID, _EPOCH
 
-_LEAF = re.compile(r"(?:manifest|pages_bundle|0|[1-9][0-9]*)\.json|\.(?:manifest|pages_bundle)\.json\.[0-9a-f]{32}\.tmp")
+_LEAF = re.compile(r"(?:manifest|pages_bundle|0|[1-9][0-9]*)\.json|\.(?:manifest|pages_bundle)\.json\.[0-9a-f]{32}\.tmp|"
+                   r"\.(?:manifest|0|[1-9][0-9]*)\.json\.tmp-[0-9a-f]{32}")
 _CURSOR_FILE = ".display_archives.cursor.json"
 
 
@@ -68,22 +71,11 @@ def _expire_days(root, today, result):
                     result["errors"] += 1
 
 
-def _names(parent, prefix, after, buckets):
-    # 只留下本片最靠前的名字和最多 256 个桶名，旧平铺根也不整份放进内存。
-    with os.scandir(parent) as entries:
-        for entry in entries:
-            name = entry.name
-            if not prefix and is_hex_bucket_name(name):
-                buckets.append(name)
-            elif after is not None and name > after and name.startswith(prefix) and _ARCHIVE_ID.fullmatch(name):
-                yield name
-
-
 def _sweep(root, cursor, now, maximum, result):
     bucket, after = cursor.get("bucket", ""), cursor.get("after", "")
     if not isinstance(bucket, str) or not isinstance(after, str):
         raise OSError("展示归档维护游标的桶和目录名必须为字符串")
-    if not bucket and not after:
+    if not bucket and not after and "page" not in cursor:
         try:
             _check_leaf(root, _CURSOR_FILE)
             os.unlink(_CURSOR_FILE, dir_fd=root)
@@ -97,26 +89,75 @@ def _sweep(root, cursor, now, maximum, result):
             pass
         except OSError:  # keep: 日目录不能安全打开，记错后继续旧目录。
             result["errors"] += 1
+    # 沿用原始目录项预算。能看完整个目录就按旧名字续扫，超过一片才需要持久化目录续点。
+    remaining = max(64, maximum * 16)
+    folders = cursor.get("folders", [""])
+    if not isinstance(folders, list) or not all(isinstance(f, str) and (not f or is_hex_bucket_name(f))
+                                                for f in folders):
+        raise OSError("展示归档维护游标中的目录名无效")
+    pending = set(folders)
+    page = cursor.get("page")
+    if page is not None and (not isinstance(page, dict) or not isinstance(page.get("pending", ""), str)):
+        raise OSError("展示归档维护游标中的续点无效")
+
+    def eligible(name):
+        if not shard and is_hex_bucket_name(name):
+            if name >= bucket:
+                pending.add(name)
+            return False
+        return (shard >= bucket and (shard != bucket or name > after)
+                and name.startswith(shard) and _ARCHIVE_ID.fullmatch(name))
+
+    def ordered(entries):
+        nonlocal remaining
+        for entry in islice(entries, remaining - slots):
+            remaining -= 1
+            if eligible(entry.name):
+                yield entry.name
+
+    def visit(parent, name):
+        if not eligible(name):
+            return False
+        result["scanned"] += 1
+        try:
+            removed = _remove_old(parent, name, now - 14 * 86400)
+        except OSError:  # keep: 单档损坏只记本档错误，游标照常推进。
+            result["errors"] += 1
+            return False
+        result["removed"] += removed
+        return bool(removed)
+
     with _directory(root, "display_archives") as base:
-        buckets = []
-        flat = nsmallest(maximum, _names(base, "", None if bucket else after, buckets))
-        for shard in ["", *sorted(buckets)]:
-            if shard < bucket:
-                continue
+        while pending:
+            shard = min(pending)
+            slots = maximum - result["scanned"]
             try:
                 with _directory(base, shard) if shard else nullcontext(base) as parent:
-                    start = after if bucket == shard else ""
-                    window = nsmallest(maximum - result["scanned"], _names(parent, shard, start, buckets)) if shard else flat
-                    for name in window:
-                        result["scanned"] += 1
-                        try:
-                            result["removed"] += _remove_old(parent, name, now - 14 * 86400)
-                        except OSError:  # keep: 单档损坏只记本档错误，游标照常推进。
-                            result["errors"] += 1
-                        if result["scanned"] >= maximum:
-                            return {"bucket": shard, "after": name}
-            except OSError:  # keep: 不能安全进入的桶记错，继续其它桶。
+                    if page is None and remaining > slots:
+                        with os.scandir(parent) as entries:
+                            window = nsmallest(slots, ordered(entries))
+                        if remaining > slots:
+                            for name in window:
+                                visit(parent, name)
+                            if result["scanned"] == maximum:
+                                return {"bucket": shard, "after": window[-1]}
+                        else:
+                            page = {}
+                    if page is not None or remaining <= slots:
+                        # 探测已用掉的目录项也计费。下一拍从原生续点继续，不再重读已排序的前缀。
+                        _, point, done = directory_page(
+                            parent, (), page or {}, min(remaining, 128), visit=visit,
+                            open_directory=lambda fd, parts, *, require_dir_fd: os.dup(fd),
+                            should_yield=lambda: result["scanned"] >= maximum,
+                        )
+                        remaining -= point.get("last_scanned", 0)
+                        if not done:
+                            return {"bucket": bucket, "after": after, "folders": sorted(pending), "page": point}
+            except (OSError, ValueError, OverflowError):  # keep: 桶无法安全进入或续点损坏记错，继续其它桶。
                 result["errors"] += 1
+            pending.remove(shard)
+            if page is not None:
+                page = {}
     return {}
 
 

@@ -344,3 +344,95 @@ def test_header_read_limit_and_page_validation(tmp_path):
                 read_display_archive_page(store, expanded, count - 1)
         else:
             assert read_display_archive_page(store, expanded, count - 1)["reference"] == expanded
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
+def test_day_reader_releases_descriptor_when_fdopen_fails(tmp_path, monkeypatch, owner):
+    import errno
+
+    root = tmp_path / "owners" / owner
+    agent, thread = _owner(root / ("conversations" if owner == "local/main" else "workspace/runtime/workspaces/scope/conversations"))
+    ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "原文"}])
+    captured = []
+
+    def fail(fd, mode, *, buffering):
+        captured.append(fd)
+        raise OSError(errno.EIO, "无法接管展示页")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(archive.os, "fdopen", fail)
+        with pytest.raises(DisplayArchiveError) as caught:
+            read_display_archive_page(agent.conversation_store, ref, 0)
+    assert caught.value.code == "DISPLAY_ARCHIVE_UNAVAILABLE"
+    fd, = captured
+    try:
+        os.fstat(fd)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        os.close(fd)
+        pytest.fail("展示页打开失败后仍持有文件描述符")
+    assert read_display_archive_page(agent.conversation_store, ref, 0)["rows"][0]["text"] == "原文"
+
+
+def test_export_back_restores_display_pages_for_older_readers(tmp_path, monkeypatch, capsys):
+    from agent_py_agent.tests import test_storage_wiring as wiring
+
+    ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
+    saved = []
+    for owner, folder in ((wiring.LOCAL, "conversations"), (wiring.USER, "workspace/runtime/workspaces/scope/conversations")):
+        root = ctx.home / "owners" / owner / folder
+        agent, thread = _owner(root)
+        for text in (owner, "逐页读回\n" * 7000):
+            ref = archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": text}])
+            saved.append((agent.conversation_store, ref, text))
+    assert wiring.main(["storage", "export-back", "--all", "--json"]) == 0, capsys.readouterr().out
+    for store, ref, text in saved:
+        rows = []
+        for index in range(ref["page_count"]):
+            manifest, page = archive._read_legacy(store, ref["archive_id"], ref["thread_id"], index)
+            assert manifest == ref
+            assert page == read_display_archive_page(store, ref, index)["rows"]
+            rows.extend(page)
+        assert "".join(row["text"] for row in rows) == text
+
+
+@pytest.mark.parametrize("scoped", [False, True], ids=["tui", "feishu"])
+def test_interrupted_display_handoff_can_resume(tmp_path, monkeypatch, scoped):
+    from agent_py_agent.agent.common import nofollow_fs
+    from agent_py_agent.tests import test_storage_wiring as wiring
+
+    ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
+    owner = ctx.home / "owners" / (wiring.USER if scoped else wiring.LOCAL)
+    root = owner / ("workspace/runtime/workspaces/scope/conversations" if scoped else "conversations")
+    agent, thread = _owner(root)
+    first = archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "第一次"}])
+    day, = (root / "display_days").glob("*.pages")
+    # 短写只留半条索引，下一条记录仍有自己的偏移和引用。
+    with day.open("ab") as stream:
+        stream.write(b'{"schema":"display_day.v1","key":"')
+    second = archive_display_rows(agent, thread_id=thread.thread_id, rows=[{"text": "新内容"}])
+    before = day.read_bytes()
+    dest = archive.display_archive_dir(root / "display_archives", second["archive_id"])
+    command = ["storage", "export-back", "--all", "--json"]
+    write = nofollow_fs.write_chunks_atomic_beneath
+
+    class Cut(BaseException):
+        pass
+
+    def cut(base, parts, chunks, **options):
+        if base.joinpath(*parts) == dest / "manifest.json":
+            raise Cut
+        return write(base, parts, chunks, **options)
+
+    with monkeypatch.context() as patch, pytest.raises(Cut):
+        patch.setattr(nofollow_fs, "write_chunks_atomic_beneath", cut)
+        wiring.main(command)
+    assert (dest / "0.json").is_file() and not (dest / "manifest.json").exists()
+    store = agent.conversation_store
+    published = archive.display_archive_dir(root / "display_archives", first["archive_id"]) / "manifest.json"
+    identity = published.stat().st_ino
+    assert archive._read_legacy(store, first["archive_id"], thread.thread_id, 0)[1][0]["text"] == "第一次"
+    assert wiring.main(command) == 0
+    assert published.stat().st_ino == identity and day.read_bytes() == before
+    assert archive._read_legacy(store, second["archive_id"], thread.thread_id, 0)[1][0]["text"] == "新内容"
