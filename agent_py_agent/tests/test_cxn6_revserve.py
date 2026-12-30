@@ -472,3 +472,46 @@ def _missing_cards(paths, owners):
         cards.append(Path(link.task_path) / "work/task.yaml")
     assert not any(card.exists() for card in cards)
     return cards
+
+
+@pytest.mark.parametrize("n", [1, 10])
+def test_handoff_one_stat_per_present_card(tmp_path, monkeypatch, n):
+    from agent_py_agent.agent.common import nofollow_fs as fs
+    from agent_py_agent.agent.user_space.run_workspace import export_task_cards
+
+    paths, owners = _activated_owners(tmp_path, monkeypatch)
+    cards = _missing_cards(paths, owners)
+    for channel, owner in paths.items():
+        for i in range(1, n):
+            _, _, link, _, _ = _first_run(owner, channel, owners[channel], f"count-{i}-{channel}")
+            cards.append(Path(link.task_path) / "work/task.yaml")
+    checks = []
+
+    def export():
+        return sum(export_task_cards(owner.owner_home_dir, lambda: checks.append(1)) for owner in paths.values())
+
+    assert export() == len(checks) == 2 * n
+    walk, directory = fs._walk_snapshot_chain, fs.open_directory_beneath
+    visits = []
+
+    def snapshot(root, parts, expected):
+        if parts[-1] == "task.yaml":
+            visits.append(parts)
+        return walk(root, parts, expected)
+
+    def opened(root, parts, **options):
+        if parts and parts[-1] == "work":
+            visits.append((*parts, "task.yaml"))
+        return directory(root, parts, **options)
+
+    monkeypatch.setattr(fs, "_walk_snapshot_chain", snapshot)
+    monkeypatch.setattr(fs, "open_directory_beneath", opened)
+    assert export() == 0 and len(checks) == 2 * n
+    assert len(visits) == 2 * n
+    cards[0].unlink()
+    assert export() == 1 and len(checks) == 2 * n + 1 and cards[0].is_file()
+    cards[1].unlink()
+    cards[1].symlink_to(cards[0])
+    with pytest.raises(fs.NoFollowPathError):
+        export()
+    assert cards[1].is_symlink() and len(checks) == 2 * n + 1

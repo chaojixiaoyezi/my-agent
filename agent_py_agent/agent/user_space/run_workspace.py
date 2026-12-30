@@ -544,6 +544,18 @@ def _task_card_text(identity: dict) -> str:
                    for field in fields)
 
 
+def _missing_task_card(owner, card):
+    from ..common import nofollow_fs as fs
+
+    if os.name == "nt":
+        return fs.inspect_file_snapshot_beneath(owner, card) is None
+    try:
+        fs.stat_regular_file_beneath(owner, card)
+    except FileNotFoundError:  # absent: 只有工作区身份原件齐备才会补卡。
+        return True
+    return False
+
+
 def export_task_cards(owner: Path, check: Callable[[], None]) -> int:
     """停服导回在整目录包放回后补旧版所需的任务卡，不改已有卡片。"""
     from ..common import nofollow_fs as fs
@@ -562,10 +574,7 @@ def export_task_cards(owner: Path, check: Callable[[], None]) -> int:
                 continue
             parts = ("runs", day, key, "work")
             card = (*parts, "task.yaml")
-            try:
-                if fs.inspect_file_snapshot_beneath(owner, card) is not None:
-                    continue
-            except FileNotFoundError:  # absent: 首绑在创建 work 前退出，保留原预约。
+            if not _missing_task_card(owner, card):
                 continue
             work = owner.joinpath(*parts)
             ws = _activation_identity(work / "run_workspace.json")
