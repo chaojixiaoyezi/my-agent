@@ -863,8 +863,13 @@ def maintain_owner_tool_outputs_lane(request) -> dict:
                     eligible.append(item)
     _pin_error_rows(pin_errors, errors)
     if eligible:
-        result = request.run_write(lambda: _retire_batch(home, eligible, now=request.now,
-                                                        days=days, budget=budget, min_items=1))
+        result = request.run_write(lambda: (
+            _retire_batch(home, eligible, now=request.now, days=days, budget=budget, min_items=1)
+            if pins.still_current() else
+            {'decided': set(), 'deleted_items': 0, 'freed_bytes': 0, 'skipped': {'pin_scan_pending': len(eligible)}, 'errors': []}
+        ))
+        if 'pin_scan_pending' in result['skipped']:
+            receipt['deferred_reason'] = ReferencePinScanPending.code
         decided.update(result['decided'])
         for key in ('deleted_items', 'freed_bytes'):
             receipt[key] = result[key]
