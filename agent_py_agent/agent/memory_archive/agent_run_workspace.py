@@ -333,11 +333,17 @@ def _write_agent_yaml_if_missing(root: Path, parts: tuple[str, ...], task: Any, 
     if nofollow_fs.regular_file_exists_beneath(root, parts):
         return
     content = (
-        f'version: 1\nrun_id: "{_yaml_quote(str(getattr(task, "id", "")))}"\nroot_task_id: "{_yaml_quote(task_id)}"\n'
-        f'parent_run_id: "{_yaml_quote(str(getattr(task, "parent_id", "")))}"\nagent_name: "{_yaml_quote(str(getattr(task, "agent_name", "")))}"\n'
-        f'role: "{_yaml_quote(str(getattr(task, "role", "")))}"\nowner: "{_yaml_quote(str(getattr(task, "owner", "")))}"\n'
-        f"depth: {int(getattr(task, 'depth', 0) or 0)}\ncreated_at: {float(getattr(task, 'created_at', 0.0) or now)}\n"
-        "visibility: task-local\nmemory_scope: run_workspace\n"
+        "version: 1\n"
+        f'run_id: "{_yaml_quote(str(getattr(task, "id", "")))}"\n'
+        f'root_task_id: "{_yaml_quote(task_id)}"\n'
+        f'parent_run_id: "{_yaml_quote(str(getattr(task, "parent_id", "")))}"\n'
+        f'agent_name: "{_yaml_quote(str(getattr(task, "agent_name", "")))}"\n'
+        f'role: "{_yaml_quote(str(getattr(task, "role", "")))}"\n'
+        f'owner: "{_yaml_quote(str(getattr(task, "owner", "")))}"\n'
+        f"depth: {int(getattr(task, 'depth', 0) or 0)}\n"
+        f"created_at: {float(getattr(task, 'created_at', 0.0) or now)}\n"
+        "visibility: task-local\n"
+        "memory_scope: run_workspace\n"
     )
     write_agent_run_text_nofollow(root.joinpath(*parts), content, resolved=(root, parts))
 
@@ -377,8 +383,14 @@ def _write_final_report(path: Path, task: Any, task_id: str, *, resolved: tuple[
     result = str(getattr(task, "result", ""))
     # final_report 可由代理/用户发表；宿主仅拥有缺失文件与同身份旧模板占位。
     # 正常write_file的同一宿主报告叶共用此发布锁；外部编辑不在此互斥合同内。
-    content = (f"# Final Report\n\n- task_id: {task_id}\n- run_id: {getattr(task, 'id', '')}\n"
-               f"- status: {getattr(task, 'status', '')}\n\n## Result\n\n{result or '待完成后填写'}\n")
+    content = (
+        "# Final Report\n\n"
+        f"- task_id: {task_id}\n"
+        f"- run_id: {getattr(task, 'id', '')}\n"
+        f"- status: {getattr(task, 'status', '')}\n\n"
+        "## Result\n\n"
+        f"{result or '待完成后填写'}\n"
+    )
     root, parts = resolved or resolve_agent_run_subpath(path, task_root=field_path_text(task, "task_workspace_dir"), create_home=True, for_write=True)
     if not _host_report_can_publish(root, parts, task, task_id, bool(result)):
         return
