@@ -184,7 +184,7 @@ def _interactive_command(argv: Sequence[str]) -> str:
         return "gateway status"
     if remaining[:2] == ["dev", "storage"]:
         return "storage"
-    return remaining[0] if remaining[0] in {"chat", "resume", "status", "storage"} else ""
+    return remaining[0] if remaining[0] in {"chat", "resume", "status", "storage", "gateway", "update"} else ""
 
 
 # LLM: 与路由预解析共用目录别名；只给无命令启动补chat，保留顶层显式目录字段与位置。
@@ -265,27 +265,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             except SystemExit as exc:
                 return int(exc.code or 0)
 
-        # BIZ-010: Help and version flags must succeed without loading external config.
-        if _is_help_or_version_invocation(effective_argv):
-            parser = build_parser(None)
-            try:
-                args = parser.parse_args(effective_argv)
-                return args.func(args)
-            except SystemExit as exc:
-                return int(exc.code or 0)
+        # 帮助及沙箱内的停服操作不能依赖可读配置。内置路由只解析一次，允许继续才注册扩展。
+        help_only = _is_help_or_version_invocation(effective_argv)
+        preflight = False
+        if not help_only and interactive_command in {"gateway", "update"}:
+            from .gateway_host_guard import in_agent_command
 
-        from ..agent.extensions import load_extension_registry
-        from ..agent.settings import load_config
-
-        bootstrap = argparse.ArgumentParser(add_help=False)
-        bootstrap.add_argument("--config", default=str(default_config_path()))
-        bootstrap_args, _ = bootstrap.parse_known_args(effective_argv)
-        config = load_config(bootstrap_args.config)
-        extension_registry = load_extension_registry(config.extension_plugins)
-        parser = build_parser(extension_registry)
+            preflight = in_agent_command()
+        extensions = None
+        if not (help_only or preflight):
+            bootstrap = argparse.ArgumentParser(add_help=False)
+            bootstrap.add_argument("--config", default=str(default_config_path()))
+            bootstrap_args, _ = bootstrap.parse_known_args(effective_argv)
+            extensions = _configured_extensions(bootstrap_args.config)
+        parser = build_parser(extensions)
         try:
             args = parser.parse_args(effective_argv)
+            if help_only:
+                return args.func(args)
         except SystemExit as exc:
             return int(exc.code or 0)
-        args.app_scrollback = not bool(getattr(args, "plain", False))
+        if preflight and not ((args.command == "gateway" and args.gateway_command in {"start", "stop", "restart"})
+                              or (args.command == "update" and args.package and not args.check)):
+            subparsers = CanonicalCommandRegistrar(parser)
+            subparsers.begin_extensions()
+            _configured_extensions(args.config).register_cli_commands(subparsers)
+        args.app_scrollback = not bool(args.plain)
         return args.func(args)
+
+
+def _configured_extensions(path):
+    from ..agent.extensions import load_extension_registry
+    from ..agent.settings import load_config
+
+    return load_extension_registry(load_config(path).extension_plugins)

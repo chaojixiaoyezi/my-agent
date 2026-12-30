@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from ..common.cancellation import cancellation_requested
 from ..common.json_io import append_private_text
-from ..common.process_spawn import spawn_popen
+from ..common.process_spawn import AGENT_COMMAND_ENV, spawn_popen
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
     global_subprocess_admission,
@@ -161,6 +161,8 @@ def _run_subprocess_with_budget(
             try:
                 if lease.state == "active" and timeout_seconds > 0 and deadline <= time.monotonic():
                     raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
+                env = scrub_subprocess_env(dict(os.environ), host_credential_env_names=host_credential_env_names)
+                env[AGENT_COMMAND_ENV] = "1"
                 process = spawn_popen(
                     decision.argv,
                     cwd=decision.cwd,
@@ -168,7 +170,7 @@ def _run_subprocess_with_budget(
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=False,
-                    env=scrub_subprocess_env(dict(os.environ), host_credential_env_names=host_credential_env_names),
+                    env=env,
                     start_new_session=os.name != "nt",
                     creationflags=(
                         getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)

@@ -8,7 +8,13 @@ import sys
 import time
 from pathlib import Path
 
-from ..agent.common.process_spawn import spawn_popen
+from ..agent.common.process_spawn import (
+    AGENT_COMMAND_ENV,
+    RUNNER_SUBPROCESS_ENV,
+    TOOL_DEADLINE_MARGIN_SECONDS_ENV,
+    TOOL_DEADLINE_UNIX_ENV,
+    spawn_popen,
+)
 from ..agent.gateway_parts import daemon_control, daemon_metadata
 from ..agent.gateway_parts.daemon_control import (
     build_process_identity,
@@ -42,6 +48,7 @@ from ..agent.gateway_parts.status_rendering import (
 from .common import ROOT
 from .common import make_agent as make_agent
 from .common import make_lightweight_cli_agent_context as make_lightweight_cli_agent_context
+from .gateway_host_guard import HOSTING_GATEWAY_PID_ENV, refuse_gateway_command
 from .gateway_host_guard import refuse_stopping_hosting_gateway as refuse_stopping_hosting_gateway
 from .models import GatewayStartOptions
 
@@ -117,10 +124,15 @@ def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
         apply_gateway_allocator_defaults,
         strip_free_threaded_tracemalloc,
     )
+    from ..agent.io.bounded_process_log import BOUNDED_STDIO_LIMIT_ENV, BOUNDED_STDIO_PATH_ENV
+    from ..agent.path_access_policy import HOST_STATE_READ_ONLY_ENV
 
     creationflags, start_new_session = _gateway_popen_options()
     environment = strip_free_threaded_tracemalloc(
         {**os.environ, "PYTHONSAFEPATH": "1", "MY_AGENT_DAEMON_LOG_PATH": str(paths.log)})
+    for name in (AGENT_COMMAND_ENV, HOST_STATE_READ_ONLY_ENV, HOSTING_GATEWAY_PID_ENV, RUNNER_SUBPROCESS_ENV,
+                 TOOL_DEADLINE_UNIX_ENV, TOOL_DEADLINE_MARGIN_SECONDS_ENV, BOUNDED_STDIO_PATH_ENV, BOUNDED_STDIO_LIMIT_ENV):
+        environment.pop(name, None)
     apply_gateway_allocator_defaults(environment)
     with paths.log.open("ab") as log_file:
         return spawn_popen(
@@ -136,7 +148,7 @@ def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
 
 
 def _write_gateway_start_files(paths, *, pid: int, command: list[str], spawned_at: float) -> None:
-    seed_gateway_pid_record(paths.pid, build_process_identity(pid), command, spawned_at)
+    seed_gateway_pid_record(paths.pid, build_process_identity(pid, gateway=True), command, spawned_at)
 
 
 def _wait_for_gateway_start_ready(paths: GatewayPaths, process, *, timeout: float, spawned_at: float = 0.0,
@@ -223,6 +235,8 @@ def run_gateway_start(args, cli) -> int:
     """轻命令与宿主内重启共用原启动顺序；宿主仍提供自己的依赖和进程观察。"""
     from .common import frozen_gateway_arguments
 
+    if refuse_gateway_command():
+        return 2
     args = frozen_gateway_arguments(args)
     agent = cli.make_lightweight_cli_agent_context(args, factory=cli.make_agent)
     paths = cli.gateway_paths(agent)
@@ -273,7 +287,7 @@ def run_gateway_start(args, cli) -> int:
         if not existing:
             spawned_at = time.time()
             process = cli._spawn_gateway_process(paths, command, cwd=ROOT.parent)
-            publish(daemon_control.gateway_seed_record(build_process_identity(process.pid), command, spawned_at))
+            publish(daemon_control.gateway_seed_record(build_process_identity(process.pid, gateway=True), command, spawned_at))
     if existing:
         return existing_gateway(existing["pid"], existing)
     return _await_start(cli, agent, paths, requested, process.pid, process, spawned_at)

@@ -26,10 +26,12 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from weakref import WeakSet, WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
+from ..common.config_paths import DEFAULT_CONFIG, default_config_path
 from ..common.process_spawn import spawn_run
-from ..common.step_looks import after_external_change
+from ..common.step_looks import after_external_change, once, step_real_directory
 from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from ..common.subprocess_supervision import pidfd_signal_verified, pidfd_supported
+from .active_service_guard import registered_gateways
 from .process_scope import ProcessAccessScope
 from .process_session_records import (
     MANAGED_PROCESS_SESSION_SCHEMAS,
@@ -1016,6 +1018,27 @@ def finish_foreground_process(
     return proc.poll(), termination
 
 
+def _configured_gateway_root(path: Path) -> Path:
+    from ..settings import load_config
+    from ..settings.defaults import default_agent_config
+    from ..user_space.runtime_paths import runtime_paths_for_config
+
+    config = default_agent_config() if path == DEFAULT_CONFIG else load_config(path)
+    return step_real_directory(runtime_paths_for_config(config)["gateway_workspace"])
+
+
+def gateway_signal_exclusions() -> tuple[dict[int, bool], set[int]]:
+    """只共享本步的目录解析，每次发信号前重读两份登记。"""
+    # measured: 12-29 实跑独立会话的网关仍被父进程清理命中两次，守护进程日志与登记同目录。
+    log = os.environ.get("MY_AGENT_DAEMON_LOG_PATH")
+    if log:
+        root = step_real_directory(Path(log).parent)
+    else:
+        path = default_config_path()
+        root = once((_configured_gateway_root, path), lambda: _configured_gateway_root(path))
+    return registered_gateways(root)
+
+
 # LLM: 原唯一终止入口强制本次新鲜关系再核启动指纹；不消费只读TTL缓存选信号目标，未知/不匹配均不能发信号。
 # 函数用途: 确认同一实例后有界发送TERM/KILL并回收，出生观察失败返回identity_unavailable而非假冒换PID。
 def terminate_process_tree(
@@ -1036,53 +1059,64 @@ def terminate_process_tree(
       后续同号 PID 被别的进程复用也不能把它记回 unresolved(2026-09-25 CI 复现)。
     Windows:taskkill /T /F 杀整棵进程树(/T 含子进程,/F 强制)。
     """
+    def unresolved_root(method: str, count: int, token: str | None = None, *, complete: bool = False):
+        instances = ({"pid": pid, "birth_token": token},) if token else ()
+        return ProcessTerminationReceipt(method, False, None, count, (pid,),
+                                         tree_observation_complete=complete, unresolved_instances=instances)
+
     if pid <= 0:
-        return ProcessTerminationReceipt(
-            "noop", False, None, 0, tree_observation_complete=False,
-        )
-    if expected_birth_token is not None and not expected_birth_token:
-        return ProcessTerminationReceipt(
-            "identity_unavailable", False, None, 0, (pid,), tree_observation_complete=False,
-        )
-    if _IS_WINDOWS:
+        return ProcessTerminationReceipt("noop", False, None, 0, tree_observation_complete=False)
+    if expected_birth_token == "":
+        return unresolved_root("identity_unavailable", 0)
+    if _IS_WINDOWS or pid == os.getpid():
         if expected_birth_token is not None and not _same_process(pid, expected_birth_token):
-            return ProcessTerminationReceipt(
-                "identity_changed", False, None, 0, (pid,), tree_observation_complete=False,
-            )
-        return _terminate_windows_tree(pid, proc, deadline=deadline)
+            return unresolved_root("identity_changed", 0)
+        if pid == os.getpid():
+            return unresolved_root("protected_self", 0)
+        def protected(verified):
+            token = expected_birth_token or capture_process_birth_token(pid)
+            return unresolved_root("protected_gateway" if verified else "identity_unavailable",
+                                   1, token, complete=bool(token and verified))
+
+        gateways, _ = gateway_signal_exclusions()
+        if pid in gateways:
+            return protected(gateways[pid])
+        if gateways:
+            # taskkill /T 不能跳过子树。沿本次父表上溯，弹出已查边也能终止复用 PID 形成的环。
+            parents, observed = _read_ps_relation_map("ppid")
+            if not observed or not gateways.keys() <= parents.keys():
+                return unresolved_root("identity_unavailable", 1, expected_birth_token)
+            for member in gateways:
+                while member in parents:
+                    member = parents.pop(member)
+                    if member == pid:
+                        return unresolved_root("protected_gateway", 1, expected_birth_token)
+        try:
+            return _terminate_windows_tree(pid, proc, deadline=deadline)
+        # keep: TASKKILL_FAILED 整树终止未获确认，记录原错，复核后只允许使用原有的子进程句柄。
+        except (OSError, subprocess.SubprocessError) as exc:
+            _LOGGER.warning("TASKKILL_FAILED pid=%s error=%s", pid, exc)
+        if proc is not None:
+            gateways, _ = gateway_signal_exclusions()
+            if pid in gateways:
+                return protected(gateways[pid])
+            try:
+                proc.kill()
+                return unresolved_root("popen.kill", 1, expected_birth_token)
+            # keep: PROCESS_KILL_FAILED 补杀失败仍保留原代未决回执，不能据异常推断进程已退出。
+            except OSError as exc:
+                _LOGGER.warning("PROCESS_KILL_FAILED pid=%s error=%s", pid, exc)
+        return unresolved_root("taskkill/T/F", 1, expected_birth_token)
     snapshot, complete = _fresh_process_tree_snapshot(pid)
     if expected_birth_token is not None:
         if not snapshot.get(pid):
-            return ProcessTerminationReceipt(
-                "identity_unavailable",
-                False,
-                None,
-                len(snapshot),
-                (pid,),
-                tree_observation_complete=False,
-                unresolved_instances=({"pid": pid, "birth_token": expected_birth_token},),
-            )
+            return unresolved_root("identity_unavailable", len(snapshot), expected_birth_token)
         try:
             same = _birth_token_matches(pid, expected_birth_token, snapshot[pid])
         except (OSError, subprocess.TimeoutExpired, ValueError):
-            return ProcessTerminationReceipt(
-                "identity_unavailable",
-                False,
-                None,
-                len(snapshot),
-                (pid,),
-                tree_observation_complete=False,
-                unresolved_instances=({"pid": pid, "birth_token": expected_birth_token},),
-            )
+            return unresolved_root("identity_unavailable", len(snapshot), expected_birth_token)
         if not same:
-            return ProcessTerminationReceipt(
-                "identity_changed",
-                False,
-                None,
-                len(snapshot),
-                (pid,),
-                tree_observation_complete=False,
-            )
+            return unresolved_root("identity_changed", len(snapshot))
     if deadline is None and not complete and snapshot.get(pid) and _same_process(pid, snapshot[pid]):
         for _ in range(2):
             time.sleep(0.01)
@@ -1098,6 +1132,8 @@ def terminate_process_tree(
     # 但那已经是另一个实例；只有快照里同 PID 换了出生标识（根的新后代）才重新纳入核对。
     terminated: set[int] = set()
     signalled = _signal_process_snapshot(snapshot, signal.SIGTERM)
+    if isinstance(signalled, str):
+        return unresolved_root(signalled, 1, snapshot[pid], complete=signalled == "protected_gateway")
     grace = _KILL_GRACE_SECONDS if grace_seconds is None else max(0.0, grace_seconds)
     if deadline is not None:
         grace = min(grace, max(0.0, (deadline - time.monotonic()) / 2))
@@ -1109,8 +1145,11 @@ def terminate_process_tree(
                 current, current_complete = _fresh_process_tree_snapshot(pid)
                 _merge_tree_snapshot(snapshot, current, terminated)
                 complete = complete and current_complete
-            _signal_process_snapshot(snapshot, getattr(signal, "SIGKILL", signal.SIGTERM))
-            method = "SIGTERM->SIGKILL"
+            escalated = _signal_process_snapshot(snapshot, signal.SIGKILL)
+            if isinstance(escalated, str):
+                return unresolved_root(method, 1, snapshot[pid], complete=escalated == "protected_gateway")
+            if escalated:
+                method = "SIGTERM->SIGKILL"
     if proc is not None:
         try:
             proc.wait(timeout=2 if deadline is None else min(2, max(0, deadline - time.monotonic())))
@@ -1120,69 +1159,37 @@ def terminate_process_tree(
     if deadline is not None:
         final_grace = min(final_grace, max(0, deadline - time.monotonic()))
     _wait_process_snapshot_gone(snapshot, proc, final_grace, terminated)
-    unresolved_pairs = tuple(
-        (member, token) for member, token in snapshot.items()
-        if member not in terminated and not _process_instance_terminated(member, token)
+    unresolved = {member: token for member, token in snapshot.items()
+                  if member not in terminated and not _process_instance_terminated(member, token)}
+    instances = tuple({"pid": member, "birth_token": token} for member, token in unresolved.items() if token)
+    # 有存活成员缺出生标识时，后续不能按裸 PID 核销。
+    complete = bool(complete) and len(instances) == len(unresolved)
+    code = proc.poll() if proc is not None else None
+    confirmed = complete and not unresolved and (proc is None or code is not None)
+    return ProcessTerminationReceipt(method, confirmed, code, len(snapshot), tuple(unresolved),
+                                     tree_observation_complete=complete, unresolved_instances=instances)
+
+
+def _terminate_windows_tree(pid: int, proc: subprocess.Popen | None, *, deadline: float | None) -> ProcessTerminationReceipt:
+    """仅在 taskkill 成功且直接子进程已回收时确认。"""
+    result = spawn_run(
+        ["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True,
+        timeout=10 if deadline is None else min(10, max(0, deadline - time.monotonic())),
     )
-    unresolved = tuple(member for member, _token in unresolved_pairs)
-    unresolved_instances = tuple(
-        {"pid": member, "birth_token": token}
-        for member, token in unresolved_pairs
-        if token
-    )
-    # 若仍有存活后代缺失出生标识，则本次树观察不能视为具备可跨重试核销的完整证明。
-    observation_complete = bool(complete) and all(bool(token) for _member, token in unresolved_pairs)
-    return_code = proc.poll() if proc is not None else None
-    confirmed = observation_complete and not unresolved and (proc is None or return_code is not None)
-    return ProcessTerminationReceipt(
-        method,
-        confirmed,
-        return_code,
-        len(snapshot),
-        unresolved,
-        tree_observation_complete=observation_complete,
-        unresolved_instances=unresolved_instances,
-    )
+    timeout = 2 if deadline is None else min(2, max(0, deadline - time.monotonic()))
+    code = proc.wait(timeout=timeout) if proc is not None else None
+    confirmed = result.returncode == 0 and code is not None
+    return ProcessTerminationReceipt("taskkill/T/F", confirmed, code, 1, () if confirmed else (pid,),
+                                     tree_observation_complete=confirmed)
 
 
-# LLM: Windows 仅在 taskkill /T /F 成功且直接子进程已回收时确认；单独 Popen.kill 不能证明后代退出。
-# 函数用途: 调用系统进程树终止工具并核对返回码，失败时尽力终止直接子进程但保留未确认结果。
-def _terminate_windows_tree(
-    pid: int, proc: subprocess.Popen | None, *, deadline: float | None = None
-) -> ProcessTerminationReceipt:
-    try:
-        result = spawn_run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            text=True,
-            timeout=10 if deadline is None else min(10, max(0, deadline - time.monotonic())),
-        )
-        if proc is not None:
-            proc.wait(timeout=2 if deadline is None else min(2, max(0, deadline - time.monotonic())))
-        code = proc.poll() if proc is not None else None
-        confirmed = result.returncode == 0 and proc is not None and code is not None
-        return ProcessTerminationReceipt(
-            "taskkill/T/F",
-            confirmed,
-            code,
-            1,
-            () if confirmed else (pid,),
-            tree_observation_complete=confirmed,
-        )
-    except (OSError, subprocess.SubprocessError):
-        _safe_popen_kill(proc)
-        return ProcessTerminationReceipt(
-            "popen.kill", False, None, 1, (pid,), tree_observation_complete=False,
-        )
+class _ProcessTree(dict[int, str]):
+    """保留本轮采集到的父子关系，同组成员不一定是组长的后代。"""
 
-
-def _safe_popen_kill(proc: subprocess.Popen | None) -> None:
-    if proc is None:
-        return
-    try:
-        proc.kill()
-    except OSError:
-        pass
+    def __init__(self, root: int):
+        super().__init__()
+        self.root = root
+        self.parents: dict[int, int] = {}
 
 
 # LLM: Darwin默认限定原生父/组枚举，Linux单遍proc；其它POSIX共享观察缓存，终止仍须fresh，map替身合同不变。
@@ -1212,17 +1219,15 @@ def _process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
     for child, parent in parents.items():
         children.setdefault(parent, []).append(child)
     complete = complete and group_complete
-    ordered: list[int] = []
+    snapshot = _ProcessTree(root_pid)
     pending = [root_pid, *group_members]
-    seen: set[int] = set()
     while pending:
         current = pending.pop()
-        if current <= 0 or current in seen:
+        if current <= 0 or current in snapshot:
             continue
-        seen.add(current)
-        ordered.append(current)
+        snapshot[current] = capture_process_birth_token(current)
+        snapshot.parents[current] = parents.get(current, 0)
         pending.extend(children.get(current, ()))
-    snapshot = {current: capture_process_birth_token(current) for current in ordered}
     complete = complete and all(token or _process_instance_terminated(pid, "") for pid, token in snapshot.items())
     return snapshot, complete
 
@@ -1345,7 +1350,7 @@ def _darwin_process_tree_snapshot(root_pid: int, *, deadline: float | None = Non
         except (OSError, subprocess.SubprocessError, ValueError):
             return False
 
-    snapshot: dict[int, str] = {}
+    snapshot = _ProcessTree(root_pid)
     pending = [(root_pid, 0, root_birth)]
     queued = {root_pid}
     seen: set[int] = set()
@@ -1408,6 +1413,7 @@ def _darwin_process_tree_snapshot(root_pid: int, *, deadline: float | None = Non
                 complete = False
                 continue
             snapshot[pid] = token
+            snapshot.parents[pid] = row.prefix[4]
             children, observed = native._darwin_members(6, pid)
             complete = complete and observed
             after = info(pid)
@@ -1541,9 +1547,13 @@ def _ps_relation_map(relation: str) -> tuple[dict[int, int], bool]:
 # LLM: 采集失败与坏行保留不完整，不把旧缓存补成成功；关闭stdin并仅为子进程固定C环境。
 # 函数用途: 保留原ps父/组表命令和各自空表完整性合同，集中解析一次观察。
 def _read_ps_relation_map(relation: str) -> tuple[dict[int, int], bool]:
+    argv = ["ps", "-axo", f"pid=,{relation}="]
+    if os.name == "nt":
+        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }']
     try:
         completed = spawn_run(
-            ["ps", "-axo", f"pid=,{relation}="], stdin=subprocess.DEVNULL,
+            argv, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=1, check=False,
             env={**os.environ, "LC_ALL": "C"},
         )
@@ -1915,7 +1925,17 @@ def settle_owned_posix_orphan_group(process: subprocess.Popen, deadline: float) 
                 pinned_group = os.getpgid(group)
             if pinned_group != group or group == os.getpgrp():
                 return False, True
-            os.killpg(group, signal.SIGKILL)
+            if group in gateway_signal_exclusions()[1]:
+                members, complete = _fresh_process_tree_snapshot(group)
+                if not complete:
+                    return False, True
+                for pid in tuple(members):
+                    if pid == group or os.getpgid(pid) != group:
+                        del members[pid]
+                _signal_process_snapshot(members, signal.SIGKILL)
+                live = not _wait_process_snapshot_gone(members, None, max(0, deadline - time.monotonic()))
+            else:
+                os.killpg(group, signal.SIGKILL)
         except PermissionError:
             # 没有可发信号的成员与权限不足均由后续活成员观察区分。
             pass
@@ -2172,8 +2192,8 @@ def _verify_birth_token_for_signal(pid: int, expected_birth_token: str) -> bool 
 #   Linux 支持 pidfd 时对带出生令牌的成员优先走 pidfd_open -> 出生核验 -> pidfd_send_signal -> close，
 #   身份不匹配或不可核验绝不发信号也不回退 os.kill；macOS/Windows 与旧核保持既有已核验路径。
 # 函数用途: 向仍存活的快照后代发送组和单PID信号，不给已退出的僵尸进程发信号。
-def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
-    """先信号各独立进程组，再逐个信号后代；绝不碰调用者自己的进程组。"""
+def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool | str:
+    """根被排除时返回原因，其余返回是否发出信号。每轮都先排除新登记的网关及其后代。"""
     own_pid = os.getpid()
     try:
         own_pgid = os.getpgrp()
@@ -2181,16 +2201,34 @@ def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
         own_pgid = -1
     live = [(pid, token) for pid, token in snapshot.items()
             if pid != own_pid and _same_process(pid, token) and not _process_is_zombie(pid)]
+    if not live:
+        return False
+    # 命令超时时启动者可能还在，已 setsid 的网关仍是后代。同组的其他成员也不能授权整组信号。
+    gateways, gateway_groups = gateway_signal_exclusions()
+    protected = list(gateways.keys() & snapshot.keys())
+    if protected:
+        children: dict[int, list[int]] = {}
+        if isinstance(snapshot, _ProcessTree):
+            if snapshot.root in gateways:
+                return "protected_gateway" if gateways[snapshot.root] else "identity_unavailable"
+            for child, parent in snapshot.parents.items():
+                children.setdefault(parent, []).append(child)
+        while protected:
+            member = protected.pop()
+            if snapshot.pop(member, None) is not None:
+                protected.extend(children.get(member, ()))
     groups: set[int] = set()
     for pid, _token in live:
         try:
             pgid = os.getpgid(pid)
         except (ProcessLookupError, PermissionError, OSError):
             continue
-        if pgid > 0 and pgid != own_pgid:
+        if pid not in snapshot:
+            gateway_groups.add(pgid)
+        elif pgid > 0 and pgid != own_pgid:
             groups.add(pgid)
     sent = False
-    for pgid in groups:
+    for pgid in groups - gateway_groups:
         try:
             os.killpg(pgid, signum)
             sent = True
@@ -2198,6 +2236,8 @@ def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
             continue
     use_pidfd = pidfd_supported()
     for pid, token in reversed(live):
+        if pid not in snapshot:
+            continue
         if use_pidfd and token:
             outcome = pidfd_signal_verified(
                 pid,
@@ -2223,6 +2263,8 @@ def _signal_process_snapshot(snapshot: dict[int, str], signum: int) -> bool:
 # LLM: 合并先按共同匹配入口排除单纯locale变化；明确变代或观察未知都重新核对，不能保留不适用的旧退出证明。
 # 函数用途: 合并补充后代快照，兼容旧语言指纹而不把未知实例误记成已经终止。
 def _merge_tree_snapshot(snapshot: dict[int, str], current: dict[int, str], terminated: set[int]) -> None:
+    if isinstance(snapshot, _ProcessTree) and isinstance(current, _ProcessTree):
+        snapshot.parents.update(current.parents)
     for member, token in current.items():
         try:
             same = _birth_token_matches(member, snapshot.get(member, ""), token)

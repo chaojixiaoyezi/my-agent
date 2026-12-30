@@ -27,7 +27,7 @@ from ..common.nofollow_fs import (
     open_private_lock_beneath_tightened,
     split_existing_anchor,
 )
-from ..common.process_identity import linux_process_exited
+from ..common.process_identity import _darwin_info, linux_process_exited, process_birth
 from ..common.process_spawn import spawn_run
 
 try:
@@ -61,33 +61,12 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_reset_process_start_lock_after_fork)
 
 
-# LLM: libproc 固定136字节结构；只用出生秒/微秒给旧 ps 字符串缓存分代，不替换其磁盘格式。
-# 类用途: 接收 Darwin 内核进程资料的固定布局。
-class _DarwinProcBSDInfo(ctypes.Structure):
-    _fields_ = [("prefix", ctypes.c_uint32 * 12), ("comm", ctypes.c_char * 16),
-                ("name", ctypes.c_char * 32), ("scope", ctypes.c_uint32 * 6),
-                ("start_sec", ctypes.c_uint64), ("start_usec", ctypes.c_uint64)]
-
-
-# ESRCH 与不可观察分开，缺少权限不能证明进程已经退出。
-# 函数用途: 原生读取 Darwin 出生代次，已消失抛 ProcessLookupError，其余失败返回未知。
 def _darwin_proc_birth_token(pid: int) -> str | None:
-    try:
-        query = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidinfo
-        query.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
-        query.restype = ctypes.c_int
-        info = _DarwinProcBSDInfo()
-        ctypes.set_errno(0)
-        count = query(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
-        if count <= 0 and ctypes.get_errno() == errno.ESRCH:
-            raise ProcessLookupError(errno.ESRCH, "process disappeared")
-        if count != ctypes.sizeof(info) or not info.start_sec:
-            return None
-        return f"{info.start_sec}:{info.start_usec:06d}"
-    except ProcessLookupError:
-        raise
-    except (OSError, AttributeError, OverflowError):
-        return None
+    """复用进程树的 libproc 观察，只有 ESRCH 表示原 PID 消失。"""
+    info, error = _darwin_info(pid)
+    if error == errno.ESRCH:
+        raise ProcessLookupError(error, "process disappeared")
+    return f"{info.start_sec}:{info.start_usec:06d}" if info is not None and info.start_sec else None
 
 
 # macOS 以同一内核时刻生成旧本地化指纹；其它无 proc 的 POSIX 平台保留原查询。
@@ -163,7 +142,19 @@ def _get_process_start_time(pid: int) -> int | str | None:
     返回原 lstart 字符串（macOS 直接读取内核）。无法观测时返回 None。
     """
     if sys.platform == "win32":
-        return None
+        from ..common.heartbeat import _windows_process_api
+
+        kernel = _windows_process_api()
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            created, exited, system, user = (ctypes.c_uint64() for _ in range(4))
+            ok = kernel.GetProcessTimes(ctypes.c_void_p(handle), ctypes.byref(created), ctypes.byref(exited),
+                                        ctypes.byref(system), ctypes.byref(user))
+            return created.value if ok else None
+        finally:
+            kernel.CloseHandle(handle)
     if sys.platform == "darwin":
         with _PROCESS_START_CACHE_LOCK:
             return _darwin_start_time(int(pid))
@@ -241,12 +232,13 @@ def _process_start_observation(pid: int, recorded_start: object = None) -> int |
 
 # LLM: host_id/pid/start_time仍为原唯一身份；新记录沿用单进程观测，不造新字段/账本或补权限。
 # 函数用途: 用原同源出生观测生产进程身份，不启动外部探针。
-def build_process_identity(pid: int | None = None) -> dict[str, object]:
+def build_process_identity(pid: int | None = None, *, gateway: bool = False) -> dict[str, object]:
     process_id = os.getpid() if pid is None else int(pid)
     return {
         "host_id": process_host_id(),
         "pid": process_id,
-        "start_time": _process_start_observation(process_id),
+        # 网关跨启动者与清理进程，Darwin 使用旧版也能读的内核微秒值，避开时区差异。
+        "start_time": process_birth(process_id) if gateway and sys.platform == "darwin" else _process_start_observation(process_id),
     }
 
 

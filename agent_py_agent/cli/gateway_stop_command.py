@@ -26,6 +26,7 @@ from ..agent.gateway_parts.process_control import (
 from ..agent.gateway_parts.status_rendering import render_drain_progress
 from .common import make_agent as make_agent
 from .common import make_lightweight_cli_agent_context as make_lightweight_cli_agent_context
+from .gateway_host_guard import refuse_gateway_command
 from .gateway_host_guard import refuse_stopping_hosting_gateway as refuse_stopping_hosting_gateway
 
 # 普通停机从开始解析到确认原实例退出共用的最长时间，单位：秒。
@@ -69,6 +70,8 @@ def _retiring_identity(paths, registration):
 
 def run_gateway_stop(args, cli, *, handover=None) -> int:
     """轻入口和原宿主内的 restart 使用同一停机实现，依赖由各自入口提供。"""
+    if refuse_gateway_command():
+        return 2
     entered = getattr(args, "_gateway_stop_started_at", None)
     started_at = entered if type(entered) in (int, float) else cli.time.monotonic()
     if handover is None and any(getattr(args, key, False) is True

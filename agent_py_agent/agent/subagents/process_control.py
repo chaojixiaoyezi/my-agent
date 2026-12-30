@@ -9,6 +9,8 @@ import os
 import sys
 from dataclasses import asdict, dataclass
 
+from ..common.process_spawn import RUNNER_SUBPROCESS_ENV as RUNNER_SUBPROCESS_ENV
+
 # SIGTERM 后给进程的清理宽限。
 DEFAULT_TERMINATE_GRACE_SECONDS = 2.0
 
@@ -24,9 +26,6 @@ PROCESS_EPOCH = f"{os.getpid()}-{os.urandom(6).hex()}"
 # 记录的 runner 会话如实标 in_process=False——epoch 换代回收【只适用 in-process runner】(它随
 # 记录它的网关进程存亡);独立子进程 runner 不随网关重启死,仍走原 pid-liveness(保留 GC 抖动
 # 豁免),不被换代误杀。in-process 线程跑在网关进程、无此环境变量,如实标 in_process=True。
-RUNNER_SUBPROCESS_ENV = "MY_AGENT_RUNNER_SUBPROCESS"
-
-
 def running_in_dispatch_subprocess() -> bool:
     """当前进程是否是后台派工子进程(而非网关主进程内的 in-process runner 线程)。"""
     return bool(os.environ.get(RUNNER_SUBPROCESS_ENV))
@@ -113,16 +112,8 @@ def terminate_pid_with_escalation(
         return {"status": "not_alive", "pid": pid}
     from ..tooling.process_registry import terminate_process_tree
 
-    if expected_birth_token is not None:
-        receipt = terminate_process_tree(
-            pid,
-            None,
-            grace_seconds=grace_seconds,
-            expected_birth_token=expected_birth_token,
-        )
-    else:
-        receipt = terminate_process_tree(pid, None, grace_seconds=grace_seconds)
-    if receipt.method in {"identity_changed", "identity_unavailable"}:
+    receipt = terminate_process_tree(pid, None, grace_seconds=grace_seconds, expected_birth_token=expected_birth_token)
+    if receipt.method in {"identity_changed", "identity_unavailable", "protected_self", "protected_gateway"}:
         return {
             "status": receipt.method,
             "pid": pid,
