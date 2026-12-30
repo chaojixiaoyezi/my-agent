@@ -438,3 +438,23 @@ with pytest.MonkeyPatch.context() as patch, kept_files.writable_process_scope():
     _export(owner)
     assert not temp.exists() and task.stat().st_nlink == 1
     assert (task.read_bytes(), member.read_bytes()) == saved
+
+
+def _cancel(owner, run):
+    link = owner.store.tasks.update_status({"task_id": run, "status": "cancelled"})
+    assert link.status == "cancelled"
+
+
+def test_unreadable_loose_task_stops_before_shutdown(owner, capsys):
+    run, task, member, _ = _packed_monitor(owner)
+    _cancel(owner, run)
+    task.write_text(json.dumps({**json.loads(task.read_bytes()), "duration_seconds": "invalid"}))
+    before = task.read_bytes()
+    assert owner.store.tasks.load_report(run)[1]
+    capsys.readouterr()
+    code = wiring.main(["storage", "export-back", "--all", "--json"])
+    result = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert code == 1 and "fast_stop" not in owner.ctx.events, result
+    assert result["domain"] == "run_task" and result["code"] == "EXPORT_DOMAIN_RUN_SOURCE_UNREADABLE"
+    assert str(task.relative_to(owner.root)) in json.dumps(result)
+    assert task.read_bytes() == before and not member.exists()

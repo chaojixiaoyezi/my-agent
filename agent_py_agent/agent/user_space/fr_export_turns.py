@@ -204,7 +204,13 @@ def page(source, stage, cursor):
                     current = Output(key, row.stat.st_size, hashlib.sha256(row.content).hexdigest(), row.stat.st_mtime_ns)
                     if current != output:
                         before = _object(source, key, journal.read_segment(store, key, revision)[0])
+                        from ..conversation.models import ThreadTaskLink
+
                         after_link = _object(source, key, row.content)
+                        try:
+                            ThreadTaskLink.from_dict(after_link)
+                        except (ValueError, TypeError, OverflowError) as exc:
+                            raise journal.Refusal('RUN_SOURCE_UNREADABLE', name, relative=key) from exc
                         if any(after_link.get(k) != before.get(k) for k in ('task_id', 'thread_id', 'created_at', 'pack_origin')):
                             raise journal.Refusal('CONFLICT', name, relative=key)
                         return Page((current,), key, already_present=True)
