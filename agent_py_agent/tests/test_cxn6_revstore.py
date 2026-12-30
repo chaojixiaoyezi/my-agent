@@ -757,3 +757,50 @@ def test_relocated_private_release(tmp_path, monkeypatch, move):
         path.symlink_to(other, target_is_directory=True)
         with pytest.raises(ValueError):
             layout.stamp()
+
+
+@pytest.mark.parametrize("count", [1, 10])
+def test_late_task_inventory_reads_each_frame_once(owner, monkeypatch, count):
+    from agent_py_agent.agent.user_space import fr_export, fr_export_state
+    from agent_py_agent.cli import storage_export
+
+    ids = [monitor._run(owner, n) for n in range(count)]
+    for task in ids:
+        monitor._strip_mark(owner, task, days=31)
+    _pack_tasks(owner, time.time() + 7200)
+    for task in ids:
+        assert not owner.store.storage.task_path(task).exists()
+        _cancel(owner, task)
+
+    inventory, segment, pread = fr_export.inventory, fr_export_state.read_segment, os.pread
+    measured = []
+
+    def measure(source, *args, **kwargs):
+        if source.watermark.domain != "run_task":
+            return inventory(source, *args, **kwargs)
+        calls = []
+        measured.append(calls)
+
+        def count_frame(store, key, revision, **options):
+            if store.stream != task_record_pack.TASK_RECORD_STREAM:
+                return segment(store, key, revision, **options)
+            def read(*values):
+                calls.append((key, "plan" in options))
+                return pread(*values)
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "pread", read)
+                return segment(store, key, revision, **options)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(fr_export_state, "read_segment", count_frame)
+            return inventory(source, *args, **kwargs)
+
+    monkeypatch.setattr(fr_export, "inventory", measure)
+    scope = storage_export.package_scope(owner.ctx.prefix)
+    reason, _, _ = storage_export._capacity_check(scope, domain_errors=True)
+    assert not reason and measured
+    for calls in measured:
+        print(count, len(calls))
+        assert len({key for key, _ in calls}) == count
+        assert sum(not planning for _, planning in calls) == count
+        assert len(calls) == count * 3

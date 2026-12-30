@@ -192,7 +192,7 @@ def page(source, stage, cursor):
                     return Page(outputs, key, tuple(unit['dirs']))
         elif (name, step) in (('run_task', 1), ('run_history', 0)):
             for record, member in journal.task_pairs(db, source.root, mark.owner, after):
-                key, revision, store = record if name == 'run_task' else member
+                key, revision, store = record[:3] if name == 'run_task' else member
                 output = _output(source, store, key, revision)
                 if name == 'run_task' and (info := step_looks.entry(source.root / key)) is not None:
                     if info.st_nlink == 2:
@@ -206,7 +206,7 @@ def page(source, stage, cursor):
                         return Page((output,), key)
                     current = Output(key, row.stat.st_size, hashlib.sha256(row.content).hexdigest(), row.stat.st_mtime_ns)
                     if current != output:
-                        before = _object(source, key, journal.read_segment(store, key, revision)[0])
+                        before = record[3]
                         from ..conversation.models import ThreadTaskLink
 
                         after_link = _object(source, key, row.content)

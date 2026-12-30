@@ -297,7 +297,7 @@ def task_pairs(db, root, owner, after):
             if tasks.removed_member(loose, entry) and not tasks.task_record_written(path):
                 continue
             raise Refusal('CONFLICT', 'run_history', relative=member)
-        yield (key, revision, records), (member, member_rev, members)
+        yield (key, revision, records, link), (member, member_rev, members)
 
 
 def _segment_namespaces(db):
