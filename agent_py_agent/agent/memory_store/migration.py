@@ -23,7 +23,6 @@ from ..common.json_io import (
     read_capped_jsonl_snapshot_bytes_unlocked,
     read_json_object_report,
     read_jsonl_objects_report,
-    read_private_text,
     restore_private_capped_jsonl_snapshot_unlocked,
     write_private_text_file_atomic_unlocked,
 )
@@ -47,8 +46,6 @@ from .retention_models import RETENTION_SCHEMA_VERSION, MemoryRetentionPolicy
 
 write_json_file_atomic = json_io.write_private_json_file_atomic
 write_text_file_atomic = json_io.write_private_text_file_atomic
-
-_UTIME_CAN_NOFOLLOW = os.utime in os.supports_follow_symlinks
 
 MEMORY_MIGRATION_SCHEMA_VERSION = "my-agent.memory-migration.v2"
 # 迁移恢复日志：canonical 变更前落盘的 prepared 事实（owner/run、备份摘要、正式记录身份及确定性替代 ID）。
@@ -283,7 +280,7 @@ class _MigrationServiceCore:
             backup_map: dict[Path, Path | None] = {}
             try:
                 if backup_dir is None:
-                    _assert_snapshot_unchanged(snapshot)
+                    _assert_snapshot_unchanged(snapshot, self.owner_home, self.legacy_learning_dirs)
                     counters = dict(migrated_candidates=0, migrated_daily_events=0,
                                     removed_legacy_long_term=0, archived_sources=0)
                 else:
@@ -428,9 +425,8 @@ class _MigrationApplyMixin:
                     write_private_text_file_atomic_unlocked(destination, raw.decode("utf-8", "surrogateescape"), preserve_bytes=True)
                     os.utime(destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
                 else:
-                    src_fd = nofollow_fs.open_readonly_file_beneath(anchor, parts)
                     _private_backup_dirs(backup_dir, destination.parent)
-                    _copy_private_fd(src_fd, destination)
+                    _copy_private_fd(nofollow_fs.open_readonly_file_beneath(anchor, parts), destination)
             except FileNotFoundError:  # absent: 备份前目标尚未创建，记录为空以便回滚时按新建文件清理
                 mapping[source] = None
                 continue
@@ -455,7 +451,7 @@ class _MigrationApplyMixin:
     # LLM: 所有 legacy observations 一次性写 CandidateService；之后才清旧路径和正式 long-term。
     # 函数用途: 执行迁移快照并返回计数。
     def _apply_snapshot(self, snapshot: _MigrationSnapshot, backup_dir: Path) -> dict[str, int]:
-        _assert_snapshot_unchanged(snapshot)
+        _assert_snapshot_unchanged(snapshot, self.owner_home, self.legacy_learning_dirs)
         observations: list[CandidateObservation] = []
         daily_events: list[DailyMemoryEvent] = []
         archived_sources = 0
@@ -475,12 +471,12 @@ class _MigrationApplyMixin:
             observations.extend(record_observations)
             if daily_event is not None:
                 daily_events.append(daily_event)
-        observations.extend(_legacy_markdown_observations(snapshot.legacy_lesson_paths, backup_dir))
+        observations.extend(_legacy_markdown_observations(snapshot.legacy_lesson_paths, backup_dir, self.owner_home, self.legacy_learning_dirs))
         observations.extend(
             self._navigation_observations(snapshot.legacy_navigation_paths, backup_dir)
         )
 
-        _assert_snapshot_unchanged(snapshot)
+        _assert_snapshot_unchanged(snapshot, self.owner_home, self.legacy_learning_dirs)
         committed_candidates = self.candidates.observe_many(tuple(observations)) if observations else []
 
         for path in snapshot.legacy_daily_paths:
@@ -598,7 +594,7 @@ class _MigrationLegacyProjectionMixin:
             category = "lesson" if path == memory_hot else "long_term_fact"
             if not path.exists():
                 continue
-            text = read_private_text(path).strip()
+            text = _read_migration_text(self.owner_home, self.legacy_learning_dirs, path).strip()
             if not text:
                 continue
             observations.extend(
@@ -690,7 +686,7 @@ class _MigrationLegacyProjectionMixin:
     # LLM: marker 损坏必须阻断 plan/apply；缺失 marker 只是尚未迁移，不能与坏 JSON 混为一谈。
     # 函数用途: 读取 owner 迁移状态并返回结构化损坏错误。
     def _read_marker(self) -> tuple[dict[str, Any], MemoryMigrationError | None]:
-        report = read_json_object_report(self.marker_path, context="memory_migration.marker")
+        report = read_json_object_report(_AnchoredJsonSource(self.owner_home, self.marker_path), context="memory_migration.marker")
         if report.load_error is None:
             return report.payload, None
         return {}, MemoryMigrationError(
@@ -1023,22 +1019,23 @@ def _legacy_sources_at_contract_paths(
     explicit_learning_dirs: Iterable[str | Path] = (),
     checked_at: float,
 ) -> bool:
-    candidates: list[Path] = [
-        *((owner_home / name) for name in _LEGACY_SOURCE_NAMES),
-        data_dir / "learning_drafts",
-    ]
+    candidates: list[Path] = [*((owner_home / name) for name in _LEGACY_SOURCE_NAMES)]
+    if not data_dir.is_symlink():
+        candidates.append(data_dir / "learning_drafts")
     if not tasks_dir.is_symlink() and tasks_dir.is_dir():
         # 历史写入方的真实形状：<tasks>/<date>/<task>/work/<legacy-name>（迁移测试同形状）。
         for day in _task_days_changed_since(tasks_dir, checked_at):
-            for name in _LEGACY_SOURCE_NAMES:
-                candidates.extend(day.glob(f"*/work/{name}"))
+            with os.scandir(day) as tasks:
+                for task in tasks:
+                    if task.is_dir(follow_symlinks=False) and not (work := Path(task.path) / "work").is_symlink() and work.is_dir():
+                        candidates.extend(work / name for name in _LEGACY_SOURCE_NAMES)
     candidates.extend(Path(path) for path in explicit_learning_dirs)
     candidates.extend(_recorded_paths(recorded_gate_dirs))
     candidates.extend(_recorded_paths(recorded_learning_dirs))
     return any(_path_present(path) for path in candidates)
 
 
-# 函数用途: 那个时刻以后添过、删过任务的日期目录。不是普通目录的（链接等）一律照旧查。
+# 函数用途: 那个时刻以后添过、删过任务的普通日期目录；符号链接与普通文件不跟入。
 def _task_days_changed_since(tasks_dir: Path, checked_at: float) -> list[Path]:
     days = []
     with os.scandir(tasks_dir) as entries:
@@ -1048,8 +1045,7 @@ def _task_days_changed_since(tasks_dir: Path, checked_at: float) -> list[Path]:
             # absent: 这一天刚被清理掉，里面不会再有旧目录。
             except FileNotFoundError:
                 continue
-            if stat.S_ISREG(info.st_mode) or (
-                    stat.S_ISDIR(info.st_mode) and max(info.st_mtime, info.st_ctime) < checked_at):
+            if not stat.S_ISDIR(info.st_mode) or max(info.st_mtime, info.st_ctime) < checked_at:
                 continue
             days.append(Path(entry.path))
     return days
@@ -1067,7 +1063,7 @@ def _recorded_paths(value: object) -> list[Path]:
 # 函数用途: 判断一个契约位置是否仍指向遗留来源。
 def _path_present(path: Path) -> bool:
     try:
-        return path.exists() or path.is_symlink()
+        return path.is_symlink() or path.exists()
     except OSError:
         return True
 
@@ -1110,7 +1106,6 @@ def _scan_legacy_candidate_directories(
     service: object,
     state: _MigrationScanState,
 ) -> None:
-    del service
     sources = [
         *((path, "task_memory_gate") for path in state.legacy_gate_dirs),
         *((path, "learning_drafts") for path in state.learning_dirs),
@@ -1149,7 +1144,7 @@ def _scan_legacy_candidate_directories(
         count, file_errors = _count_legacy_records(files)
         state.errors.extend(file_errors)
         state.findings.append(
-            _finding(category, directory, count, "migrate_to_candidates_then_archive")
+            _finding(category, directory, count, "migrate_to_candidates_then_archive", service)
         )
 
 
@@ -1165,7 +1160,7 @@ def _scan_legacy_ops(service: object, state: _MigrationScanState) -> None:
     if legacy_count:
         state.paths.append(path)
         state.findings.append(
-            _finding("ops_candidates", path, legacy_count, "migrate_and_redact_ops")
+            _finding("ops_candidates", path, legacy_count, "migrate_and_redact_ops", service)
         )
 
 
@@ -1196,7 +1191,7 @@ def _scan_legacy_daily(service: object, state: _MigrationScanState) -> None:
             state.paths.append(path)
             state.legacy_daily_paths.append(path)
             state.findings.append(
-                _finding("legacy_daily_mirror", path, len(legacy), "convert_to_daily_v2")
+                _finding("legacy_daily_mirror", path, len(legacy), "convert_to_daily_v2", service)
             )
 
 
@@ -1253,12 +1248,7 @@ def _scan_legacy_long_term(service: object, state: _MigrationScanState) -> None:
     if state.long_term_records:
         state.paths.append(path)
         state.findings.append(
-            _finding(
-                "legacy_long_term",
-                path,
-                len(state.long_term_records),
-                "candidate_or_daily_then_remove",
-            )
+            _finding("legacy_long_term", path, len(state.long_term_records), "candidate_or_daily_then_remove", service)
         )
 
 
@@ -1267,14 +1257,14 @@ def _scan_legacy_long_term(service: object, state: _MigrationScanState) -> None:
 def _scan_legacy_lessons(service: object, state: _MigrationScanState) -> None:
     directory = Path(service.home.owner_memory_lessons_dir)
     for path in sorted(directory.glob("*.md")):
-        lesson_state, lesson_error = _lesson_file_state(path)
+        lesson_state, lesson_error = _lesson_file_state(path, service.owner_home, service.legacy_learning_dirs)
         if lesson_error is not None:
             state.errors.append(lesson_error)
         elif lesson_state == "legacy":
             state.legacy_lesson_paths.append(path)
             state.paths.append(path)
             state.findings.append(
-                _finding("legacy_lesson_markdown", path, 1, "candidate_then_archive")
+                _finding("legacy_lesson_markdown", path, 1, "candidate_then_archive", service)
             )
 
 
@@ -1297,9 +1287,7 @@ def _scan_legacy_navigation(service: object, state: _MigrationScanState) -> None
     )
     for path, category, defaults, allow_formal_hot in sources:
         text_state, text_error = _navigation_file_state(
-            path,
-            defaults=defaults,
-            allow_formal_hot=allow_formal_hot,
+            path, defaults=defaults, allow_formal_hot=allow_formal_hot, owner_home=service.owner_home, external_dirs=service.legacy_learning_dirs,
         )
         if text_error is not None:
             state.errors.append(text_error)
@@ -1307,7 +1295,7 @@ def _scan_legacy_navigation(service: object, state: _MigrationScanState) -> None
             state.legacy_navigation_paths.append(path)
             state.paths.append(path)
             state.findings.append(
-                _finding(category, path, 1, "candidate_then_reset_navigation")
+                _finding(category, path, 1, "candidate_then_reset_navigation", service)
             )
 
 
@@ -1327,13 +1315,13 @@ def _seeded_navigation_texts(service: object, seeds) -> tuple[str, str]:
 # 函数用途: 检测旧 retention policy 或记录损坏配置。
 def _scan_legacy_retention(service: object, state: _MigrationScanState) -> None:
     path = Path(service.home.owner_retention_json)
-    retention_state, retention_error = _retention_policy_state(path)
+    retention_state, retention_error = _retention_policy_state(path, service.owner_home)
     if retention_error is not None:
         state.errors.append(retention_error)
     elif retention_state == "legacy":
         state.paths.append(path)
         state.findings.append(
-            _finding("legacy_retention_policy", path, 1, "convert_to_retention_v2")
+            _finding("legacy_retention_policy", path, 1, "convert_to_retention_v2", service)
         )
 
 
@@ -1362,7 +1350,7 @@ def _finalize_migration_snapshot(
         daily_destination_paths=tuple(sorted(destinations, key=str)),
         long_term_records=state.long_term_records,
         fingerprint_paths=fingerprint_paths,
-        fingerprint=_snapshot_fingerprint(fingerprint_paths),
+        fingerprint=_snapshot_fingerprint(fingerprint_paths, service.owner_home, service.legacy_learning_dirs),
     )
 
 
@@ -1660,10 +1648,10 @@ def _daily_events_for_rewrite(path: Path, backup_dir: Path) -> list[DailyMemoryE
 
 # LLM: legacy lesson Markdown 只成为待审 lesson Candidate，正式 marker 文件必须由 PromotionService 创建。
 # 函数用途: 转换旧 lesson 文件。
-def _legacy_markdown_observations(paths: Iterable[Path], backup_dir: Path) -> list[CandidateObservation]:
+def _legacy_markdown_observations(paths: Iterable[Path], backup_dir: Path, owner_home: Path, external_dirs: Iterable[Path] = ()) -> list[CandidateObservation]:
     observations: list[CandidateObservation] = []
     for path in paths:
-        text = read_private_text(path).strip()
+        text = _read_migration_text(owner_home, external_dirs, path).strip()
         if text:
             observations.extend(
                 _candidate_chunks(
@@ -1751,10 +1739,8 @@ def _sanitized_ops_row(row: dict[str, object]) -> dict[str, object]:
 
 # LLM: retention runtime 只接受 v2；旧 retention.v1 在迁移器中显式识别，未知/坏策略阻断整轮 apply。
 # 函数用途: 区分当前、旧版和损坏的 owner retention 策略。
-def _retention_policy_state(
-    path: Path,
-) -> tuple[str, MemoryMigrationError | None]:
-    report = read_json_object_report(path, context="memory_migration.retention")
+def _retention_policy_state(path: Path, owner_home: Path | None = None) -> tuple[str, MemoryMigrationError | None]:
+    report = read_json_object_report(_AnchoredJsonSource(owner_home, path) if owner_home is not None else path, context="memory_migration.retention")
     if report.load_error is not None:
         return "error", MemoryMigrationError(
             "MEMORY_MIGRATION_CORRUPT_RETENTION_POLICY",
@@ -1847,11 +1833,9 @@ def _retention_v2_payload(payload: dict[str, object]) -> dict[str, object]:
 
 # LLM: 正式 marker 若已出现但无法解析属于损坏，不能降级成 legacy 自由文本后静默迁移。
 # 函数用途: 区分正式 lesson、旧 Markdown 和损坏的正式 lesson。
-def _lesson_file_state(
-    path: Path,
-) -> tuple[str, MemoryMigrationError | None]:
+def _lesson_file_state(path: Path, owner_home: Path, external_dirs: Iterable[Path] = ()) -> tuple[str, MemoryMigrationError | None]:
     try:
-        text = read_private_text(path)
+        text = _read_migration_text(owner_home, external_dirs, path)
     except (OSError, UnicodeError) as exc:
         return "error", MemoryMigrationError(
             "MEMORY_MIGRATION_CORRUPT_LESSON",
@@ -1891,15 +1875,12 @@ def _lesson_file_state(
 # LLM: memory.md 的自由正文必须迁移；HOT 只有完全符合程序 marker/render 合同才可原样保留。
 # 函数用途: 区分默认导航、正式 HOT、旧自由文本和不可读文件。
 def _navigation_file_state(
-    path: Path,
-    *,
-    defaults: tuple[str, ...],
-    allow_formal_hot: bool,
+    path: Path, *, defaults: tuple[str, ...], allow_formal_hot: bool, owner_home: Path, external_dirs: Iterable[Path] = (),
 ) -> tuple[str, MemoryMigrationError | None]:
     if not path.exists() and not path.is_symlink():
         return "current", None
     try:
-        text = read_private_text(path)
+        text = _read_migration_text(owner_home, external_dirs, path)
     except (OSError, UnicodeError) as exc:
         return "error", MemoryMigrationError(
             "MEMORY_MIGRATION_CORRUPT_NAVIGATION",
@@ -1985,50 +1966,47 @@ def _read_errors(errors: Iterable[dict[str, object]], code: str) -> list[MemoryM
 
 # LLM: finding fingerprint 只含文件 hash，不含正文。
 # 函数用途: 构造一个扫描结果。
-def _finding(category: str, path: Path, count: int, action: str) -> MemoryMigrationFinding:
-    return MemoryMigrationFinding(
-        category=category,
-        source_path=str(path),
-        record_count=max(0, int(count)),
-        action=action,
-        source_fingerprint=_path_fingerprint(path),
-    )
+def _finding(category: str, path: Path, count: int, action: str, service: object | None = None) -> MemoryMigrationFinding:
+    fp = _path_fingerprint(path, service.owner_home, service.legacy_learning_dirs) if service is not None else _path_fingerprint(path)
+    return MemoryMigrationFinding(category=category, source_path=str(path), record_count=max(0, int(count)), action=action, source_fingerprint=fp)
 
 
 # LLM: snapshot hash 让 apply/report 可核对输入集合，但不代替锁内重新扫描。
 # 函数用途: 计算所有旧源的稳定指纹。
-def _snapshot_fingerprint(paths: Iterable[Path]) -> str:
-    material = "\n".join(f"{path}:{_path_fingerprint(path)}" for path in sorted(paths, key=str))
+def _snapshot_fingerprint(paths: Iterable[Path], owner_home: Path | None = None, external_dirs: Iterable[Path] = ()) -> str:
+    material = "\n".join(f"{path}:{_path_fingerprint(path, owner_home, external_dirs)}" for path in sorted(paths, key=str))
     return hashlib.sha256(material.encode("utf-8", "replace")).hexdigest()
 
 
 # LLM: scan 后任一旧源新增、删除或改写都必须中止并回滚，不能把过期 plan 应用到另一批数据。
 # 函数用途: 在迁移读取前和正式写入前重新核对完整源集合指纹。
-def _assert_snapshot_unchanged(snapshot: _MigrationSnapshot) -> None:
-    current = _snapshot_fingerprint(snapshot.fingerprint_paths)
+def _assert_snapshot_unchanged(snapshot: _MigrationSnapshot, owner_home: Path | None = None, external_dirs: Iterable[Path] = ()) -> None:
+    current = _snapshot_fingerprint(snapshot.fingerprint_paths, owner_home, external_dirs)
     if current != snapshot.fingerprint:
         raise RuntimeError("MEMORY_MIGRATION_SOURCE_CHANGED")
 
 
 # LLM: 目录指纹递归组合文件 hash；symlink 不进入旧数据迁移。
 # 函数用途: 计算一个源路径指纹。
-def _path_fingerprint(path: Path) -> str:
+def _path_fingerprint(path: Path, owner_home: Path | None = None, external_dirs: Iterable[Path] = ()) -> str:
     if path.is_dir():
         material = "\n".join(
-            f"{item.relative_to(path)}:{_file_hash(item)}"
+            f"{item.relative_to(path)}:{_file_hash(item, owner_home, external_dirs)}"
             for item in sorted(path.rglob("*"))
             if item.is_file() and not item.is_symlink()
         )
         return hashlib.sha256(material.encode("utf-8", "replace")).hexdigest()
-    return _file_hash(path)
+    return _file_hash(path, owner_home, external_dirs)
 
 
 # LLM: 文件 hash 是迁移幂等/备份证据，不读取为模型上下文。
 # 函数用途: 计算 SHA-256 或 missing 标记。
-def _file_hash(path: Path) -> str:
+def _file_hash(path: Path, owner_home: Path | None = None, external_dirs: Iterable[Path] = ()) -> str:
     try:
-        with os.fdopen(nofollow_fs.open_private_regular(path), "rb") as source:
-            return hashlib.sha256(source.read()).hexdigest()
+        if owner_home is not None:
+            return hashlib.sha256(_read_migration_bytes(owner_home, external_dirs, path)).hexdigest()
+        with os.fdopen(nofollow_fs.open_private_regular(path), "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
     except OSError:
         return "missing"
 
@@ -2068,14 +2046,31 @@ def _migration_run_id(fingerprint: str) -> str:
 # LLM: 迁移备份是旧记忆正文的副本：目标在本次新建的 backup_dir 里以 0600 新建（umask 只会去掉权限位，不会放宽），只拷字节和访问/修改时间，
 #   不拷权限位（copy2 会把旧文件的 0644 抄过来）；回滚用 copy2 拷回原位时，恢复出的文件也随之是 0600，修改时间仍是原值。
 # 函数用途: 把一个文件私有地复制进本次迁移的备份目录（写文件、改时间戳）。
+@dataclass(frozen=True)
+class _AnchoredJsonSource:
+    owner_home: Path
+    path: Path
+    def __str__(self) -> str: return str(self.path)
+    def read_bytes(self) -> bytes: return _read_migration_bytes(self.owner_home, (), self.path)
+
+
+def _read_migration_bytes(owner_home: Path, external_dirs: Iterable[Path], path: Path) -> bytes:
+    with os.fdopen(nofollow_fs.open_readonly_file_beneath(*_migration_target_parts(owner_home, external_dirs, path)), "rb") as f:
+        return f.read()
+
+
+def _read_migration_text(owner_home: Path, external_dirs: Iterable[Path], path: Path) -> str:
+    return _read_migration_bytes(owner_home, external_dirs, path).decode("utf-8")
+
+
 def _migration_target_parts(owner_home: Path, external_dirs: Iterable[Path], path: Path) -> tuple[Path, tuple[str, ...]]:
     raw, owner_raw = Path(os.path.abspath(path)), Path(os.path.abspath(owner_home))
-    owner_real = Path(os.path.realpath(owner_raw.parent)) / owner_raw.name
+    owner_real = step_real_path(owner_raw)
     for prefix in (owner_raw, owner_real):
-        if raw.is_relative_to(prefix):
+        if raw != prefix and raw.is_relative_to(prefix):
             return owner_real, raw.relative_to(prefix).parts
-    for root in (Path(os.path.abspath(item)).parent.parent for item in external_dirs):
-        if raw.is_relative_to(root):
+    for root in (step_real_path(Path(item)).parent.parent for item in external_dirs):
+        if raw != root and raw.is_relative_to(root):
             return root, raw.relative_to(root).parts
     raise nofollow_fs.NoFollowPathError(f"迁移路径超出当前用户目录范围，已拒绝操作: {path}")
 
@@ -2089,8 +2084,7 @@ def _at_parent(anchor: Path, parts: tuple[str, ...], act) -> None:
 
 
 def _copy_private_fd(src_fd: int, destination: Path) -> None:
-    descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "wb") as target, os.fdopen(src_fd, "rb") as origin:
+    with os.fdopen(src_fd, "rb") as origin, os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as target:
         shutil.copyfileobj(origin, target)
         status = os.fstat(origin.fileno())
     os.utime(destination, ns=(status.st_atime_ns, status.st_mtime_ns))

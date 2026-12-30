@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import errno
+import io
 import json
 import os
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +21,9 @@ from agent_py_agent.agent.memory_store.daily import DailyMemoryStore
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
 from agent_py_agent.agent.memory_store.lessons import LessonRepository
 from agent_py_agent.agent.memory_store.migration import MemoryMigrationService
+from agent_py_agent.agent.tooling import _filesystem_list as list_module
 from agent_py_agent.agent.tooling import _filesystem_patch as patch_module
+from agent_py_agent.agent.tooling import _filesystem_write as write_module
 from agent_py_agent.agent.tooling._filesystem_edit import EditFileTool
 from agent_py_agent.agent.tooling._filesystem_list import ListFilesTool
 from agent_py_agent.agent.tooling._filesystem_patch import ApplyPatchTool
@@ -190,16 +196,13 @@ def test_claim5_write_file_swapped_after_check_refuses_outside_write_and_keeps_o
 
 
 @pytest.mark.parametrize("home_rel", OWNER_HOMES)
-def test_claim5_prepare_mkdir_and_edit_and_granted_root_refuse_outside_write(
+def test_claim5_prepare_mkdir_refuses_outside_subdir_creation(
     tmp_path: Path, monkeypatch, home_rel: str
 ) -> None:
     mine, other, options = _make_world(tmp_path, monkeypatch, home_rel)
     ws = mine / "workspace"
     granted = (tmp_path / "ext_project").resolve()
     (granted / "sub").mkdir(parents=True)
-    (granted / "sub/note.txt").write_text("EXT_ORIG\n", encoding="utf-8")
-
-    # 1) _write_request 检查通过后、_prepare_write_target 创建缺失父目录前切换链接：不得在他人目录建子目录
     writer = WriteFileTool(ws, [ws, granted], WriteFileToolOptions(access_options=options))
     writer.granted_external_roots = (granted,)
     assert writer.execute({"path": str(granted / "sub/ok.txt"), "content": "GRANTED_OK\n"}).ok
@@ -221,7 +224,18 @@ def test_claim5_prepare_mkdir_and_edit_and_granted_root_refuse_outside_write(
     assert not mkdir_outcome.ok and _has_chinese(mkdir_outcome.output)
     assert not (other / "workspace/new_child_dir").exists()
 
-    # 2) edit_file 与已授权外部项目根：读取原文件后、原子写前将授权根内子目录换为指向他人的链接
+
+@pytest.mark.parametrize("home_rel", OWNER_HOMES)
+def test_claim5_edit_and_patch_and_append_existing_and_zip_refuse_outside_write(
+    tmp_path: Path, monkeypatch, home_rel: str
+) -> None:
+    mine, other, options = _make_world(tmp_path, monkeypatch, home_rel)
+    ws = mine / "workspace"
+    granted = (tmp_path / "ext_project").resolve()
+    (granted / "sub").mkdir(parents=True)
+    (granted / "sub/note.txt").write_text("EXT_ORIG\n", encoding="utf-8")
+
+    # 1) edit_file 与已授权外部项目根：读取原文件后、原子写前将授权根内子目录换为指向他人的链接
     editor = EditFileTool(ws, [ws, granted], options)
     editor.granted_external_roots = (granted,)
     from agent_py_agent.agent.tooling import _filesystem_edit as edit_module
@@ -241,6 +255,70 @@ def test_claim5_prepare_mkdir_and_edit_and_granted_root_refuse_outside_write(
     assert not edit_outcome.ok and _has_chinese(edit_outcome.output)
     assert (other / "workspace/note.txt").read_text(encoding="utf-8") == OTHER_TEXT
 
+    # 2) write_file append 已有文件 & 受检二进制 .zip 正常锚定通过、换链后拒绝
+    writer = WriteFileTool(ws, [ws], WriteFileToolOptions(access_options=options))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("hello.txt", "ok\n")
+    zip_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    assert writer.execute({"path": "sub/archive.zip", "data_base64": zip_b64}).ok
+    assert writer.execute({"path": "sub/note.txt", "content": "APPENDED\n", "mode": "append"}).ok
+    assert (ws / "sub/note.txt").read_text(encoding="utf-8") == MINE_TEXT + "APPENDED\n"
+
+    calls = 0
+    real_resolve = writer.resolve_write_path
+
+    def swap_on_second_append(raw_path):
+        nonlocal calls
+        resolved = real_resolve(raw_path)
+        calls += 1
+        if calls == 2:
+            _swap_dir_for_link(ws / "sub", other / "workspace")
+        return resolved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer, "resolve_write_path", swap_on_second_append)
+        append_out = writer.execute({"path": "sub/note.txt", "content": "LEAK\n", "mode": "append"})
+    assert not append_out.ok and _has_chinese(append_out.output)
+    assert (other / "workspace/note.txt").read_text(encoding="utf-8") == OTHER_TEXT
+
+    # 3) apply_patch Add / Update 在预检后换链拒绝越界写入
+    (ws / "addsub").mkdir()
+    (ws / "updsub").mkdir()
+    (ws / "updsub/note.txt").write_text(MINE_TEXT, encoding="utf-8")
+    patcher = ApplyPatchTool(ws, [ws], options)
+    real_add = patch_module._apply_add_patch
+
+    def swap_then_add(change, target, tool, touched, diagnostics=None):
+        _swap_dir_for_link(ws / "addsub", other / "workspace")
+        return real_add(change, target, tool, touched, diagnostics)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(patch_module, "_apply_add_patch", swap_then_add)
+        add_res = patcher.execute(
+            {"patch": "*** Begin Patch\n*** Add File: addsub/added.txt\n+NO\n*** End Patch\n"}
+        )
+    assert not add_res.ok and not (other / "workspace/added.txt").exists()
+
+    real_chunks = patch_module._apply_update_chunks
+
+    def swap_then_chunks(change, content, display_path):
+        res = real_chunks(change, content, display_path)
+        _swap_dir_for_link(ws / "updsub", other / "workspace")
+        return res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(patch_module, "_apply_update_chunks", swap_then_chunks)
+        upd_res = patcher.execute(
+            {
+                "patch": (
+                    "*** Begin Patch\n*** Update File: updsub/note.txt\n"
+                    f"-{MINE_TEXT.strip()}\n+PWNED\n*** End Patch\n"
+                )
+            }
+        )
+    assert not upd_res.ok and (other / "workspace/note.txt").read_text(encoding="utf-8") == OTHER_TEXT
+
 
 @pytest.mark.parametrize("home_rel", OWNER_HOMES)
 @pytest.mark.parametrize("operation", ["delete", "move"])
@@ -259,21 +337,34 @@ def test_claim6_apply_patch_delete_and_move_refuse_outside_unlink_and_keep_own_l
     assert tool.execute({"patch": own_del}).ok
     assert not (ws / "new_proj/temp.txt").exists()
 
-    # 在最后一次 check_file_version 返回后、unlink 执行前将父目录换为指向另一人目录的链接
+    # 在最后一次预检（删除为 check_file_version，移动为目标落盘后 update_syntax_diagnostics）返回后、源 unlink 前换链
     real_check = patch_module.check_file_version
-    trigger_at = 1 if operation == "delete" else 3
+    real_diag = patch_module.update_syntax_diagnostics
+    note_resolved = (ws / "sub/note.txt").resolve(strict=False)
+    swapped = False
     seen = 0
 
     def swap_right_before_unlink(path: Path, expected: object = None) -> str:
-        nonlocal seen
+        nonlocal seen, swapped
+        if path == note_resolved and swapped:
+            return real_check(ws / "sub.aside/note.txt", expected)
         version = real_check(path, expected)
-        if path == (ws / "sub/note.txt").resolve(strict=False):
+        if path == note_resolved:
             seen += 1
-            if seen == trigger_at:
+            if operation == "delete" and seen == 1:
+                swapped = True
                 _swap_dir_for_link(ws / "sub", other / "workspace")
         return version
 
+    def swap_after_move_dest_write(diagnostics, observation=None, *, deleted_path=None):
+        nonlocal swapped
+        real_diag(diagnostics, observation, deleted_path=deleted_path)
+        if operation == "move" and deleted_path is None and not swapped:
+            swapped = True
+            _swap_dir_for_link(ws / "sub", other / "workspace")
+
     monkeypatch.setattr(patch_module, "check_file_version", swap_right_before_unlink)
+    monkeypatch.setattr(patch_module, "update_syntax_diagnostics", swap_after_move_dest_write)
     if operation == "delete":
         patch_text = "*** Begin Patch\n*** Delete File: sub/note.txt\n*** End Patch\n"
     else:
@@ -286,7 +377,7 @@ def test_claim6_apply_patch_delete_and_move_refuse_outside_unlink_and_keep_own_l
             "*** End Patch\n"
         )
     outcome = tool.execute({"patch": patch_text})
-    assert seen == trigger_at
+    assert swapped
     assert not outcome.ok
     assert _has_chinese(outcome.output)
     assert (other / "workspace/note.txt").is_file()
@@ -422,3 +513,239 @@ def test_claim9_migration_backup_read_and_cleanup_rmtree_refuse_outside_link(
     assert not cleanup_report.applied
     assert other_secret.is_file()
     assert "OTHER_SECRET_MEMORY_FACT" in other_secret.read_text(encoding="utf-8")
+
+
+def test_honest_linked_owner_folder_enforces_claims_5_6_8_9(tmp_path: Path, monkeypatch) -> None:
+    """个人目录自身为诚实软链接时：正常操作照常可用，个人目录之下的换链越界读写列与迁移指纹探测一律拒绝。"""
+    home_rel = "owners/providers/feishu/users/ou_mine"
+    paths, _unused_service, other = _owner_migration_runtime(tmp_path, monkeypatch, home_rel)
+    moved_mine = (tmp_path / "moved_ou_mine").resolve()
+    paths.owner_home_dir.rename(moved_mine)
+    mine_link = paths.owner_home_dir
+    mine_link.symlink_to(moved_mine, target_is_directory=True)
+
+    (moved_mine / "workspace/sub").mkdir(parents=True, exist_ok=True)
+    (moved_mine / "workspace/sub/note.txt").write_text(MINE_TEXT, encoding="utf-8")
+    (other / "workspace/note.txt").write_text(OTHER_TEXT, encoding="utf-8")
+    (other / "workspace/secret_entry.txt").write_text("SECRET\n", encoding="utf-8")
+
+    options = filesystem_access_options(path_access_mode="normal", owner_scope_root=str(mine_link))
+    ws = mine_link / "workspace"
+
+    # 1) Claim 5: write_file 在第 2 次 resolve_write_path 后换链必须拒绝
+    writer = WriteFileTool(ws, [ws], WriteFileToolOptions(access_options=options))
+    assert writer.execute({"path": "sub/honest.txt", "content": "OK\n"}).ok
+    calls = 0
+    real_resolve = writer.resolve_write_path
+
+    def swap_write(raw_path):
+        nonlocal calls
+        resolved = real_resolve(raw_path)
+        calls += 1
+        if calls == 2:
+            _swap_dir_for_link(moved_mine / "workspace/sub", other / "workspace")
+        return resolved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(writer, "resolve_write_path", swap_write)
+        w_out = writer.execute({"path": "sub/pwned.txt", "content": "FROM_MINE\n"})
+    assert not w_out.ok and not (other / "workspace/pwned.txt").exists()
+    os.unlink(moved_mine / "workspace/sub")
+    (moved_mine / "workspace/sub.aside").rename(moved_mine / "workspace/sub")
+
+    # 2) Claim 6: apply_patch Delete 在 check_file_version 后换链必须拒绝
+    patcher = ApplyPatchTool(ws, [ws], options)
+    real_check = patch_module.check_file_version
+
+    def swap_del(path: Path, expected: object = None) -> str:
+        ver = real_check(path, expected)
+        _swap_dir_for_link(moved_mine / "workspace/sub", other / "workspace")
+        return ver
+
+    with monkeypatch.context() as patch:
+        patch.setattr(patch_module, "check_file_version", swap_del)
+        p_out = patcher.execute({"patch": "*** Begin Patch\n*** Delete File: sub/note.txt\n*** End Patch\n"})
+    assert not p_out.ok and (other / "workspace/note.txt").is_file()
+    os.unlink(moved_mine / "workspace/sub")
+    (moved_mine / "workspace/sub.aside").rename(moved_mine / "workspace/sub")
+
+    # 3) Claim 8: list_files 在 resolve_path 后换链必须拒绝
+    lister = ListFilesTool(ws, 100, [ws], options)
+    real_lresolve = lister.resolve_path
+
+    def swap_list(raw_path):
+        resolved = real_lresolve(raw_path)
+        _swap_dir_for_link(moved_mine / "workspace/sub", other / "workspace")
+        return resolved
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lister, "resolve_path", swap_list)
+        l_out = lister.execute({"path": "sub"})
+    assert not l_out.ok and "secret_entry.txt" not in l_out.output
+    os.unlink(moved_mine / "workspace/sub")
+    (moved_mine / "workspace/sub.aside").rename(moved_mine / "workspace/sub")
+
+    # 4) Claim 9 + Finding 5: 个人目录为软链（未展开与已展开两种 owner_home_dir）正常迁移 legacy daily/lesson/ops，软链 memory.md 拒绝跨用户读指纹
+    for owner_dir in (mine_link, moved_mine):
+        mem = owner_dir / "memory"
+        cur_paths = replace(
+            paths,
+            owner_home_dir=owner_dir,
+            owner_memory_dir=mem,
+            owner_memory_daily_dir=mem / "daily",
+            owner_memory_lessons_dir=mem / "lessons",
+            owner_memory_routing_dir=mem / "routing",
+            owner_memory_routing_index_md=mem / "routing/INDEX.md",
+            owner_memory_candidates_jsonl=mem / "candidates.jsonl",
+            owner_memory_ops_jsonl=mem / "ops.jsonl",
+            owner_memory_long_term_dir=mem / "long_term",
+            owner_memory_long_term_jsonl=mem / "long_term/memory.jsonl",
+            owner_memory_md=owner_dir / "memory.md",
+            owner_memory_hot_md=owner_dir / "memory-hot.md",
+            owner_retention_json=owner_dir / "retention.json",
+            owner_tasks_dir=owner_dir / "tasks",
+            owner_data_dir=owner_dir / "data",
+            owner_workspace_dir=owner_dir / "workspace",
+        )
+        cands = CandidateService(cur_paths.owner_memory_candidates_jsonl)
+        lt = JsonlMemory(cur_paths.owner_memory_long_term_jsonl, ops_path=cur_paths.owner_memory_ops_jsonl, candidate_service=cands)
+        svc = MemoryMigrationService(
+            home_paths=cur_paths,
+            candidates=cands,
+            long_term=lt,
+            daily=DailyMemoryStore(cur_paths.owner_memory_daily_dir),
+            lessons=LessonRepository(cur_paths.owner_memory_lessons_dir, cur_paths.owner_memory_routing_index_md),
+        )
+        # 软链 memory.md / memory-hot.md / lesson 指向他人文件时 plan() 报错且不产出他人 SHA-256 finding
+        (moved_mine / "memory.md").unlink()
+        (moved_mine / "memory.md").symlink_to(other / "workspace/note.txt")
+        plan_rep = svc.plan()
+        assert plan_rep.errors and not any(f.category == "legacy_memory_md" for f in plan_rep.findings)
+        (moved_mine / "memory.md").unlink()
+        (moved_mine / "memory.md").write_text(default_memory_md(), encoding="utf-8")
+
+    # 验证诚实软链个人目录下 legacy daily、lesson 删除与 ops.jsonl 备份正常完成
+    (moved_mine / "memory/daily/2026-12-28.jsonl").write_text(
+        json.dumps({"role": "user", "content": "OLD_DAILY_ROW"}) + "\n", encoding="utf-8"
+    )
+    (moved_mine / "memory/lessons/old_tip.md").write_text("# Old lesson\nKeep concise.\n", encoding="utf-8")
+    (moved_mine / "memory/ops.jsonl").write_text(
+        json.dumps({"op": "add", "content": "OLD_OPS_BODY"}) + "\n", encoding="utf-8"
+    )
+    apply_rep = svc.apply()
+    assert apply_rep.applied and not apply_rep.errors
+    assert not (moved_mine / "memory/lessons/old_tip.md").exists()
+
+
+def test_claim5_granted_external_final_report_swap_refuses_outside_lock_sidecar(
+    tmp_path: Path, monkeypatch
+) -> None:
+    mine, other, options = _make_world(tmp_path, monkeypatch, "owners/providers/feishu/users/ou_mine")
+    ws = mine / "workspace"
+    ext_proj = (tmp_path / "ext_proj").resolve()
+    (ext_proj / "work/agents/subagent-1").mkdir(parents=True)
+    writer = WriteFileTool(ws, [ws, ext_proj], WriteFileToolOptions(access_options=options))
+    writer.granted_external_roots = (ext_proj,)
+
+    real_write_temp = write_module._write_temp_bytes
+
+    def swap_before_report_lock(*args, **kwargs):
+        obs = real_write_temp(*args, **kwargs)
+        _swap_dir_for_link(ext_proj / "work/agents/subagent-1", other / "workspace")
+        return obs
+
+    monkeypatch.setattr(write_module, "_write_temp_bytes", swap_before_report_lock)
+    outcome = writer.execute(
+        {"path": str(ext_proj / "work/agents/subagent-1/final_report.md"), "content": "REPORT\n"}
+    )
+    assert not outcome.ok
+    assert not (other / "workspace/final_report.md.lock").exists()
+    assert not (other / "workspace/final_report.md").exists()
+
+
+def test_claim9_steady_state_probe_does_not_follow_task_day_or_work_symlinks(
+    tmp_path: Path, monkeypatch
+) -> None:
+    paths, _service, other = _owner_migration_runtime(
+        tmp_path, monkeypatch, "owners/providers/feishu/users/ou_mine"
+    )
+    (other / "tasks/2026-12-29/t9/work/memory_gate").mkdir(parents=True)
+    (paths.owner_tasks_dir / "2026-12-29").symlink_to(
+        other / "tasks/2026-12-29", target_is_directory=True
+    )
+    (paths.owner_tasks_dir / "2026-12-28").mkdir(parents=True)
+    (paths.owner_tasks_dir / "2026-12-28/t1").symlink_to(
+        other / "tasks/2026-12-29/t9", target_is_directory=True
+    )
+    assert not migration_module._legacy_sources_at_contract_paths(
+        owner_home=paths.owner_home_dir,
+        tasks_dir=paths.owner_tasks_dir,
+        data_dir=paths.owner_data_dir,
+        checked_at=0.0,
+    )
+
+
+def test_list_files_non_dir_parent_and_post_state_swap_and_patch_move_no_unanchored_stat(
+    tmp_path: Path, monkeypatch
+) -> None:
+    mine, other, options = _make_world(tmp_path, monkeypatch, "owners/providers/feishu/users/ou_mine")
+    ws = mine / "workspace"
+    (ws / "regular.txt").write_text("PLAIN\n", encoding="utf-8")
+    (other / "workspace/secret_only.txt").write_text("SECRET\n", encoding="utf-8")
+
+    # 1) 非目录父路径（零软链）返回 PATH_NOT_FOUND，不误报符号链接
+    lister = ListFilesTool(ws, 100, [ws], options)
+    non_dir_out = lister.execute({"path": "regular.txt/child"})
+    assert not non_dir_out.ok and non_dir_out.error_code == "PATH_NOT_FOUND"
+
+    # 2) _list_target_state 通过之后、_LazyListWalk._children 打开之前换链仍被拦截
+    real_state = list_module._list_target_state
+
+    def swap_after_state(tool, target):
+        res = real_state(tool, target)
+        _swap_dir_for_link(ws / "sub", other / "workspace")
+        return res
+
+    with monkeypatch.context() as patch:
+        patch.setattr(list_module, "_list_target_state", swap_after_state)
+        post_state_out = lister.execute({"path": "sub"})
+    assert not post_state_out.ok and _has_chinese(post_state_out.output)
+    assert "secret_only.txt" not in post_state_out.output
+
+    # 3) apply_patch Move 写完目标后、源删除前换链：直接按符号链接拒绝，不先裸 stat 暴露 STALE_VERSION
+    (ws / "mvsub").mkdir()
+    (ws / "mvsub/note.txt").write_text(MINE_TEXT, encoding="utf-8")
+    patcher = ApplyPatchTool(ws, [ws], options)
+    real_atomic = patch_module._atomic_write_bytes
+
+    def swap_after_dest_write(target, *args, **kwargs):
+        obs = real_atomic(target, *args, **kwargs)
+        if target.name == "mv_out.txt":
+            _swap_dir_for_link(ws / "mvsub", other / "workspace")
+        return obs
+
+    with monkeypatch.context() as patch:
+        patch.setattr(patch_module, "_atomic_write_bytes", swap_after_dest_write)
+        mv_out = patcher.execute(
+            {
+                "patch": (
+                    "*** Begin Patch\n*** Update File: mvsub/note.txt\n"
+                    f"*** Move to: mv_out.txt\n-{MINE_TEXT.strip()}\n+MOVED\n*** End Patch\n"
+                )
+            }
+        )
+    assert not mv_out.ok and mv_out.error_code != "STALE_VERSION"
+    assert (other / "workspace/note.txt").is_file()
+
+
+def test_claim9_copy_private_fd_closes_src_fd_on_open_or_mkdir_error(tmp_path: Path) -> None:
+    src = tmp_path / "src.txt"
+    src.write_text("DATA\n", encoding="utf-8")
+    bad_dest = tmp_path / "bad_dest_dir"
+    bad_dest.mkdir()
+    src_fd = os.open(src, os.O_RDONLY)
+    with pytest.raises(IsADirectoryError):
+        migration_module._copy_private_fd(src_fd, bad_dest)
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(src_fd)
+    assert exc_info.value.errno == errno.EBADF
