@@ -237,7 +237,7 @@ def maintain_session_task_payloads_lane(request) -> dict:
                                     if (body is not None and kept_mode)
                                     else (os.lstat(body).st_size if body is not None and body.exists() else 0)
                                 )
-                                changed = request.run_write(lambda task=task: pins.still_current() and store.retire_payload(
+                                changed = request.run_write(lambda task=task: store.retire_payload(
                                     task.task_id, expected_updated_at=task.updated_at, now=request.now))
                                 if changed:
                                     after_size = kept_files.stat(path).st_size if kept_mode else os.lstat(path).st_size

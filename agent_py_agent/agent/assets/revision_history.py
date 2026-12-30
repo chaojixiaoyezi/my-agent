@@ -417,8 +417,6 @@ def _maintain_asset_auxiliary_slice(request) -> dict:
     if eligible and read_room:
         # 写门可换线程，实际复读仍须绑定原片的字节/首项时间额度，并在退出时归还上下文。
         def retire():
-            if not pins.still_current():
-                return {'decided': set(), 'deleted_items': 0, 'freed_bytes': 0, 'skipped': {'pins_incomplete': len(eligible)}, 'errors': []}
             token = _AUXILIARY_READ_METER.set(meter)
             try:
                 return _retire_auxiliary_batch(home, eligible, now, budget, min_items=1)

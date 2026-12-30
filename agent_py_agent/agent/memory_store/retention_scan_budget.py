@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import math
 import time
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 from ..settings.defaults import (
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
@@ -85,18 +82,10 @@ class _LoadedCursor(dict):
         self.snapshot = snapshot
 
 
-# 只在原游标提交门内落本片完成的页。计划预览和执行复查都不写个人库。
-pin_pages = ContextVar("pin_pages", default=None)
-
-
-@contextmanager
 def cursor_pass(home):
     from ..user_space import CoreStateIO
 
-    path = Path(home.owner_data_dir) / "retention_scan_cursor.json"
-    pending = SimpleNamespace(root=Path(home.owner_home_dir), rows=[], retire=False)
-    with CoreStateIO.cursor.scope(path) as scope, pin_pages.set(pending):
-        yield scope
+    return CoreStateIO.cursor.scope(Path(home.owner_data_dir) / "retention_scan_cursor.json")
 
 
 def load_scan_cursor(home) -> dict:
@@ -127,19 +116,6 @@ def save_scan_cursor(home, cursor: dict) -> None:
     if not isinstance(cursor, dict):
         raise ValueError("invalid_retention_scan_cursor")
     path = Path(home.owner_data_dir) / "retention_scan_cursor.json"
-    pending = pin_pages.get()
-    if pending is not None and pending.root == Path(home.owner_home_dir) and (pending.rows or pending.retire):
-        from ..user_space import kept_files
-
-        # 续点只占一套页号。掉电时多写的页仍须匹配同一轮、同一来源和紧邻的前缀。
-        with kept_files.transaction(Path(home.owner_home_dir), scope="user", durable=False) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS retention_pin_steps("
-                       "slot INTEGER PRIMARY KEY, source BLOB, digest BLOB, page BLOB)")
-            db.executemany("INSERT OR REPLACE INTO retention_pin_steps VALUES (?,?,?,?)", pending.rows)
-            if pending.retire:
-                db.execute("DELETE FROM retention_pin_steps WHERE slot IN (SELECT slot FROM retention_pin_steps ORDER BY slot DESC LIMIT ?)", (RETENTION_SCAN_SLICE_ENTRIES,))
-        pending.rows.clear()
-        pending.retire = False
     with CoreStateIO.cursor.writer(path) as current:
         if not current.moved:
             write_private_json_file_atomic_unlocked(path, cursor)
