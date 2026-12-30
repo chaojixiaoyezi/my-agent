@@ -19,6 +19,7 @@ import re
 import stat
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import ExitStack, closing
@@ -38,6 +39,7 @@ from .operations import OP_CANCELLED, OP_FAILED, OP_SUCCEEDED
 from .schema import runtime_db_identity, runtime_db_path
 from .tool_result_blobs import (
     ToolResultBodyCorrupt,
+    archive_result_reads,
     read_tool_result_body,
     tool_result_body_present,
 )
@@ -431,7 +433,7 @@ def prepare_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
         receipt["bytes"] += len(encoded)
         return True
 
-    with repo._runtime_connection() as conn:
+    with repo._runtime_connection() as conn, archive_result_reads(owner_root):
         blobs_present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                      "AND name='tool_operation_result_blobs'").fetchone() is not None
         if highwater >= snapshot_end:
@@ -1014,58 +1016,83 @@ def scan_legacy_missing_blobs_slice(owner_root: Path, *, scan_state: object, rev
     done_state = {"rev": revision, "manifest": manifest_id, "done": True}
     if not db_path.is_file():
         return done_state, {}
-    hot_blobs: dict[int, str] = {}
     repo = RuntimeRepository(db_path, read_only=True)
     with repo._runtime_connection() as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                         "AND name='tool_operation_result_blobs'").fetchone() is None:
             return done_state, {}
-        for rid, bref in conn.execute(
-            "SELECT t.rowid, b.blob_ref FROM tool_operation_result_blobs b "
-            "JOIN tool_operations t ON t.operation_id = b.operation_id"
-        ).fetchall():
-            if type(rid) is int and rid > 0 and isinstance(bref, str) and bref.startswith("sha256:"):
-                hot_blobs[rid] = bref
-    if not hot_blobs:
-        return done_state, {}
-    view = load_runtime_archive_view(owner_root)
-    if view is None or view.manifest_error is not None or not view.segments:
-        return done_state, {}
-    hot_rowids = set(hot_blobs)
-    candidates = [
-        seg for seg in view.segments
-        if not (type(seg.get("first_offset")) is int and type(seg.get("end_offset")) is int)
-        or any(seg["first_offset"] <= rid <= seg["end_offset"] for rid in hot_rowids)
-    ]
-    if (isinstance(scan_state, dict) and scan_state.get("rev") == revision
-            and scan_state.get("manifest") == manifest_id and not scan_state.get("done")):
-        idx = max(0, int(scan_state.get("next_idx") or 0))
-        found = dict(scan_state.get("found") or {})
-        verified_full = set(scan_state.get("verified_full") or ())
-    else:
-        idx = 0
-        found = {}
-        verified_full = set()
-    bytes_used = 0
-    while idx < len(candidates):
-        rem_bytes = max(0, max_bytes - bytes_used)
-        v_seg, _v_err, bytes_read, deferred = verify_runtime_segment_slice(
-            owner_root, candidates[idx], max_bytes=rem_bytes, deadline=deadline,
-        )
-        bytes_used += bytes_read
-        if deferred:
-            return {
-                "rev": revision, "manifest": manifest_id, "done": False,
-                "next_idx": idx, "found": found, "verified_full": sorted(verified_full),
-            }, {k: v for k, v in found.items() if int(k) not in verified_full}
-        if v_seg is not None:
-            for rid in v_seg.incomplete_bodies:
-                if rid in hot_blobs:
-                    found[str(rid)] = hot_blobs[rid]
-            for rid, bref in v_seg.verified_blobs.items():
-                if hot_blobs.get(rid) == bref:
+        # 先沿引用索引读至多一页和一个续点。只有少数外置结果时，不必逐行试探整段操作。
+        page = default_config_int("retention_scan_slice_entries")
+        refs = [rid for rid, in conn.execute(
+            "SELECT rowid FROM tool_operation_result_blobs WHERE blob_ref GLOB 'sha256:*' LIMIT ?", (page + 1,))]
+        if not refs:
+            return done_state, {}
+        view = load_runtime_archive_view(owner_root)
+        if view is None or view.manifest_error is not None or not view.segments:
+            return done_state, {}
+
+        # next_idx 在旧版也是有热引用的段序号。两种查询都保留无界旧段和清单顺序。
+        bounds = []
+        for segment in view.segments:
+            first, last = segment.get("first_offset"), segment.get("end_offset")
+            bounds.append((first, last) if type(first) is int and type(last) is int else None)
+        if len(refs) <= page:
+            hot = sorted(rid for rid, in conn.execute(
+                "SELECT t.rowid FROM json_each(?) j CROSS JOIN tool_operation_result_blobs b ON b.rowid=j.value "
+                "CROSS JOIN tool_operations t ON t.operation_id=b.operation_id WHERE t.rowid>0", (json.dumps(refs),)))
+            candidates = [i for i, span in enumerate(bounds)
+                          if span is None or bisect_left(hot, span[0]) < bisect_right(hot, span[1])]
+        else:
+            candidates = [i for i, in conn.execute(
+                "SELECT s.key FROM json_each(?) s WHERE s.value IS NULL OR EXISTS ("
+                "SELECT 1 FROM tool_operations t CROSS JOIN tool_operation_result_blobs b ON b.operation_id=t.operation_id "
+                "WHERE t.rowid BETWEEN max(1,json_extract(s.value,'$[0]')) AND json_extract(s.value,'$[1]') "
+                "AND b.blob_ref GLOB 'sha256:*') ORDER BY s.key", (json.dumps(bounds),))]
+        # 只统计候选段，避免倒置的空区间从别的段扣掉一次覆盖。无界段覆盖所有正行号。
+        starts = sorted(bounds[i][0] if bounds[i] else 1 for i in candidates)
+        ends = sorted(bounds[i][1] for i in candidates if bounds[i])
+        if (isinstance(scan_state, dict) and scan_state.get("rev") == revision
+                and scan_state.get("manifest") == manifest_id and not scan_state.get("done")):
+            idx = max(0, int(scan_state.get("next_idx") or 0))
+            found = dict(scan_state.get("found") or {})
+            verified_full = set(scan_state.get("verified_full") or ())
+        else:
+            idx = 0
+            found = {}
+            verified_full = set()
+        bytes_used = 0
+        incomplete = set()
+        full = set()
+        while idx < len(candidates):
+            rem_bytes = max(0, max_bytes - bytes_used)
+            v_seg, _v_err, bytes_read, deferred = verify_runtime_segment_slice(
+                owner_root, view.segments[candidates[idx]], max_bytes=rem_bytes, deadline=deadline,
+            )
+            bytes_used += bytes_read
+            if deferred:
+                break
+            if v_seg is not None:
+                incomplete.update(v_seg.incomplete_bodies)
+                # 暂存期间恢复的正文会与原缺口并进同一段，仍须比对热引用。
+                full.update((rid, ref) for rid, ref in v_seg.verified_blobs.items()
+                            if rid in v_seg.incomplete_bodies or bisect_right(starts, rid) - bisect_left(ends, rid) > 1)
+            idx += 1
+        wanted = incomplete | {rid for rid, _ in full}
+        if wanted:
+            for rid, ref in conn.execute(
+                "SELECT t.rowid,b.blob_ref FROM json_each(?) j CROSS JOIN tool_operations t ON t.rowid=j.value "
+                "CROSS JOIN tool_operation_result_blobs b ON b.operation_id=t.operation_id WHERE b.blob_ref GLOB 'sha256:*'",
+                (json.dumps(list(wanted)),),
+            ):
+                if rid in incomplete:
+                    found[str(rid)] = ref
+                if (rid, ref) in full:
                     verified_full.add(rid)
-        idx += 1
+    if idx < len(candidates):
+        done_state = {
+            "rev": revision, "manifest": manifest_id, "done": False,
+            "next_idx": idx, "found": found, "verified_full": sorted(verified_full),
+        }
     final_found = {k: v for k, v in found.items() if int(k) not in verified_full}
     return done_state, final_found
 
