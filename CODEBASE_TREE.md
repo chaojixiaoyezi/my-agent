@@ -1068,7 +1068,7 @@ scripts/
 agent_py_agent/
 `-- agent/
     |-- conversation/
-    |   |-- compact_reachability.py       # W3 核对证据树可达集，按宽限期回收孤儿，沿原目录页退役旧检查点行地址库
+    |   |-- compact_reachability.py       # W3 从存活线程、检查点与待归档根计算 compact 证据树可达集与宽限期清扫
     |   |-- hamt_reachability.py          # W3 从存活会话根追踪 HAMT 持久化节点/载荷可达集并清扫孤儿块
     |   |-- transcript_index_gc.py        # W3 清理指向已删除会话或孤儿偏移量的转录二级索引条目
     |   |-- store_ledger_retention.py     # W4 已处理唤醒回执、归档记录与退役线程 guidance 账本的有界留存清理

@@ -5,8 +5,8 @@ import sys
 
 import pytest
 
-from agent_py_agent.tests.test_compact_lane_offsets import _ledger, _pass
-from agent_py_agent.tests.test_compact_lane_offsets import owner as owner
+from agent_py_agent.tests.test_compact_cleanup_lock import _ledger, _pass
+from agent_py_agent.tests.test_compact_cleanup_lock import owner as owner
 from agent_py_agent.tests.test_fr_cp_j1_no_offset_db import _line, _row
 from agent_py_agent.tests.test_issues_w3_compact_reachability import aged
 
@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 from agent_py_agent.agent.common.home_paths import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
-from agent_py_agent.tests.test_compact_lane_offsets import _pass
+from agent_py_agent.tests.test_compact_cleanup_lock import _pass
 root, provider, kind, uid, lock, copy = sys.argv[1:]
 home = home_paths_with_owner(home_paths(root), resolve_owner_home(root, OwnerIdentity(provider, kind, uid)))
 def commit(operation):

@@ -2,16 +2,11 @@
 
 from __future__ import annotations
 
-import ctypes
-import errno
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import stat
-import struct
-import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +24,7 @@ from ..memory_store.retired_thread_journal import (
     iter_retired_threads,
     retired_thread_state,
 )
-from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
+from ..runtime_db.recovery_guard import runtime_db_generation_guard
 from ..user_space.storage_lanes import (
     StorageLaneRequest,
     lane_cycle_generation,
@@ -439,143 +434,14 @@ def _latest_retirement(work, row, next_offset, cursor):
 _LIVE_SOURCES = ("conversations", "evidence", "archive", "segments")
 
 
-# 损坏副本没有固定尾名，借原目录页逐个处理。中断后散落的旁件也由同一页接管。
-_OFFSET_SIDE = re.compile(
-    r"\.(.+\.jsonl)\.offsets\.sqlite3((?:-wal|-shm)?\.damaged-[0-9a-fA-F]{32}|-wal|-shm|\.generation\.lock)"
-)
-
-
-def _offset_file(directory, name):
-    try:
-        info = directory.stamp(name)
-    except FileNotFoundError:  # absent: 旧线程也可能从来没有建过这个派生文件
-        return None
-    if not _regular(info):
-        raise OSError(f"检查点偏移文件不是单链接普通文件: {name}")
-    return info
-
-
-def _exact_name(directory, name):
-    """不区分大小写的卷上，同一 inode 也可能来自别名。不能为查名字开关 SQLite 文件。"""
-    if sys.platform == "darwin":
-        # getattrlistat 只取 ATTR_CMN_NAME，FSOPT_NOFOLLOW。返回长度、相对偏移和含 NUL 的名字长度。
-        attrs = struct.pack("=HH5I", 5, 0, 1, 0, 0, 0, 0)
-        encoded = os.fsencode(name)
-        buf = ctypes.create_string_buffer(12 + len(encoded) + 4)
-        if ctypes.CDLL(None, use_errno=True).getattrlistat(directory.fd, encoded, attrs, buf, len(buf), 1):
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), name)
-        offset, size = struct.unpack_from("=iI", buf, 4)
-        return buf[4 + offset:4 + offset + size] == encoded + b"\0"
-    if os.name == "nt":
-        return (directory.path / name).resolve(strict=True).name == name
-    from ..path_access_policy import NAME_ONLY, directory_real_path
-
-    if not NAME_ONLY:
-        return False
-    fd = os.open(name, NAME_ONLY | os.O_NOFOLLOW, dir_fd=directory.fd)
-    try:
-        return os.path.basename(directory_real_path(fd) or b"") == os.fsencode(name)
-    finally:
-        os.close(fd)
-
-
-def _unlink_offset(directory, name):
-    """首次 SQL 之前外部读者还没有字节锁，必须由同一次摘除排除已打开的句柄。"""
-    if sys.platform == "darwin":
-        # sys/fcntl.h 的 AT_NODELETEBUSY。不能先打开数据库探测，否则自己的描述符也会阻止摘除。
-        if ctypes.CDLL(None, use_errno=True).unlinkat(directory.fd, os.fsencode(name), 0x4000):
-            code = ctypes.get_errno()
-            if code == errno.EBUSY:
-                raise BlockingIOError(code, os.strerror(code), name)
-            raise OSError(code, os.strerror(code), name)
-    elif os.name != "nt" and name.endswith(".offsets.sqlite3"):
-        raise RuntimeDatabaseDeferred("physical_close_unconfirmed")
-    else:
-        # Windows 的 SQLite 句柄本身拒绝删除已打开的库。
-        directory.unlink(name)
-
-
-def _retire_offsets(work, directory, name):
-    """原账本来访只探一次主库，命中后在账本锁及原代次独占门内退役。"""
-    if name.endswith(".jsonl"):
-        ledger, extra = name, ""
-    elif match := _OFFSET_SIDE.fullmatch(name):
-        ledger, extra = match.groups()
-        if _offset_file(directory, ledger) is None or not _exact_name(directory, ledger):
-            return
-    else:
-        return
-    db = directory.path / ("." + ledger + ".offsets.sqlite3")
-    original = _offset_file(directory, db.name)
-    if original is None and not extra:
-        return
-    if original is not None and extra and ".damaged-" not in extra:
-        return  # 固定旁件随主库一起收，不从每个旁件重复进写门。
-    if original is not None and not _exact_name(directory, db.name):
-        return
-    lock = db.with_name(db.name + ".generation.lock")
-
-    def erase():
-        existing = _offset_file(directory, lock.name)
-        if existing is not None and extra != ".generation.lock" and not _exact_name(directory, lock.name):
-            return
-        retire_lock = existing is None
-        # EX 自带闲置连接排空。这里不签发恢复意图，否则忙库旁还会多出意图和锁。
-        with runtime_db_generation_guard(db, exclusive=True, create_intent=False) as fd:
-            try:
-                if (not _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd)
-                        or (original is None and _offset_file(directory, db.name) is not None)):
-                    work.skip("offset_database_changed")
-                    return
-                # 先摘主库，忙时整组原样保留。中断后的旁件仍由原目录页发现。
-                files = {db.name: original} if original is not None else {}
-                suffixes = ("-wal", "-shm") if original is not None else ()
-                if extra and extra != ".generation.lock":
-                    suffixes += (extra,)
-                for suffix in suffixes:
-                    leaf = db.name + suffix
-                    info = _offset_file(directory, leaf)
-                    if info is not None:
-                        files[leaf] = info
-                for leaf, info in files.items():
-                    if leaf != db.name and not _exact_name(directory, leaf):
-                        continue
-                    if directory.stamp(leaf) != info or (leaf == db.name and not _exact_name(directory, leaf)):
-                        work.skip("offset_database_changed")
-                        return
-                    _unlink_offset(directory, leaf)
-                    work.deleted += 1
-                    work.freed += info.st_size
-                retire_lock = retire_lock or original is not None or extra == ".generation.lock"
-            finally:
-                if (retire_lock and os.name != "nt" and _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd)
-                        and _exact_name(directory, lock.name)):
-                    directory.unlink(lock.name)
-                    if existing is not None:
-                        work.deleted += 1
-                        work.freed += existing.st_size
-
-    with _ledger_write(work.request, directory.path / ledger):
-        work.request.run_write(erase)
-
-
-def _live_candidate(work, root, source, name):
+def _live_candidate(root, source, name):
     """各来源按原优先级归并，已在前置来源发现的线程只做一次维护。"""
     if _LIVE_SOURCES[source] != 'segments':
         try:
             with _Directory(root / _LIVE_SOURCES[source]) as directory:
                 info = directory.stamp(name)
                 if source == 0:
-                    if _regular(info):
-                        try:
-                            _retire_offsets(work, directory, name)
-                        except (RuntimeDatabaseDeferred, BlockingIOError):  # keep: 记 offset_database_busy，留待原读者退出
-                            work.skip("offset_database_busy")
-                        except OSError:  # keep: 记 offset_database_unverifiable，未能核验或摘除的文件留到下一轮
-                            work.error("offset_database_unverifiable", "conversations/" + name)
-                        return name if name.endswith(".jsonl") else None
-                    return None
+                    return name if name.endswith(".jsonl") and _regular(info) else None
                 if not stat.S_ISDIR(info.st_mode):
                     return None
         except FileNotFoundError:
@@ -618,11 +484,7 @@ def _retired_tree_entries(path, depth=0):
         return
 
 
-class _PendingOffsets(BlockingIOError):
-    """只有 live 扫描能确认旧库排空并收走它，须保留账本和当前退休行。"""
-
-
-def _delete_retired_entry(work, path, initial, directory, *, ledger=None):
+def _delete_retired_entry(work, path, initial, directory):
     """退休写门已核台账与会话根，摘除前再核候选 inode。"""
     with _Directory(path.parent) as parent:
         try:
@@ -641,14 +503,6 @@ def _delete_retired_entry(work, path, initial, directory, *, ledger=None):
         else:
             if not _regular(current):
                 return False
-            if path == ledger:
-                # 主库先摘，中断后可能只剩旁件。仅在最终移除退休账本时复核，日常查看不探旁件。
-                for suffix in ("", "-wal", "-shm", ".generation.lock"):
-                    if os.name == "nt" and suffix == ".generation.lock":
-                        continue  # Windows 持锁期间无法摘锁，保留的锁锚不阻塞退休。
-                    leaf = "." + ledger.name + ".offsets.sqlite3" + suffix
-                    if _offset_file(parent, leaf) is not None and _exact_name(parent, leaf):
-                        raise _PendingOffsets(leaf)
             if path.name.startswith('.nodes.sqlite3') and not path.name.endswith('.lock'):
                 database = path.with_name('.nodes.sqlite3')
                 with runtime_db_generation_guard(database, exclusive=True):
@@ -744,7 +598,7 @@ def _purge_retired(work, root, row, proof):
                     return False
                 work.items += 1
         for target, info in metadata:
-            if work.exhausted() or not write(lambda: _delete_retired_entry(work, target, info, False, ledger=ledger)):
+            if work.exhausted() or not write(lambda: _delete_retired_entry(work, target, info, False)):
                 return False
             work.items += 1
 
@@ -811,10 +665,6 @@ def _retired_slice(work, root, cursor):
                 done = _purge_retired(work, root, row, proof)
                 if work.items == before and not work.exhausted():
                     work.items += 1
-            except _PendingOffsets:
-                work.skip("retired_offset_database_pending")
-                cursor.update(source=0, directory={})
-                return True, "retired_offset_database_pending"
             except BlockingIOError:
                 work.skip("lock_busy")
                 return False, "lock_busy"
@@ -879,7 +729,7 @@ def maintain_compact_reachability_lane(request: StorageLaneRequest) -> dict:
                         continue
                     work.items += visited
                     cursor["directory"] = resume
-                    name = _live_candidate(work, root, source, name) if name is not None else None
+                    name = _live_candidate(root, source, name) if name is not None else None
                     if name is None:
                         continue
                     cursor.update(after=name, thread_file=name)

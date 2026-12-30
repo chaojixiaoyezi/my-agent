@@ -1,21 +1,58 @@
 """真正的写者在清扫进程持锁时已打开旧锁，取锁后必须重新核对身份。"""
 import json
 import os
-import signal
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.common.home_paths import home_paths
 from agent_py_agent.agent.common.json_io import append_private_jsonl_records, locked_json_path
 from agent_py_agent.agent.conversation.compact_reachability import _journal_stamp, _purge_retired
 from agent_py_agent.agent.conversation.hamt_reachability import _LaneWork
+from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.memory_store.retired_thread_journal import retired_thread_row
-from agent_py_agent.tests.test_compact_lane_offsets import _ledger, _pass
-from agent_py_agent.tests.test_compact_lane_offsets import owner as owner
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    home_paths_with_owner,
+    resolve_owner_home,
+)
+from agent_py_agent.agent.user_space.storage_lanes import (
+    resolve_storage_lane,
+    validate_lane_receipt,
+)
 from agent_py_agent.tests.test_fr_cp_j1_no_offset_db import _line, _row
 from agent_py_agent.tests.test_issues_w3_compact_reachability import aged, request_for
+
+
+@pytest.fixture(params=[OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_fixture")])
+def owner(tmp_path, request):
+    return home_paths_with_owner(home_paths(tmp_path), resolve_owner_home(tmp_path, request.param))
+
+
+def _ledger(owner, tid="fixture"):
+    log = owner.owner_compact_dir / "conversations" / f"{tid}.jsonl"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    thread = ConversationThread(tid, "fixture", compact_checkpoint_id="legacy-2", compact_generation=2)
+    header = owner.owner_home_dir / "conversations/threads" / f"{tid}.json"
+    header.parent.mkdir(parents=True, exist_ok=True)
+    header.write_text(json.dumps(thread.to_dict()))
+    log.write_bytes(b"".join(_line(dict(_row(n), thread_id=tid)) for n in (1, 2)))
+    return log, thread
+
+
+def _pass(owner, commit=None):
+    cursor, deleted = {}, 0
+    while True:
+        req = request_for(owner, cursor=cursor, commit=commit)
+        result = validate_lane_receipt(resolve_storage_lane(req.kind)(req))
+        assert not result["errors"], result
+        deleted += result["deleted_items"]
+        if result["complete"]:
+            return deleted
+        assert result["deferred_reason"] == "budget_exhausted"
+        cursor = result["cursor"]
 
 
 def test_retired_trees_with_only_lock_anchors_do_not_open_ledger_locks(owner):
@@ -106,44 +143,3 @@ def test_waiter_reopens_after_cleanup(owner):
         assert int(used) == current
     assert [json.loads(line) for line in log.read_bytes().splitlines()] == [_row(n) for n in (1, 2, 3)]
     assert json.loads(log.with_suffix(".meta.json").read_bytes())["latest_generation"] == 3
-
-
-@pytest.mark.skipif(os.name != "posix", reason="用 SIGKILL 中断清理，下一片恢复")
-@pytest.mark.parametrize("suffix", ["-wal", ""])
-def test_killed_cleanup_does_not_block_the_writer(owner, suffix):
-    log, _ = _ledger(owner)
-    db = log.with_name("." + log.name + ".offsets.sqlite3")
-    db.touch()
-    wal = Path(str(db) + "-wal")
-    wal.touch()
-    child = """
-import sys
-from agent_py_agent.agent.common.home_paths import home_paths
-from agent_py_agent.agent.conversation import compact_reachability as reach
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
-from agent_py_agent.tests.test_compact_lane_offsets import _pass
-root, provider, kind, uid, cut = sys.argv[1:]
-home = home_paths_with_owner(home_paths(root), resolve_owner_home(root, OwnerIdentity(provider, kind, uid)))
-unlink = reach._unlink_offset
-def interrupt(directory, name):
-    unlink(directory, name)
-    if name == cut:
-        print("cut", flush=True)
-        assert sys.stdin.readline()
-reach._unlink_offset = interrupt
-_pass(home)
-"""
-    args = [sys.executable, "-c", child, str(owner.root), owner.owner_provider,
-            owner.owner_kind, owner.owner_home_dir.name, db.name + suffix]
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as cleaner:
-        assert cleaner.stdout.readline().strip() == "cut"
-        assert not db.exists() and wal.exists() == (suffix == "")
-        with pytest.raises(BlockingIOError), locked_json_path(log, blocking=False):
-            pytest.fail("清理中不允许另一进程同时写入")
-        cleaner.kill()
-        assert cleaner.wait(timeout=30) == -signal.SIGKILL
-    with locked_json_path(log, blocking=False), log.open("ab") as out:
-        out.write(_line(_row(3)))
-    _pass(owner)
-    assert not list(log.parent.glob("*.offsets.sqlite3*"))
-    assert log.read_bytes() == b"".join(_line(_row(n)) for n in (1, 2, 3))
