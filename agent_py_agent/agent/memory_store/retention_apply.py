@@ -273,6 +273,8 @@ def _member_identity(path):
 
     if kept_files.active_ref(path) is not None:
         try:
+            if path.parent.name == "threads":
+                return path.name, kept_files.change_token(path.parent)
             return path.name, kept_files.stat(path).revision
         except OSError:  # absent: kept_files 记录缺失或不可读时返回未知身份
             return None

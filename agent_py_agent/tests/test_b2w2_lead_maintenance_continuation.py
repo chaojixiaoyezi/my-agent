@@ -216,3 +216,109 @@ def test_backlog_lanes_are_budget_bound_incomplete_lanes(reports, expected):
     assert cursors == {"runtime_history": '{"a": 1}'}
     assert loops._backlog_lanes({"storage_maintenance": {"lane_reports": ["bad"], "cursors": {}}}) == ({}, frozenset())
     assert loops._backlog_lanes({}) == ({}, frozenset())
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_pin_backlog_follows_real_progress_only(tmp_path, count):
+    from agent_py_agent.agent.user_space import owner_maintenance
+    from agent_py_agent.cli import gateway_loops
+
+    context, _ = _context(tmp_path, storage_migration_cpu_budget_percent=25)
+    hints = gateway_loops._OwnerWakeHints(context)
+    marker = {"maintenance_partial": True, "retention_scan_partial": True}
+
+    def due(epoch, progress, *, token="same", stale=False):
+        nonlocal marker
+        pacing = {"generation": token, "progress": progress, "stale_source": "busy" if stale else "",
+                  "stale_code": "MEMORY_RETENTION_PIN_SOURCE_CHANGED" if stale else ""}
+        cursor = {"pins:projection": {"phase": "verify", "token": token, "pacing": pacing}}
+        previous = marker
+        marker = {**previous, "maintenance_epoch": epoch}
+        owner_maintenance._record_pin_pacing(SimpleNamespace(scan_cursor=cursor), marker, previous, context.agent.config)
+        return hints._continuation_due(OWNER, marker, epoch)
+
+    try:
+        hints.note_maintenance_tick(0.1, 0.1)
+        assert sum(due(i, i) is not None for i in range(1, count + 1)) == count
+        assert due(count + 1, count) is None
+        assert due(count + 2, count - 1) is None
+        assert due(count + 3, count + 1, token="restart") is None
+        assert due(count + 4, count + 2, token="restart") == pytest.approx(count + 4.3)
+        assert due(count + 5, count + 3, stale=True) is None
+        assert due(count + 6, count + 3, stale=True) is None
+        hints._continuation_share = 0
+        hints.note_maintenance_tick(0.1, 0.1)
+        assert due(count + 7, count + 4) is None
+    finally:
+        hints.close()
+
+
+def test_pin_timer_is_not_rearmed_by_another_lane(tmp_path, monkeypatch):
+    from agent_py_agent.cli import gateway_loops
+
+    context, _ = _context(tmp_path, storage_migration_cpu_budget_percent=25)
+    hints = gateway_loops._OwnerWakeHints(context)
+    wakes = []
+    try:
+        monkeypatch.setattr(hints.timer, "schedule", lambda key, due: wakes.append((key, due)))
+        hints.note_maintenance_tick(0.1, 0.1)
+        for epoch in range(1, 1_001):
+            marker = _marker(epoch=epoch, cursor={"tool_operations_retire": epoch})
+            marker.update(retention_scan_partial=True, retention_pin_pacing={"generation": "a", "validated": 10})
+            due = hints._continuation_due(OWNER, marker, epoch)
+            assert due == pytest.approx(epoch + 0.3)
+            assert hints._continuation_due(OWNER, marker, epoch + 1) == due
+        assert wakes == [(("pins:projection", "maintenance"), pytest.approx(1.3))]
+    finally:
+        hints.close()
+
+
+def test_account_admission_lock_never_holds_extra_pin_slices(tmp_path):
+    from agent_py_agent.agent.memory_store.retention_scan import _PIN_MAINTENANCE_STOP
+    from agent_py_agent.agent.user_space.local_user_store import LocalUser, LocalUserStore
+    from agent_py_agent.agent.user_space.owner_maintenance import owner_maintenance_target
+
+    store = LocalUserStore(tmp_path)
+    home = store.owner_home("account").home_dir
+    home.mkdir(parents=True)
+    identity = store.directory_identity(("owners", "local", "account"))
+    user = LocalUser("account", "enabled", 1, "维护", "t0", "t0", 1).to_dict()
+    record = {"schema": "local-user.v1", "user": user, "operations": {"op": user},
+              "provision": {"phase": "committed", "operation_id": "op", "home_identity": identity}}
+    path = tmp_path / "local_users/account.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(record))
+    stop = threading.Event()
+    with _PIN_MAINTENANCE_STOP.set(stop):
+        with owner_maintenance_target(home) as allowed:
+            assert allowed and _PIN_MAINTENANCE_STOP.get() is None
+        assert _PIN_MAINTENANCE_STOP.get() is stop
+        for directory in (home.parent / "main", tmp_path / "owners/providers/feishu/users/user"):
+            with owner_maintenance_target(directory) as allowed:
+                assert allowed and _PIN_MAINTENANCE_STOP.get() is stop
+        record["provision"]["home_identity"] = [0, 0]
+        path.write_text(json.dumps(record))
+        with owner_maintenance_target(home) as allowed:
+            assert not allowed
+
+
+def test_early_wake_pays_remaining_cpu_pause(tmp_path, monkeypatch):
+    from agent_py_agent.cli import gateway_loops as loops
+
+    hints = loops._OwnerWakeHints(_context(tmp_path, storage_migration_cpu_budget_percent=25)[0])
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(loops, "_thread_time", lambda: clock.now)
+    controller = SimpleNamespace(tick=lambda: setattr(clock, "now", clock.now + 0.1), _refresh_base_deadline=False)
+    hints.bind_controller("maintenance", controller)
+
+    def run(stop, tick, site):
+        for i in range(1, 101):
+            tick()
+            assert hints._continuation_pause == pytest.approx(0.3 * i)
+
+    monkeypatch.setattr(loops, "_run_loop_with_backoff", run)
+    try:
+        loops._run_hinted_controller(controller, threading.Event(), loops._LoopSite("owner", "tick", "test"))
+    finally:
+        hints.close()

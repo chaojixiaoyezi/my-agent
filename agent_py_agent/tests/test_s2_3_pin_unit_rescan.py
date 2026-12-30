@@ -1253,3 +1253,158 @@ def test_unexpected_error_retires_the_planning_projection(tmp_path, monkeypatch,
             _tick(service)
     assert Path(home.owner_home_dir) not in scan._PIN_BUILDS
     _ticks_to_settle(service)
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_pin_unit_retains_only_facts_and_counts_each_generation_once(tmp_path, clock, count):
+    home, _ = _owner(tmp_path)
+    path = _threads_dir(home)
+    path.mkdir(parents=True, exist_ok=True)
+    for index in range(count):
+        _thread(home, f"row{index}", refs=(f"ref-{index}", "公用", "a\0b"), atomic=False)
+    errors = []
+    for _ in range(count):
+        pins, complete = scan.current_retention_pins(home, (), errors, now=NOW, scan_budget=budgets.RetentionScanBudget(
+            128, 8 * 1024 * 1024, float("inf")))
+        assert not errors
+        if complete:
+            break
+    assert complete
+    snapshot = _projection(home)
+    units = [u for u in snapshot.units.values() if u.kind == "thread"]
+    assert len(units) == count
+    assert sum(isinstance(u.pins, scan._RetentionPins) for u in units) == 0
+    assert len(snapshot.pacing_files) == 0
+    assert {"公用", "a\0b", "ref-0", f"ref-{count - 1}"} <= pins.ids
+    assert pins.ids.isdisjoint({"a", "b", "公", "ref-", "ref-000"})
+    assert len(set(pins.ids)) == len(pins.ids)
+    before = snapshot.pacing(False)
+    pins2, complete = scan.current_retention_pins(home, (), errors, now=NOW, scan_budget=budgets.RetentionScanBudget(
+        count * 4, 8 * 1024 * 1024, float("inf")))
+    assert complete and not errors and pins2 is pins
+    assert snapshot.pacing(False) == before
+
+
+@pytest.mark.parametrize("after", [False, True])
+@pytest.mark.parametrize("change", ["change", "add", "remove", "damage"])
+def test_changed_pin_source_before_or_after_publication(tmp_path, clock, change, after):
+    home, _ = _owner(tmp_path)
+    directory = _threads_dir(home)
+    directory.mkdir(parents=True, exist_ok=True)
+    for index in range(1_000):
+        _thread(home, f"row{index}", refs=(f"ref-{index}",), atomic=False)
+    errors = []
+
+    def advance():
+        return scan.current_retention_pins(home, (), errors, now=NOW, scan_budget=budgets.RetentionScanBudget(
+            128, 8 * 1024 * 1024, float("inf")))
+
+    for _ in range(256):
+        first, complete = advance()
+        assert not errors
+        snapshot = _projection(home)
+        if complete == after and len(snapshot.units) > 100:
+            break
+    assert complete == after
+    affected = next(u.primary[0] for u in snapshot.units.values() if u.kind == "thread" and u.pins is not None)
+    old = f"ref-{affected.stem[3:]}"
+    if change == "damage":
+        affected.write_text("{")
+    elif change == "remove":
+        affected.unlink()
+    else:
+        _thread(home, "added" if change == "add" else affected.stem, refs=("new-id", "data/kept.bin"))
+    for _ in range(256):
+        pins, complete = advance()
+        if complete or errors:
+            break
+    if change == "damage":
+        assert not complete and errors and not pins.complete_for(affected, [])
+        return
+    assert complete and not errors
+    assert ("new-id" in pins.ids) == (change in {"add", "change"})
+    assert (old in pins.ids) == (change == "add")
+    assert pins.paths.overlaps(home.owner_home_dir / "data/kept.bin") == (change in {"add", "change"})
+    if after:
+        assert old in first.ids and "new-id" not in first.ids
+
+
+@pytest.mark.parametrize("count", [1_000, 10_000])
+def test_candidate_pin_index_reads_each_branch_once_and_reopens_only_changes(tmp_path, count):
+    from agent_py_agent.agent.memory_store.candidate_ledger import PlannedIndex
+    from agent_py_agent.agent.memory_store.candidate_pin_index import CandidatePinIndex
+
+    source = PlannedIndex(tmp_path / "candidates.jsonl")
+    entries = {f"pos/{i}": f"id{i}" for i in range(count)}
+    entries.update({f"row/id{i}": {"position": i, "record": {"byte_length": 10}} for i in range(count)})
+    root = source.put_absent(None, entries.items())
+    reads = Counter()
+
+    def read(directory, seal, extension):
+        reads[seal["ref"]] += 1
+        yield seal["ref"]
+        return source.staged[seal["ref"]]
+
+    def refresh(index, root, size):
+        reads.clear()
+        return list(index.refresh(read, tmp_path, {"root": root, "count": size}))
+
+    index = CandidatePinIndex()
+    steps = refresh(index, root, count)
+    assert len(steps) == len(reads) == len(source.staged)  # 去掉原来额外的 2N 次逐键回填
+    assert max(reads.values()) == 1
+    assert index.pending == set(range(count))
+    for i in range(count):
+        assert index.lookup(i) == (f"id{i}", {"byte_length": 10})
+    index.pending.clear()
+    assert not refresh(index, root, count) and not reads
+    other = index.fork()
+    changed = source.put(root, "row/id5", {"position": 5, "record": {"byte_length": 20}})
+    refresh(other, changed, count)
+    assert other.pending == {5} and len(reads) <= 65 and max(reads.values()) == 1
+    assert other.lookup(5)[1]["byte_length"] == 20 and index.lookup(5)[1]["byte_length"] == 10
+    other.pending.clear()
+    shorter = source.remove(source.remove(changed, f"pos/{count - 1}"), f"row/id{count - 1}")
+    refresh(other, shorter, count - 1)
+    assert other.pending == {count - 1}
+    other.pending.clear()
+    refresh(other, changed, count)
+    assert other.pending == {count - 1}
+    with pytest.raises(ValueError):
+        refresh(index.fork(), root, count - 1)
+    wrong = source.put(root, "row/id5", {"position": True, "record": {"byte_length": 10}})
+    broken = CandidatePinIndex()
+    with pytest.raises(ValueError):
+        refresh(broken, wrong, count)
+        broken.lookup(5)
+
+
+def test_maintenance_returns_at_first_slice_boundary_after_stop(tmp_path, clock, monkeypatch):
+    from threading import Event
+
+    home, service = _owner(tmp_path)
+    _threads_dir(home).mkdir(parents=True, exist_ok=True)
+    for index in range(1_000):
+        _thread(home, f"row{index}", refs=(f"ref-{index}",), atomic=False)
+    stop = Event()
+    current = scan._PinProjection.current
+    calls = []
+
+    def stopping(projection, errors, *, target=None):
+        result = current(projection, errors, target=target)
+        calls.append(projection.pacing(False)["progress"])
+        if len(calls) == 1:
+            stop.set()
+        return result
+
+    def plan(cursor):
+        return service.plan(now=NOW, scan_budget=budgets.RetentionScanBudget.default(), scan_cursor=cursor)
+
+    monkeypatch.setattr(scan._PinProjection, "current", stopping)
+    with scan._PIN_MAINTENANCE_STOP.set(stop):
+        partial = plan({})
+    assert not partial.errors and partial.scan_partial and len(calls) == 1
+    with scan._PIN_MAINTENANCE_STOP.set(Event()):
+        resumed = plan(partial.scan_cursor)
+    assert not resumed.errors and len(calls) == 3 and calls[0] < calls[1] < calls[2]
+    assert partial.scan_cursor[scan._PIN_CURSOR_KEY]["token"] == resumed.scan_cursor[scan._PIN_CURSOR_KEY]["token"]
