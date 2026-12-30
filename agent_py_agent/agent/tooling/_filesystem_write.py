@@ -599,18 +599,23 @@ def _system_ledger_write_blocked_result(message: str) -> ToolHandlerOutcome:
     )
 
 
-def _open_anchored_parent(target: Path, extra_roots: tuple[Path, ...] = (), *, create: bool = False) -> int | None:
+def _open_anchored_dir(
+    target: Path, extra_roots: tuple[Path, ...] = (), *, parent: bool = True, create: bool = False,
+) -> int | None:
     if not _DIR_FD_SUPPORTED:
         return None
     raw = Path(os.path.abspath(target))
     if (home := owner_home_by_layout(raw)) is not None:
-        anchor, parts = Path(os.path.realpath(home.parent)) / home.name, raw.relative_to(home).parts[:-1]
+        anchor, rel = Path(os.path.realpath(home.parent)) / home.name, raw.relative_to(home).parts
     else:
         allowed = target.allowed if isinstance(target, ReadablePath) else None
         granted = allowed.keywords.get("granted_external_roots", ()) if isinstance(allowed, partial) else ()
         if (root := next((item for item in (*extra_roots, *granted) if raw.is_relative_to(item)), None)) is None:
             return None
-        anchor, parts = root, raw.relative_to(root).parts[:-1]
+        anchor, rel = root, raw.relative_to(root).parts
+    parts = rel[:-1] if parent else rel
+    if parent and not rel:
+        return None
     try:
         return open_directory_beneath(anchor, parts, create=create, mode=0o777, require_dir_fd=True)
     except NoFollowPathError as exc:
@@ -635,7 +640,7 @@ def _stat_anchored_leaf(parent_fd: int, target: Path, expected: object = None) -
 
 
 def _prepare_write_target(tool: WriteFileTool, target: Path) -> Path:
-    if (fd := _open_anchored_parent(target, tool.granted_external_roots, create=True)) is None:
+    if (fd := _open_anchored_dir(target, tool.granted_external_roots, create=True)) is None:
         target.parent.mkdir(parents=True, exist_ok=True)
     else:
         os.close(fd)
@@ -847,7 +852,7 @@ def _atomic_write_bytes(
     existing_stream: BinaryIO | None = None
     parent_fd: int | None = None
     try:
-        parent_fd = _open_anchored_parent(target, create=True)
+        parent_fd = _open_anchored_dir(target, create=True)
         if parent_fd is not None:
             info = _stat_anchored_leaf(parent_fd, target, expected_version)
             original_mode = file_mode if file_mode is not None else (info.st_mode & 0o777 if info is not None else None)
@@ -930,8 +935,7 @@ def _write_temp_bytes(
             with tempfile.TemporaryDirectory() as stage_dir:
                 stage_path = Path(stage_dir) / f"candidate{_temp_suffix_for(target)}"
                 file.seek(0)
-                with stage_path.open("wb") as stage_out:
-                    shutil.copyfileobj(file, stage_out)
+                stage_path.write_bytes(file.read())
                 _validate_final_artifact_candidate(stage_path, target, workspace_root=Path(stage_dir))
         if diagnostics is not None:
             try:

@@ -14,7 +14,12 @@ from typing import Any, NamedTuple
 
 from ..common.cancellation import raise_if_cancelled
 from ..common.nofollow_fs import NoFollowPathError
-from ..path_access_policy import PATH_SCOPE_FULL, PATH_SCOPE_NORMAL, PATH_SCOPE_OWNER_WALL
+from ..path_access_policy import (
+    PATH_SCOPE_FULL,
+    PATH_SCOPE_NORMAL,
+    PATH_SCOPE_OWNER_WALL,
+    directory_real_path,
+)
 from ._filesystem_helpers import (
     _FALLBACK_SCAN_MAX_FILES,
     _FALLBACK_SCAN_MAX_SECONDS,
@@ -36,6 +41,7 @@ from ._filesystem_read import (
     FileSystemAccessOptions,
     FileSystemTool,
 )
+from ._filesystem_write import _open_anchored_dir, _stat_anchored_leaf
 from .filesystem_path_recovery import MissingPathRequest, missing_path_result
 from .models import (
     ConcurrencyPolicy,
@@ -45,6 +51,7 @@ from .models import (
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
+    os_error_outcome,
 )
 
 _LIST_FILES_DESCRIPTION_BASE = "列目录，可递归过滤。按 next_after_entry 续页，scan_incomplete 表示未扫完。"
@@ -92,7 +99,11 @@ class ListFilesTool(FileSystemTool):
             # 参数/路径解析失败是"改参数可修"；路径策略拒绝则按原权限码上报并标 authorization，
             # 供"连续失败即停"统计识别，避免工具在无权路径上空转。
             return path_resolution_error_outcome("list_files", exc)
-        if not target.exists():
+        try:
+            state = _list_target_state(self, target)
+        except OSError as exc:
+            return os_error_outcome("list_files", exc, action_label="列举目录", effect_outcome="not_started", stage="list", is_mutating=False)
+        if state == "missing":
             return missing_path_result(MissingPathRequest(
                 tool_name="list_files",
                 raw_path=request.raw_path,
@@ -111,9 +122,12 @@ class ListFilesTool(FileSystemTool):
                 json.dumps(internal_ref, ensure_ascii=False, indent=2),
                 error_code="WRONG_STATUS_SURFACE",
             )
-        if target.is_file():
+        if state == "file":
             return ToolHandlerOutcome("list_files", True, self.display_path(target))
-        return self._list_target(target, request)
+        try:
+            return self._list_target(target, request)
+        except OSError as exc:
+            return os_error_outcome("list_files", exc, action_label="列举目录", effect_outcome="not_started", stage="list", is_mutating=False)
 
     def _list_target(self, target: Path, request: _ListFilesRequest) -> ToolHandlerOutcome:
         deadline = time.monotonic() + _FALLBACK_SCAN_MAX_SECONDS
@@ -330,11 +344,30 @@ class _ListWalkNode(NamedTuple):
     identity: tuple[int, int] | None = None
 
 
-# 子目录已消失或不再是目录时不记录身份：条目照常判定，延迟下钻因缺少身份而跳过。
-def _bind_directory_identity(child: _ListWalkNode) -> _ListWalkNode:
+def _list_target_state(tool: ListFilesTool, target: Path) -> str:
     try:
-        return child._replace(identity=_directory_identity(child.key[1]))
-    except OSError:
+        if (fd := _open_anchored_dir(target, tool.granted_external_roots)) is not None:
+            try:
+                info = _stat_anchored_leaf(fd, target)
+                return "missing" if info is None else "file" if stat.S_ISREG(info.st_mode) else "dir"
+            finally:
+                os.close(fd)
+        if (root_fd := _open_anchored_dir(target, tool.granted_external_roots, parent=False)) is not None:
+            os.close(root_fd)
+            return "dir"
+    except FileNotFoundError:
+        return "missing"
+    return "missing" if not target.exists() else "file" if target.is_file() else "dir"
+
+
+# 子目录已消失或不再是目录时不记录身份：条目照常判定，延迟下钻因缺少身份而跳过。
+def _bind_directory_identity(child: _ListWalkNode, dir_fd: int | None = None) -> _ListWalkNode:
+    try:
+        if dir_fd is None:
+            return child._replace(identity=_directory_identity(child.key[1]))
+        info = os.stat(Path(child.key[1]).name, dir_fd=dir_fd, follow_symlinks=False)
+        return child._replace(identity=(info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None)
+    except OSError:  # absent: 子目录在枚举后消失或不可访问时不记录身份，延迟下钻按缺失跳过
         return child
 
 
@@ -579,22 +612,34 @@ class _LazyListWalk:
                     resolved_directory=marker.resolved_directory, is_reparse_point=is_reparse_point,
                 )
 
+        dir_fd: int | None = None
         try:
             # 下钻目录必须仍是父目录选取时记录的同一目录；根目录首轮选取记录身份，供其续扫批次比对。
-            identity = _directory_identity(directory)
+            dir_fd = _open_anchored_dir(Path(directory), self._tool.granted_external_roots, parent=False)
+            if dir_fd is not None:
+                opened = os.fstat(dir_fd)
+                identity: tuple[int, int] | None = (opened.st_dev, opened.st_ino)
+                opened_location = directory_real_path(dir_fd)
+            else:
+                identity = _directory_identity(directory)
+                opened_location = None
             expected = identity if marker.depth == 0 and marker.identity is None else marker.identity
             if identity is None or identity != expected:
                 raise NoFollowPathError("listed directory changed before enumeration")
-            with os.scandir(directory) as entries:
+            with os.scandir(dir_fd if dir_fd is not None else directory) as entries:
                 batch = heapq.nsmallest(self._MAX_BATCH_ENTRIES, candidates(entries))
-            batch = [_bind_directory_identity(child) if child.is_dir and can_descend else child for child in batch]
-            # 按路径枚举，与 directory_page 的可移植分支相同：选取前后身份一致才发布本批名称。
-            if _directory_identity(directory) != identity:
+            batch = [_bind_directory_identity(child, dir_fd) if child.is_dir and can_descend else child for child in batch]
+            changed = (opened_location is not None and directory_real_path(dir_fd) != opened_location
+                       if dir_fd is not None else _directory_identity(directory) != identity)
+            if changed:
                 raise NoFollowPathError("listed directory changed during enumeration")
         except OSError:
-            if not self._request.recursive or self._file_filter is not None:
+            if marker.depth == 0 or not self._request.recursive or self._file_filter is not None:
                 raise
             return  # 保留递归枚举跳过不可读、消失或已被替换目录的行为。
+        finally:
+            if dir_fd is not None:
+                os.close(dir_fd)
         raise_if_cancelled()
         for child in batch:
             heapq.heappush(self._pending, child)

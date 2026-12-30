@@ -28,7 +28,7 @@ from ._filesystem_read import (
 )
 from ._filesystem_write import (
     _atomic_write_bytes,
-    _open_anchored_parent,
+    _open_anchored_dir,
     _stat_anchored_leaf,
     _write_scope_denied_outcome,
     write_not_started,
@@ -730,7 +730,7 @@ def _apply_add_patch(
 def _unlink_patch_file(target: Path, tool: FileSystemTool, expected_version: str | None = None) -> None:
     parent_fd: int | None = None
     try:
-        parent_fd = _open_anchored_parent(target, tool.granted_external_roots)
+        parent_fd = _open_anchored_dir(target, tool.granted_external_roots)
         if parent_fd is None:
             if not target.exists():
                 raise PatchTargetMissingError(f"删除文件不存在: {tool.display_path(target)}")
