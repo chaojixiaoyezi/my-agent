@@ -611,3 +611,44 @@ def test_card_bytes_only_charge_the_workspace_mount(tmp_path, monkeypatch):
         data = json.loads((folder / "run_workspace.json").read_text())
         disk = plan.disks[device]
         assert (disk.output_files, disk.output_bytes) == (1, len(_task_card_text(data).encode()))
+
+
+@pytest.mark.parametrize("n", [1, 10])
+def test_move_reads_the_original_receipt_once(tmp_path, project_gateway, monkeypatch, n):
+    from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+    from agent_py_agent.agent.user_space import kept_files
+
+    agent, project, _, ask = project_gateway
+    paths = gateway_paths(agent)
+    sessions = [f"moved-{i}" for i in range(n)]
+    previous = set()
+    for session in sessions:
+        _, first = ask(session, "查看现有项目")
+        assert first["ok"]
+        previous.add(delivery.gateway_input_receipt_path(paths, first["id"]))
+    moved = project.rename(tmp_path / "destination")
+    project.symlink_to(moved, target_is_directory=True)
+    snapshots, reads = [], []
+
+    def count(original, seen):
+        def observe(path, **options):
+            if path in previous:
+                seen.append(path)
+            return original(path, **options)
+        return observe
+
+    monkeypatch.setattr(delivery, "read_json_snapshot", count(delivery.read_json_snapshot, snapshots))
+    monkeypatch.setattr(kept_files, "read_with_stat", count(kept_files.read_with_stat, reads))
+    for session in sessions:
+        _, second = ask(session, "检查新地址")
+        assert second["ok"], second.get("error_code")
+    assert (len(snapshots), len(reads)) == (n, n)
+    assert set(snapshots) == set(reads) == previous
+    # 新一轮仍要查到链接改指，不能因为刚刚通过而继续沿用旧回执。
+    different = tmp_path / "different"
+    different.mkdir()
+    moved.rename(tmp_path / "archive")
+    moved.symlink_to(different, target_is_directory=True)
+    _, refused = ask(sessions[0], "重新核对工作区")
+    assert refused["error_code"] == "GATEWAY_WORKSPACE_INVALID"

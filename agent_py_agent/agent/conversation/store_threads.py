@@ -907,9 +907,10 @@ def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, 
     if validate_existing is not None:
         bind_options["validate"] = validate_existing
     if existing is not None:
-        if validate_existing is not None:
-            validate_existing(existing)
+        # 可复用时由绑定入口核验最新记录，只有转去新建时才在这里验原线程。
         if not _usable_thread(store, existing):
+            if validate_existing is not None:
+                validate_existing(existing)
             return store._create(request, **({} if blocking else {"blocking": False}))
         return store._bind_existing(existing.thread_id, request, **bind_options)
     latest = None
@@ -918,10 +919,10 @@ def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, 
         if latest_error is not None:
             _quarantine_thread_resolution_error(store, latest_error, **({} if blocking else {"blocking": False}))
             latest = None
-    if latest is not None and validate_existing is not None:
-        validate_existing(latest)
     if _usable_thread(store, latest):
         return store._bind_existing(latest.thread_id, request, **bind_options)
+    if latest is not None and validate_existing is not None:
+        validate_existing(latest)
     options = {} if blocking else {"blocking": False}
     if metadata_workspace_unbound and not had_binding_error and not request.get("reuse_latest_for_user"):
         # resolve_report 遇到已删的线程可能返回空；规范绑定仍存在时不能签发首次绑定标记。
