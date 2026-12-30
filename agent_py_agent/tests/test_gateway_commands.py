@@ -309,7 +309,7 @@ class TestCmdGatewayRestart:
         assert mock_stop.call_args.args[0].kill is True
         start_args = mock_start.call_args.args[0]
         assert start_args.config == "agent_config.yaml"
-        assert start_args.force is True
+        assert start_args.force is False  # 停止已经执行过，保留刚由监护者拉起的健康接班者
 
     def test_gateway_restart_with_stopped_gateway(self, tmp_path: Path):
         """重启已停止的 gateway。"""
@@ -1102,7 +1102,6 @@ def test_cmd_gateway_start_failure_keeps_exit_code_two_with_typed_reason(tmp_pat
          patch("agent_py_agent.cli.gateway_process.get_running_pid", return_value=None), \
          patch("agent_py_agent.cli.gateway_start_command.build_process_identity",
                return_value={"pid": 99999, "host_id": "test-host", "start_time": None}), \
-         patch("agent_py_agent.cli.gateway_process._wait_for_gateway_start_ready", return_value=False), \
          patch("subprocess.Popen", return_value=mock_process):
         result = cmd_gateway_start(args)
 

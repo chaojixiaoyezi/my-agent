@@ -33,6 +33,7 @@ from ..agent.gateway_parts import gateway_running as gateway_running
 from ..agent.gateway_parts.daemon_control import get_running_pid_report
 from ..agent.gateway_parts.io import write_json_file_atomic
 from ..agent.gateway_parts.paths import GatewayPaths
+from ..agent.gateway_parts.status_rendering import StartupProgress
 from ..agent.gateway_parts.supervisor import (
     GatewaySupervisor,
     clear_maintenance_lock,
@@ -272,22 +273,24 @@ def _spawn_daemon(cmd: list[str], log_path: Path) -> subprocess.Popen:
 
 
 # LLM: start-all运输已解析原Agent与原paths，不能用占位对象或默认N；复用监护同角色/身份/dispatcher及全worker健康读门。
-#   从旧版升上来的第一次启动，开门以前可能要转几分钟旧数据；它自己还在报“正在启动”就接着等，不然适配器就没人启动了。
-# 函数用途: 在原预算内等待真实Gateway服务就绪，不启动额外探针或写状态。
+# 发现本代启动后，按监护者判断的最后进展等到就绪，再启动适配器。
 def _wait_for_gateway_ready(paths, agent, timeout: float = 30.0) -> tuple[int, bool] | None:
     print("等待 gateway 就绪...")
     supervisor = GatewaySupervisor(agent.config.config_path, agent=agent)
     supervisor._paths = paths
+    progress = StartupProgress()
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         if supervisor._is_gateway_healthy():
             report = get_running_pid_report(paths.pid, cleanup_stale=False)
             if report.pid is not None and report.load_error is None:
                 return report.pid, True
         if supervisor.gateway_is_still_starting():
-            deadline = time.monotonic() + timeout  # 还在转旧数据；转完到开门还有一小段，时限从它最后一次说“还在启动”算起
+            deadline = supervisor._startup.deadline
+            progress.show(supervisor._starting)
+        if time.monotonic() >= deadline:
+            return None
         time.sleep(1.0)
-    return None
 
 
 # LLM: daemon启动确认只认本次Popen同PID且真实生年代已验的supervisor记录；旧数字PID不能冒充成功。

@@ -273,7 +273,8 @@ def test_one_bad_page_needs_no_per_row_queries(tmp_path, monkeypatch, count):
         open_gateway_records(root)
         kept_files.close_connections()
         assert len(seen) == baseline + 2 * (status == "running")
-        assert sum(sql == "PRAGMA quick_check(1)" for sql in seen) == (status == "running")
+        assert not any("quick_check" in sql for sql in seen)
+        assert sum("SELECT min(rowid)" in sql for sql in seen) == (status == "running")
         assert sum("WITH first_keys AS" in sql for sql in seen) == (status == "running")
         assert "PRAGMA integrity_check(1)" not in seen
         seen.clear()

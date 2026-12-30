@@ -5,10 +5,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
-import shutil
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -131,14 +131,12 @@ def _cleanup_legacy_dirs(paths: MyAgentHomePaths) -> None:
 
 
 def _remove_dir_if_empty(directory: Path) -> None:
-    if not directory.is_dir():
-        return
+    # 让内核判空，既不遍历旧归档，也不会误删检查后才写进去的文件。
     try:
-        if any(item.is_file() for item in directory.rglob("*")):
-            return  # 含文件 → 非空,保留不删
-        shutil.rmtree(directory, ignore_errors=True)
-    except OSError:
-        pass
+        directory.rmdir()
+    except OSError as error:
+        if error.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ENOTEMPTY, errno.EEXIST):
+            _LOGGER.warning("LEGACY_DIRECTORY_KEPT path=%s reason=%s", directory, error)
 
 
 def _HOME_DIRECTORIES(paths: MyAgentHomePaths) -> tuple[Path, ...]:

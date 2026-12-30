@@ -22,11 +22,10 @@ _GATEWAY_STARTING_NOTICE_KIND = "gateway_startup"
 _GATEWAY_STARTING_NOTICE_SECONDS = 2.0
 # “启动中”提示的刷新间隔 1 秒
 _GATEWAY_STARTING_NOTICE_REFRESH_SECONDS = 1.0
-_GATEWAY_STARTING_NOTICE_TEXT = "Gateway 启动中…（等待 HTTP 就绪）"
 
 # LLM: 失败文案由结构化 reason 映射，禁止反向从文案推断分型；未列出的 reason 回落到通用说明。
 _GATEWAY_FAILURE_NOTICES = {
-    "GATEWAY_START_TIMEOUT": "Gateway 启动超时（仍在启动中），未开始处理任务。",
+    "GATEWAY_START_TIMEOUT": "等待超时，网关仍在启动，无需再次启动。未开始处理任务。",
     "GATEWAY_PROCESS_EXITED": "Gateway 进程已退出，未开始处理任务。",
     "GATEWAY_START_FAILED": "Gateway 服务启动失败，请查看 gateway 日志。",
     "GATEWAY_NOT_READY": "Gateway 未在运行。请先执行: my-agent gateway start",
@@ -57,7 +56,7 @@ def wait_for_gateway_readiness(
 ):
     from ...agent.gateway_parts.status_rendering import wait_for_gateway_readiness as _wait
 
-    return _wait(paths, timeout=timeout, on_observation=on_observation)
+    return _wait(paths, timeout=timeout, on_observation=on_observation, follow_startup=on_observation is not None)
 
 
 # LLM: preflight 必须由 Application pre_run 调用，确保失败时可经 event-loop thread-safe exit；返回线程只供测试等待。
@@ -122,8 +121,10 @@ def _run_gateway_preflight(config: TuiGatewayPreflight) -> None:
 #   ready/failed 由等待结局负责收口。
 # 函数用途: 生成等待期间显示"启动中"的观测回调。
 def _gateway_starting_observer(config: TuiGatewayPreflight) -> Callable[[Any], None]:
+    from ...agent.gateway_parts.status_rendering import starting_line
+
     started_at = time.monotonic()
-    last_notice_at = 0.0
+    last_notice_at = float("-inf")
 
     def observe(readiness: Any) -> None:
         nonlocal last_notice_at
@@ -134,7 +135,7 @@ def _gateway_starting_observer(config: TuiGatewayPreflight) -> Callable[[Any], N
             return
         last_notice_at = now
         elapsed = max(0.0, now - started_at)
-        text = f"{_GATEWAY_STARTING_NOTICE_TEXT} 已等待 {elapsed:.0f}s"
+        text = starting_line(readiness.starting, elapsed)
         _dispatch_to_application_loop(
             config,
             lambda: config.runtime.set_notice(

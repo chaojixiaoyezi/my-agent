@@ -22,7 +22,9 @@ import json
 import math
 import os
 import re
+import shutil
 import stat
+import sys
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -32,9 +34,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common import hot_json
+from ..common.display_width import display_width, truncate_display
 from ..common.fast_dataclass import fast_frozen
 from ..common.log_redaction import redact_sensitive_text
+from ..common.step_looks import step_real_path
 from ..conversation.channels import redact_host_absolute_paths
+from ..path_access_policy import owner_home_by_layout
 from ..runtime_errors import runtime_error_report
 from .daemon_control import (
     RunningPidReport,
@@ -119,6 +124,75 @@ _GATEWAY_SOURCE_HEARTBEAT = "heartbeat"
 _GATEWAY_READY_POLL_SECONDS = 0.2
 
 
+def starting_sample(record, state, heartbeat, identity):
+    """只认存活的本代。父进程的占位给出初始窗口，交接期间旧 state 仍归前任。"""
+    if not identity or (record and record.get("kind") != "my-agent-gateway"):
+        return {}
+    for row in (heartbeat, state):
+        if (row.get("status") == "starting" and row.get("pid") == identity["pid"]
+                and row.get("process_identity") == identity):
+            return {key: row.get(key) for key in (
+                "process_identity", "starting_step", "starting_note", "cpu_seconds", "read_blocks", "updated_at")}
+    if record.get("status") == "starting" and complete_process_identity(record) == identity:
+        return {"process_identity": identity}
+    return {}
+
+
+@dataclass
+class StartupWatch:
+    """同一代只按工作量续期，心跳时间和展示文字都不能续期。"""
+
+    movement: tuple = ()
+    deadline: float = 0.
+    step_at: float = 0.
+
+    def observe(self, sample, now):
+        identity, step = sample["process_identity"], sample.get("starting_step")
+        if not self.movement or self.movement[0] != identity:
+            self.step_at, self.movement = 0., ()
+        old = self.movement or (identity, None, 0, 0)
+        updated = _float_value(sample.get("updated_at"))
+        cpu, blocks = (_float_value(sample.get(k)) for k in ("cpu_seconds", "read_blocks"))
+        # 心跳损坏时读到的 state 可能更早。不能用旧步骤或回退后重现的累计数续期。
+        if not step or updated < self.step_at or cpu < old[2] or blocks < old[3]:
+            step = old[1]
+        self.step_at = max(self.step_at, updated)
+        movement = (identity, step, max(old[2], cpu), max(old[3], blocks))
+        if movement != self.movement:
+            self.movement = movement
+            self.deadline = now + GATEWAY_STALE_SECONDS
+        return self.deadline
+
+
+def starting_line(sample, elapsed, columns=None):
+    step = sample.get("starting_step") or sample.get("starting_note") or "加载网关"
+    prefix, duration = "网关正在启动：", f"，已 {int(elapsed)} 秒"
+    if columns is not None:
+        # 留出末列，避免自动折行后向上擦除只能清掉半句。
+        room = columns - 1 - display_width(duration)
+        prefix = truncate_display(prefix, room)
+        step = truncate_display(" ".join(str(step).splitlines()), room - display_width(prefix))
+    return f"{prefix}{step}{duration}"
+
+
+class StartupProgress:
+    """在终端原行刷新，重定向时每个步骤只报一次，标准输出留给命令结果。"""
+
+    def __init__(self):
+        self.started = time.monotonic()
+        self.shown = ""
+
+    def show(self, sample):
+        if not sample or (self.shown and not (sample.get("starting_step") or sample.get("starting_note"))):
+            return
+        tty = sys.stderr.isatty()
+        line = starting_line(sample, time.monotonic() - self.started, shutil.get_terminal_size().columns if tty else None)
+        key = line if tty else starting_line(sample, 0)
+        if self.shown != key:
+            print(("\033[1A\r\033[K" if tty and self.shown else "") + line, file=sys.stderr, flush=True)
+            self.shown = key
+
+
 # LLM: 一次就绪观测的结构化结果，是 CLI/TUI 唯一可以据此分支的事实；ready 只可能来自本模块判据。
 # 类用途: 描述某个 PID 在当前代次下的存活、阶段、就绪与否以及代际记录来源，供启动等待分型。
 @fast_frozen
@@ -136,6 +210,7 @@ class GatewayReadiness:
     load_errors: dict[str, dict] = field(default_factory=dict)
     ready_observation: dict[str, object] = field(default_factory=dict)
     cleanup_result: dict[str, object] = field(default_factory=dict)
+    starting: dict = field(default_factory=dict)
 
 
 # LLM: 有界等待的结构化结局；last 保留最后一次观测，timeout 时用 last.state 区分"仍在启动"与
@@ -190,12 +265,20 @@ def snapshot_status_model_name(config, home, thread) -> str | None:
     return str(selected.model_name or "")
 
 
+def read_startup_snapshot(path: Path, *, context: str) -> GatewayJsonReadReport:
+    # 外层配置目录可经链接到达。从个人目录起及状态文件本身仍逐段拒绝链接。
+    owner = owner_home_by_layout(path)
+    outer = owner.parent if owner else path.parent
+    trusted = step_real_path(outer)
+    return read_json_snapshot(trusted / path.relative_to(outer), trusted_root=trusted, context=context)
+
+
 def _status_record_reports(
     paths: GatewayPaths, *, context: str,
 ) -> tuple[GatewayJsonReadReport, GatewayJsonReadReport]:
     return (
-        read_json_snapshot(paths.state, context=f"{context}.state.read"),
-        read_json_snapshot(paths.heartbeat, context=f"{context}.heartbeat.read"),
+        read_startup_snapshot(paths.state, context=f"{context}.state.read"),
+        read_startup_snapshot(paths.heartbeat, context=f"{context}.heartbeat.read"),
     )
 
 
@@ -1021,6 +1104,8 @@ def _evaluate_gateway_snapshots(
             "generation": facts.generation, "restart_request_id": facts.restart_request_id,
             "source": facts.source, "started_at": facts.started_at},
         cleanup_result=dict(facts.cleanup_result),
+        starting=starting_sample(record, state_payload, heartbeat_payload, identity or recorded_unobserved_identity)
+        if state == GATEWAY_READINESS_STARTING else {},
     )
 
 
@@ -1055,6 +1140,7 @@ def wait_for_gateway_readiness(
     not_before: float = 0.0,
     on_observation: Callable[[GatewayReadiness], None] | None = None,
     poll_interval: float = _GATEWAY_READY_POLL_SECONDS,
+    follow_startup: bool = False,
 ) -> GatewayReadinessWait:
     started = time.monotonic()
     deadline = started + max(0.0, timeout)
@@ -1062,6 +1148,7 @@ def wait_for_gateway_readiness(
     watch_pid = _int_value(getattr(process, "pid", 0)) if process is not None else 0
     observed_pid: int | None = None
     observed_alive = False
+    watch = StartupWatch()
     polls = 0
 
     # LLM: 每次观测都必须重新读取 spawn 方的存活事实（poll 会随子进程状态变化），否则首次观测会
@@ -1103,7 +1190,10 @@ def wait_for_gateway_readiness(
             return _outcome(GATEWAY_WAIT_FAILED, REASON_GATEWAY_PROCESS_EXITED)
         if last.state == GATEWAY_READINESS_FAILED:
             return _outcome(GATEWAY_WAIT_FAILED, last.reason)
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        if follow_startup and last.starting:
+            deadline = watch.observe(last.starting, now)
+        remaining = deadline - now
         if remaining <= 0:
             break
         time.sleep(min(interval, remaining))
@@ -1128,7 +1218,9 @@ def gateway_running(paths: GatewayPaths) -> tuple[int, bool]:
 #   "已就绪"，因为旧语义会在 HTTP 未 bind 时放行请求。就绪判定仍只有一处实现。
 # 函数用途: 在给定秒数内等待 Gateway 真正就绪，返回最后观察到的 PID 和是否已就绪。
 def wait_for_gateway_running(paths: GatewayPaths, timeout: float = 3.0) -> tuple[int, bool]:
-    outcome = wait_for_gateway_readiness(paths, timeout)
+    progress = StartupProgress()
+    outcome = wait_for_gateway_readiness(paths, timeout, follow_startup=True,
+                                         on_observation=lambda view: progress.show(view.starting))
     if outcome.ready:
         return outcome.pid, True
     return outcome.pid or 0, False

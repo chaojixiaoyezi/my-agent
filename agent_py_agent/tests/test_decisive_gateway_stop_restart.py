@@ -150,7 +150,7 @@ def test_default_restart_stops_decisively_then_starts(tmp_path, monkeypatch, arg
     stop, start = calls[0][1], calls[1][1]
     assert (stop.kill, stop.stop_background, stop.timeout, stop.background_timeout) == (True, False, timeout, None)
     assert getattr(stop, "drain", False) is False and stop.reason == "gateway restart"
-    assert (start.force, start.ready_timeout) == (True, ready)
+    assert (start.force, start.ready_timeout) == (False, ready)  # 不二次强停接班者
 
 
 @pytest.mark.parametrize("safe_code", [0, 2])
@@ -158,7 +158,7 @@ def test_explicit_drain_restart_uses_safe_restart_only(tmp_path, monkeypatch, sa
     code, calls, agent, paths = _restart_cli(tmp_path, monkeypatch, ["--drain"], safe_code=safe_code)
 
     assert code == safe_code
-    assert calls == [("safe", (agent, paths))], "--drain 沿原安全重启（冷却、防循环、排空），不另起先停后起"
+    assert calls == [("safe", (agent, paths, None))], "--drain 沿原安全重启（冷却、防循环、排空），不另起先停后起"
 
 
 def test_drain_restart_starts_when_gateway_is_not_running(tmp_path, monkeypatch):

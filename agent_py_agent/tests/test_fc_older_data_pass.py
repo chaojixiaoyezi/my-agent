@@ -477,53 +477,63 @@ def test_a_mark_that_cannot_be_written_does_not_keep_the_door_shut(homes, monkey
     assert OlderDataPass(gateway, owners, main, print)._is_done(older_data_pass._EVERYBODY_DONE)
 
 
-def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_be_written(tmp_path, monkeypatch, capsys):
-    from agent_py_agent.agent.common.startup_checkpoint import startup_checks
-    from agent_py_agent.cli import gateway_process
+def test_the_start_says_that_it_is_still_starting_and_goes_on_when_that_cannot_be_written(tmp_path, monkeypatch, caplog):
+    from agent_py_agent.agent.common.startup_checkpoint import startup_checkpoint, startup_checks
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.cli import gateway_run_command as run
 
     clock, said, broken = [100.0], [], []
 
-    def heartbeat(paths, agent, **facts):
+    def heartbeat(path, facts):
         if broken:
             raise OSError(28, "No space left on device")
         said.append((clock[0], facts["status"], facts["pid"], facts["starting_note"]))
 
-    monkeypatch.setattr(gateway_process, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    monkeypatch.setattr(gateway_process, "_write_gateway_heartbeat", heartbeat)
-    starting = gateway_process._StartingHeartbeat(SimpleNamespace(paths=None), None, 77)
-    for n in range(50):  # 每半秒看一次，十秒报一次
-        starting.checkpoint(f"做完了 {n} 步")
-        clock[0] += 0.5
+    monkeypatch.setattr(run.io, "write_json_file_atomic", heartbeat)
+    boot = run.GatewayStartup(gateway_paths_from_root(tmp_path), None, {"pid": 77}, None)
+    starting = boot.heartbeat
+
+    def wait(seconds):
+        for _ in range(int(seconds * 2)):
+            clock[0] += .5
+            startup_checkpoint(f"做完了 {int((clock[0] - 100) * 2)} 步")
+        return clock[0] >= 125
+
+    monkeypatch.setattr(starting.done, "wait", wait)
+    with startup_checks(boot.check):
+        startup_checkpoint("做完了 0 步")
+        starting.write()
+        starting.run()
     assert said == [(100.0, "starting", 77, "做完了 0 步"), (110.0, "starting", 77, "做完了 20 步"), (120.0, "starting", 77, "做完了 40 步")]
     broken.append(True)
-    clock[0] += 20
-    starting.checkpoint("")
-    assert "No space left" in "".join(capsys.readouterr())
+    starting.write()
+    assert "No space left" in caplog.text
 
-    def called_off(paced=False):
+    def called_off(**kwargs):
         raise KeyboardInterrupt
 
     with startup_checks(called_off), pytest.raises(KeyboardInterrupt):
-        starting.checkpoint("")
+        startup_checkpoint("")
 
 
 def test_who_waits_for_the_start_sees_how_far_it_is(tmp_path, capsys):
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.cli.gateway_start_command import _StartingProgress
+    from agent_py_agent.agent.gateway_parts.status_rendering import StartupProgress, starting_sample
 
-    paths = gateway_paths_from_root(tmp_path)
-    progress = _StartingProgress(paths, 77)
-    progress.show(None)  # 还没有心跳
+    identity = {"host_id": "test", "pid": 77, "start_time": "this-birth"}
+    record = {**identity, "kind": "my-agent-gateway"}
+    progress = StartupProgress()
+    progress.show({})  # 还没有心跳
     for pid, note in ((76, "上一个网关的"), (77, "共 28 步，做完了 3 步"), (77, "共 28 步，做完了 3 步"), (77, "共 28 步，做完了 9 步"), (77, None)):
-        paths.heartbeat.write_text(json.dumps({"pid": pid, "status": "starting", **({"starting_note": note} if note else {})}))
-        progress.show(None)
-    assert capsys.readouterr().out.splitlines() == ["共 28 步，做完了 3 步", "共 28 步，做完了 9 步"]
+        pulse = {"pid": pid, "process_identity": identity, "status": "starting", "starting_note": note}
+        progress.show(starting_sample(record, {}, pulse, identity))
+    assert capsys.readouterr().err.splitlines() == [
+        "网关正在启动：共 28 步，做完了 3 步，已 0 秒", "网关正在启动：共 28 步，做完了 9 步，已 0 秒"]
 
 
 @pytest.mark.parametrize("starts_for, opens_at, waited", [
     (200, 200, 200),  # 两次查看之间从“还在启动”变成“开门了”：不能当成没起来
     (200, 210, 210),  # 转完了，过 10 秒才开门
-    (200, 10**9, 230),  # 转完了却一直没开门：再等平常的 30 秒，照旧说没起来
+    (200, 10**9, 320),  # 两个入口都从最后一次进展等 120 秒
     (0, 10**9, 30),  # 从来没说过“还在启动”：和以前一样等 30 秒
 ])
 def test_both_waits_last_until_the_door_is_open_however_long_the_gateway_is_starting(monkeypatch, starts_for, opens_at, waited):
@@ -532,11 +542,13 @@ def test_both_waits_last_until_the_door_is_open_however_long_the_gateway_is_star
 
     class Watch:
         _stop_requested, _paths = False, SimpleNamespace(pid="pid")
+        _starting = {"starting_step": "接管旧数据"}
 
         def __init__(self, *_args, **_kwargs):
             pass
 
         def gateway_is_still_starting(self):
+            self._startup = SimpleNamespace(deadline=now[0] + 120)
             return now[0] < starts_for
 
         def _is_gateway_healthy(self, **_quiet):

@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     from ..agent.observability.gateway_exec_stall import ExecStallWatch
 from ..agent.gateway_parts.status_rendering import GatewayReadiness as _GatewayReadiness
 
+# 启动和运行共用同一心跳节奏，短于进程心跳的十五秒存活观察窗。
+GATEWAY_HEARTBEAT_INTERVAL_SECONDS = 10.0
+
 
 @dataclass(frozen=True)
 class GatewayReadiness(_GatewayReadiness):

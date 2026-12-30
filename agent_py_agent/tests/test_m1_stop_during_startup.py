@@ -224,6 +224,8 @@ def test_unverifiable_registration_and_retired_source_are_preserved(boot):
 
 @pytest.mark.parametrize("operation", ["start", "stop"])
 def test_winner_after_empty_snapshot_is_not_lost(boot, monkeypatch, operation):
+    from agent_py_agent.agent.gateway_parts import status_rendering
+
     paths = boot.paths
     paths.root.mkdir()
     writer = paths.pid.with_name(paths.pid.name + ".wlock")
@@ -244,12 +246,22 @@ def test_winner_after_empty_snapshot_is_not_lost(boot, monkeypatch, operation):
         return result
 
     monkeypatch.setattr(dc, "read_pid_record_report", interleave)
+    if operation == "start":
+        def become_ready(_):
+            seed = dc.read_pid_record(paths.pid)
+            assert seed["status"] == "starting" and metadata.complete_process_identity(seed) == boot.identity
+            dc.finish_gateway_start(paths.pid, seed, ready=True)
+            io.write_json_file_atomic(paths.state, {"pid": os.getpid(), "status": "running",
+                                                    "process_identity": boot.identity, "started_at": time.time()})
+
+        monkeypatch.setattr(status_rendering, "time", SimpleNamespace(
+            time=time.time, monotonic=time.monotonic, sleep=become_ready))
     assert boot.invoke(operation) == 0
     assert delivered and dc.get_running_pid(paths.pid) == os.getpid()
     if operation == "stop":
         assert boot.waits and io.read_json_file(paths.stop_request)["target_process"] == boot.identity
     else:
-        assert not paths.stop_request.exists()
+        assert not paths.stop_request.exists() and gateway_readiness(paths).ready
 
 
 @pytest.mark.parametrize("replacement", ["pid", "state"])

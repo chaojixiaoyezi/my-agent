@@ -66,15 +66,19 @@ from ..agent.gateway_parts.restart_service import (
     update_checkpoint_ready,
     update_checkpoint_requested,
 )
-from ..agent.gateway_parts.status_rendering import gateway_readiness, render_drain_progress
+from ..agent.gateway_parts.status_rendering import (
+    GATEWAY_STALE_SECONDS,
+    StartupProgress,
+    StartupWatch,
+    gateway_readiness,
+    render_drain_progress,
+)
 from .gateway_host_guard import refuse_stopping_hosting_gateway
 from .gateway_service import _get_launchd_label, get_service_name
 from .models import GatewayRunContext
 
 # 重启交接等待前任进程退出最多 60 秒，超时按异常处理
 PREDECESSOR_EXIT_WAIT_SECONDS = 60.0
-# 旧进程退出（或新进程号出现）后等待接班就绪的独立时限 120 秒，与排空预算分开计时。
-_STARTUP_WAIT_SECONDS = 120.0
 
 
 # LLM: 只在服务主循环里调用；有指向本进程的请求才排空。停止请求优先于重启：排空期间收到停止请求就撤销重启，
@@ -545,13 +549,16 @@ def wait_for_predecessor_exit(after_pid: int, *, checkpoint=None) -> bool:
             return False
 
 
-def take_restart_marker(paths, *, consume: bool = True) -> dict[str, object] | None:
-    """只读识别原标记。后台交接总是留到 setup，其他标记按同一记录消费。"""
+def take_restart_marker(source, *, consume: bool = True) -> dict[str, object] | None:
+    """以取得接班权的时间验龄，消费前仍核对同一标记、前任退出及交接许可。"""
+    paths, startup = (source.paths, source.startup_recovery) if isinstance(source, GatewayRunContext) else (source, None)
+    boot = startup.launch if startup else None
     with measure_restart_startup("epoch_transfer"):
-        marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
-        if (consume and marker is not None
-                and (marker.get("cleanup_result") or {}).get("status") not in {"safe_background_handoff", "update_checkpoint"}):
-            if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=marker) is None:
+        marker = boot.restart_marker if boot else consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
+        if consume and marker is not None:
+            deferred = (marker.get("cleanup_result") or {}).get("status") in {"safe_background_handoff", "update_checkpoint"}
+            if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=marker,
+                                      now=boot.process_started_at if boot else None, consume=not deferred) is None:
                 raise RuntimeError("交接标记已变更，尚未启动通用恢复。请核对原 Gateway 的交接状态。")
     if marker is None:
         mark_restart_startup_phase("epoch_transfer", "not_applicable")
@@ -591,7 +598,7 @@ def announce_restart_completed(agent, marker: dict[str, object], *, requeued: in
 # 等新进程号 running（或本请求被取消）；Gateway 没在跑返回 None，由调用方走原来的启动路径。托管自己的工具进程仍被拒绝，
 # 否则它自己就是“执行中的工具”，第二段会一直等到超时。改动须同步 test_gateway_safe_restart.py 与 CLI_REFERENCE.md。
 # 函数用途: 从终端安排安全重启并等待结果；返回退出码，Gateway 未运行时返回 None。
-def safe_restart_from_cli(agent, paths) -> int | None:
+def safe_restart_from_cli(agent, paths, ready_timeout=None) -> int | None:
     pid = get_running_pid(paths.pid)
     if not pid or not is_pid_alive(pid):
         return None
@@ -621,7 +628,8 @@ def safe_restart_from_cli(agent, paths) -> int | None:
     budget = _drain_wait_budget(receipt)
     if handover_budget is not None:
         budget = restart_request_remaining(result["request"], budget, now=time.time())
-    return _wait_for_cli_restart(paths, pid, request_id, budget, separate_startup=handover_budget is not None)
+    return _wait_for_cli_restart(paths, pid, request_id, budget, separate_startup=handover_budget is not None,
+                                 ready_timeout=ready_timeout)
 
 
 # LLM: 等待策略只从本次请求的有效回执推导：排空模式 drain_seconds=0 是“不限时排空”，返回 None，
@@ -633,7 +641,7 @@ def _drain_wait_budget(receipt: dict) -> float | None:
         return budgets["handover_seconds"]
     if receipt.get("mode") != "fast" and not budgets["drain_seconds"]:
         return None
-    return budgets["turn_wait_seconds"] + budgets["drain_seconds"] + _STARTUP_WAIT_SECONDS
+    return budgets["turn_wait_seconds"] + budgets["drain_seconds"] + GATEWAY_STALE_SECONDS
 
 
 # LLM: 冲突是写入前拒绝：在位请求原样保留，本次未登记发起方，也不等待在位请求的编号。
@@ -645,11 +653,13 @@ def _report_conflict(result: dict) -> None:
 
 
 # LLM: 新PID只是候选；出生身份由宿主取得，ready必须同时匹配原代次和本次request_id。
-# budget=None 时排空阶段不限时，仍观察取消/收尾失败；旧进程退出或新 PID 出现后进入独立的 120 秒接班就绪时限。
+# 排空和接班各自计时。显式启动时限不随心跳变化。
 # 函数用途: 复用控制入口同一就绪判据等待接班，取消/失败/缺引用均返回明确失败。
-def _wait_for_cli_restart(paths, old_pid: int, request_id: str, budget: float | None, *, separate_startup=False) -> int:
+def _wait_for_cli_restart(paths, old_pid: int, request_id: str, budget: float | None, *,
+                          separate_startup=False, ready_timeout=None) -> int:
     deadline = None if budget is None else time.monotonic() + budget
-    observe_exit = deadline is None or separate_startup
+    observe_exit = deadline is None or separate_startup or ready_timeout is not None
+    watch, progress = StartupWatch(), StartupProgress()
     startup_deadline = None
     while True:
         state = read_json_file(paths.state)
@@ -672,6 +682,10 @@ def _wait_for_cli_restart(paths, old_pid: int, request_id: str, budget: float | 
                 expected_generation=None if legacy_unversioned else generation,
                 restart_request_id=None if legacy_unversioned else request_id,
             )
+            if observation.starting:
+                progress.show(observation.starting)
+                if ready_timeout is None:
+                    startup_deadline = watch.observe(observation.starting, time.monotonic())
             receipt = state.get("restart_receipt") if (
                 state.get("pid") == new_pid and state.get("restart_request_id") == request_id
                 and state.get("process_identity") == generation
@@ -685,12 +699,15 @@ def _wait_for_cli_restart(paths, old_pid: int, request_id: str, budget: float | 
                 return 2
         now = time.monotonic()
         if observe_exit and startup_deadline is None and ((new_pid and new_pid != old_pid) or not is_pid_alive(old_pid)):
-            startup_deadline = now + _STARTUP_WAIT_SECONDS
+            startup_deadline = now + (GATEWAY_STALE_SECONDS if ready_timeout is None else ready_timeout)
         waiting_until = startup_deadline if startup_deadline is not None else deadline
         if waiting_until is not None and now >= waiting_until:
             break
         time.sleep(0.5 if waiting_until is None else min(0.5, waiting_until - now))
-    print("等待安全重启超时：Gateway 可能仍在排空，可用 my-agent gateway status 查看。", file=sys.stderr)
+    if new_pid and new_pid != old_pid and observation.starting:
+        print("等待超时，网关仍在启动，无需再次启动。可用 my-agent gateway status 查看。", file=sys.stderr)
+    else:
+        print("等待安全重启超时：Gateway 可能仍在排空，可用 my-agent gateway status 查看。", file=sys.stderr)
     return 2
 
 

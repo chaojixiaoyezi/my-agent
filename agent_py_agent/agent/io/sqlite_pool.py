@@ -195,6 +195,7 @@ class _Registry:
         # 只登记尚未收完的库。同一库在复制中收到新通知，仍只排下一份。
         self.checkpoints: OrderedDict[Path, Callable[[Path], bool | None]] = OrderedDict()
         self.checkpoint_turns = 0
+        self.checkpoints_deferred = False
         self.checkpoint_active: Path | None = None
 
     def state(self, path: Path) -> _PathState:
@@ -1815,8 +1816,19 @@ def dispatch_waiting_checkpoint() -> None:
     _dispatch_checkpoint(_REGISTRY)
 
 
+@contextmanager
+def defer_wal_checkpoints():
+    """启动期间后台维护也会唤醒队列，监听之前只登记已提交的库。"""
+    registry = _REGISTRY
+    registry.checkpoints_deferred = True
+    try:
+        yield
+    finally:
+        registry.checkpoints_deferred = False
+
+
 def _dispatch_checkpoint(registry: _Registry, *, maintenance: bool = False) -> None:
-    if not registry.checkpoints:
+    if not registry.checkpoints or registry.checkpoints_deferred:
         return
     with HISTORY_REPAIR_LOCK:
         if registry.checkpoint_active is not None or not registry.checkpoints:

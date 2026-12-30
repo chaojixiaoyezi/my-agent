@@ -302,7 +302,7 @@ Probe 输出每次样本、时间、Python 峰值内存与列明文件的源码�
 | `my-agent subagents show` | `--help`, `-h` |
 | `my-agent subagents daemon` | `--apply`, `--capability-config`, `--dry-run`, `--force-lock`, `--help`, `--instruction`, `--interval`, `--limit`, `--locked-file`, `--max-cards`, `--max-cycles`, `--max-runners`, `--no-planner`, `--no-probe`, `--no-start-runners`, `--note`, `--planner`, `--reviewer`, `--skill-dir`, `--start-runners`, `--take-over-by`, `-h` |
 | `my-agent gateway` | `--help`, `-h` |
-| `my-agent gateway start` | `--force`, `--help`, `--ready-timeout`, `-h` |
+| `my-agent gateway start` | `--force`, `--help`, `--ready-timeout`, `--timeout`, `-h` |
 | `my-agent gateway stop` | `--background-timeout`, `--drain`, `--help`, `--kill`, `--reason`, `--stop-background`, `--timeout`, `-h` |
 | `my-agent gateway restart` | `--drain`, `--force`, `--help`, `--ready-timeout`, `--timeout`, `-h` |
 | `my-agent gateway logs` | `--help`, `--lines`, `-h` |
