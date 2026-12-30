@@ -114,7 +114,9 @@ def _clear_folder(home: Path, parts: tuple[str, ...], *, children: frozenset[str
                 name = entry.name
                 if name.endswith(".lock") and len(name) > 5 and entry.is_file(follow_symlinks=False):
                     locks.append((name, entry.inode()))
+                # 任务历史的页和成员都在外层线程锁内改写，历史树下没有逐件旁锁。
                 elif ((children is None or name in children) and parts[-1] != "tasks"
+                      and (parts[-1], name) != ("threads", "task_history")
                       and name not in {"work", "workspace", "blobs", "tool_outputs", "artifacts"}
                       and (name != "runs" or parts == ("memory_archive",)) and entry.is_dir(follow_symlinks=False)):
                     yield from _clear_folder(home, (*parts, name))

@@ -743,7 +743,7 @@ class LessonRepository:
                 if tolerate_legacy:
                     continue
                 raise ValueError(f"legacy lesson requires migration: {path.name}")
-            records.append(_read_lesson(path))
+            records.append(_parse_lesson_text(text, path.name))
         return sorted(records, key=lambda item: (item.subject_key, item.lesson_id))
 
     # LLM: lesson_id 是 HOT 的唯一目标；不得按正文模糊选一个 lesson。

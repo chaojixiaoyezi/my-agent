@@ -179,9 +179,12 @@ def execute_retention_plan(
                 ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError, RetentionPolicyChangedError):
             raise
         except ReferencePinScanPending as exc:
-            # 本片没有删除该目标；保留原动作供下一维护轮重新验证，不能伪装失败或空引用。
+            # 未删除的动作下片复核。只有来源真坏时才带回原诊断，正常分片没有错误。
+            errors.extend(exc.errors)
             results.append(replace(action, status="not_started", reason=str(exc)))
             scan_partial = True
+            if exc.errors:
+                continue
             break
         except Exception as exc:  # noqa: BLE001 - one failed target is reported without hiding later independent targets.
             result = replace(
@@ -630,6 +633,9 @@ def _clear_scratch(home, action, now, *, allowed_external_roots=(), pin_snapshot
                 finally:
                     os.close(descriptor)
         return replace(action, status="deleted")
+    except ReferencePinScanPending:
+        # 本片的引用复核尚未结束，交给执行器保留当前动作及余下的队列。
+        raise
     except (OSError, NoFollowPathError):
         return replace(action, status="state_changed")
 

@@ -27,6 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from ....common.cleanup_calendar import DAY_SECONDS
 from ....contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
 from ....conversation.models import THREAD_TASK_LINK_ACTIVE_STATUS
 from ....observability import health_metrics
@@ -548,8 +549,10 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     if manager is None:
         return summary
     load_errors: list[dict[str, Any]] = []
+    stamps = {}
     if isinstance(manager, SubAgentManager):
-        tasks = _supervision_current_report(manager.persistence.supply_failures_report(), None, load_errors)
+        report = manager.persistence.supply_failures_report(review_stamps=stamps)
+        tasks = _supervision_current_report(report, None, load_errors)
     else:
         tasks = _select_supervision_current_runs(
             manager,
@@ -573,6 +576,8 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     exhausted: list[Any] = []
     # run_id -> 本 run 自身失败终态投影出的会话关联状态；其余门全部放行后才在启动前 CAS 重开。
     reopen: dict[str, str] = {}
+    # 运行结束后一天内仍可能补报，此时只拦重派，保留复检资格。
+    closed_before = time.time() - DAY_SECONDS
     waiting = 0
     for task in tasks:
         decision = decisions.get(str(getattr(task, "id", "") or ""))
@@ -581,6 +586,12 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
         if not decision.allowed:
             closed_status = _own_failure_link_status(task, decision)
             if not closed_status:
+                # 汇总中断等恢复路径能单独重开父级，不能据此永久排除子运行。
+                if task.id in stamps and (decision.parent_status == "cancelled" or decision.task_status == "cancelled"):
+                    if type(task.ended_at) not in (int, float):
+                        _LOGGER.warning("SUPPLY_END_INVALID run_id=%s ended_at=%.80r", task.id, task.ended_at)
+                    elif 0 < task.ended_at < closed_before:
+                        manager.persistence.exclude_closed_supply_failure(task, stamps[task.id])
                 continue
             reopen[str(task.id)] = closed_status
         waiting += 1

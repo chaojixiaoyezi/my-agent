@@ -635,7 +635,8 @@ class ReferencePinScanPending(OSError):
     code = "MEMORY_RETENTION_PIN_SCAN_PENDING"
     side_effects = "not_started"
 
-    def __init__(self):
+    def __init__(self, *, errors=()):
+        self.errors = tuple(errors)
         super().__init__("MEMORY_RETENTION_PIN_SCAN_PENDING: not_started; continue next maintenance slice")
 
 
@@ -665,7 +666,7 @@ class ReferencePinSnapshot:
             result = self.builder(self.home, self.roots, errors, now=self.now, config=self.config,
                                   scan_budget=self.scan_budget)
             if not result[1]:
-                raise ReferencePinScanPending()
+                raise ReferencePinScanPending(errors=errors)
             return result
         self.contents["digest_bytes"] = {}
         self.contents["verified"] = {}

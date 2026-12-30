@@ -640,10 +640,16 @@ class SkillLearningStore:
     def pending_requests(
         self, *, refill: bool = False, hot_only: bool = False, include_overflow: bool = False,
     ) -> list[Path]:
-        if refill and self._needs_recovery_or_refill():
+        hot = self._request_paths("requests")
+        paths = [*hot, *self.overflow_requests()]
+        surviving, superseded, retired = self._classify_requests(paths, completed=refill)
+        if refill and (superseded or [p for p in hot if p not in retired] != surviving[:MAX_PENDING_REQUESTS]):
             with self.state_lock():
-                self._recover_requests_locked()
-        return self._projected_requests(hot_only=hot_only, include_overflow=include_overflow)
+                self._recover_requests_locked(completed=True)
+            return self.pending_requests(hot_only=hot_only, include_overflow=include_overflow)
+        if hot_only:
+            return [path for path in surviving if path.parent == self.requests_dir][:MAX_PENDING_REQUESTS]
+        return surviving[:MAX_PENDING_REQUESTS] if hot and not include_overflow else surviving
 
     # LLM: 只列本owner固定目录中的宿主请求名，不跟随目录链接；不执行回填或修改队列。
     # 函数用途: 返回溢出缓冲的FIFO路径，供去重、报告与恢复使用。
@@ -656,29 +662,9 @@ class SkillLearningStore:
         names = list_names_beneath(self.directory, (folder,))
         return [self.directory / folder / name for name in sorted(names) if _REQUEST_FILE_RE.fullmatch(name)]
 
-    # LLM: 只读扫描两区并按宿主文件名保留同键/上下文最新材料；旧布局也按全局FIFO，纯溢出完整返回，不写盘建锁。
-    # 函数用途: 计算崩溃后或正常运行时的去重投影，允许显式限制在物理热区。
-    def _projected_requests(self, *, hot_only: bool = False, include_overflow: bool = False) -> list[Path]:
-        hot = self._request_paths("requests")
-        overflow = self.overflow_requests()
-        if not hot and not overflow:
-            return []
-        surviving, _superseded, _retired = self._classify_requests([*hot, *overflow])
-        if hot_only:
-            return [path for path in surviving if path.parent == self.requests_dir][:MAX_PENDING_REQUESTS]
-        return surviving[:MAX_PENDING_REQUESTS] if hot and not include_overflow else surviving
-
-    # LLM: 只读比较物理热区与全局FIFO前20条，覆盖旧布局的更老溢出、未满热区以及任意规模中断重复。
-    # 函数用途: 判断消费端refill=True是否需要进入短写事务收敛磁盘状态。
-    def _needs_recovery_or_refill(self) -> bool:
-        hot = self._request_paths("requests")
-        overflow = self.overflow_requests()
-        surviving, superseded, retired = self._classify_requests([*hot, *overflow])
-        return bool(superseded) or [path for path in hot if path not in retired] != surviving[:MAX_PENDING_REQUESTS]
-
     # LLM: 只读同文件/同键及可替代上下文；复用入队的同一比较器核轨迹与合并关系，不把相异任务误去重。
     # 函数用途: 识别最新材料及崩溃遗留旧副本，不为发现写盘或建立另一索引。
-    def _classify_requests(self, paths: list[Path], *, deadline: float | None = None) -> tuple[list[Path], list[Path], set[Path]]:
+    def _classify_requests(self, paths: list[Path], *, completed=False, deadline: float | None = None) -> tuple[list[Path], list[Path], set[Path]]:
         retired: set[Path] = set()
         ordered = sorted(paths, key=lambda item: (item.name, 0 if item.parent.name == "requests" else 1))
         seen_names: set[str] = set()
@@ -702,6 +688,15 @@ class SkillLearningStore:
             if payload.get("asset_evolution_only") is True or payload.get("asset_evolution_run_id"):
                 retired.add(path)
                 continue
+            if completed and payload.get("source") == "subagent_lesson":
+                try:
+                    if self.lesson_completion(payload) is not None:
+                        superseded.append(path)
+                        continue
+                except SkillLearningStoreError:
+                    # keep: 回执损坏或绑定不符仍交给原消费端报错，不能据此摘队。
+                    surviving.append((path, False))
+                    continue
             req_key = str(payload["request_key"])
             if path.name in seen_names or req_key in seen_keys or any(
                 _mergeable_requests(payload, kept) for kept in kept_payloads
@@ -808,12 +803,11 @@ class SkillLearningStore:
 
     # LLM: 在持state锁内清理中断遗留的被替代旧文件，并将全局FIFO最老20条维持在requests/、其余维持在requests_overflow/。
     # 函数用途: 收敛跨区合并中断状态并按全局FIFO补齐热队列，杜绝溢出饿死。
-    def _recover_requests_locked(self, *, deadline: float | None = None) -> set[Path]:
+    def _recover_requests_locked(self, *, completed=False, deadline: float | None = None) -> set[Path]:
         all_paths = [*self._request_paths("requests"), *self.overflow_requests()]
         if not all_paths:
             return set()
-        options = {} if deadline is None else {"deadline": deadline}
-        surviving, superseded, retired = self._classify_requests(all_paths, **options)
+        surviving, superseded, retired = self._classify_requests(all_paths, completed=completed, deadline=deadline)
         for old_path in superseded:
             check_io_deadline(deadline)
             if old_path.parent.name in ("requests", "requests_overflow"):

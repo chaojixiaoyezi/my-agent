@@ -115,6 +115,11 @@ class SQLiteConnectionLease(_SQLiteStatementLease):
         self._row_factory_changed = False
         self._progress_handler_changed = False
 
+    def same_connection_as(self, previous: object) -> bool:
+        """由当前租约比对物理连接，旧租约只作身份凭据。"""
+        self._check_active()
+        return isinstance(previous, SQLiteConnectionLease) and self._target is previous._target
+
     # LLM: sqlite3.Row沿原C接口，用户回调则拿访问层；非callable仍交SQLite保持原属性契约。
     # 函数用途: 给自定义行转换回调绑定租期，标准行工厂不改形状。
     def _bind_row_factory(self, factory):

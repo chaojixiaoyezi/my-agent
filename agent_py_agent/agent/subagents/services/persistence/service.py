@@ -1102,8 +1102,18 @@ class SubAgentPersistenceService:
             complete=complete,
         )
 
+    def exclude_closed_supply_failure(self, task, stamp):
+        # 同状态补报不一定改索引戳，必须在规范写锁内确认这次读取的版本。
+        try:
+            with locked_json_path(_canonical_state_guard_path(self.workspace, task)):
+                if self.load(task.id).state_revision == task.state_revision:
+                    self.run_index.exclude_supply_failures([(task.id, stamp)])
+        # keep: SUPPLY_REVIEW_DEFERRED 保留未核实的原运行，下次巡检仍能复查。
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            logging.getLogger(__name__).warning("SUPPLY_REVIEW_DEFERRED run_id=%s error=%s", task.id, exc)
+
     # 函数用途: 旧失败首次读规范记录，非供应失败随页签收，读坏或未提交的记录不签收。
-    def supply_failures_report(self):
+    def supply_failures_report(self, *, review_stamps=None):
         if self.workspace_has_no_subagents(verify_disk=False):
             return SubAgentListRunsReport(coverage="complete", complete=True)
         identity = self._run_index_identity()
@@ -1128,6 +1138,8 @@ class SubAgentPersistenceService:
                     continue
                 if known_failure_type(task.failure_type) in PROVIDER_SUPPLY_FAILURE_TYPES:
                     runs.append(task)
+                    if review_stamps is not None:
+                        review_stamps[task.id] = selected[task.id]
                 else:
                     checked.append((task.id, selected[task.id]))
             self._require_run_index_identity(identity)

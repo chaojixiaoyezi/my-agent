@@ -276,6 +276,11 @@ def _check_what_the_last_process_left(agent) -> None:
 
 
 def _cleanup_runtime_repositories(agents):
+    from ..agent.runtime_db.maintenance import runtime_settlement_due
+    from ..agent.runtime_db.repository import (
+        _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS,
+        RuntimeRepository,
+    )
     from ..agent.user_space.owner_maintenance import runtime_cleanup_idle
 
     seen = set()
@@ -291,7 +296,8 @@ def _cleanup_runtime_repositories(agents):
                     # 先核对再清理：清理会把超过一天的直接结清，接着做的那一步就不知道做过什么了。
                     if repo.recover_stale_attempts():
                         resume_killed_background_turns(item)
-                    cleanup()
+                    if type(repo) is not RuntimeRepository or runtime_settlement_due(repo, _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS):
+                        cleanup()
             except Exception as exc:
                 logging.getLogger(__name__).warning("owner runtime cleanup failed: %s", type(exc).__name__)
 
@@ -9408,7 +9414,8 @@ class _GatewayOwnerMaintenanceController:
             location = resolve_owner_home_location(self._base_home.root, identity)
             require_managed_owner_generation("request_admission")
             try:
-                due = owner_maintenance_due(location.owner_home_dir, now=current)
+                # 优先队列直接进正式入口。入口仍现查是否到期，结束后再核对新提交的续作。
+                due = key in self._priority or owner_maintenance_due(location.owner_home_dir, now=current)
             except Exception:
                 due = None  # 优化探测未知时仍走原正式入口，不将源错误当not_due。
             if due is False:
@@ -9422,8 +9429,15 @@ class _GatewayOwnerMaintenanceController:
                     scoped_home = home_paths_with_owner(self._base_home, owner)
                     from ..agent.user_space.owner_maintenance import invoke_owner_maintenance
 
-                    report = invoke_owner_maintenance(run_owner_retention_if_due, scoped_home,
-                        now=current, config=getattr(self._base_agent, "config", None))
+                    config = getattr(self._base_agent, "config", None)
+                    if getattr(self._base_agent, "runtime_path_resolution", None):
+                        from ..agent.gateway_parts.request_worker import (
+                            _config_without_runtime_paths,
+                        )
+
+                        # 宿主解析出的会话目录只属于宿主，作用域维护从本户目录发现会话。
+                        config = _config_without_runtime_paths(self._base_agent)
+                    report = invoke_owner_maintenance(run_owner_retention_if_due, scoped_home, now=current, config=config)
                     return report, scoped_home.owner_home_dir
 
                 report, owner_home = _commit_gateway_background(
@@ -9457,7 +9471,7 @@ class _GatewayOwnerMaintenanceController:
             next_due = self._recheck_due(owner_home, current)
         if next_due and len(self._priority) < _OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT:
             self._priority[key] = identity
-            if due is False:
+            if reports[-1].status == "not_due":
                 self._maintenance_rechecks.add(key)
 
     def _advance_scheduler_history(self, home, *, publish_status=False) -> bool:

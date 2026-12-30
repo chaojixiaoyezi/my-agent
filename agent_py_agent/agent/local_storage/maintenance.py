@@ -271,6 +271,7 @@ class LocalStoreMaintenanceMixin:
         options = (float(before), max(0, int(keep_last)), min(STEADY_STATE_EVENTS_MAX_DELETE, max(1, int(max_delete))),
                    None if age_before is None else float(age_before))
         deadline = event_maintenance_deadline()
+        prefix = {} if deadline is not None else None
         selected = deleted = 0
         progress = dict.fromkeys((
             "removed_segments", "removed_bytes", "scanned_bytes",
@@ -287,7 +288,7 @@ class LocalStoreMaintenanceMixin:
                 if event_maintenance_expired():
                     raise _EventStepBudgetExhausted
                 limit = options[2] if deadline is None else min(options[2] - selected, _EVENT_PRUNE_SQL_ROWS_PER_SLICE)
-                batch = (*options[:2], limit, options[3])
+                batch = (*options[:2], limit, options[3], prefix)
                 with locked_json_path(lock_path, blocking=deadline is None):
                     first = selected == 0
                     if not first and idle is not None and not idle():
@@ -356,10 +357,10 @@ class LocalStoreMaintenanceMixin:
     def prune_events(self, *, before: float, keep_last: int = 1000, max_delete: int = 5000,
                      dry_run: bool = False) -> dict[str, int | bool]:
         options = (float(before), max(0, int(keep_last)), min(STEADY_STATE_EVENTS_MAX_DELETE, max(1, int(max_delete))))
-        with self._connection() as conn:
-            _read_pending_event_ids(conn)
-            selected = _select_prunable_event_ids(conn, *options)
         if dry_run:
+            with self._connection() as conn:
+                _read_pending_event_ids(conn)
+                selected = _select_prunable_event_ids(conn, *options)
             return _event_prune_result(len(selected), 0, 0, dry_run=bool(dry_run))
         step_lock = (locked_json_path(self.events_path.with_name(self.events_path.name + ".prune")))
         with step_lock:
@@ -1238,18 +1239,33 @@ def _count_event_prefix(conn, limit: int) -> int:
 #   遇到两条都不满足的第一行即停，绝不跳过中间的行。
 # 函数用途: 选出不在最新保护窗口内（或已过按龄上限）、严格过期且至多max_delete条的事件ID。
 def _select_prunable_event_ids(conn, before: float, keep_last: int, max_delete: int,
-                               age_before: float | None = None) -> set[str]:
-    # 窄事件唯一索引可覆盖计数，避免排序保护窗口沿含大 payload 的表页回扫。
-    # 按条数只需要知道最多可删除多少行，真正的删除顺序仍由 seq 连续前缀决定。
-    observed = _count_event_prefix(conn, keep_last + max_delete)
-    surplus = max(0, observed - keep_last)
-    quota = min(surplus, max_delete) if age_before is None else max_delete
+                               age_before: float | None = None, prefix=None) -> set[str]:
+    # 按龄已过期的整批不受保护条数约束。遇到第一条只能按数量删除的记录才核实基数。
+    surplus = None if keep_last else max_delete
     selected = set()
     for offset, (event_id, created_at) in enumerate(conn.execute(
-        "SELECT event_id, created_at FROM events ORDER BY seq ASC LIMIT ?", (quota,),
+        "SELECT event_id, created_at FROM events ORDER BY seq ASC LIMIT ?", (max_delete,),
     )):
-        if (offset >= surplus or created_at >= before) and (age_before is None or created_at >= age_before):
-            break
+        if age_before is None or created_at >= age_before:
+            if created_at >= before:
+                break
+            if surplus is None and prefix is not None:
+                from ..io.sqlite_lease import SQLiteConnectionLease
+
+                previous = prefix.get("connection")
+                same = conn.same_connection_as(previous) if isinstance(conn, SQLiteConnectionLease) else conn is previous
+                version = conn.execute("PRAGMA data_version").fetchone()[0]
+                if same and prefix["version"] == version and prefix["changes"] == conn.total_changes:
+                    surplus = prefix["remaining"]
+                else:
+                    surplus = _count_event_prefix(conn, keep_last + STEADY_STATE_EVENTS_MAX_DELETE) - keep_last
+                # 只有本笔删满才会开始下一笔，写门和行的时间仍逐笔核对。
+                prefix.update(connection=conn, version=version, changes=conn.total_changes + max_delete,
+                              remaining=surplus - max_delete)
+            elif surplus is None:
+                surplus = _count_event_prefix(conn, keep_last + max_delete) - keep_last
+            if offset >= surplus:
+                break
         selected.add(event_id)
     return selected
 
@@ -1571,8 +1587,8 @@ def _event_step_save(conn, job, targets):
 # LLM: 调用方已BEGIN IMMEDIATE；每批900参数兼容SQLite变量上限，删除后重查避免触发器忽略的行被误清JSONL。
 # 函数用途: 重核本批选择并删除，返回实际选择数量和真正从数据库消失的精确ID集合。
 def _delete_prunable_events(conn, before: float, keep_last: int, max_delete: int,
-                            age_before: float | None = None) -> tuple[int, set[str]]:
-    selected = _select_prunable_event_ids(conn, before, keep_last, max_delete, age_before)
+                            age_before: float | None = None, prefix=None) -> tuple[int, set[str]]:
+    selected = _select_prunable_event_ids(conn, before, keep_last, max_delete, age_before, prefix)
     identifiers, deleted = sorted(selected), set()
     for offset in range(0, len(identifiers), 900):
         batch = identifiers[offset:offset + 900]

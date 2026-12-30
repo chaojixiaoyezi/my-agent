@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..common import cache_freshness
+from ..common import cache_freshness, step_looks
 from ..common.cleanup_calendar import DAY_SECONDS
 from ..common.json_io import locked_json_path, read_json_object_report, runtime_error_report
 from ..common.nofollow_fs import (
@@ -795,8 +795,16 @@ class _WorkspaceChecks:
             if _workspace_day(self.owner_root, location) != day:
                 raise ValueError("day_mismatch")
             path = location.path
-            state_raw = read_bytes_beneath(self.home.root, path.relative_to(self.home.root).parts,
-                                           max_bytes=remaining - length)
+            # 旧写者可能在同页两条引用之间替换原件，签收终态也必须认当前代次。
+            try:
+                info = path.lstat()
+                version = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+            except FileNotFoundError:  # absent: 散件缺失时仍由下方从打包快照核对
+                version = None
+            state_raw = step_looks.file_look(path, ("工作区状态", version), lambda: read_bytes_beneath(
+                self.home.root, path.relative_to(self.home.root).parts, max_bytes=remaining - length))
+            if state_raw is not None and len(state_raw) > remaining - length:
+                raise ManagedFileReadLimitExceeded(remaining - length, len(state_raw))
             if state_raw is None and day.startswith("runs/"):
                 # 首个缺散件的运行才请外层借快照，同页所有打包状态只开一次库。
                 if self.packed is False:
