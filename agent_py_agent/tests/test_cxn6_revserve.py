@@ -699,3 +699,54 @@ assert claim and claim.request_id == Path(sys.argv[2]).stem
     current, = agent.conversation_store.threads.list()
     assert current.thread_id == original.thread_id and current.cwd == str(moved)
     assert current.last_user_request_id == response["id"]
+
+
+@pytest.mark.parametrize("move_first", [False, True])
+def test_new_session_follows_its_inherited_project(tmp_path, project_gateway, move_first):
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_command
+    from agent_py_agent.cli.chat_parts.control_runtime import (
+        ChatControlExecution,
+        ChatControlState,
+        execute_chat_control,
+    )
+
+    agent, project, client, ask = project_gateway
+    session = "move-and-new"
+    before, first = ask(session, "检查原项目")
+    assert first["ok"]
+    threads = agent.conversation_store.threads
+    original, = threads.list()
+    moved = tmp_path / "new-address"
+
+    def move():
+        project.rename(moved)
+        project.symlink_to(moved, target_is_directory=True)
+
+    if move_first:
+        move()
+    reset = execute_chat_control(
+        ChatControlExecution(client, True, ChatControlState(False, 0, "", 0, session), tui_streaming=True),
+        parse_conversation_command("/new"), message_id="new-near-move")
+    assert reset.ok and reset.details["predecessor_thread_id"] == original.thread_id
+    successor = threads.require(reset.details["thread_id"])
+    assert not successor.last_user_request_id and successor.cwd == original.cwd
+    if not move_first:
+        move()
+
+    unrelated = tmp_path / "another-project"
+    unrelated.mkdir()
+    project.unlink()
+    project.symlink_to(unrelated, target_is_directory=True)
+    changed, refused = ask(session, "确认当前项目")
+    assert changed != before and refused["error_code"] == "GATEWAY_WORKSPACE_INVALID"
+    assert threads.require(successor.thread_id).cwd == original.cwd
+    project.unlink()
+    project.symlink_to(moved, target_is_directory=True)
+
+    answers = [ask(session, question) for question in ("检查新位置", "继续同一项目")]
+    assert all(identity == before for identity, _ in answers)
+    assert all(reply["ok"] for _, reply in answers), [reply.get("error_code") for _, reply in answers]
+    current = threads.resolve(channel="chat", channel_user_id="local-agent", channel_conversation_id=session)
+    assert current.thread_id == successor.thread_id and current.cwd == str(moved)
+    assert current.last_user_request_id == answers[-1][1]["id"]
+    assert threads.require(original.thread_id).cwd == original.cwd

@@ -1727,13 +1727,27 @@ def _same_moved_workspace(inputs, record, thread):
     from .paths import gateway_paths
     from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY, revalidate_gateway_workspace_receipt
 
+    request = inputs.request
+    if (not thread.cwd or not inputs.request_id or not thread.owner_id
+            or thread.owner_id != request.get("owner_id") or thread.owner_id != inputs.agent.home_paths.owner_id):
+        return False
     prior = thread.last_user_request_id
-    if (not thread.cwd or not inputs.request_id or prior == inputs.request_id
-            or not is_opaque_id(prior, kind="request_id") or not thread.owner_id
-            or thread.owner_id != inputs.request.get("owner_id") or thread.owner_id != inputs.agent.home_paths.owner_id):
+    binding = None
+    keys = ("channel", "channel_user_id", "channel_conversation_id")
+    if not prior:
+        # /new 只继承目录。未发言且未换过目录的后继，仅向同一通道已发表的前任取一次凭据。
+        if (thread.last_user_message_id or thread.revision != 1
+                or thread.metadata.get("user_activity_generation", 0) or thread.metadata.get("last_user_activity_request_id")):
+            return False
+        binding = [request["conversation"].get(key, "") for key in keys]
+        parent, error = inputs.agent.conversation_store.threads.load_published_predecessor_report(thread, binding)
+        if (error or parent is None or parent.cwd != thread.cwd or parent.workspace_root != thread.workspace_root
+                or parent.runtime_workspace_roots != thread.runtime_workspace_roots):
+            return False
+        prior = parent.last_user_request_id
+    if prior == inputs.request_id or not is_opaque_id(prior, kind="request_id"):
         return False
     paths = gateway_paths(inputs.agent)
-    request = inputs.request
     if request_binding.gateway_request_is_active_turn_recovery(request, inputs.request_id):
         # 只交接了队列租约时，尚未占用会话车道。原始受理必须已经是新址。
         predecessor = request_binding.gateway_runtime_recovery_predecessor(request, inputs.request_id)
@@ -1748,6 +1762,10 @@ def _same_moved_workspace(inputs, record, thread):
     saved = read_gateway_input_receipt(paths, prior, snapshot_only=True)
     if saved is None or saved.prepared_request.get("owner_id") != thread.owner_id:
         return False
+    if binding is not None:
+        source = saved.prepared_request.get("conversation")
+        if not isinstance(source, dict) or [source.get(key, "") for key in keys] != binding:
+            return False
     old = saved.prepared_request.get(GATEWAY_WORKSPACE_RECEIPT_KEY)
     roots = list(thread.runtime_workspace_roots or (thread.cwd,))
     if not isinstance(old, dict) or old.get("workspace_path") != thread.cwd or old.get("workspace_roots") != roots:
