@@ -17,15 +17,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..common import json_io, nofollow_fs
 from ..common.json_io import (
     locked_json_path,
     read_capped_jsonl_snapshot_bytes_unlocked,
     read_json_object_report,
     read_jsonl_objects_report,
+    read_private_text,
     restore_private_capped_jsonl_snapshot_unlocked,
-    write_json_file_atomic,
     write_private_text_file_atomic_unlocked,
-    write_text_file_atomic,
 )
 from ..common.step_looks import step_real_path
 from ..user_space.home_memory_seeds import (
@@ -44,6 +44,9 @@ from .jsonl import JsonlMemory, MemoryRecord
 from .lessons import HOT_SCHEMA_VERSION, LESSON_SCHEMA_VERSION, LessonRepository
 from .operations import memory_content_hash
 from .retention_models import RETENTION_SCHEMA_VERSION, MemoryRetentionPolicy
+
+write_json_file_atomic = json_io.write_private_json_file_atomic
+write_text_file_atomic = json_io.write_private_text_file_atomic
 
 _UTIME_CAN_NOFOLLOW = os.utime in os.supports_follow_symlinks
 
@@ -277,13 +280,14 @@ class _MigrationServiceCore:
             noop = not snapshot.findings and not marker and not os.path.lexists(self.marker_path)
             backup_dir = None if noop else self.backups_root / run_id
             backup_ref = str(backup_dir) if backup_dir is not None else ""
-            backup_map = self._backup(snapshot, backup_dir) if backup_dir is not None else {}
+            backup_map: dict[Path, Path | None] = {}
             try:
                 if backup_dir is None:
                     _assert_snapshot_unchanged(snapshot)
                     counters = dict(migrated_candidates=0, migrated_daily_events=0,
                                     removed_legacy_long_term=0, archived_sources=0)
                 else:
+                    backup_map = self._backup(snapshot, backup_dir)
                     self._prepare_journal(snapshot, run_id, backup_dir)
                     counters = self._apply_snapshot(snapshot, backup_dir)
                 write_json_file_atomic(
@@ -409,26 +413,27 @@ class _MigrationApplyMixin:
             *Path(self.home.owner_memory_lessons_dir).glob("*.md"),
         }
         mapping: dict[Path, Path | None] = {}
-        ops = Path(self.home.owner_memory_ops_jsonl).resolve(strict=False)
+        ops = Path(os.path.abspath(self.home.owner_memory_ops_jsonl))
         backup_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
         for source in sorted(targets, key=str):
-            source = source.resolve(strict=False)
-            if not source.exists() or not source.is_file():
+            source = Path(os.path.abspath(source))
+            anchor, parts = _migration_target_parts(self.owner_home, self.legacy_learning_dirs, source)
+            destination = backup_dir / _backup_relative_path(source, self.owner_home, Path(self.home.root))
+            try:
+                if source == ops:
+                    with locked_json_path(source):
+                        source_info = nofollow_fs.stat_regular_file_beneath(anchor, parts)
+                        raw = read_capped_jsonl_snapshot_bytes_unlocked(source)
+                    _private_backup_dirs(backup_dir, destination.parent)
+                    write_private_text_file_atomic_unlocked(destination, raw.decode("utf-8", "surrogateescape"), preserve_bytes=True)
+                    os.utime(destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
+                else:
+                    src_fd = nofollow_fs.open_readonly_file_beneath(anchor, parts)
+                    _private_backup_dirs(backup_dir, destination.parent)
+                    _copy_private_fd(src_fd, destination)
+            except FileNotFoundError:  # absent: 备份前目标尚未创建，记录为空以便回滚时按新建文件清理
                 mapping[source] = None
                 continue
-            relative = _backup_relative_path(source, self.owner_home, Path(self.home.root))
-            destination = backup_dir / relative
-            _private_backup_dirs(backup_dir, destination.parent)
-            if source == ops:
-                with locked_json_path(source):
-                    raw = read_capped_jsonl_snapshot_bytes_unlocked(source)
-                    source_info = source.stat(follow_symlinks=False)
-                write_private_text_file_atomic_unlocked(
-                    destination, raw.decode("utf-8", "surrogateescape"), preserve_bytes=True,
-                )
-                os.utime(destination, ns=(source_info.st_atime_ns, source_info.st_mtime_ns))
-            else:
-                _copy_private(source, destination)
             mapping[source] = destination
         write_json_file_atomic(
             backup_dir / "manifest.json",
@@ -479,7 +484,7 @@ class _MigrationApplyMixin:
         committed_candidates = self.candidates.observe_many(tuple(observations)) if observations else []
 
         for path in snapshot.legacy_daily_paths:
-            path.unlink(missing_ok=True)
+            nofollow_fs.unlink_file_beneath(*_migration_target_parts(self.owner_home, self.legacy_learning_dirs, path))
         committed_daily = [self.daily.append(event) for event in daily_events]
 
         removed = 0
@@ -495,18 +500,14 @@ class _MigrationApplyMixin:
         if "ops_candidates" in finding_categories:
             self._rewrite_ops_without_bodies()
         for directory in [*snapshot.legacy_gate_dirs, *snapshot.learning_dirs]:
-            if directory.exists():
-                _assert_migration_directory_source(
-                    directory,
-                    owner_home=self.owner_home,
-                    external_learning_dirs=self.legacy_learning_dirs,
-                )
-                shutil.rmtree(directory)
+            if directory.exists() or directory.is_symlink():
+                _assert_migration_directory_source(directory, owner_home=self.owner_home, external_learning_dirs=self.legacy_learning_dirs)
+                _at_parent(*_migration_target_parts(self.owner_home, self.legacy_learning_dirs, directory), lambda fd, name: shutil.rmtree(name, dir_fd=fd))
                 archived_sources += 1
         for path in snapshot.legacy_lesson_paths:
-            if path.exists():
+            if path.exists() or path.is_symlink():
                 _assert_owner_source(path, self.owner_home)
-                path.unlink()
+                nofollow_fs.unlink_file_beneath(*_migration_target_parts(self.owner_home, self.legacy_learning_dirs, path))
                 archived_sources += 1
         memory_md = Path(self.home.owner_memory_md)
         memory_hot = Path(self.home.owner_memory_hot_md)
@@ -597,7 +598,7 @@ class _MigrationLegacyProjectionMixin:
             category = "lesson" if path == memory_hot else "long_term_fact"
             if not path.exists():
                 continue
-            text = path.read_text(encoding="utf-8").strip()
+            text = read_private_text(path).strip()
             if not text:
                 continue
             observations.extend(
@@ -643,26 +644,27 @@ class _MigrationLegacyProjectionMixin:
                     "MEMORY_MIGRATION_RECOVERY_PENDING", str(self.journal_path),
                     "formal deletion may have committed; recovery will reconcile forward",
                 )]
-        formal = self.long_term.path.resolve(strict=False)
-        ops = Path(self.home.owner_memory_ops_jsonl).resolve(strict=False)
+        formal = Path(os.path.abspath(self.long_term.path))
+        ops = Path(os.path.abspath(self.home.owner_memory_ops_jsonl))
         errors: list[MemoryMigrationError] = []
         for target, backup in sorted(mapping.items(), key=lambda item: str(item[0])):
             if target == formal:
                 continue
             try:
+                anchor, parts = _migration_target_parts(self.owner_home, self.legacy_learning_dirs, target)
                 if target == ops:
                     raw = None if backup is None else backup.read_bytes()
                     backup_info = None if backup is None else backup.stat()
                     with locked_json_path(target):
                         restore_private_capped_jsonl_snapshot_unlocked(target, raw)
                         if backup_info is not None:
-                            options = {"follow_symlinks": False} if _UTIME_CAN_NOFOLLOW else {}
-                            os.utime(target, ns=(backup_info.st_atime_ns, backup_info.st_mtime_ns), **options)
+                            _at_parent(anchor, parts, lambda fd, name, st=backup_info: os.utime(name, ns=(st.st_atime_ns, st.st_mtime_ns), dir_fd=fd, follow_symlinks=False))
                 elif backup is None:
-                    target.unlink(missing_ok=True)
+                    nofollow_fs.unlink_file_beneath(anchor, parts)
                 else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(backup, target)
+                    nofollow_fs.write_bytes_atomic_beneath(anchor, parts, backup.read_bytes())
+                    st = backup.stat()
+                    _at_parent(anchor, parts, lambda fd, name, st=st: os.utime(name, ns=(st.st_atime_ns, st.st_mtime_ns), dir_fd=fd, follow_symlinks=False))
             except OSError as exc:
                 errors.append(
                     MemoryMigrationError(
@@ -1025,7 +1027,7 @@ def _legacy_sources_at_contract_paths(
         *((owner_home / name) for name in _LEGACY_SOURCE_NAMES),
         data_dir / "learning_drafts",
     ]
-    if tasks_dir.is_dir():
+    if not tasks_dir.is_symlink() and tasks_dir.is_dir():
         # 历史写入方的真实形状：<tasks>/<date>/<task>/work/<legacy-name>（迁移测试同形状）。
         for day in _task_days_changed_since(tasks_dir, checked_at):
             for name in _LEGACY_SOURCE_NAMES:
@@ -1341,23 +1343,13 @@ def _finalize_migration_snapshot(
     service: object,
     state: _MigrationScanState,
 ) -> _MigrationSnapshot:
-    unique_paths = tuple(dict.fromkeys(path.resolve(strict=False) for path in state.paths))
-    fingerprint_paths = tuple(
-        dict.fromkeys(
-            path.resolve(strict=False)
-            for path in [*unique_paths, *state.legacy_gate_dirs, *state.learning_dirs]
-        )
-    )
+    unique_paths = tuple(dict.fromkeys(Path(os.path.abspath(path)) for path in state.paths))
+    fingerprint_paths = tuple(dict.fromkeys(Path(os.path.abspath(p)) for p in [*unique_paths, *state.legacy_gate_dirs, *state.learning_dirs]))
     daily_dir = Path(service.home.owner_memory_daily_dir)
-    destinations = {
-        path.resolve(strict=False) for path in state.legacy_daily_paths
-    }
+    destinations = {Path(os.path.abspath(path)) for path in state.legacy_daily_paths}
     for record in state.long_term_records:
         if str(record.kind or "").strip().lower() == "dialogue":
-            created = _legacy_record_created_at(record)
-            destinations.add(
-                daily_memory_path(daily_dir, day=created[:10]).resolve(strict=False)
-            )
+            destinations.add(Path(os.path.abspath(daily_memory_path(daily_dir, day=_legacy_record_created_at(record)[:10]))))
     return _MigrationSnapshot(
         findings=tuple(state.findings),
         errors=tuple(state.errors),
@@ -1671,7 +1663,7 @@ def _daily_events_for_rewrite(path: Path, backup_dir: Path) -> list[DailyMemoryE
 def _legacy_markdown_observations(paths: Iterable[Path], backup_dir: Path) -> list[CandidateObservation]:
     observations: list[CandidateObservation] = []
     for path in paths:
-        text = path.read_text(encoding="utf-8").strip()
+        text = read_private_text(path).strip()
         if text:
             observations.extend(
                 _candidate_chunks(
@@ -1859,7 +1851,7 @@ def _lesson_file_state(
     path: Path,
 ) -> tuple[str, MemoryMigrationError | None]:
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_private_text(path)
     except (OSError, UnicodeError) as exc:
         return "error", MemoryMigrationError(
             "MEMORY_MIGRATION_CORRUPT_LESSON",
@@ -1904,10 +1896,10 @@ def _navigation_file_state(
     defaults: tuple[str, ...],
     allow_formal_hot: bool,
 ) -> tuple[str, MemoryMigrationError | None]:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return "current", None
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_private_text(path)
     except (OSError, UnicodeError) as exc:
         return "error", MemoryMigrationError(
             "MEMORY_MIGRATION_CORRUPT_NAVIGATION",
@@ -2035,7 +2027,8 @@ def _path_fingerprint(path: Path) -> str:
 # 函数用途: 计算 SHA-256 或 missing 标记。
 def _file_hash(path: Path) -> str:
     try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
+        with os.fdopen(nofollow_fs.open_private_regular(path), "rb") as source:
+            return hashlib.sha256(source.read()).hexdigest()
     except OSError:
         return "missing"
 
@@ -2075,11 +2068,31 @@ def _migration_run_id(fingerprint: str) -> str:
 # LLM: 迁移备份是旧记忆正文的副本：目标在本次新建的 backup_dir 里以 0600 新建（umask 只会去掉权限位，不会放宽），只拷字节和访问/修改时间，
 #   不拷权限位（copy2 会把旧文件的 0644 抄过来）；回滚用 copy2 拷回原位时，恢复出的文件也随之是 0600，修改时间仍是原值。
 # 函数用途: 把一个文件私有地复制进本次迁移的备份目录（写文件、改时间戳）。
-def _copy_private(source: Path, destination: Path) -> None:
+def _migration_target_parts(owner_home: Path, external_dirs: Iterable[Path], path: Path) -> tuple[Path, tuple[str, ...]]:
+    raw, owner_raw = Path(os.path.abspath(path)), Path(os.path.abspath(owner_home))
+    owner_real = Path(os.path.realpath(owner_raw.parent)) / owner_raw.name
+    for prefix in (owner_raw, owner_real):
+        if raw.is_relative_to(prefix):
+            return owner_real, raw.relative_to(prefix).parts
+    for root in (Path(os.path.abspath(item)).parent.parent for item in external_dirs):
+        if raw.is_relative_to(root):
+            return root, raw.relative_to(root).parts
+    raise nofollow_fs.NoFollowPathError(f"迁移路径超出当前用户目录范围，已拒绝操作: {path}")
+
+
+def _at_parent(anchor: Path, parts: tuple[str, ...], act) -> None:
+    fd = nofollow_fs.open_directory_beneath(anchor, parts[:-1], require_dir_fd=True)
+    try:
+        act(fd, parts[-1])
+    finally:
+        os.close(fd)
+
+
+def _copy_private_fd(src_fd: int, destination: Path) -> None:
     descriptor = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "wb") as target, source.open("rb") as origin:
+    with os.fdopen(descriptor, "wb") as target, os.fdopen(src_fd, "rb") as origin:
         shutil.copyfileobj(origin, target)
-    status = source.stat()
+        status = os.fstat(origin.fileno())
     os.utime(destination, ns=(status.st_atime_ns, status.st_mtime_ns))
 
 
@@ -2096,10 +2109,11 @@ def _private_backup_dirs(backup_dir: Path, directory: Path) -> None:
 # 函数用途: 为 manifest 生成安全目标路径。
 def _backup_relative_path(source: Path, owner_home: Path, home_root: Path) -> Path:
     for prefix, label in ((owner_home, "owner"), (home_root, "home")):
-        try:
-            return Path(label) / source.relative_to(prefix.resolve(strict=False))
-        except ValueError:
-            continue
+        for candidate in (Path(os.path.abspath(prefix)), prefix.resolve(strict=False)):
+            try:
+                return Path(label) / source.relative_to(candidate)
+            except ValueError:
+                continue
     digest = hashlib.sha256(str(source).encode("utf-8", "replace")).hexdigest()[:16]
     return Path("external") / digest / source.name
 

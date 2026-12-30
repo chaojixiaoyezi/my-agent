@@ -100,31 +100,28 @@ class ListFilesTool(FileSystemTool):
             # 供"连续失败即停"统计识别，避免工具在无权路径上空转。
             return path_resolution_error_outcome("list_files", exc)
         try:
-            state = _list_target_state(self, target)
-        except OSError as exc:
-            return os_error_outcome("list_files", exc, action_label="列举目录", effect_outcome="not_started", stage="list", is_mutating=False)
-        if state == "missing":
-            return missing_path_result(MissingPathRequest(
-                tool_name="list_files",
-                raw_path=request.raw_path,
-                target=target,
-                workspace_roots=self.workspace_roots,
-                display_path=self.display_path(target),
-                expected_kind="any",
-                retry_tool="list_files",
-            decide_access=self.check_path_access,
-            ))
-        internal_ref = _internal_agent_status_ref(target, include_agent_directory=True)
-        if internal_ref:
-            return ToolHandlerOutcome(
-                "list_files",
-                False,
-                json.dumps(internal_ref, ensure_ascii=False, indent=2),
-                error_code="WRONG_STATUS_SURFACE",
-            )
-        if state == "file":
-            return ToolHandlerOutcome("list_files", True, self.display_path(target))
-        try:
+            exists, is_file = _list_target_state(self, target)
+            if not exists:
+                return missing_path_result(MissingPathRequest(
+                    tool_name="list_files",
+                    raw_path=request.raw_path,
+                    target=target,
+                    workspace_roots=self.workspace_roots,
+                    display_path=self.display_path(target),
+                    expected_kind="any",
+                    retry_tool="list_files",
+                    decide_access=self.check_path_access,
+                ))
+            internal_ref = _internal_agent_status_ref(target, include_agent_directory=True)
+            if internal_ref:
+                return ToolHandlerOutcome(
+                    "list_files",
+                    False,
+                    json.dumps(internal_ref, ensure_ascii=False, indent=2),
+                    error_code="WRONG_STATUS_SURFACE",
+                )
+            if is_file:
+                return ToolHandlerOutcome("list_files", True, self.display_path(target))
             return self._list_target(target, request)
         except OSError as exc:
             return os_error_outcome("list_files", exc, action_label="列举目录", effect_outcome="not_started", stage="list", is_mutating=False)
@@ -344,20 +341,20 @@ class _ListWalkNode(NamedTuple):
     identity: tuple[int, int] | None = None
 
 
-def _list_target_state(tool: ListFilesTool, target: Path) -> str:
+def _list_target_state(tool: ListFilesTool, target: Path) -> tuple[bool, bool]:
     try:
         if (fd := _open_anchored_dir(target, tool.granted_external_roots)) is not None:
             try:
                 info = _stat_anchored_leaf(fd, target)
-                return "missing" if info is None else "file" if stat.S_ISREG(info.st_mode) else "dir"
+                return info is not None, info is not None and stat.S_ISREG(info.st_mode)
             finally:
                 os.close(fd)
         if (root_fd := _open_anchored_dir(target, tool.granted_external_roots, parent=False)) is not None:
             os.close(root_fd)
-            return "dir"
-    except FileNotFoundError:
-        return "missing"
-    return "missing" if not target.exists() else "file" if target.is_file() else "dir"
+            return True, False
+    except FileNotFoundError:  # absent: 路径的父级或根尚不存在，按缺失目标交由恢复提示处理
+        return False, False
+    return target.exists(), target.is_file()
 
 
 # 子目录已消失或不再是目录时不记录身份：条目照常判定，延迟下钻因缺少身份而跳过。
@@ -616,22 +613,16 @@ class _LazyListWalk:
         try:
             # 下钻目录必须仍是父目录选取时记录的同一目录；根目录首轮选取记录身份，供其续扫批次比对。
             dir_fd = _open_anchored_dir(Path(directory), self._tool.granted_external_roots, parent=False)
-            if dir_fd is not None:
-                opened = os.fstat(dir_fd)
-                identity: tuple[int, int] | None = (opened.st_dev, opened.st_ino)
-                opened_location = directory_real_path(dir_fd)
-            else:
-                identity = _directory_identity(directory)
-                opened_location = None
+            opened = os.fstat(dir_fd) if dir_fd is not None else None
+            identity = (opened.st_dev, opened.st_ino) if opened is not None else _directory_identity(directory)
+            opened_location = directory_real_path(dir_fd) if dir_fd is not None else None
             expected = identity if marker.depth == 0 and marker.identity is None else marker.identity
             if identity is None or identity != expected:
                 raise NoFollowPathError("listed directory changed before enumeration")
             with os.scandir(dir_fd if dir_fd is not None else directory) as entries:
                 batch = heapq.nsmallest(self._MAX_BATCH_ENTRIES, candidates(entries))
             batch = [_bind_directory_identity(child, dir_fd) if child.is_dir and can_descend else child for child in batch]
-            changed = (opened_location is not None and directory_real_path(dir_fd) != opened_location
-                       if dir_fd is not None else _directory_identity(directory) != identity)
-            if changed:
+            if (opened_location is not None and directory_real_path(dir_fd) != opened_location) if dir_fd is not None else _directory_identity(directory) != identity:
                 raise NoFollowPathError("listed directory changed during enumeration")
         except OSError:
             if marker.depth == 0 or not self._request.recursive or self._file_filter is not None:
