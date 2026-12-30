@@ -113,7 +113,8 @@ CONVERTED: tuple[tuple[type, bool, dict, dict], ...] = (
         "status": "starting", "source": "state", "started_at": 1.0, "observed_at": 2.0}, {
         "state": "ready", "reason": "GATEWAY_READY", "pid": 2, "process_alive": False, "ready": True,
         "status": "running", "source": "heartbeat", "started_at": 3.0, "observed_at": 4.0,
-        "load_errors": {"state": {"code": "E"}}, "ready_observation": {"pid": 2}, "cleanup_result": {"ok": True}}),
+        "load_errors": {"state": {"code": "E"}}, "ready_observation": {"pid": 2}, "cleanup_result": {"ok": True},
+        "starting": {"phase": "boot"}}),
     (GatewayReadinessWait, False, {
         "state": "ready", "reason": "GATEWAY_READY", "ready": True, "pid": 1, "elapsed_seconds": 0.2, "polls": 1,
         "observed_alive": True, "last": _READINESS}, {
