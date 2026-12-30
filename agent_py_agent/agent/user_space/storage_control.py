@@ -22,6 +22,7 @@ from ..io.sqlite_scope import (
 )
 from . import CoreStateMigration
 from .owner_state import LOCAL_STORE_SHORT_BODY
+from .run_workspace import export_task_cards
 
 if TYPE_CHECKING:
     from .owner_state import Domain
@@ -35,6 +36,7 @@ class Entry:
     proof_for: Callable | None
     eligible: Callable
     prepare: Callable | None = None
+    handoff: tuple[Callable, ...] = ()
 
 
 def _workspace_pass(layout):
@@ -58,7 +60,7 @@ def _activate_workspaces(root, *, ready, proof_for, deadline_s, work):
 # 只有代码评审能开放域；不读取配置、环境变量或磁盘上的域名来决定。
 ENABLED: tuple[Entry, ...] = (
     Entry(CoreStateMigration.domains, CoreStateMigration.activate, CoreStateMigration.proof_for,
-          CoreStateMigration.eligible),
+          CoreStateMigration.eligible, handoff=(export_task_cards,)),
     Entry((LOCAL_STORE_SHORT_BODY,), _activate_workspaces, None, _workspace_eligible, _workspace_pass),
 )
 

@@ -891,7 +891,7 @@ def _usable_thread(store, thread):
 # LLM: 仅由同通道事务入口调用；已修复绑定只重读一次，bound/latest均过可用性校验，显式复用健康候选不变。
 # 函数用途: 在短事务内查找、显式复用或创建会话并提交索引，不持有模型执行锁。
 def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, validate_existing=None,
-                                metadata_workspace_unbound: bool = False) -> ConversationThread:
+                                precheck_existing=None, metadata_workspace_unbound: bool = False) -> ConversationThread:
     identity = {key: request.get(key, "") for key in ("channel", "channel_conversation_id", "channel_user_id")}
     existing, binding_error = store.resolve_report(**identity)
     had_binding_error = binding_error is not None
@@ -906,10 +906,19 @@ def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, 
     bind_options = {} if blocking else {"blocking": False}
     if validate_existing is not None:
         bind_options["validate"] = validate_existing
-    if existing is not None:
+
+    def reusable(thread):
+        # 进入绑定前先筛掉不匹配的候选。转去新建时不会再进绑定锁，必须在此完成全部核验。
         if validate_existing is not None:
-            validate_existing(existing)
-        if not _usable_thread(store, existing):
+            (precheck_existing or validate_existing)(thread)
+        if _usable_thread(store, thread):
+            return True
+        if precheck_existing is not None:
+            validate_existing(thread)
+        return False
+
+    if existing is not None:
+        if not reusable(existing):
             return store._create(request, **({} if blocking else {"blocking": False}))
         return store._bind_existing(existing.thread_id, request, **bind_options)
     latest = None
@@ -918,9 +927,7 @@ def _get_or_create_bound_thread(store, request: dict, *, blocking: bool = True, 
         if latest_error is not None:
             _quarantine_thread_resolution_error(store, latest_error, **({} if blocking else {"blocking": False}))
             latest = None
-    if latest is not None and validate_existing is not None:
-        validate_existing(latest)
-    if _usable_thread(store, latest):
+    if latest is not None and reusable(latest):
         return store._bind_existing(latest.thread_id, request, **bind_options)
     options = {} if blocking else {"blocking": False}
     if metadata_workspace_unbound and not had_binding_error and not request.get("reuse_latest_for_user"):
@@ -1148,10 +1155,12 @@ class ThreadStore:
     # 函数用途: 两个窗口首次同时打开同一 session 时只生成一个 thread，避免之后模型选择和消息各走一份。
     def get_or_create(self, request: dict, *, blocking: bool = True,
                       validate_existing: Callable[[ConversationThread], None] | None = None,
+                      precheck_existing: Callable[[ConversationThread], None] | None = None,
                       metadata_workspace_unbound: bool = False) -> ConversationThread:
         options = {} if blocking else {"blocking": False}
         if validate_existing is not None:
             options["validate_existing"] = validate_existing
+            options["precheck_existing"] = precheck_existing
         if metadata_workspace_unbound:
             options["metadata_workspace_unbound"] = True
         with self.channel_transition(channel=request.get("channel", ""),

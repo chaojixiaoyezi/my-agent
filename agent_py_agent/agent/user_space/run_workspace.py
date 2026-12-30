@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import stat
 import time
 import uuid
@@ -541,6 +542,62 @@ def _task_card_text(identity: dict) -> str:
     key = str(identity.get("task_id") or identity.get("run_id") or identity.get("request_id") or "").strip()
     return "".join(f'{field}: "{_yaml_escape(key if field == "task_id" else identity[field])}"\n'
                    for field in fields)
+
+
+def _missing_task_card(owner, card):
+    from ..common import nofollow_fs as fs
+
+    if os.name == "nt":
+        return fs.inspect_file_snapshot_beneath(owner, card) is None
+    try:
+        fs.stat_regular_file_beneath(owner, card)
+    except FileNotFoundError:  # absent: 只有工作区身份原件齐备才会补卡。
+        return True
+    return False
+
+
+def task_card_output(scope, work, ws):
+    from ..common.home_paths import owner_run_storage_key
+    from . import RUN_PACK_ORIGIN, RUN_PACK_ORIGIN_KEY
+
+    if (ws.get(RUN_PACK_ORIGIN_KEY) == RUN_PACK_ORIGIN and ws.get(RUN_TASK_LINK_STORE_KEY)
+            and ws.get("schema_version") == "run_workspace.v1" and ws.get("owner_home") == str(scope.owner_root)
+            and ws.get("owner_id") == scope.owner_id and ws.get("task_root") == str(work.parent)
+            and ws.get("work_dir") == str(work) and ws.get("output_dir") == str(work.parent / "output")
+            and isinstance(ws.get("task_id"), str) and ws["task_id"]
+            and ws["task_id"] == ws.get("run_id") == ws.get("request_id")
+            and owner_run_storage_key(ws["task_id"]) == work.parent.name):
+        return _task_card_text(ws).encode()
+
+
+def export_task_cards(owner: Path, check: Callable[[], None] | None, *, disk_for=None) -> int:
+    """预检和停服写入共用首绑原件及编码，已存在的卡片不改写。"""
+    from ..common import nofollow_fs as fs
+    from .home_indexes import task_ref_lookup_scope
+    from .run_workspace_locks import _valid_since
+
+    written = 0
+    scope = task_ref_lookup_scope(owner)
+    for day in fs.list_names_beneath(owner, ("runs",)):
+        if _valid_since(day) is None:
+            continue
+        for key in fs.list_names_beneath(owner, ("runs", day)):
+            if not re.fullmatch(r"[0-9a-f]{24}", key):
+                continue
+            parts = ("runs", day, key, "work")
+            card = (*parts, "task.yaml")
+            if not _missing_task_card(owner, card):
+                continue
+            work = owner.joinpath(*parts)
+            data = task_card_output(scope, work, _activation_identity(work / "run_workspace.json"))
+            if not data:
+                continue
+            if disk_for is not None:
+                disk_for(work).add_file(len(data))
+                continue
+            fs.write_chunks_atomic_beneath(owner, card, (data,), before_replace=check)
+            written += 1
+    return written
 
 
 def _workspace_identity_payload(request: EnsureRunWorkspaceRequest, paths: RunWorkspacePaths) -> dict[str, object]:

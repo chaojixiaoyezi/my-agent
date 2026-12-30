@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import sys
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import asdict, dataclass, field
 from functools import cached_property
@@ -132,6 +133,7 @@ class Source:
     locations: dict = field(default_factory=dict, compare=False, repr=False)
     folders: ExitStack | None = None
     parts: dict = field(default_factory=dict, compare=False, repr=False)
+    count_run: Callable | None = None
 
 
 def require_supported_pack_files(root):
@@ -230,7 +232,7 @@ def _keys(store, after, prefix=''):
         yield key
 
 
-def run_units(db, root, owner, after, *, tools_only=False):
+def run_units(db, root, owner, after, *, tools_only=False, count_run=None):
     store = SegmentStore(root / ARCHIVE, db, scope=owner, stream=runs.RUN_DIR_STREAM)
     for key in _keys(store, after, runs._UNIT_PREFIX + 'runs/'):
         relative = key.removeprefix(runs._UNIT_PREFIX)
@@ -251,6 +253,8 @@ def run_units(db, root, owner, after, *, tools_only=False):
         need(identity[runs.RUN_PACK_ORIGIN_KEY] == runs.RUN_PACK_ORIGIN
              and identity['task_root'] == str(root / relative) and identity['owner_home'] == str(root),
              'SOURCE_UNKNOWN', runs.RUN_DIR_STREAM)
+        if count_run is not None:
+            count_run(root, relative, files, identity)
         yield key, revision, unit, store, has_tools
 
 

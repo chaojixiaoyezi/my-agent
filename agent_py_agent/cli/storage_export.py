@@ -140,7 +140,7 @@ def _cause(code, release=None):
 
 def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
           pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0, domain=None,
-          release=None, relative=None, locator_cleanup=None):
+          release=None, relative=None, locator_cleanup=None, task_cards=0):
     text = _MESSAGES.get(reason, "已完成。")
     if domain is not None and reason == "discover_failed":
         # 域预检也在停服前；没有得到进程检查失败的证据。
@@ -187,6 +187,10 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
             note += "以下为上次交接记录。"
         text += note
         payload["message"] += note
+    if task_cards:
+        payload["task_cards"] = task_cards
+        text += f"本次补齐 {task_cards} 张任务卡。"
+        payload["message"] = text
     if receipt is not None:
         payload.update(receipt)
         text += f" 户数={receipt['owners']} 交接时间={receipt['at']} 批次摘要={receipt['batch']}"
@@ -984,13 +988,21 @@ def rollback(args, *, prefix=None, expected=None):
             frozen = batch.freeze(roots, fence=fence)
         # 从此只允许原交接流程。即使 handoff 已清 pending 后才抛错，也不重启。
         can_restore = False
+        short_bodies, summary = {}, export.ExportSummary()
+        if not isinstance(frozen, batch.NoExport):
+            saved, specs = frozen
+            if any(s.file_domains for s in specs):
+                batch.export_file_domains(specs, fence, capacity_plan.fr_plans, summary)
+        cards = sum(project(owner, check_backup_handoff)
+                    for entry in control.ENABLED for project in entry.handoff for owner in seen_owners)
         if isinstance(frozen, batch.NoExport):
             confirm_scope()
             fence.check()
-            if kept_exported or locator_cleanup:
+            if kept_exported or locator_cleanup or cards:
                 _emit(args, "export")
                 _emit(args, "restore")
-                _emit(args, "handoff", "ok" if locator_cleanup else "handed_off", receipt=frozen.receipt,
+                _emit(args, "handoff", "ok" if locator_cleanup or cards else "handed_off",
+                      receipt=None if cards else frozen.receipt, task_cards=cards,
                       next_step=_next_step(services), locator_cleanup=locator_cleanup)
                 return 0
             _emit(args, "export", "nothing_to_export")
@@ -998,8 +1010,6 @@ def rollback(args, *, prefix=None, expected=None):
             outcome = "handed_off" if frozen.receipt is not None else "nothing_to_export"
             _emit(args, "handoff", outcome, receipt=frozen.receipt, next_step=_next_step(services))
             return 0
-        saved, specs = frozen
-        short_bodies, summary = {}, export.ExportSummary()
 
         def restoring():
             nonlocal step, reason
@@ -1007,8 +1017,6 @@ def rollback(args, *, prefix=None, expected=None):
             _emit(args, step, short_bodies=short_bodies)
             step, reason = "restore", "restore_failed"
 
-        if any(s.file_domains for s in specs):
-            batch.export_file_domains(specs, fence, capacity_plan.fr_plans, summary)
         count = export.export_back(specs, sealed=True, fence=fence, before_restore=restoring,
                                    short_bodies=short_bodies, summary=summary)
         if count != len(specs) or step != "restore":
@@ -1017,7 +1025,8 @@ def rollback(args, *, prefix=None, expected=None):
         step, reason = "handoff", "handoff_failed"
         confirm_scope()
         batch.handoff(roots, saved, fence)
-        _emit(args, step, next_step=_next_step(services), kept_temps=summary.kept_temps, locator_cleanup=locator_cleanup)
+        _emit(args, step, next_step=_next_step(services), kept_temps=summary.kept_temps,
+              locator_cleanup=locator_cleanup, task_cards=cards)
         return 0
     except Exception as exc:
         code = _failure_code(exc)

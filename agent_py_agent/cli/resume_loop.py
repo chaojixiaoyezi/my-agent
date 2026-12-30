@@ -839,6 +839,7 @@ def _load_task_facts(agent: object, task_ref: str, *, search: _ResumeSearch | No
     """先限定到当前用户，按显式目录或精确任务编号读取同一份续跑事实。"""
     import sqlite3
 
+    from ..agent.path_access_policy import TASK_ROOT_LAYOUT
     from ..agent.user_space import home_indexes
 
     search = search or _ResumeSearch()
@@ -848,11 +849,20 @@ def _load_task_facts(agent: object, task_ref: str, *, search: _ResumeSearch | No
         return None
     try:
         scope = home_indexes.task_ref_lookup_scope(agent.home_paths.owner_home_dir)
+        owner = scope.owner_root
         explicit = Path(ref).expanduser().absolute()
+        if not explicit.is_relative_to(owner) and ".." not in explicit.parts:
+            # 从任务尾部定位户名，部署前缀不必有 owners，也可能包含同名段。
+            task = explicit.parent if explicit.name == "work" else explicit
+            for name, depth in TASK_ROOT_LAYOUT:
+                if len(task.parents) > depth and task.parents[depth - 1].name == name:
+                    alias = task.parents[depth]
+                    if alias.name == owner.name and alias.parent.resolve(strict=True) == owner.parent:
+                        explicit = owner / explicit.relative_to(alias)
+                        break
     except (OSError, ValueError, RuntimeError):  # keep: 无法核实个人目录时不尝试读取指定位置
         search.incomplete = True
         return None
-    owner = scope.owner_root
     if explicit.is_relative_to(owner) and ".." not in explicit.parts:
         work = explicit if explicit.name == "work" else explicit / "work"
         facts = _resume_workspace_facts(scope, work, search)

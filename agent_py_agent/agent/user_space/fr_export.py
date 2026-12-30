@@ -236,7 +236,8 @@ def count_capacity(db, owner, ticket, plan, *, raised):
     for mark, active in collect(db, owner.key, ticket.epoch):
         if active:
             need(raised, 'GENERATION', mark.domain)
-            checked, _ = inventory(Source(owner.path.parent, mark, db=db), seen, disk_for=plan.disk_for)
+            source = Source(owner.path.parent, mark, db=db, count_run=plan.count_run)
+            checked, _ = inventory(source, seen, disk_for=plan.disk_for)
             plan.fr_plans[checked.root, grant(checked.watermark)] = checked.plan
 
 
