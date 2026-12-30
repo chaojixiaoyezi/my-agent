@@ -15,9 +15,26 @@ from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
 
 from ..common.packed_body import pack, packed_size, size_sql, unpack
+from ..contracts.protocol_status import BACKGROUND_CLAIM_FINISH_STATUSES
 
 KeptScope = Literal["user", "gateway"]
 PendingPredicate = Callable[[bytes, Any, str], int]
+
+
+def _apply_claim(current_or_newer: bytes | None, incoming: bytes) -> bool:
+    # 旧收尾等锁期间原件已被接管时，写者返回未完成并留下空对象，不能据此抹掉库内的领取。
+    after = json.loads(incoming)
+    if after == {}:
+        return False
+    if current_or_newer is None:
+        return True
+    # 同一次领取的收尾不能被续租覆盖，文件时间的精度不足以判定先后。
+    before = json.loads(current_or_newer)
+    if (isinstance(before, dict) and isinstance(after, dict) and before.get("status") == "running"
+            and after.get("status") in BACKGROUND_CLAIM_FINISH_STATUSES and after.get("claim_id")
+            and all(after.get(key) == before.get(key) for key in ("claim_id", "thread_id", "claim_scope_id"))):
+        return True
+    raise ValueError("原件与库内领取冲突，保留原件供核对")
 
 
 def _always_settled(_body: bytes, _conn: Any, _key: str) -> int:
@@ -71,6 +88,7 @@ class KeptFileFamily:
     packed: bool = False
     # 有没有人靠“这一类又变了”的变更号来发现新内容。每问一句都写、又没有人看的几类写 False：不为它多写一页；真有人问，按行现算。
     counted: bool = True
+    apply_reappeared: Callable[[bytes | None, bytes], bool] | None = None
 
     def __post_init__(self) -> None:
         if not self.name or self.scope not in ("user", "gateway"):
@@ -389,6 +407,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
     ),
     KeptFileFamily(
         name="user_conv_background_claim",
+        apply_reappeared=_apply_claim,
         scope="user",
         relative_dir=("conversations", "background_claims"),
         filename_suffix=".json",
@@ -453,6 +472,7 @@ _DEFAULT_FAMILIES: tuple[KeptFileFamily, ...] = (
     ),
     KeptFileFamily(
         name="user_ws_conv_background_claim",
+        apply_reappeared=_apply_claim,
         scope="user",
         relative_dir=("workspace", "runtime", "workspaces", "*", "conversations", "background_claims"),
         filename_suffix=".json",

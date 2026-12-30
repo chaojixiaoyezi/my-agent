@@ -50,6 +50,9 @@ SUBAGENT_REUSABLE_STATUSES = SUBAGENT_DISPATCH_READY_STATUSES | {
 }
 
 
+BACKGROUND_CLAIM_FINISH_STATUSES = frozenset({"finished", "failed", "cancelled"})
+
+
 # ── Tool execution statuses ──────────────────────────────────────────────
 
 TOOL_STATUS_DONE = "done"

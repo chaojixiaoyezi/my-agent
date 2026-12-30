@@ -3745,13 +3745,22 @@ def retire_empty_lock_at(place: int | None, name: str, inode: int | None = None)
 
 def _unlink_legacy_file_and_lock(file_path: Path, stamp: _FileStamp) -> bool | None:
     """原件还是读的时候那一份就连同锁文件删掉，返回删没删；变过了不删，返回 None。看和删用同一个目录句柄。"""
+    from ..common import json_io
+
     try:
         with _older_place(file_path) as place:
-            if _stamp_in(place, file_path) not in (stamp, None):
-                return None
-            removed = _gone_from(place, file_path)
-            retire_empty_lock_at(place, (str(file_path) if place is None else file_path.name) + ".lock")
-            return removed
+            # 旧进程仍能在切换提交后用原文件锁发布收尾。不能在核对和删除之间放开它。
+            lock = file_path.with_name(file_path.name + ".lock")
+            with json_io._locked_file_path(file_path, blocking=False) as fd:
+                if (not json_io._descriptor_matches_lock_path(fd, lock, directory_fd=place)
+                        or _stamp_in(place, file_path) not in (stamp, None)):
+                    return None
+                removed = _gone_from(place, file_path)
+                if not os.fstat(fd).st_size:
+                    os.unlink(str(lock) if place is None else lock.name, dir_fd=place)
+                return removed
+    except BlockingIOError:  # keep: 原写者正在收尾，原件和锁一起留给下次接管。
+        return None
     except FileNotFoundError:  # absent: 连它所在的文件夹都没有了
         return False
 
@@ -4021,7 +4030,7 @@ def switch_family(
 
 
 # LLM: 切换那一刻没读成的旧文件（没有权限、内容坏）原件一直留在原处，后来能读了，改动时间仍早于切换时刻，和没删干净的残件长得一样。
-#   库里有这一行，才证明它接过，是残件。库里没有、切换以后又动过的（改了内容，或者刚改好权限）接进来；库里没有、也没动过的，
+#   已有行只和那一行比，读入到切换之间旧进程仍可能写入。库里没有、切换以后又动过的（改了内容，或者刚改好权限）接进来；库里没有、也没动过的，
 #   分不清是没接成，还是接过以后这条记录被删了：原件留着不动，记一条日志，既不删也不放回。
 # 函数用途: 切换以后又看到旧文件时逐份处理，返回接了几份；登记进 older 的提交以后收走，没登记的留在原处。
 def _merge_reappeared_rows_in_tx(
@@ -4031,18 +4040,32 @@ def _merge_reappeared_rows_in_tx(
     switched = conn.execute("SELECT switched_ns FROM kept_families WHERE family=?", (family.name,)).fetchone()
     switched_ns = int(switched[0]) if switched is not None and switched[0] is not None else 0
     save = _save_gateway_row if family.scope == "gateway" else _save_user_row
+    apply_reappeared = family.apply_reappeared
     for key, path in items:
         row = conn.execute("SELECT mtime_ns FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
         if row is None and _untouched_since(path, switched_ns):
             _LOGGER.error("OLDER_SOURCE_HELD source=%s reason=no_row_and_older_than_switch", path)
             continue
-        if row is not None and older.note_if_before(path, max(switched_ns, int(row[0]) + 1)):
-            continue  # 接过的残件，库里的就是它或者比它新：不用读，等着收走就行
+        if row is not None and apply_reappeared is None and older.note_if_before(path, row[0]):
+            continue  # 库里这一行严格更新，旧件不必重读。
         with older.one_source(path, conn):
             body = older.read(path)
             if body is None:
                 continue
-            save(conn, family, key, body, older.mtime_ns(path))
+            modified = older.mtime_ns(path)
+            previous = None
+            if row is not None and modified <= row[0]:
+                if modified < row[0] and apply_reappeared is None:
+                    continue
+                stored, = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
+                previous = family.plain(stored)
+                if previous == body:
+                    continue
+                if apply_reappeared is None:
+                    raise ValueError(f"旧件与库中记录冲突，保留原件供核对 family={family.name} key={key}")
+            if apply_reappeared is not None and not apply_reappeared(previous, body):
+                continue
+            save(conn, family, key, body, modified)
             updated += 1
     return updated
 

@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import time
 from collections import OrderedDict, deque
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 
@@ -48,15 +49,23 @@ _OLD_PROOF = frozenset({
 })
 
 
+@dataclass(frozen=True)
 class _ReleaseLayout(RuntimeLayout):
     """离线发行包的前缀在 releases/<版>/runtime；仍按发行目录识别旧版本。"""
+
+    moved_runtime: Path | None = None
+
+    def prefix(self, path):
+        if self.moved_runtime and path.is_relative_to(self.moved_runtime) and ".." not in path.parts:
+            return self.target
+        return super().prefix(path)
 
     def stamp(self):
         import stat
 
         if (self.prefix(self.target) != self.target or self.target.parent != self.releases
                 or self.target.resolve(strict=True) != self.target
-                or (self.target / "runtime").resolve(strict=True) != self.target / "runtime"):
+                or (self.target / "runtime").resolve(strict=True) != (self.moved_runtime or self.target / "runtime")):
             raise ValueError("inventory_gap")
         info = (self.target / "runtime/my-agent-release.json").lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_mtime_ns <= 0:
@@ -64,22 +73,34 @@ class _ReleaseLayout(RuntimeLayout):
         return info.st_dev, info.st_ino, info.st_mtime_ns
 
     def _managed(self, executable, prefix):
+        if self.moved_runtime and executable.parent == self.moved_runtime / "bin":
+            return super()._managed(executable, self.moved_runtime)
         if prefix is not None and prefix.parent == self.releases:
             return super()._managed(executable, prefix / "runtime")
         return super()._managed(executable, prefix)
 
 
 def current_layout(prefix=None):
-    here = Path(sys.prefix).resolve(strict=True)
-    if here.name == "runtime" and here.parent.parent.name == "releases":
-        base = here.parents[2]
-        layout = _ReleaseLayout(here.parent, base, base / "releases")
-    else:
-        base = here.parent
-        layout = RuntimeLayout(here, base, base / "releases")
+    declared = Path(sys.prefix)
+    here = declared.resolve(strict=True)
+    launch = Path(sys.executable).parent.parent
+    if launch != declared and launch.name == "runtime" and launch.resolve(strict=True) == here:
+        declared = launch
+    release = declared.parent.resolve(strict=True) if declared != here and declared.name == "runtime" else here.parent
+    pinned = release.parent.name == "releases" and "runtime" in (declared.name, here.name)
+    base = release.parents[1] if pinned else prefix or here.parent
     if prefix is not None and prefix != base:
         raise ValueError("inventory_gap")
-    if (base / "current").resolve(strict=True) != layout.target:
+    current = (base / "current").resolve(strict=True)
+    if pinned or current.parent == base / "releases":
+        target = release if pinned else current
+        moved = here if here != target / "runtime" else None
+        if moved and Path(sys.executable).resolve(strict=True).parent != moved / "bin":
+            raise ValueError("identity_changed")
+        layout = _ReleaseLayout(target, base, base / "releases", moved_runtime=moved)
+    else:
+        layout = RuntimeLayout(here, base, base / "releases")
+    if current != layout.target:
         raise ValueError("identity_changed")
     layout.stamp()
     return layout

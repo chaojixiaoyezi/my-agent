@@ -134,6 +134,12 @@ class Source:
     folders: ExitStack | None = None
     parts: dict = field(default_factory=dict, compare=False, repr=False)
     count_run: Callable | None = None
+    placeholders: dict = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def capacity_plan(self):
+        # 零字节占位只约束本轮停服前后的盘点，发布完成或中断后仍使用相同的持久导回计划。
+        return self.plan, {key: file_stamp(info) for key, info in self.placeholders.items()}
 
 
 def require_supported_pack_files(root):
@@ -232,6 +238,16 @@ def _keys(store, after, prefix=''):
         yield key
 
 
+def _same_installation(root, recorded):
+    """已核实的户根之上允许安装目录搬迁，户名和以下路径必须按原拼写相同。"""
+    if recorded == str(root):
+        return True
+    prior = Path(recorded)
+    depth = 3 if root.parts[-3:-1] == ('owners', 'local') else 5
+    return (prior.is_absolute() and '..' not in prior.parts and prior.parts[-depth:] == root.parts[-depth:]
+            and prior.parents[depth - 1].samefile(root.parents[depth - 1]))
+
+
 def run_units(db, root, owner, after, *, tools_only=False, count_run=None):
     store = SegmentStore(root / ARCHIVE, db, scope=owner, stream=runs.RUN_DIR_STREAM)
     for key in _keys(store, after, runs._UNIT_PREFIX + 'runs/'):
@@ -251,15 +267,15 @@ def run_units(db, root, owner, after, *, tools_only=False, count_run=None):
         identity = step_looks.once((db, relative), lambda: load_strict_json(
             read_segment(store, relative + '/work/run_workspace.json', files['work/run_workspace.json'])[0]))
         need(identity[runs.RUN_PACK_ORIGIN_KEY] == runs.RUN_PACK_ORIGIN
-             and identity['task_root'] == str(root / relative) and identity['owner_home'] == str(root),
+             and identity['task_root'] == str(Path(identity['owner_home']) / relative)
+             and _same_installation(root, identity['owner_home']),
              'SOURCE_UNKNOWN', runs.RUN_DIR_STREAM)
         if count_run is not None:
             count_run(root, relative, files, identity)
-        yield key, revision, unit, store, has_tools
+        yield key, revision, dict(unit, recorded_root=identity['task_root']), store, has_tools
 
 
 def task_pairs(db, root, owner, after):
-    from ..conversation import task_history
     from ..conversation.models import TASK_LINK_PACK_ORIGIN
 
     records, members = (SegmentStore(root / ARCHIVE, db, scope=owner, stream=kind)
@@ -267,20 +283,25 @@ def task_pairs(db, root, owner, after):
     for key in _keys(records, after):
         revision = _latest(records, key)
         link = load_strict_json(read_segment(records, key, revision)[0])
-        # 调度建链也带同一打包标记，但没有前台晋升绑定的任务路径。
-        if link.get('pack_origin') != TASK_LINK_PACK_ORIGIN or not link.get('task_path'):
+        if 'pack_origin' in link and link['pack_origin'] != TASK_LINK_PACK_ORIGIN:
             continue
         task, thread = link['task_id'], link['thread_id']
         path = root / key
         need(tasks._locate(path) == (records.stream, root, key) and path.stem == task
              and thread and Path(thread).name == thread and thread not in ('.', '..'),
              'TARGET_UNSUPPORTED', 'run_task')
-        history = task_history.history_root(path.parents[1] / 'threads' / (thread + '.json'))
-        member = history.joinpath(*task_history._member_parts(task)).relative_to(root).as_posix()
+        # 纯调度任务留在包里。迟到写已放回原件的，核实散件时也要补上历史成员。
+        if 'pack_origin' in link and not link.get('task_path') and not tasks.task_record_written(path):
+            continue
+        member, loose = tasks.loose_task_member(root, path, link)
         member_rev = _latest(members, member)
         entry = load_strict_json(read_segment(members, member, member_rev)[0])
         need(entry['task_id'] == task, 'SOURCE_UNKNOWN', 'run_history')
-        yield (key, revision, records), (member, member_rev, members)
+        if loose is not None and loose != entry:
+            if tasks.removed_member(loose, entry) and not tasks.task_record_written(path):
+                continue
+            raise Refusal('CONFLICT', 'run_history', relative=member)
+        yield (key, revision, records, link), (member, member_rev, members)
 
 
 def _segment_namespaces(db):

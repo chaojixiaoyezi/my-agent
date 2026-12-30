@@ -589,12 +589,16 @@ def _stage(owner, ticket, fd, plan, item, token, candidate):
     return replace(candidate, stamp=stamp)
 
 
-def _finish_link(fd, item, candidate):
+def _verify_link(fd, item, candidate):
     # 两个名字指向同一已验候选，是唯一许可的双链接中间态。
     _check_temp(fd, item, candidate, links=2)
     final = _stat(fd, Path(item.name).name)
     _private(final, 2)
     _require(state._stamp(final, item.payload) == candidate.stamp, "TEMP_UNVERIFIED")
+
+
+def _finish_link(fd, item, candidate):
+    _verify_link(fd, item, candidate)
     os.unlink(candidate.temp, dir_fd=fd)
 
 

@@ -176,7 +176,7 @@ def _page(source, stage, cursor):
         need(advances and page.files, 'PLAN_INVALID', name)
     sized, items, h = 0, [], hashlib.sha256()
     if page.already_present:
-        need(name in journal.RUN_DOMAINS and not page.directories and page.files, 'PLAN_INVALID', name)
+        need(name in (*journal.RUN_DOMAINS, 'run_task') and not page.directories and page.files, 'PLAN_INVALID', name)
         journal.feed(h, ('current-loose',))
     if page.directories:
         need(name in journal.RUN_DOMAINS and page.files, 'PLAN_INVALID', name)
@@ -238,7 +238,7 @@ def count_capacity(db, owner, ticket, plan, *, raised):
             need(raised, 'GENERATION', mark.domain)
             source = Source(owner.path.parent, mark, db=db, count_run=plan.count_run)
             checked, _ = inventory(source, seen, disk_for=plan.disk_for)
-            plan.fr_plans[checked.root, grant(checked.watermark)] = checked.plan
+            plan.fr_plans[checked.root, grant(checked.watermark)] = checked.capacity_plan
 
 
 def _context(specs, work=None):
@@ -383,7 +383,7 @@ def export_domains(specs, fence, summary=None, *, capacity=None, before_readback
     if not sources:
         return
     # Complete global discovery, target collision checks and every independent H before any output.
-    need(capacity is not None and capacity == {(s.root, grant(s.watermark)): s.plan for s, _ in work},
+    need(capacity is not None and capacity == {(s.root, grant(s.watermark)): s.capacity_plan for s, _ in work},
          'CAPACITY_CHANGED', sources[0].watermark.domain)
     for source, schedule in work:
         fence.check()

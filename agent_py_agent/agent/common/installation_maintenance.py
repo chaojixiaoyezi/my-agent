@@ -32,7 +32,12 @@ class UpdatePreflightError(RuntimeError):
 
 def _private_release_marker() -> tuple[Path, bool] | None:
     """从运行中的解释器定位首个私有发行标记并核验其身份。"""
-    for prefix in Path(sys.executable).resolve().parents:
+    launch = Path(sys.executable)
+    runtime, executable = launch.parent.parent, launch.resolve()
+    # runtime 可单独搬出项目，解释器仍须属于启动它的那个运行目录。
+    if runtime.name == "runtime" and runtime.is_symlink() and runtime.resolve() / "bin" == executable.parent:
+        executable = runtime.parent.resolve() / launch.relative_to(runtime.parent)
+    for prefix in executable.parents:
         marker = prefix / ".my-agent-private-install.json"
         if marker.is_file():
             try:
@@ -43,7 +48,8 @@ def _private_release_marker() -> tuple[Path, bool] | None:
                     and row.get("schema") == "my-agent.private-release.v1"
                     and owner_uid is not None
                     and row.get("owner_uid") == owner_uid()
-                    and row.get("prefix") == str(prefix)
+                    and isinstance(row.get("prefix"), str) and Path(row["prefix"]).is_absolute()
+                    and (row["prefix"] == str(prefix) or Path(row["prefix"]).samefile(prefix))
                 )
             except (OSError, ValueError):
                 valid = False

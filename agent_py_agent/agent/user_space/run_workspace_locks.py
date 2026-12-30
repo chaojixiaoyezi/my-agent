@@ -324,15 +324,21 @@ def settle_run_workspace_locks(home, cursor, *, now, since, ports):
     busy = None
     with ExitStack() as pages:
         packer = _packer(root.joinpath(*parts), now, ports, pages, result, start) if ports.pack else None
-        done = _page(root, parts, ports, cutoff, until, days, current_day, position, result, kept, busy, packer)
+        # 暂存续片直接从上次目录位置继续，避免重扫所有运行或被页首冲突挡住。
+        staging = state.get("staging") if isinstance(state.get("staging"), dict) else {}
+        if packer is None or not staging:
+            _page(root, parts, ports, cutoff, until, days, current_day, position, result, kept, busy, packer)
         if packer is not None and packer.session.reason:
             # 打包门没开或会话起不来：这一页的运行都整目录留着（只退锁），原因记在结果里。
             result["pack_fence"] = packer.session.reason
         if packer is not None and not result["partial"]:
             # The last page of a pass clears what an interrupted retirement left in the trash; a page that dies
             # on the way sweeps nothing.
+            packer.session.staging_cursor = staging
             packer.sweep()
-        return done
+            if packer.session.staging_cursor:
+                result.update(partial=True, cursor={"staging": packer.session.staging_cursor})
+        return result
 
 
 def _packer(owner, now, ports, pages, result, start):
@@ -362,6 +368,7 @@ def _packer(owner, now, ports, pages, result, start):
         try:
             removed, unremovable = sweep_run_pack_staging(owner, session)
         except OSError:  # keep: staging_unverified, counted below; the leftovers stay for the next pass
+            session.staging_cursor = {}
             removed, unremovable = 0, 1
         result["packed_files"] += removed
         if unremovable:

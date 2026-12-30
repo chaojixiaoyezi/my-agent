@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -136,6 +136,25 @@ def matches(fd, output, previous=None):
         return False
 
 
+def check_pending_link(db, source, output, body):
+    """硬链接发布留下双名时，盘点只认本批已落盘的候选，清掉暂名仍由正式发布步骤负责。"""
+    mark, relative = source.watermark, output.relative
+    old = journal.read_intent(db, mark, 'file/' + journal.digest(relative))
+    plan = journal.read_mark(db, mark)
+    journal.need(old and old[0] == 'applied' and plan, 'RUN_SOURCE_UNREADABLE', mark.domain)
+    saved = old[1]
+    with directory(source, relative) as (fd, chain, verify):
+        base = '.export-' + journal.digest([plan, mark.token, relative, chain[-1]])
+        attempt = saved['attempt']
+        journal.need(saved['binding'] == journal.digest([asdict(output), chain, plan])
+                     and type(attempt) is int and 0 <= attempt <= legacy._EXPORT_TEMP_RETRY_COUNT,
+                     'WATERMARK_CHANGED', mark.domain)
+        item = legacy._File(relative, body, False, None, chain[-1], output.sha256)
+        candidate = legacy._Candidate(legacy._attempt_name(base, attempt), tuple(saved['stamp']), False, attempt)
+        legacy._verify_link(fd, item, candidate)
+        verify()
+
+
 def install_output(source, output, identity, *, content, check):
     """Ledger writes bracket each material effect; 419 retry policy never claims an unregistered temp."""
     mark = source.watermark
@@ -188,6 +207,7 @@ def install_output(source, output, identity, *, content, check):
                 save('done', {})
             return saved['attempt']
 
+        placeholder = source.placeholders.get(output.relative)
         item = legacy._File(output.relative, body, False, None, parent, output.sha256)
         while True:
             check()
@@ -202,7 +222,10 @@ def install_output(source, output, identity, *, content, check):
                 legacy._finish_link(fd, item, candidate)
                 os.fsync(fd)
                 final = legacy._stat(fd, Path(output.relative).name)
-            if final is not None:
+            if placeholder is not None:
+                if final is None or not _same_leaf(placeholder, final):
+                    conflict()
+            elif final is not None:
                 if not matches(fd, output):
                     conflict()
                 os.fsync(fd)
@@ -252,10 +275,21 @@ def install_output(source, output, identity, *, content, check):
                 legacy._check_temp(fd, item, candidate, links=1)
             else:
                 legacy._require(_same_leaf(info, os.stat(temp, dir_fd=fd, follow_symlinks=False)), "TEMP_UNVERIFIED")
-            try:
-                publish_exclusive(temp, Path(output.relative).name, directory=fd)
-            except FileExistsError:
-                conflict()
+            from ..common.json_io import locked_json_path
+
+            path = source.root / output.relative
+            with locked_json_path(path, blocking=False) if placeholder is not None else nullcontext():
+                if placeholder is not None:
+                    check()
+                    verify()
+                    current = legacy._stat(fd, path.name)
+                    if current is None or not _same_leaf(placeholder, current):
+                        conflict()
+                    os.unlink(path.name, dir_fd=fd)
+                try:
+                    publish_exclusive(temp, path.name, directory=fd)
+                except FileExistsError:
+                    conflict()
             legacy._sync_directory(fd, verify)
             save('done', {})
         source.folders.push(publish)

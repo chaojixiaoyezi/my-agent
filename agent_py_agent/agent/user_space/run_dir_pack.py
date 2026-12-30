@@ -19,6 +19,7 @@ import logging
 import os
 import sqlite3
 import stat
+import sys
 import time
 from contextlib import ExitStack, contextmanager
 from datetime import date
@@ -188,6 +189,12 @@ def _manifest(payload, relative):
     return unit
 
 
+def _published_unit(source, relative):
+    key = _UNIT_PREFIX + relative
+    row = source.db.execute(_LATEST, (source.scope, RUN_DIR_STREAM, key)).fetchone()
+    return None if row is None else _manifest(source.store.read(key, row[0]).payload, relative)
+
+
 class _Snapshot:
     """一户一个只读快照：同一次调用里的清单与正文都从这里读。读者不等（读不了就按来源不可读报）；
     激活时的放回要等（blocking），不让一次瞬时忙把新运行的启动变成失败。"""
@@ -208,9 +215,7 @@ class _Snapshot:
 
     def unit(self, relative):
         if relative not in self.units:
-            row = self.db.execute(_LATEST, (self.scope, RUN_DIR_STREAM, _UNIT_PREFIX + relative)).fetchone()
-            self.units[relative] = (None if row is None else
-                                    _manifest(self.store.read(_UNIT_PREFIX + relative, row[0]).payload, relative))
+            self.units[relative] = _published_unit(self, relative)
         return self.units[relative]
 
     def member(self, relative, member):
@@ -551,6 +556,7 @@ class RunPackSession:
         self._stack = ExitStack()
         self.store = self.db = self.scope = None
         self.reason, self._gate = "", None
+        self.staging_cursor = {}
 
     def __enter__(self):
         return self
@@ -623,9 +629,6 @@ class RunPackSession:
             self.store.append(SegmentRecord(key, revision, self.now, data), source_stamp=revision)
         if self.store.read(key, revision).payload != data:
             raise SegmentError("segment_readback_failed: keep the original")
-
-    def published(self, relative) -> bool:
-        return self.db.execute(_LATEST, (self.scope, RUN_DIR_STREAM, _UNIT_PREFIX + relative)).fetchone() is not None
 
 
 def _walk(base, stack):
@@ -813,12 +816,25 @@ def pack_run_directory(root: Path, parts: tuple[str, ...], base: int, chain: lis
 def _remove_tree(staging, staged, dirs, leaves):
     """删除刚 rename 进回收站的这棵树；用原目录 FD，只删核过身份的叶子与空目录。中断留残件，下一页清。"""
     removed = 0
+    if sys.platform == "darwin":
+        import ctypes
+
+        unlinkat = ctypes.CDLL(None, use_errno=True).unlinkat
     for rel, info in leaves.items():
         parent, leaf = _split(rel)
         current = os.stat(leaf, dir_fd=dirs[parent][0], follow_symlinks=False)
         if file_stamp(current) != file_stamp(info):
             return removed
-        os.unlink(leaf, dir_fd=dirs[parent][0])
+        fd = dirs[parent][0]
+        if sys.platform == "darwin" and not _packable_lock(rel):
+            # Darwin 的 AT_NODELETEBUSY 让内核和删除原子核验打开句柄。空锁由本次退役自己持有。
+            if unlinkat(fd, os.fsencode(leaf), 0x4000):
+                code = ctypes.get_errno()
+                if code == errno.EBUSY:
+                    raise RunPackKeep("writer_busy")
+                raise OSError(code, os.strerror(code), rel)
+        else:
+            os.unlink(leaf, dir_fd=fd)
         removed += 1
     for rel in sorted((rel for rel in dirs if rel), key=lambda value: value.count("/"), reverse=True):
         parent, leaf = _split(rel)
@@ -836,11 +852,11 @@ def _run_in_place(owner_root, day, key):
 
 def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> tuple[int, int]:
     """清掉回收站里上次中断留下的暂存树（其整目录清单已发表）；返回 (删掉的文件数, 删不了而留着的暂存树数)。门没开就不动。"""
+    from .directory_paging import directory_page
+
     base = Path(owner_root).joinpath(*_STAGING)
-    try:
-        names = sorted(os.listdir(base))[:_STAGING_SWEEP_MAX_DIRS]
-    except (FileNotFoundError, NotADirectoryError):  # absent: no trash/run_pack folder, so nothing was left over
-        return 0, 0
+    names, following, end = directory_page(Path(owner_root), _STAGING, session.staging_cursor, _STAGING_SWEEP_MAX_DIRS)
+    session.staging_cursor = {} if end else following
     if not names or not session.ready():
         return 0, 0
     removed = unremovable = 0
@@ -854,38 +870,34 @@ def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> tuple[i
         if restoring and not _run_in_place(owner_root, day, key):
             continue
         try:
-            published = session.published(f"runs/{day}/{key}")
-        except _read_errors() as exc:
-            raise OSError(errno.EIO, f"RUN_DIR_PACK_UNVERIFIED: {type(exc).__name__}", name) from exc
-        if not published:
-            continue
-        try:
+            unit = _published_unit(session, f"runs/{day}/{key}")
+            if unit is None:
+                continue
             with ExitStack() as stack:
                 staging = open_directory_beneath(Path(owner_root), _STAGING, require_dir_fd=True)
                 stack.callback(os.close, staging)
-                removed += _remove_leftover(staging, name, stack)
-        except OSError:  # keep: staging_unverified, counted by the page; this leftover stays for the next pass
+                removed += _remove_leftover(staging, name, stack, unit, restoring)
+        except (*_read_errors(), RunPackKeep) as exc:  # keep: 只留下本棵暂存，计入本页 staging_unverified。
+            _logger.warning("RUN_PACK_STAGING_KEPT path=%s reason=%s", base / name, exc)
             unremovable += 1
     return removed, unremovable
 
 
-def _remove_leftover(parent, name, stack, rel=""):
-    """残件只含骨架里的目录、正文与锁（同 _walk 的清单）：逐层 no-follow 删除；遇到别的东西就抛出，整棵留着。"""
+def _remove_leftover(parent, name, stack, unit, restoring):
+    """移入暂存的原件可能在最后一次复核后又被写过。先核完整棵，再按核过的身份删除。"""
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     stack.callback(os.close, fd)
-    removed = 0
-    for entry in sorted(os.listdir(fd)):
-        child = f"{rel}/{entry}" if rel else entry
-        info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode) and child in _DIRS:
-            removed += _remove_leftover(fd, entry, stack, child)
-        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (_packable_file(child) or _packable_lock(child)):
-            os.unlink(entry, dir_fd=fd)
-            removed += 1
-        else:
-            raise OSError(errno.ENOTEMPTY, "unexpected leftover entry", entry)
-    os.rmdir(name, dir_fd=parent)
-    return removed
+    tree = _walk(fd, stack)
+    if tree is None:
+        raise RunPackKeep("unexpected_leftover")
+    dirs, files, locks = tree
+    if not restoring:  # 放回时中断留下的是未发布的副本，允许有半份正文。
+        for rel, info in files.items():
+            folder, leaf = _split(rel)
+            data = _read_member(dirs[folder][0], leaf, info)
+            if _revision(info, data) != unit["files"].get(rel):
+                raise RunPackKeep(f"staging_changed: {rel}")
+    return _remove_tree(parent, name, dirs, {**files, **locks})
 
 
 # ---- 续作恢复 ----

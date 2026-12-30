@@ -13,7 +13,7 @@ from . import fr_export_state as journal
 from . import owner_state as state
 from . import run_dir_pack as runs
 from .fr_domain_registry import DOMAINS
-from .fr_export_files import read_loose_output
+from .fr_export_files import check_pending_link, read_loose_output
 from .fr_export_old import OldReader, Probe
 from .fr_export_state import RUN_DOMAINS, TASK_DOMAINS, Output, Page
 
@@ -193,8 +193,35 @@ def page(source, stage, cursor):
                     return Page(outputs, key, tuple(unit['dirs']))
         elif (name, step) in (('run_task', 1), ('run_history', 0)):
             for record, member in journal.task_pairs(db, source.root, mark.owner, after):
-                key, revision, store = record if name == 'run_task' else member
-                return Page((_output(source, store, key, revision),), record[0])
+                key, revision, store = record[:3] if name == 'run_task' else member
+                output = _output(source, store, key, revision)
+                if name == 'run_task' and (info := step_looks.entry(source.root / key)) is not None:
+                    if info.st_nlink == 2:
+                        check_pending_link(db, source, output, journal.read_segment(store, key, revision)[0])
+                        return Page((output,), key)
+                    # 迟到写只放回任务，历史成员仍在包里。导回中断留下的原样副本沿用原计划。
+                    row = _loose(source, key)
+                    journal.need(row is not None, 'RUN_SOURCE_INCOMPLETE', name)
+                    if not row.content:
+                        source.placeholders[key] = row.stat
+                        return Page((output,), key)
+                    current = Output(key, row.stat.st_size, hashlib.sha256(row.content).hexdigest(), row.stat.st_mtime_ns)
+                    if current != output:
+                        before = record[3]
+                        from ..conversation.models import ThreadTaskLink
+
+                        after_link = _object(source, key, row.content)
+                        try:
+                            ThreadTaskLink.from_dict(after_link)
+                        except (ValueError, TypeError, OverflowError) as exc:
+                            raise journal.Refusal('RUN_SOURCE_UNREADABLE', name, relative=key) from exc
+                        # 1208 改状态会丢弃它不认识的打包标记，晋升绑定的路径则必须相同。
+                        if (any(after_link.get(k) != before.get(k) for k in ('task_id', 'thread_id', 'created_at'))
+                                or after_link.get('task_path', '') != before.get('task_path', '')
+                                or 'pack_origin' in after_link and after_link['pack_origin'] != before.get('pack_origin')):
+                            raise journal.Refusal('CONFLICT', name, relative=key)
+                        return Page((current,), key, already_present=True)
+                return Page((output,), record[0])
     return Page((), None)
 
 
@@ -215,7 +242,7 @@ def _arguments(source, release):
             return [(str(source.root / unit['root'] / 'work'), runs._TOOL_INDEX_MEMBER in unit['files'])
                     for _, _, unit, _, _ in journal.run_units(db, source.root, mark.owner, '', tools_only=True)]
         if mark.domain == 'run_workspace':
-            return [str(source.root / unit['root'] / 'work')
+            return [(str(source.root / unit['root'] / 'work'), unit['recorded_root'])
                     for _, _, unit, _, _ in journal.run_units(db, source.root, mark.owner, '')]
         index = TASK_DOMAINS.index(mark.domain)
         return [str(source.root / pair[index][0]) for pair in journal.task_pairs(db, source.root, mark.owner, '')]
@@ -223,9 +250,9 @@ def _arguments(source, release):
 
 _RUN = Probe('agent/user_space/home_runtime_query.py', """
 def verify(old, paths):
-    for work in map(Path, paths):
-        row = old._task_workspace_payload(work / 'state.json')
-        if row['state_load_error'] or row['workspace_load_error'] or row['workspace']['task_root'] != str(work.parent):
+    for work, recorded_root in paths:
+        row = old._task_workspace_payload(Path(work) / 'state.json')
+        if row['state_load_error'] or row['workspace_load_error'] or row['workspace']['task_root'] != recorded_root:
             return False
     return True
 """)

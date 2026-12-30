@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.nofollow_fs import write_chunks_atomic_beneath
+from ..contracts.protocol_status import BACKGROUND_CLAIM_FINISH_STATUSES as _FINISH_STATUSES
 from ..gateway_parts.daemon_metadata import build_process_identity, process_identity_is_live
 from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
 from ..runtime_errors import DataCorruptionError, runtime_error_report
@@ -128,7 +129,6 @@ def float_value(value: object) -> float:
     return parsed if math.isfinite(parsed) else 0.0
 
 
-_FINISH_STATUSES = frozenset({"finished", "failed", "cancelled"})
 _INVALID_FINISH_STATUS = "invalid_status"
 
 
