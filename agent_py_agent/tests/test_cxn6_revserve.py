@@ -177,10 +177,12 @@ def test_handoff_restores_packed_cards_once(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
-def test_resume_through_linked_data_root(tmp_path, channel):
+@pytest.mark.parametrize("layout", ["data", "parent", "nested"])
+def test_resume_through_linked_data_root(tmp_path, channel, layout):
     actual = tmp_path.resolve() / "disk"
     actual.mkdir()
-    entry = tmp_path / "data"
+    entry = tmp_path / ("owners/local/data" if layout == "nested" else "data")
+    entry.parent.mkdir(parents=True, exist_ok=True)
     entry.symlink_to(actual, target_is_directory=True)
     base = ensure_my_agent_home(entry)
     who = OwnerIdentity.local_main() if channel == "local" else OwnerIdentity.provider_user("feishu", "ou_monitor")
@@ -192,11 +194,16 @@ def test_resume_through_linked_data_root(tmp_path, channel):
         owner_id=home.owner_id, owner_home=str(home.owner_home_dir),
     ))
     alias = entry / paths.root.relative_to(actual)
+    if layout == "parent":
+        people = tmp_path / "people"
+        people.symlink_to(home.owner_home_dir.parent, target_is_directory=True)
+        alias = people / paths.root.relative_to(home.owner_home_dir.parent)
     if not alias.samefile(paths.root) or _load_task_facts(agent, str(paths.root))["task_id"] != "letter":
         pytest.fail("原目录未就绪")
     inner = alias.with_name("inside")
     inner.symlink_to(paths.root, target_is_directory=True)
     assert _load_task_facts(agent, str(inner)) is None
+    assert _load_task_facts(agent, str(alias / ".." / alias.name)) is None
     facts = _load_task_facts(agent, str(alias))
     assert facts and facts["task_id"] == "letter"
     assert _load_task_facts(agent, str(alias / "work")) == facts
