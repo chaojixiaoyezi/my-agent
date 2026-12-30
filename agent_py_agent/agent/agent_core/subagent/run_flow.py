@@ -6,14 +6,15 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
-from pathlib import Path
 
 from ...action_protocol import RunScope
 from ...backends.bounded_call import BoundedCallExitUnconfirmedError
+from ...common.nofollow_fs import NoFollowPathError
 from ...common.owner_write_errors import ToolWriteContextUnavailable
 from ...concurrency.interrupt import is_interrupted
 from ...conversation.agent_thread import (
@@ -30,6 +31,7 @@ from ...conversation.authority import (
 )
 from ...conversation.compact_progress import COMPACT_TRIGGER_PREFLIGHT
 from ...conversation.host_actor import task_host_actor
+from ...memory_archive.agent_run_workspace import write_agent_run_text_nofollow
 from ...runtime_context import RunScopeBinding, bind_run_scope, run_scope_for_owner
 from ...subagents.context_bundle_refs import runtime_task_attributes
 from ...turn_end import result_turn_end_reason
@@ -144,14 +146,21 @@ def _probe_subagent_channel(lifecycle, options: SubagentRunParams, active_attemp
 
 # LLM: 原child prompt属于已受理attempt；只在原短事务门内写文件，撤权后不得落盘迟到提示。
 # 函数用途: 模型执行前保存本次原提示，保持原路径和缺省无文件行为。
-def _persist_runner_prompt_before_model(agent, run_id: str, prompt: str) -> None:
+def _persist_runner_prompt_before_model(agent, run_id: str, prompt: str) -> str:
     task = agent.subagents.load(run_id)
     prompt_file = str(getattr(task, "runner_prompt_file", "") or "")
     if not prompt_file:
-        return
-    path = Path(prompt_file)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(prompt, encoding="utf-8")
+        return ""
+    manager = agent.subagents
+    owner_home = (manager.owner_scope_root or manager.owner_home_dir) if "owner_home_dir" in dir(manager) else ""
+    task_root = task.task_workspace_dir if "task_workspace_dir" in dir(task) else ""
+    try:
+        write_agent_run_text_nofollow(prompt_file, prompt, task_root=task_root, owner_home=owner_home)
+    except NoFollowPathError as exc:
+        reason = str(exc)
+        logging.getLogger(__name__).warning("%s", reason)
+        return reason
+    return ""
 
 
 # LLM: 同一执行轮绑定原线程；后端退出与写入来源未确认时保留原异常。
