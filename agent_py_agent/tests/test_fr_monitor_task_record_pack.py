@@ -709,7 +709,8 @@ def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_
     time.sleep(0.01)
     wiring.finish(ctx)  # 更新：真实启用流程升代、发布见证
     time.sleep(0.01)
-    new = [aged, *(_run(env, 10 + n) for n in range(2))]
+    marked = [_run(env, 10 + n) for n in range(2)]
+    new = [aged, *marked]
     new_files = _files(env, new)
     originals = {p: p.read_bytes() for p in new_files if not p.name.endswith(".lock")}
     before = _readers(env, [*old, *new])
@@ -721,29 +722,30 @@ def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_
     if name == "1117":
         _convert_for_1117(env)
     ids = [*old, *new]
+    restored = [*old, aged]
     seen = _old(release, env, "read", ids=ids)
-    assert set(seen["page"]) == set(ids if env.kept else old) and not seen["list_errors"], seen
+    assert set(seen["page"]) == set(ids if env.kept else restored) and not seen["list_errors"], seen
     if env.kept:
         assert set(seen["list"]) == set(ids) and all(row["contains"] for row in seen["rows"].values())
         assert _old(release, env, "heal", ids=ids) == {"pruned": 0, "members": old}
         next_run = _old(release, env, "schedule", ids=ids, now=time.time() + 86460, advance=True)
         assert not next_run["reruns"] and env.store.tasks.load(next_run["next"]).status == "completed"
         return
-    # 旧记录：旧版照常全读；已打包的新记录：看不到（None），不报坏账、不抛错。
-    assert all(seen["rows"][t] == {"status": "completed", "error": False, "contains": True} for t in old), seen
-    assert all(seen["rows"][t]["status"] is None and not seen["rows"][t]["error"] for t in new), seen
-    assert set(old) <= set(seen["list"]) and not set(new) & set(seen["list"]) and not seen["list_errors"], seen
-    assert not seen["context_errors"] and set(old) <= set(seen["context"]), seen
+    # 旧记录及导回的升级前监控：旧版照常全读；带本版标记的新调度记录：看不到（None），不报坏账、不抛错。
+    assert all(seen["rows"][t] == {"status": "completed", "error": False, "contains": True} for t in restored), seen
+    assert all(seen["rows"][t]["status"] is None and not seen["rows"][t]["error"] for t in marked), seen
+    assert set(restored) <= set(seen["list"]) and not set(marked) & set(seen["list"]) and not seen["list_errors"], seen
+    assert not seen["context_errors"] and set(restored) <= set(seen["context"]), seen
     # 旧版 heal：不剔除任何成员，也不为已打包的成员写 removed 散件。
     healed = _old(release, env, "heal", ids=ids)
-    assert healed == {"pruned": 0, "members": sorted(old)}, healed
+    assert healed == {"pruned": 0, "members": sorted(restored)}, healed
     # 旧版 owner 维护与调度入队：不崩、不重跑已打包的运行（下一期的新运行不算重跑）。
     assert _old(release, env, "maintain", now=time.time() + GRACE)["ran"]
     scheduled = _old(release, env, "schedule", ids=ids, now=time.time() + 86460, advance=True)
     assert scheduled["reruns"] == [], scheduled
     # 旧版迟到停止一条已打包的运行：找不到记录，返回空，不建新记录、不抛错。
-    assert _old(release, env, "stop", ids=new, now=time.time())["late"] is None
-    assert not env.store.storage.task_path(new[0]).exists()
+    assert _old(release, env, "stop", ids=marked, now=time.time())["late"] is None
+    assert not env.store.storage.task_path(marked[0]).exists()
     assert _stat(old_files) == old_before
     # 重新升级：新版逐字节读回已打包的记录和成员，读者答案不变。
     wiring.finish(ctx)
