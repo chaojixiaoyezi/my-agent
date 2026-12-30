@@ -83,6 +83,9 @@ class _ReleaseLayout(RuntimeLayout):
 def current_layout(prefix=None):
     declared = Path(sys.prefix)
     here = declared.resolve(strict=True)
+    launch = Path(sys.executable).parent.parent
+    if launch != declared and launch.name == "runtime" and launch.resolve(strict=True) == here:
+        declared = launch
     release = declared.parent.resolve(strict=True) if declared != here and declared.name == "runtime" else here.parent
     pinned = release.parent.name == "releases" and "runtime" in (declared.name, here.name)
     base = release.parents[1] if pinned else prefix or here.parent

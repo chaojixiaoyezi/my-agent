@@ -712,7 +712,7 @@ def test_relocated_data_with_packed_workspace(owner):
     _export(owner)
     assert path.read_bytes() == before
 
-@pytest.mark.parametrize("move", ["project", "runtime"])
+@pytest.mark.parametrize("move", ["project", "runtime", "external"])
 def test_relocated_private_release(tmp_path, monkeypatch, move):
     from agent_py_agent.agent.common import installation_maintenance as install
     from agent_py_agent.agent.user_space import storage_activation as activation
@@ -734,22 +734,27 @@ def test_relocated_private_release(tmp_path, monkeypatch, move):
     assert install._private_release_marker() == (prefix, True)
     stamp = activation.current_layout(prefix).stamp()
     path = prefix if move == "project" else runtime
-    moved = path.rename(prefix.parent / "moved" if move == "project" else prefix / "other-runtime")
+    moved = path.rename(prefix / "other-runtime" if move == "runtime" else prefix.parent / "moved")
     path.symlink_to(moved, target_is_directory=True)
     physical = prefix.resolve()
     assert install._private_release_marker() == (physical, True)
     layout = activation.current_layout(physical)
     assert layout.target == release.resolve() and layout.stamp() == stamp
     assert layout.evidence(executable.resolve(), "exec_path").kind == "target"
+    process.prefix = str(runtime.resolve())
+    assert activation.current_layout().target == release.resolve()
+    assert install._private_release_marker() == (physical, True)
     process.prefix, process.executable = str(runtime.resolve()), str(executable.resolve())
     assert activation.current_layout(physical).target == release.resolve()
     alias = physical / "via-link"
     alias.symlink_to(runtime.resolve(), target_is_directory=True)
     process.prefix = str(alias)
     assert activation.current_layout(physical).target == release.resolve()
+    if move == "external":
+        process.executable = str(executable)
     marker.write_text(json.dumps({**data, "owner_uid": os.getuid() + 1}))
     assert install._private_release_marker() == (physical, False)
-    if move == "runtime":
+    if move != "project":
         other = prefix / "another-runtime"
         other.mkdir()
         (other / "my-agent-release.json").write_text("{}")
