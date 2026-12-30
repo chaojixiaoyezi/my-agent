@@ -153,6 +153,24 @@ def test_manual_restart_between_supervisor_lookup_and_spawn_wins_once(job, monke
     assert dc.read_pid_record(job.paths.pid)["pid"] == job.pid
 
 
+def test_supervisor_seed_matches_gateway_and_restart_observers(job, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import daemon_metadata, status_publication
+    from agent_py_agent.cli import gateway_restart_handover, gateway_run_command
+
+    job.paths.pid.unlink()
+    job.alive = False
+    monkeypatch.setattr(sv, "_require_start_configuration", lambda sup: None)
+    monkeypatch.setattr(sv, "check_standalone_sources", lambda paths: None)
+    monkeypatch.setattr(sv, "_spawn_gateway_process", lambda *args: SimpleNamespace(pid=job.pid))
+    monkeypatch.setattr(sv, "_wait_for_gateway_start", lambda sup, child: child.pid)
+    assert sv.start_gateway(job.monitor) == job.pid
+    seed = dc.read_pid_record(job.paths.pid)
+    identity = daemon_metadata.build_process_identity(gateway=True)
+    assert gateway_run_command._same_seed(seed, identity)
+    assert gateway_restart_handover.build_process_identity(job.pid) == identity
+    assert status_publication.build_process_identity() == identity
+
+
 def test_starting_timeout_cannot_stop_a_just_ready_process(job):
     assert sv._run_health_check(job.monitor, 0) == 0
     job.clock.seconds = 120

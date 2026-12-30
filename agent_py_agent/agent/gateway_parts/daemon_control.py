@@ -25,6 +25,7 @@ from ..common.nofollow_fs import ensure_private_dir
 from ..common.process_identity import linux_process_exited
 from ..common.settled_files import settled_bytes
 from ..runtime_errors import runtime_error_report
+from . import daemon_metadata
 from .daemon_metadata import (
     _build_pid_record,
     _darwin_kernel_birth_format,
@@ -32,7 +33,6 @@ from .daemon_metadata import (
     _process_start_observation,
     _read_json_file,
     _utc_now_iso,
-    build_process_identity,
     complete_process_identity,
     process_host_id,
     process_identity_is_live,
@@ -41,6 +41,9 @@ from .daemon_metadata import (
     _get_process_start_time as _get_process_start_time,
 )
 from .process_control import is_pid_alive as _is_pid_alive
+
+# 启动占位、认领、接班与停止须用同一种出生值。一般任务的租约仍由 daemon_metadata 按原格式生成。
+build_process_identity = partial(daemon_metadata.build_process_identity, gateway=True)
 
 _PID_IDENTITY_UNVERIFIABLE = "GATEWAY_PID_IDENTITY_UNVERIFIABLE"
 

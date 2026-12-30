@@ -413,7 +413,7 @@ def start_gateway(supervisor) -> int | None:
                 return None
             spawned = time.time()
             process = _spawn_gateway_process(supervisor, cmd, creationflags, start_new_session)
-            identity = build_process_identity(process.pid)
+            identity = build_process_identity(process.pid, gateway=True)
             retain_spawned_gateway(supervisor, process, identity)
             publish(gateway_seed_record(identity, cmd, spawned))
             supervisor._startup.observe({"process_identity": identity}, time.monotonic())
@@ -657,7 +657,7 @@ def retain_spawned_gateway(supervisor, process, identity=None):
         return
     child = SpawnedGateway(process, {}, os.getpid())
     supervisor._gateway_child = supervisor._gateway_child_origin = child
-    identity = identity or build_process_identity(process.pid)
+    identity = identity or build_process_identity(process.pid, gateway=True)
     child = SpawnedGateway(process, identity, os.getpid())
     supervisor._gateway_child = supervisor._gateway_child_origin = child
 

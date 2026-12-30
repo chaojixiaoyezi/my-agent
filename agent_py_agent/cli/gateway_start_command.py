@@ -148,7 +148,7 @@ def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
 
 
 def _write_gateway_start_files(paths, *, pid: int, command: list[str], spawned_at: float) -> None:
-    seed_gateway_pid_record(paths.pid, build_process_identity(pid, gateway=True), command, spawned_at)
+    seed_gateway_pid_record(paths.pid, build_process_identity(pid), command, spawned_at)
 
 
 def _wait_for_gateway_start_ready(paths: GatewayPaths, process, *, timeout: float, spawned_at: float = 0.0,
@@ -287,7 +287,7 @@ def run_gateway_start(args, cli) -> int:
         if not existing:
             spawned_at = time.time()
             process = cli._spawn_gateway_process(paths, command, cwd=ROOT.parent)
-            publish(daemon_control.gateway_seed_record(build_process_identity(process.pid, gateway=True), command, spawned_at))
+            publish(daemon_control.gateway_seed_record(build_process_identity(process.pid), command, spawned_at))
     if existing:
         return existing_gateway(existing["pid"], existing)
     return _await_start(cli, agent, paths, requested, process.pid, process, spawned_at)

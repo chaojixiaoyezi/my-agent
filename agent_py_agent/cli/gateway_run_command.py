@@ -252,7 +252,7 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
     paths = cold_gateway_paths(args)
     wait_options = {}
     if after > 0:
-        wait_options["checkpoint"] = partial(_cancel_wait_if_seed_stopped, paths, identity=dc.build_process_identity(gateway=True))
+        wait_options["checkpoint"] = partial(_cancel_wait_if_seed_stopped, paths, identity=dc.build_process_identity())
     with measure_restart_startup("epoch_transfer"):
         try:
             exited = cli.wait_for_predecessor_exit(after, **wait_options)
@@ -271,7 +271,7 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
                 lifecycle = stack.enter_context(standalone_lifecycle_guard(paths.root))
                 before = require_standalone_sources(paths, lifecycle)
                 prior, publish = inspect_slot(lifecycle)
-                identity = dc.build_process_identity(gateway=True)
+                identity = dc.build_process_identity()
                 if os.name != "nt" and metadata.complete_process_identity(identity) is None:
                     raise StandaloneLifecycleUnavailable("无法确认本次服务的进程身份，未启动，原记录不变。可稍后重试或取消。")
                 if prior and not _same_seed(prior, identity):

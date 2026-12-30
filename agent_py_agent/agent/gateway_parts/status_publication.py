@@ -9,8 +9,7 @@ from dataclasses import dataclass
 
 from ..common import hot_json
 from ..runtime_errors import is_structured_error_code
-from .daemon_control import stop_request_targets_process
-from .daemon_metadata import build_process_identity
+from .daemon_control import build_process_identity, stop_request_targets_process
 from .loop_threads import start_gateway_loop_thread
 from .read_views import READ_VIEW_IDLE_WAKE_SECONDS, READ_VIEW_WRITE_WAIT_SECONDS
 
