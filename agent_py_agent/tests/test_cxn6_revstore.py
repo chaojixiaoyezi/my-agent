@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from types import SimpleNamespace
 
@@ -533,3 +534,47 @@ def test_1208_delete_survives_second_export(owner, releases, wrong_position, cap
         _export(owner)
         assert monitor._old(old, owner, "read", ids=[run])["page"] == []
     assert not task.exists() and member.read_bytes() == saved
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="此项核对 Darwin 的 AT_NODELETEBUSY 原子删除语义")
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_open_run_writer_keeps_staged_bytes(owner, monkeypatch, interrupted):
+    from agent_py_agent.agent.user_space import run_dir_pack as pack
+    from agent_py_agent.tests import test_fr_monitor_run_pack as runs
+
+    _activate(owner)
+    task = monitor._run(owner, 1, workspace=True)
+    target = owner.works[task] / "task.yaml"
+    original = target.read_bytes()
+    note = b"\n# second change\n"
+    remove, observe = pack._remove_tree, os.stat
+    written = []
+
+    def at_retirement(parent, name, dirs, leaves):
+        def save_after_observation(path, *args, **kw):
+            info = observe(path, *args, **kw)
+            if path == target.name and kw.get("dir_fd") == dirs["work"][0] and not written:
+                writer.write(note)
+                writer.flush()
+                os.fsync(writer.fileno())
+                assert os.fstat(writer.fileno()).st_size > info.st_size
+                written.append(owner.root.joinpath(*pack._STAGING, name, "work", target.name))
+            return info
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "stat", save_after_observation)
+            return remove(parent, name, dirs, leaves)
+
+    def crash(*args):
+        raise runs._Crash
+
+    with target.open("ab") as writer:
+        if interrupted:
+            with monkeypatch.context() as patch, pytest.raises(runs._Crash):
+                patch.setattr(pack, "_remove_tree", crash)
+                runs._page(owner)
+        with monkeypatch.context() as patch:
+            patch.setattr(pack, "_remove_tree", at_retirement)
+            runs._page(owner)
+    staged, = written
+    runs._page(owner)
+    assert staged.read_bytes() == original + note

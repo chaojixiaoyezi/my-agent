@@ -19,6 +19,7 @@ import logging
 import os
 import sqlite3
 import stat
+import sys
 import time
 from contextlib import ExitStack, contextmanager
 from datetime import date
@@ -814,12 +815,25 @@ def pack_run_directory(root: Path, parts: tuple[str, ...], base: int, chain: lis
 def _remove_tree(staging, staged, dirs, leaves):
     """删除刚 rename 进回收站的这棵树；用原目录 FD，只删核过身份的叶子与空目录。中断留残件，下一页清。"""
     removed = 0
+    if sys.platform == "darwin":
+        import ctypes
+
+        unlinkat = ctypes.CDLL(None, use_errno=True).unlinkat
     for rel, info in leaves.items():
         parent, leaf = _split(rel)
         current = os.stat(leaf, dir_fd=dirs[parent][0], follow_symlinks=False)
         if file_stamp(current) != file_stamp(info):
             return removed
-        os.unlink(leaf, dir_fd=dirs[parent][0])
+        fd = dirs[parent][0]
+        if sys.platform == "darwin" and not _packable_lock(rel):
+            # Darwin 的 AT_NODELETEBUSY 让内核和删除原子核验打开句柄。空锁由本次退役自己持有。
+            if unlinkat(fd, os.fsencode(leaf), 0x4000):
+                code = ctypes.get_errno()
+                if code == errno.EBUSY:
+                    raise RunPackKeep("writer_busy")
+                raise OSError(code, os.strerror(code), rel)
+        else:
+            os.unlink(leaf, dir_fd=fd)
         removed += 1
     for rel in sorted((rel for rel in dirs if rel), key=lambda value: value.count("/"), reverse=True):
         parent, leaf = _split(rel)
