@@ -1723,17 +1723,29 @@ def _same_moved_workspace(inputs, record, thread):
     """只在新受理与原线程路径不同时，逐根核对上次受理身份和原路径现在的落点。"""
     from ..common.opaque_id import is_opaque_id
     from ..tooling.registry_workspace import read_workspace_ref
-    from .input_delivery_service import read_gateway_input_receipt
+    from .input_delivery_service import _prepared_input_matches, read_gateway_input_receipt
     from .paths import gateway_paths
     from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY, revalidate_gateway_workspace_receipt
 
     prior = thread.last_user_request_id
     if (not thread.cwd or not inputs.request_id or prior == inputs.request_id
-            or request_binding.gateway_request_is_active_turn_recovery(inputs.request, inputs.request_id)
             or not is_opaque_id(prior, kind="request_id") or not thread.owner_id
             or thread.owner_id != inputs.request.get("owner_id") or thread.owner_id != inputs.agent.home_paths.owner_id):
         return False
-    saved = read_gateway_input_receipt(gateway_paths(inputs.agent), prior, snapshot_only=True)
+    paths = gateway_paths(inputs.agent)
+    request = inputs.request
+    if request_binding.gateway_request_is_active_turn_recovery(request, inputs.request_id):
+        # 只交接了队列租约时，尚未占用会话车道。原始受理必须已经是新址。
+        predecessor = request_binding.gateway_runtime_recovery_predecessor(request, inputs.request_id)
+        if (not predecessor or predecessor["lease_epoch"] >= request["lease_epoch"]
+                or "conversation_claim" in request or "runtime_authority" in request
+                or not is_opaque_id(inputs.request_id, kind="request_id")):
+            return False
+        accepted = read_gateway_input_receipt(paths, inputs.request_id, snapshot_only=True)
+        if (accepted is None or not _prepared_input_matches(accepted, request)
+                or accepted.prepared_request.get(GATEWAY_WORKSPACE_RECEIPT_KEY) != record):
+            return False
+    saved = read_gateway_input_receipt(paths, prior, snapshot_only=True)
     if saved is None or saved.prepared_request.get("owner_id") != thread.owner_id:
         return False
     old = saved.prepared_request.get(GATEWAY_WORKSPACE_RECEIPT_KEY)

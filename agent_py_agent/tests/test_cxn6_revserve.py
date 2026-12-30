@@ -333,12 +333,14 @@ def project_gateway(tmp_path):
     server = GatewayHTTPServer(port, paths, params=GatewayHTTPServerParams(
         agent=agent, auth_middleware=_build_gateway_auth_middleware(agent.config)))
 
-    def ask(session, prompt):
+    def ask(session, prompt, *, before_process=None):
         params = GatewayAskParams(prompt=prompt, chat_session_id=session, save=False,
                                   workspace_root=str(project), workspace_roots=list(map(str, roots)))
         _, queued, response = submit_gateway_ask(
             paths, params=params, submit_request=lambda body: client.post_gateway_json("/ask", body, timeout=5))
         ref = read_json_file(queued)[GATEWAY_WORKSPACE_RECEIPT_KEY]["workspace_ref"]
+        if before_process is not None:
+            before_process(paths, queued)
         _process_gateway_requests(agent, paths)
         return ref["root_identities"], read_json_file(response)
 
@@ -652,3 +654,48 @@ def test_move_reads_the_original_receipt_once(tmp_path, project_gateway, monkeyp
     moved.symlink_to(different, target_is_directory=True)
     _, refused = ask(sessions[0], "重新核对工作区")
     assert refused["error_code"] == "GATEWAY_WORKSPACE_INVALID"
+
+
+def test_move_recovery_before_first_thread_claim(tmp_path, project_gateway):
+    from agent_py_agent.agent.gateway_parts.io import read_json_file
+    from agent_py_agent.agent.gateway_parts.recovery import recover_gateway_processing_requests
+    from agent_py_agent.agent.gateway_parts.workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY
+
+    agent, project, _, ask = project_gateway
+    session = "move-restart"
+    before, first = ask(session, "先看项目")
+    assert first["ok"]
+    original, = agent.conversation_store.threads.list()
+    moved = project.rename(tmp_path / "after-restart")
+    project.symlink_to(moved, target_is_directory=True)
+    claimed = []
+    script = """
+from pathlib import Path
+import sys
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+paths = gateway_paths_from_root(Path(sys.argv[1]))
+claim = claim_request(paths, paths.inbox / sys.argv[2])
+assert claim and claim.request_id == Path(sys.argv[2]).stem
+"""
+
+    def restart(paths, queued):
+        initial = read_json_file(queued)[GATEWAY_WORKSPACE_RECEIPT_KEY]
+        assert initial["workspace_path"] == str(moved)
+        subprocess.run([sys.executable, "-B", "-c", script, str(paths.root), queued.name], check=True, timeout=90)
+        record = read_json_file(paths.processing / queued.name)
+        assert not (record.keys() & {"conversation_claim", "runtime_authority"})
+        claimed.append(record["id"])
+        result = recover_gateway_processing_requests(paths, startup=True, planned_restart=True, agent=agent,
+                                                     max_attempts=2, timeout_seconds=900)
+        assert result["requeued"] == 1
+        requeued = read_json_file(queued)
+        assert requeued["active_turn_recovery"]["dead_execution_attempt_id"] == record["execution_attempt_id"]
+        assert requeued[GATEWAY_WORKSPACE_RECEIPT_KEY] == initial
+
+    after, response = ask(session, "重启后接着看", before_process=restart)
+    assert before == after and claimed == [response["id"]]
+    assert response["ok"], response.get("error_code")
+    current, = agent.conversation_store.threads.list()
+    assert current.thread_id == original.thread_id and current.cwd == str(moved)
+    assert current.last_user_request_id == response["id"]
