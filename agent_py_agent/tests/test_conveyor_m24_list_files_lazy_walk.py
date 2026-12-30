@@ -15,7 +15,7 @@ from agent_py_agent.agent.common.cancellation import (
     ToolCancelled,
     bind_cancellation_token,
 )
-from agent_py_agent.agent.path_access_policy import PathAccessPolicy
+from agent_py_agent.agent.path_access_policy import PathAccessPolicy, directory_real_path
 from agent_py_agent.agent.tooling import _filesystem_list as list_module
 from agent_py_agent.agent.tooling._filesystem_helpers import _internal_agent_status_ref
 from agent_py_agent.agent.tooling._filesystem_list import ListFilesTool
@@ -171,7 +171,8 @@ def test_prunes_managed_and_internal_subtrees_without_writes(mixed_tree, monkeyp
     original = os.scandir
 
     def observe(path):
-        scanned.add(Path(path))
+        real = os.fsdecode(directory_real_path(path)) if isinstance(path, int) else path
+        scanned.add(Path(real))
         return original(path)
 
     with monkeypatch.context() as scoped:
@@ -624,7 +625,8 @@ def test_selection_discards_batch_when_directory_is_replaced_during_enumeration(
     original = os.scandir
 
     def replace_then_enumerate(path):
-        if isinstance(path, (str, Path)) and Path(path) == root / "a" / "b":
+        real = os.fsdecode(directory_real_path(path)) if isinstance(path, int) else path
+        if isinstance(real, (str, Path)) and Path(real) == root / "a" / "b":
             replace_ancestor()
         return original(path)
 
