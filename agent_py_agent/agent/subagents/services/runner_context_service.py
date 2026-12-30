@@ -5,12 +5,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from ...common.nofollow_fs import NoFollowPathError
 from ...common.value_parsing import text_or_sequence_strings
+from ...memory_archive.agent_run_workspace import write_agent_run_text_nofollow
 from ...model_visible_refs import clean_path_contract_refs, is_non_model_visible_locator_root
 from ...tooling.mcp_surface import note_child_run_tool_surface
 from ...tooling.write_boundary import WRITE_TOOL_NAMES
@@ -315,20 +318,22 @@ class SubAgentRunnerContextService:
         # 本运行的工具快照按 canonical 记录里的接入面冻结；恢复或重启后的运行同样从落盘记录补绑。
         note_child_run_tool_surface(task.id, task.parent_id, task.tool_surface)
         context = self.build_execution_context(run_id, max_cards=max_cards)
-        Path(context.execution_context_json).write_text(
-            json.dumps(asdict(context), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        Path(context.execution_context_file).write_text(
-            render_execution_context_markdown(context),
-            encoding="utf-8",
-        )
-        write_context_bundle_files(context)
+        home = self.manager.owner_scope_root or self.manager.owner_home_dir
+        for target, body in ((context.execution_context_json, json.dumps(asdict(context), ensure_ascii=False, indent=2)),
+                             (context.execution_context_file, render_execution_context_markdown(context))):
+            try:
+                write_agent_run_text_nofollow(target, body, task_root=task.task_workspace_dir, owner_home=home)
+            except NoFollowPathError as exc:  # keep: 上下文展示副本属辅助文件，遇链接拒写不阻断子代理启动
+                logging.getLogger(__name__).warning("%s", exc)
+        try:
+            write_context_bundle_files(context)
+        except NoFollowPathError as exc:  # keep: 上下文包副本属辅助文件，遇链接拒写不阻断子代理启动
+            logging.getLogger(__name__).warning("%s", exc)
         task = self.manager.load(run_id)
-        self.manager.actions._append_task_work_log(
-            task,
-            f"execution_context: 已生成执行上下文，cards={len(context.granted_cards)}。",
-        )
+        try:
+            self.manager.actions._append_task_work_log(task, f"execution_context: 已生成执行上下文，cards={len(context.granted_cards)}。")
+        except NoFollowPathError as exc:  # keep: 工作日志属辅助文件，遇链接拒写不阻断子代理启动
+            logging.getLogger(__name__).warning("%s", exc)
         self.manager.indexing.index_execution_context(context)
         return context
 

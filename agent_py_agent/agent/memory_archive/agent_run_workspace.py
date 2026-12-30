@@ -81,12 +81,9 @@ def ensure_agent_run_workspace(
     """
 
     inputs = _coerce_ensure_request(request, task, root=root, task_id=task_id, now=now)
-    task_root = inputs.task.task_workspace_dir if "task_workspace_dir" in dir(inputs.task) else ""
     anchor_root, root_parts = resolve_agent_run_subpath(
-        inputs.root, task_root=task_root, create_home=True, for_write=True,
-    )
-    paths = agent_run_workspace_paths(inputs.root)
-    canonical = agent_run_workspace_paths(anchor_root.joinpath(*root_parts))
+        inputs.root, task_root=inputs.task.task_workspace_dir if "task_workspace_dir" in dir(inputs.task) else "", create_home=True, for_write=True)
+    paths, canonical = agent_run_workspace_paths(inputs.root), agent_run_workspace_paths(anchor_root.joinpath(*root_parts))
     _ensure_directories(anchor_root, root_parts)
     _write_agent_yaml_if_missing(anchor_root, (*root_parts, "agent.yaml"), inputs.task, inputs.task_id, inputs.now)
     write_private_json_file_atomic(canonical.state_json, _state_payload(inputs.task, inputs.task_id, inputs.now), sort_keys=False)
@@ -102,9 +99,7 @@ def ensure_agent_run_workspace(
         else:
             # 暂存目录是本次独占的空目录，首行和其它文件一样在发布前刷盘。
             write_private_jsonl_records(path, [event])
-    records = agent_run_artifact_records(paths, inputs.task, inputs.task_id, inputs.now,
-                                         published_root=inputs.published_root,
-                                         report_exists=nofollow_fs.regular_file_exists_beneath(anchor_root, (*root_parts, paths.final_report_md.name)))
+    records = agent_run_artifact_records(canonical, inputs.task, inputs.task_id, inputs.now, published_root=inputs.published_root or inputs.root)
     write_private_jsonl_records(canonical.artifacts_jsonl, records)
     return paths
 
@@ -164,46 +159,42 @@ def resolve_agent_run_subpath(
     target = Path(os.path.abspath(path))
     cand = Path(os.path.abspath(owner_home)) if str(owner_home or "").strip() else None
     home = owner_home_by_layout(target) or (cand if cand is not None and _within_home(target, cand) else None)
-    if home is not None:
-        if os.path.islink(home):
-            raise nofollow_fs.NoFollowPathError(f"拒绝跟随个人目录根链接: {home}")
-        if not os.path.lexists(home):
-            if not create_home:
-                return home, target.relative_to(home).parts
-            nofollow_fs.ensure_private_dir(home.parent)
-            nofollow_fs.ensure_private_dir(home, canonical_root=home.parent)
-    wa = next((i for i in range(len(target.parts) - 1) if target.parts[i:i + 2] == ("work", "agents")), -1)
+    if home is not None and os.path.islink(home):
+        raise nofollow_fs.NoFollowPathError(f"拒绝跟随个人目录根链接: {home}")
+    if home is not None and not os.path.lexists(home):
+        if not create_home:
+            return home, target.relative_to(home).parts
+        nofollow_fs.ensure_private_dir(home.parent)
+        nofollow_fs.ensure_private_dir(home, canonical_root=home.parent)
+    wa = next((i for i in range(1, len(target.parts) - 1) if target.parts[i:i + 2] == ("work", "agents")), 0)
     tw = Path(os.path.abspath(task_root)) if str(task_root or "").strip() else None
-    if wa > 0 and _within_home(Path(*target.parts[:wa]), home):
-        anchor, rel = Path(*target.parts[:wa]), target.parts[wa:]
-    elif tw is not None and target != tw and target.is_relative_to(tw) and _within_home(tw, home):
-        anchor, rel = tw, target.relative_to(tw).parts
-    elif home is not None and target != home and target.is_relative_to(home) and target.relative_to(home).parts[0] == "agents":
-        anchor, rel = home, target.relative_to(home).parts
-    elif target.parent.name in {"reports", "logs"} and len(target.parent.parts) > 1 and _within_home(target.parent.parent, home):
-        anchor, rel = target.parent.parent, (target.parent.name, target.name)
-    else:
-        anchor, rel = target.parent, (target.name,)
+    anchor = (Path(*target.parts[:wa]) if wa and _within_home(Path(*target.parts[:wa]), home)
+              else tw if tw is not None and target != tw and target.is_relative_to(tw) and _within_home(tw, home)
+              else home if home is not None and target != home and target.is_relative_to(home) and target.relative_to(home).parts[0] == "agents"
+              else target.parent.parent if target.parent.name in {"reports", "logs"} and len(target.parent.parts) > 1 and _within_home(target.parent.parent, home)
+              else target.parent)
     existing, missing = nofollow_fs.split_existing_anchor(anchor, resolve_parent=False)
-    real_existing = Path(os.path.realpath(existing))
-    if home is not None:
-        real_home = Path(os.path.realpath(home))
-        if not _within_home(real_existing, real_home):
-            raise nofollow_fs.NoFollowPathError(f"拒绝跟随越出个人目录的链接: {target}")
-        if _within_home(existing, home) and real_existing != real_home.joinpath(*existing.relative_to(home).parts):
-            policy = PathAccessPolicy.from_values(owner_scope_root=real_home)
-            probe = real_existing.joinpath(*missing)
-            decision = policy.check_write(probe) if for_write else policy.check(probe)
-            if not decision.allowed:
-                raise nofollow_fs.NoFollowPathError(decision.message or f"拒绝跟随指向受保护目录的链接: {target}")
-    elif os.path.islink(existing) and not real_existing.is_dir():
+    real_existing, rel = Path(os.path.realpath(existing)), target.relative_to(anchor).parts
+    if os.path.islink(existing) and not real_existing.is_dir():
         raise nofollow_fs.NoFollowPathError(f"拒绝跟随指向非目录目标的链接: {target}")
-    real_dir, extra = nofollow_fs.split_existing_anchor(real_existing, resolve_parent=False)
-    return real_dir, (*extra, *missing, *rel)
+    if home is None:
+        real_dir, extra = nofollow_fs.split_existing_anchor(real_existing, resolve_parent=False)
+        return real_dir, (*extra, *missing, *rel)
+    real_home = Path(os.path.realpath(home))
+    if not _within_home(real_existing, real_home):
+        raise nofollow_fs.NoFollowPathError(f"拒绝跟随越出个人目录的链接: {target}")
+    if _within_home(existing, home) and real_existing != real_home.joinpath(*existing.relative_to(home).parts):
+        policy = PathAccessPolicy.from_values(owner_scope_root=real_home)
+        decision = (policy.check_write if for_write else policy.check)(real_existing.joinpath(*missing))
+        if not decision.allowed:
+            raise nofollow_fs.NoFollowPathError(decision.message or f"拒绝跟随指向受保护目录的链接: {target}")
+    return real_home, (*real_existing.relative_to(real_home).parts, *missing, *rel)
 
 
-def write_agent_run_text_nofollow(path: str | Path, text: str, *, task_root: str | Path = "", owner_home: str | Path = "") -> None:
-    root, parts = resolve_agent_run_subpath(path, task_root=task_root, owner_home=owner_home, create_home=True, for_write=True)
+def write_agent_run_text_nofollow(
+    path: str | Path, text: str, *, task_root: str | Path = "", owner_home: str | Path = "", resolved: tuple[Path, tuple[str, ...]] | None = None,
+) -> None:
+    root, parts = resolved or resolve_agent_run_subpath(path, task_root=task_root, owner_home=owner_home, create_home=True, for_write=True)
     try:
         nofollow_fs.write_text_atomic_beneath(root, parts, text)
     except nofollow_fs.NoFollowPathError as exc:
@@ -233,10 +224,8 @@ def agent_run_artifact_records(
     now: float,
     *,
     published_root: Path | None = None,
-    report_exists: bool | None = None,
 ) -> list[dict[str, object]]:
     run_id = str(getattr(task, "id", ""))
-    exists = paths.final_report_md.exists() if report_exists is None else report_exists
     records: list[dict[str, object]] = [
         {
             "version": 1,
@@ -244,7 +233,7 @@ def agent_run_artifact_records(
             "task_id": task_id,
             "run_id": run_id,
             "path": str((published_root or paths.root) / paths.final_report_md.name),
-            "exists": exists,
+            "exists": paths.final_report_md.exists(),
             "scope": "task_local_subagent",
             "updated_at": now,
         }
@@ -337,10 +326,7 @@ def _write_agent_yaml_if_missing(root: Path, parts: tuple[str, ...], task: Any, 
         "visibility: task-local\n"
         "memory_scope: run_workspace\n"
     )
-    try:
-        nofollow_fs.write_text_atomic_beneath(root, parts, content)
-    except nofollow_fs.NoFollowPathError as exc:
-        raise nofollow_fs.NoFollowPathError(f"拒绝通过符号链接写入子代理身份文件: {root.joinpath(*parts)}") from exc
+    write_agent_run_text_nofollow(root.joinpath(*parts), content, resolved=(root, parts))
 
 
 def _task_markdown(task: Any, task_id: str) -> str:
@@ -386,22 +372,15 @@ def _write_final_report(path: Path, task: Any, task_id: str) -> None:
         "## Result\n\n"
         f"{result or '待完成后填写'}\n"
     )
-    task_root = task.task_workspace_dir if "task_workspace_dir" in dir(task) else ""
-    root, parts = resolve_agent_run_subpath(path, task_root=task_root, create_home=True, for_write=True)
+    root, parts = resolve_agent_run_subpath(path, task_root=task.task_workspace_dir if "task_workspace_dir" in dir(task) else "", create_home=True, for_write=True)
     if not _host_report_can_publish(root, parts, task, task_id, bool(result)):
         return
-    canonical = root.joinpath(*parts)
-    with _locked_json_path(canonical):
+    with _locked_json_path(root.joinpath(*parts)):
         if _host_report_can_publish(root, parts, task, task_id, bool(result)):
-            try:
-                nofollow_fs.write_text_atomic_beneath(root, parts, content)
-            except nofollow_fs.NoFollowPathError as exc:
-                raise nofollow_fs.NoFollowPathError(f"拒绝通过符号链接或非常规文件写入终态报告: {path}") from exc
+            write_agent_run_text_nofollow(path, content, resolved=(root, parts))
 
 
-def _host_report_can_publish(
-    root: Path, parts: tuple[str, ...], task: Any, task_id: str, has_result: bool,
-) -> bool:
+def _host_report_can_publish(root: Path, parts: tuple[str, ...], task: Any, task_id: str, has_result: bool) -> bool:
     """有界核对宿主旧模板；锁外只作跳过优化，发表前同锁重核。"""
     try:
         previous = nofollow_fs.read_bytes_beneath(root, parts, max_bytes=2048, require_dir_fd=True)

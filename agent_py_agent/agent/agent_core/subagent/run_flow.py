@@ -151,15 +151,13 @@ def _persist_runner_prompt_before_model(agent, run_id: str, prompt: str) -> str:
     prompt_file = str(getattr(task, "runner_prompt_file", "") or "")
     if not prompt_file:
         return ""
-    manager = agent.subagents
-    owner_home = (manager.owner_scope_root or manager.owner_home_dir) if "owner_home_dir" in dir(manager) else ""
-    task_root = task.task_workspace_dir if "task_workspace_dir" in dir(task) else ""
+    mgr = agent.subagents
+    home = (mgr.owner_scope_root or mgr.owner_home_dir) if "owner_home_dir" in dir(mgr) else ""
     try:
-        write_agent_run_text_nofollow(prompt_file, prompt, task_root=task_root, owner_home=owner_home)
-    except NoFollowPathError as exc:
-        reason = str(exc)
-        logging.getLogger(__name__).warning("%s", reason)
-        return reason
+        write_agent_run_text_nofollow(prompt_file, prompt, task_root=task.task_workspace_dir if "task_workspace_dir" in dir(task) else "", owner_home=home)
+    except NoFollowPathError as exc:  # keep: 提示词副本属辅助文件，遇链接拒写不阻断子代理运行
+        logging.getLogger(__name__).warning("%s", exc)
+        return str(exc)
     return ""
 
 

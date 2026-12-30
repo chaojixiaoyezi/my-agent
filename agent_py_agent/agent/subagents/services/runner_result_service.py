@@ -12,9 +12,10 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from functools import partial
-from pathlib import Path
 
 from ...common.disk_full import is_disk_full
+from ...common.nofollow_fs import NoFollowPathError
+from ...memory_archive.agent_run_workspace import write_agent_run_text_nofollow
 from ...runtime_db.executor_liveness import (
     attempt_result_owed,
     retain_attempt_result,
@@ -233,8 +234,16 @@ class SubAgentRunnerResultService:
     # LLM: 只收拢main原两条文件写入，最后同T核准；不得把纯build、模型等待或其它正文变成新状态机。
     # 函数用途: 在原执行仍开放时写已有runner结果文件，撤权后正文及canonical均不落盘。
     def _persist_result_files(self, ctx, result):
-        _write_runner_result_files(ctx.task, result, ctx.output_payload, prompt=ctx.params.prompt, response=ctx.params.response)
-        Path(ctx.task.runner_result_file).write_text(render_runner_result_markdown(result), encoding="utf-8")
+        try:
+            _write_runner_result_files(ctx.task, result, ctx.output_payload, prompt=ctx.params.prompt, response=ctx.params.response)
+        except NoFollowPathError as exc:  # keep: 结果旁路副本遇链接拒绝落盘，保留权威终态收口与父级唤醒
+            logging.getLogger(__name__).warning("拒绝通过符号链接写入子代理结果文件 %s: %s", ctx.task.id, exc)
+        if ctx.task.runner_result_file:
+            try:
+                write_agent_run_text_nofollow(ctx.task.runner_result_file, render_runner_result_markdown(result),
+                                              task_root=ctx.task.task_workspace_dir, owner_home=self.manager.owner_scope_root or self.manager.owner_home_dir)
+            except NoFollowPathError as exc:  # keep: Markdown结果摘要属辅助副本，拒绝链接后继续提交终态
+                logging.getLogger(__name__).warning("%s", exc)
 
     # LLM: 结构化输出是可选内容，工具账本是独立事实源；自然 final 同样交付产物与 lesson 账本经验，不要求模型复述 JSON。
     # 函数用途: 收集合规的结果字段、真实文件记录与 lesson 账本，修改 task 的交接投影但不代写业务文件。
@@ -323,13 +332,13 @@ class SubAgentRunnerResultService:
     ) -> None:
         output_payload = params.output_payload
         parsed = params.parsed
-        if parsed.found and parsed.ok:
-            _runner_append_debrief(task, parsed)
-        self.manager.actions._append_task_work_log(
-            task,
-            f"subagent_runner: dry_run={params.dry_run} ok={result.ok} status={task.status} "
-            f"message={result.message}{_lesson_ledger_note(params.lesson_ledger)}",
-        )
+        try:
+            if parsed.found and parsed.ok:
+                _runner_append_debrief(task, parsed)
+            self.manager.actions._append_task_work_log(
+                task, f"subagent_runner: dry_run={params.dry_run} ok={result.ok} status={task.status} message={result.message}{_lesson_ledger_note(params.lesson_ledger)}")
+        except NoFollowPathError as exc:  # keep: 复盘与工作日志属辅助文件，遇链接拒写不阻断终态通知
+            logging.getLogger(__name__).warning("拒绝通过符号链接追加子代理辅助日志 %s: %s", task.id, exc)
         self.manager.indexing.index_runner_result(result, output_payload)
 
     # LLM: 此处装配原 RuntimeDB、save 及只持四项必要依赖的通知器；提交和终态通知均不接收 manager；
