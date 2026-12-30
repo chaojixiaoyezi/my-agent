@@ -34,7 +34,7 @@ def check_web_project_post_write(path: Path, workspace_root: Path) -> ArtifactIn
         return ArtifactIntegrityDecision(ok=False, issues=[ArtifactIntegrityIssue("artifact_path_unsafe", str(exc))])
     if target.suffix.lower() not in _WEB_ASSET_SUFFIXES:
         return ArtifactIntegrityDecision(ok=True)
-    site_root = _nearest_site_root(target, workspace)
+    site_root = _nearest_site_root_resolved(target, workspace)
     if site_root is None:
         return ArtifactIntegrityDecision(ok=True)
     if _is_server_side_template_project(target, site_root):
@@ -96,6 +96,13 @@ def _static_site_request(site_root: Path, workspace: Path) -> dict[str, object]:
 # LLM: 路径先 canonicalize，回溯不越过工作区且绝不把宿主根当站点；cjs 必须有 index 邻域。
 # 函数用途: 只在真正的项目范围定位静态站点，避免写脚本触发全 home 扫描。
 def _nearest_site_root(path: Path, workspace_root: Path) -> Path | None:
+    return _nearest_site_root_resolved(
+        resolve_owner_path(Path(path).expanduser()),
+        resolve_owner_path(Path(workspace_root).expanduser()),
+    )
+
+
+def _nearest_site_root_resolved(path: Path, workspace_root: Path) -> Path | None:
     try:
         path.relative_to(workspace_root)
     except ValueError:
