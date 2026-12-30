@@ -43,7 +43,8 @@ def _private_release_marker() -> tuple[Path, bool] | None:
                     and row.get("schema") == "my-agent.private-release.v1"
                     and owner_uid is not None
                     and row.get("owner_uid") == owner_uid()
-                    and row.get("prefix") == str(prefix)
+                    and isinstance(row.get("prefix"), str) and Path(row["prefix"]).is_absolute()
+                    and (row["prefix"] == str(prefix) or Path(row["prefix"]).samefile(prefix))
                 )
             except (OSError, ValueError):
                 valid = False

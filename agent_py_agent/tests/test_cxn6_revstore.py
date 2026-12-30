@@ -693,3 +693,67 @@ def test_two_spellings_of_one_installation_root(owner):
     alias.unlink()
     alias.symlink_to(alternate, target_is_directory=True)
     _export(owner)
+
+
+def test_relocated_data_with_packed_workspace(owner):
+    from agent_py_agent.agent.user_space import kept_files, run_dir_pack
+    from agent_py_agent.tests import test_fr_monitor_run_pack as runs
+
+    _activate(owner)
+    task = monitor._run(owner, 1, workspace=True)
+    work = owner.works[task]
+    path = work / "run_workspace.json"
+    before = path.read_bytes()
+    runs._page(owner)
+    assert not path.exists() and run_dir_pack.read_packed_run_file(path) == before
+    kept_files.close_connections()
+    moved = owner.ctx.home.rename(owner.ctx.prefix / "relocated")
+    owner.ctx.home.symlink_to(moved, target_is_directory=True)
+    _export(owner)
+    assert path.read_bytes() == before
+
+@pytest.mark.parametrize("move", ["project", "runtime"])
+def test_relocated_private_release(tmp_path, monkeypatch, move):
+    from agent_py_agent.agent.common import installation_maintenance as install
+    from agent_py_agent.agent.user_space import storage_activation as activation
+
+    prefix = tmp_path.resolve() / "project"
+    release = prefix / "releases" / "20261229.1"
+    runtime = release / "runtime"
+    (runtime / "bin").mkdir(parents=True)
+    executable = runtime / "bin" / "python"
+    executable.touch(mode=0o700)
+    (runtime / "my-agent-release.json").write_text("{}")
+    (prefix / "current").symlink_to(release.relative_to(prefix), target_is_directory=True)
+    marker = prefix / ".my-agent-private-install.json"
+    data = {"schema": "my-agent.private-release.v1", "prefix": str(prefix), "owner_uid": os.getuid()}
+    marker.write_text(json.dumps(data))
+    process = SimpleNamespace(prefix=str(runtime), executable=str(executable))
+    monkeypatch.setattr(activation, "sys", process)
+    monkeypatch.setattr(install, "sys", process)
+    assert install._private_release_marker() == (prefix, True)
+    stamp = activation.current_layout(prefix).stamp()
+    path = prefix if move == "project" else runtime
+    moved = path.rename(prefix.parent / "moved" if move == "project" else prefix / "other-runtime")
+    path.symlink_to(moved, target_is_directory=True)
+    physical = prefix.resolve()
+    assert install._private_release_marker() == (physical, True)
+    layout = activation.current_layout(physical)
+    assert layout.target == release.resolve() and layout.stamp() == stamp
+    assert layout.evidence(executable.resolve(), "exec_path").kind == "target"
+    process.prefix, process.executable = str(runtime.resolve()), str(executable.resolve())
+    assert activation.current_layout(physical).target == release.resolve()
+    alias = physical / "via-link"
+    alias.symlink_to(runtime.resolve(), target_is_directory=True)
+    process.prefix = str(alias)
+    assert activation.current_layout(physical).target == release.resolve()
+    marker.write_text(json.dumps({**data, "owner_uid": os.getuid() + 1}))
+    assert install._private_release_marker() == (physical, False)
+    if move == "runtime":
+        other = prefix / "another-runtime"
+        other.mkdir()
+        (other / "my-agent-release.json").write_text("{}")
+        path.unlink()
+        path.symlink_to(other, target_is_directory=True)
+        with pytest.raises(ValueError):
+            layout.stamp()

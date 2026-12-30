@@ -241,7 +241,7 @@ def _arguments(source, release):
             return [(str(source.root / unit['root'] / 'work'), runs._TOOL_INDEX_MEMBER in unit['files'])
                     for _, _, unit, _, _ in journal.run_units(db, source.root, mark.owner, '', tools_only=True)]
         if mark.domain == 'run_workspace':
-            return [str(source.root / unit['root'] / 'work')
+            return [(str(source.root / unit['root'] / 'work'), unit['recorded_root'])
                     for _, _, unit, _, _ in journal.run_units(db, source.root, mark.owner, '')]
         index = TASK_DOMAINS.index(mark.domain)
         return [str(source.root / pair[index][0]) for pair in journal.task_pairs(db, source.root, mark.owner, '')]
@@ -249,9 +249,9 @@ def _arguments(source, release):
 
 _RUN = Probe('agent/user_space/home_runtime_query.py', """
 def verify(old, paths):
-    for work in map(Path, paths):
-        row = old._task_workspace_payload(work / 'state.json')
-        if row['state_load_error'] or row['workspace_load_error'] or row['workspace']['task_root'] != str(work.parent):
+    for work, recorded_root in paths:
+        row = old._task_workspace_payload(Path(work) / 'state.json')
+        if row['state_load_error'] or row['workspace_load_error'] or row['workspace']['task_root'] != recorded_root:
             return False
     return True
 """)

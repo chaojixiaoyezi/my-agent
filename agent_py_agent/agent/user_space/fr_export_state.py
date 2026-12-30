@@ -236,6 +236,16 @@ def _keys(store, after, prefix=''):
         yield key
 
 
+def _same_installation(root, recorded):
+    """已核实的户根之上允许安装目录搬迁，户名和以下路径必须按原拼写相同。"""
+    if recorded == str(root):
+        return True
+    prior = Path(recorded)
+    depth = 3 if root.parts[-3:-1] == ('owners', 'local') else 5
+    return (prior.is_absolute() and '..' not in prior.parts and prior.parts[-depth:] == root.parts[-depth:]
+            and prior.parents[depth - 1].samefile(root.parents[depth - 1]))
+
+
 def run_units(db, root, owner, after, *, tools_only=False):
     store = SegmentStore(root / ARCHIVE, db, scope=owner, stream=runs.RUN_DIR_STREAM)
     for key in _keys(store, after, runs._UNIT_PREFIX + 'runs/'):
@@ -255,9 +265,10 @@ def run_units(db, root, owner, after, *, tools_only=False):
         identity = step_looks.once((db, relative), lambda: load_strict_json(
             read_segment(store, relative + '/work/run_workspace.json', files['work/run_workspace.json'])[0]))
         need(identity[runs.RUN_PACK_ORIGIN_KEY] == runs.RUN_PACK_ORIGIN
-             and identity['task_root'] == str(root / relative) and identity['owner_home'] == str(root),
+             and identity['task_root'] == str(Path(identity['owner_home']) / relative)
+             and _same_installation(root, identity['owner_home']),
              'SOURCE_UNKNOWN', runs.RUN_DIR_STREAM)
-        yield key, revision, unit, store, has_tools
+        yield key, revision, dict(unit, recorded_root=identity['task_root']), store, has_tools
 
 
 def task_pairs(db, root, owner, after):
