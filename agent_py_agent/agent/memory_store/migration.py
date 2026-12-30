@@ -2110,10 +2110,8 @@ def _private_backup_dirs(backup_dir: Path, directory: Path) -> None:
 def _backup_relative_path(source: Path, owner_home: Path, home_root: Path) -> Path:
     for prefix, label in ((owner_home, "owner"), (home_root, "home")):
         for candidate in (Path(os.path.abspath(prefix)), prefix.resolve(strict=False)):
-            try:
+            if source.is_relative_to(candidate):
                 return Path(label) / source.relative_to(candidate)
-            except ValueError:
-                continue
     digest = hashlib.sha256(str(source).encode("utf-8", "replace")).hexdigest()[:16]
     return Path("external") / digest / source.name
 
