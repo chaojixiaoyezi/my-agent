@@ -255,7 +255,6 @@ def run_units(db, root, owner, after, *, tools_only=False):
 
 
 def task_pairs(db, root, owner, after):
-    from ..conversation import task_history
     from ..conversation.models import TASK_LINK_PACK_ORIGIN
 
     records, members = (SegmentStore(root / ARCHIVE, db, scope=owner, stream=kind)
@@ -273,11 +272,14 @@ def task_pairs(db, root, owner, after):
         # 纯调度任务留在包里。迟到写已放回原件的，核实散件时也要补上历史成员。
         if 'pack_origin' in link and not link.get('task_path') and not tasks.task_record_written(path):
             continue
-        history = task_history.history_root(path.parents[1] / 'threads' / (thread + '.json'))
-        member = history.joinpath(*task_history._member_parts(task)).relative_to(root).as_posix()
+        member, loose = tasks.loose_task_member(root, path, link)
         member_rev = _latest(members, member)
         entry = load_strict_json(read_segment(members, member, member_rev)[0])
         need(entry['task_id'] == task, 'SOURCE_UNKNOWN', 'run_history')
+        if loose is not None and loose != entry:
+            if tasks.removed_member(loose, entry) and not tasks.task_record_written(path):
+                continue
+            raise Refusal('CONFLICT', 'run_history', relative=member)
         yield (key, revision, records), (member, member_rev, members)
 
 

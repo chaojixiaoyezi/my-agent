@@ -145,6 +145,15 @@ def _read_packed(stream, root, items):
                     payload = store.read(relative, revision).payload
                     if meta is None or hashlib.sha256(payload).hexdigest() != meta[2]:
                         raise SegmentError("segment_payload_mismatch: digest")
+                    if stream == TASK_RECORD_STREAM:
+                        member, loose = loose_task_member(root, path, _json(payload))
+                        if loose and loose.get("removed"):
+                            members = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=TASK_MEMBER_STREAM)
+                            rev = _latest_revisions(db, owner.key, TASK_MEMBER_STREAM, [member]).get(member)
+                            if (loose.get("task_id") != path.stem or not rev
+                                    or not removed_member(loose, _json(members.read(member, rev).payload))):
+                                raise ValueError(f"历史删除标记与打包件不符 {member}")
+                            continue
                     found[path] = TurnFile(path, payload, meta[0], meta[1], True)
     except k0.OwnerStateError as exc:
         raise OSError(errno.EAGAIN if exc.code == "OWNER_STATE_READ_BUSY" else errno.EIO,
@@ -152,6 +161,33 @@ def _read_packed(stream, root, items):
     except (OSError, ValueError, sqlite3.Error, SegmentError) as exc:
         raise OSError(errno.EIO, f"TASK_RECORD_PACKED_UNREADABLE: {type(exc).__name__}", str(path)) from exc
     return found
+
+
+def loose_task_member(root, path, link):
+    """旧版修剪断链只写历史成员。读包和再次导回都按原会话位置查这份证明。"""
+    from ..conversation import task_history
+
+    task, thread = link.get("task_id"), link.get("thread_id")
+    if (task != path.stem or not isinstance(thread, str) or not thread
+            or Path(thread).name != thread or thread in (".", "..")):
+        raise ValueError(f"打包任务与线程身份不符 {path}")
+    history = task_history.history_root(path.parents[1] / "threads" / (thread + ".json"))
+    relative = history.joinpath(*task_history._member_parts(task)).relative_to(root)
+    info = step_looks.entry(root / relative)
+    # 双名中间态由导回发布步骤核对，不能把它认作旧版的删除。
+    loose = None
+    if info is not None and info.st_nlink == 1:
+        from ..common.nofollow_fs import read_bytes_snapshot_beneath
+        row = read_bytes_snapshot_beneath(root, relative.parts, max_bytes=k0._OWNER_STATE_MAX_BYTES, require_dir_fd=True)
+        if row is not None:
+            k0._private_source(row.stat)
+            loose = _json(row.content)
+    return relative.as_posix(), loose
+
+
+def removed_member(loose, entry):
+    return (loose.get("removed") is True and type(loose.get("position")) is int
+            and loose == {**entry, "removed": True})
 
 
 def _latest_revisions(db, scope, stream, relatives):

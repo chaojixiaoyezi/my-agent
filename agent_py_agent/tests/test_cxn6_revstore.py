@@ -504,3 +504,32 @@ def test_cancelled_marked_schedule_lists_on_1208(owner, releases):
     assert old["rows"][run]["status"] == "cancelled"
     assert old["list"] == old["page"] == old["context"] == [run]
     assert (task.read_bytes(), member.read_bytes()) == (loose, saved[1])
+
+
+@pytest.mark.parametrize("wrong_position", [False, True])
+def test_1208_delete_survives_second_export(owner, releases, wrong_position, capsys):
+    run, task, member, _ = _packed_monitor(owner)
+    _export(owner)
+    owner.kept = False
+    old = releases["1208"]
+    assert monitor._old(old, owner, "read", ids=[run])["page"] == [run]
+    task.unlink()
+    assert monitor._old(old, owner, "heal", ids=[run])["pruned"] == 1
+    assert monitor._old(old, owner, "read", ids=[run])["page"] == []
+    removed = json.loads(member.read_bytes())
+    assert removed["removed"] is True
+    if wrong_position:
+        member.write_text(json.dumps({**removed, "position": removed["position"] + 1}))
+    saved = member.read_bytes()
+    _reactivate(owner)
+    if wrong_position:
+        owner.ctx.events.clear()
+        capsys.readouterr()
+        assert wiring.main(["storage", "export-back", "--all", "--json"]) == 1
+        last = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert "fast_stop" not in owner.ctx.events and last["code"] == "EXPORT_DOMAIN_CONFLICT", last
+    else:
+        assert owner.store.tasks.load(run) is None
+        _export(owner)
+        assert monitor._old(old, owner, "read", ids=[run])["page"] == []
+    assert not task.exists() and member.read_bytes() == saved
