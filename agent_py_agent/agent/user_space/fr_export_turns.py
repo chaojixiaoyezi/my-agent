@@ -180,6 +180,7 @@ def page(source, stage, cursor):
         if name in RUN_DOMAINS:
             for key, _, unit, store, _ in journal.run_units(
                 db, source.root, mark.owner, after, tools_only=name == 'run_tool_output',
+                count_run=source.count_run if (name, step) == _run_stage(_IDENTITY) else None,
             ):
                 resumed = _resumed_outputs(source, unit, store, step)
                 if resumed is not None:

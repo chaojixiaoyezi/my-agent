@@ -13,6 +13,8 @@ from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
 
+from ..common import step_looks
+from ..common.nofollow_fs import list_names_beneath
 from ..common.strict_json import load_strict_json
 from ..contracts.storage_lane_budget import (
     STORAGE_EXPORT_AUXILIARY_BYTES,
@@ -555,6 +557,19 @@ class ExportCapacity:
         except Exception as exc:
             raise CapacityProbeError from exc
 
+    def count_run(self, root, relative, files, identity):
+        from .home_indexes import task_ref_lookup_scope
+        from .run_workspace import task_card_output
+
+        # 原包自带卡，或已经恢复到散件的运行，各自只在原来的入口计一次。
+        work = root / relative / "work"
+        if ("work/task.yaml" not in files and step_looks.entry(work / "run_workspace.json") is None
+                and step_looks.entry(work / "task.yaml") is None):
+            scope = step_looks.once((task_ref_lookup_scope, root), lambda: task_ref_lookup_scope(root))
+            if data := task_card_output(scope, work, identity):
+                folder = work if step_looks.entry(work) else work.parent
+                self.disk_for(folder if step_looks.entry(folder) else folder.parent).add_file(len(data))
+
     def count_workspace(self, root, workspace, epoch, *, defer):
         from ..io.projection_read_error import ProjectionReadUnavailableError
         from ..local_storage.short_body_export import workspace_capacity
@@ -706,7 +721,8 @@ def _has_fr(target):
 def any_file_domains(roots):
     # Discovery is explicit rollback work, not a startup/tick scan. A domain may first
     # publish between the running estimate and stopped discovery; do not reuse a negative hint.
-    return any(_has_fr(target) for target in inventory._discover_targets_for_roots(roots))
+    return any(_has_fr(t) or (t.scope in ("primary", "owner") and list_names_beneath(t.owner_home, ("runs",), limit=1))
+               for t in inventory._discover_targets_for_roots(roots))
 
 
 def export_capacity_plan(roots, *, pending=None, defer=True, pre_stop=True):
@@ -719,6 +735,10 @@ def export_capacity_plan(roots, *, pending=None, defer=True, pre_stop=True):
     for target in inventory._discover_targets_for_roots(roots):
         try:
             raised = _capacity_target(target)
+            if target.scope in ("primary", "owner"):
+                for entry in control.ENABLED:
+                    for project in entry.handoff:
+                        project(target.owner_home.resolve(strict=False), None, disk_for=plan.disk_for)
             if raised or (pending is not False and target.scope in ("primary", "owner")
                           and not control._state_absent(target.owner_home / state._FILE)) or _has_fr(target):
                 _require(target.scope in ("primary", "owner"))

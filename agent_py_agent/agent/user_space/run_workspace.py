@@ -556,11 +556,23 @@ def _missing_task_card(owner, card):
     return False
 
 
-def export_task_cards(owner: Path, check: Callable[[], None]) -> int:
-    """停服导回在整目录包放回后补旧版所需的任务卡，不改已有卡片。"""
-    from ..common import nofollow_fs as fs
+def task_card_output(scope, work, ws):
     from ..common.home_paths import owner_run_storage_key
     from . import RUN_PACK_ORIGIN, RUN_PACK_ORIGIN_KEY
+
+    if (ws.get(RUN_PACK_ORIGIN_KEY) == RUN_PACK_ORIGIN and ws.get(RUN_TASK_LINK_STORE_KEY)
+            and ws.get("schema_version") == "run_workspace.v1" and ws.get("owner_home") == str(scope.owner_root)
+            and ws.get("owner_id") == scope.owner_id and ws.get("task_root") == str(work.parent)
+            and ws.get("work_dir") == str(work) and ws.get("output_dir") == str(work.parent / "output")
+            and isinstance(ws.get("task_id"), str) and ws["task_id"]
+            and ws["task_id"] == ws.get("run_id") == ws.get("request_id")
+            and owner_run_storage_key(ws["task_id"]) == work.parent.name):
+        return _task_card_text(ws).encode()
+
+
+def export_task_cards(owner: Path, check: Callable[[], None] | None, *, disk_for=None) -> int:
+    """预检和停服写入共用首绑原件及编码，已存在的卡片不改写。"""
+    from ..common import nofollow_fs as fs
     from .home_indexes import task_ref_lookup_scope
     from .run_workspace_locks import _valid_since
 
@@ -577,16 +589,13 @@ def export_task_cards(owner: Path, check: Callable[[], None]) -> int:
             if not _missing_task_card(owner, card):
                 continue
             work = owner.joinpath(*parts)
-            ws = _activation_identity(work / "run_workspace.json")
-            if (ws.get(RUN_PACK_ORIGIN_KEY) != RUN_PACK_ORIGIN or not ws.get(RUN_TASK_LINK_STORE_KEY)
-                    or ws.get("schema_version") != "run_workspace.v1" or ws.get("owner_home") != str(owner)
-                    or ws.get("owner_id") != scope.owner_id or ws.get("task_root") != str(work.parent)
-                    or ws.get("work_dir") != str(work) or ws.get("output_dir") != str(work.parent / "output")
-                    or not isinstance(ws.get("task_id"), str) or not ws["task_id"]
-                    or not (ws["task_id"] == ws.get("run_id") == ws.get("request_id"))
-                    or owner_run_storage_key(ws["task_id"]) != key):
+            data = task_card_output(scope, work, _activation_identity(work / "run_workspace.json"))
+            if not data:
                 continue
-            fs.write_chunks_atomic_beneath(owner, card, (_task_card_text(ws).encode(),), before_replace=check)
+            if disk_for is not None:
+                disk_for(work).add_file(len(data))
+                continue
+            fs.write_chunks_atomic_beneath(owner, card, (data,), before_replace=check)
             written += 1
     return written
 

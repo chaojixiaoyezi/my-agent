@@ -84,7 +84,7 @@ def old_reads(tmp_path_factory):
     return seen
 
 
-def _activated_owners(tmp_path, monkeypatch):
+def _activated_owners(tmp_path, monkeypatch, *, activate=True):
     # 只借用安装身份、停服和进程盘点替身。启用真实迁移域，两个会话共用一次全户交接。
     domains = storage_control.ENABLED
     ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
@@ -94,7 +94,8 @@ def _activated_owners(tmp_path, monkeypatch):
     paths = {name: home_paths_with_owner(home, ensure_owner_home(ctx.home, who)) for name, who in owners.items()}
     for owner in paths.values():
         _seed(owner.owner_home_dir)
-    _finish(ctx.runner)
+    if activate:
+        _finish(ctx.runner)
     return paths, owners
 
 
@@ -139,9 +140,13 @@ def test_handoff_keeps_first_workspace_resumable(old_reads):
 
 def test_handoff_restores_packed_cards_once(tmp_path, monkeypatch):
     from agent_py_agent.agent.common import nofollow_fs
+    from agent_py_agent.agent.user_space import storage_handoff as batch
+    from agent_py_agent.agent.user_space.run_workspace import _task_card_text
+    from agent_py_agent.tests.test_storage_export_capacity import _space
 
     paths, owners = _activated_owners(tmp_path, monkeypatch)
     cards = []
+    expected = []
     for channel, owner in paths.items():
         key = f"packed-{channel}"
         agent, params, link, _, _ = _first_run(owner, channel, owners[channel], key)
@@ -150,8 +155,16 @@ def test_handoff_restores_packed_cards_once(tmp_path, monkeypatch):
             agent, params.task_attributes, source="gateway", current_task_id=key)
         assert finish_run_workspace(FinishRunWorkspaceRequest(root=root, request_id=key, task_id=key, run_id=key))
         assert not (root / "work/task.yaml").exists()
+        ws = json.loads((root / "work/run_workspace.json").read_text())
+        expected.append(len(_task_card_text(ws).encode()))
         assert _page(SimpleNamespace(home=owner))["packed_runs"] == 1 and not root.exists()
         cards.append((root / "work/task.yaml", key))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(batch, "_capacity_statvfs", lambda root: _space(unit=1))
+        devices = {card.parents[2]: i for i, (card, _) in enumerate(cards, 1)}
+        patch.setattr(batch, "_capacity_device", lambda root: devices.get(root, 0))
+        plan = batch.export_capacity_plan((paths["local"].root,), pending=False)
 
     # 第一户落盘后打断本次交接。重入应只补另一户，保留已发表的卡片。
     command = ["storage", "export-back", "--all"]
@@ -174,6 +187,13 @@ def test_handoff_restores_packed_cards_once(tmp_path, monkeypatch):
     stamps = [card.stat().st_ino for card, _ in cards]
     assert wiring.main(command) == 0
     assert [card.stat().st_ino for card, _ in cards] == stamps
+    for i, (card, _) in enumerate(cards, 1):
+        # 目录和成员先按原包计，补出的任务卡也落在同一日目录所在设备。
+        assert card.stat().st_size == expected[i - 1]
+        outputs = [card.parent.parent, card.parent, *card.parent.iterdir()]
+        total = sum(path.stat().st_size if path.is_file() else 1 for path in outputs)
+        disk = plan.disks[i]
+        assert (disk.output_files, disk.output_bytes) == (len(outputs), total)
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
@@ -544,3 +564,50 @@ def test_handoff_one_stat_per_present_card(tmp_path, monkeypatch, n):
     with pytest.raises(fs.NoFollowPathError):
         export()
     assert cards[1].is_symlink() and len(checks) == 2 * n + 1
+
+
+@pytest.mark.parametrize("point", ["running", "stopped", "unraised"])
+def test_cards_are_budgeted_on_their_device_before_handoff(tmp_path, monkeypatch, capsys, point):
+    from agent_py_agent.agent.user_space import storage_handoff as batch
+    from agent_py_agent.tests.test_storage_export_capacity import _space
+
+    paths, owners = _activated_owners(tmp_path, monkeypatch, activate=point != "unraised")
+    cards = _missing_cards(paths, owners)
+    probes = []
+
+    def statvfs(root):
+        probes.append(root)
+        small = point == "running" or point == "stopped" and len(probes) > 1
+        return _space(files=1027 if small else 2000000)
+
+    monkeypatch.setattr(batch, "_capacity_statvfs", statvfs)
+    rc = wiring.main(["storage", "export-back", "--all", "--json"])
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    if point == "unraised":
+        assert rc == 0 and all(card.is_file() for card in cards)
+        assert rows[-1]["reason"] == "ok" and rows[-1]["task_cards"] == 2
+        assert len(probes) == 2
+    else:
+        assert rc == 1 and rows[-1]["code"] == "capacity_insufficient", rows
+        assert "1029" in rows[-1]["message"] and "1027" in rows[-1]["message"]
+        assert any(row["step"] == "fast_stop" for row in rows) == (point == "stopped")
+        assert all(not card.exists() for card in cards)
+        assert not storage_control.pending(paths["local"].root)
+
+
+def test_card_bytes_only_charge_the_workspace_mount(tmp_path, monkeypatch):
+    from agent_py_agent.agent.user_space import storage_handoff as batch
+    from agent_py_agent.agent.user_space.run_workspace import _task_card_text
+    from agent_py_agent.tests.test_storage_export_capacity import _space
+
+    paths, owners = _activated_owners(tmp_path, monkeypatch)
+    cards = _missing_cards(paths, owners)
+    monkeypatch.setattr(batch, "_capacity_statvfs", lambda root: _space(unit=1))
+    devices = {card.parent: n for n, card in enumerate(cards, 1)}
+    monkeypatch.setattr(batch, "_capacity_device", lambda root: devices.get(root, 0))
+    plan = batch.export_capacity_plan((paths["local"].root,), pending=False)
+    assert set(plan.disks) == {0, 1, 2}
+    for folder, device in devices.items():
+        data = json.loads((folder / "run_workspace.json").read_text())
+        disk = plan.disks[device]
+        assert (disk.output_files, disk.output_bytes) == (1, len(_task_card_text(data).encode()))
