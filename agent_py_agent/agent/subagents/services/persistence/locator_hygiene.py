@@ -1943,7 +1943,7 @@ def maintain_subagents_lane(request) -> dict:
         status, pending = projection_runtime_facts(home, run_id, payload)
         return (status in AGENT_RUN_TERMINAL_STATUSES and not pending and not _pending_obligation(payload)
                 and not _has_parent_wake(home, run_id, payload, time_expired=time_expired,
-                    wake_recheck=lambda ids: slice_wake_lookup(candidate_ids=ids)) and pins.still_current()
+                    wake_recheck=lambda ids: slice_wake_lookup(candidate_ids=ids)) and pins.complete
                 and run_id not in pins.ids and not pins.protects(path, []) and not time_expired())
 
     def retire_stream(path, observation):

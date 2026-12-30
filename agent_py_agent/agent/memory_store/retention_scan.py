@@ -3644,9 +3644,9 @@ def _discovery_pending(cursor):
 
 
 def _drain_pin_pages(context, owner: Path) -> bool:
-    if (pending := retention_scan_budget.pin_pages.get()) is None or pending.root != owner:
-        return False
     from ..user_space import kept_files
+    if (pending := retention_scan_budget.pin_pages.get()) is None or pending.root != owner or not kept_files.db_path_for_root(owner, "user").is_file():
+        return False
     with kept_files.read_leaf(owner, "user") as db:
         rem = db.execute("SELECT count(*) FROM (SELECT 1 FROM retention_pin_steps LIMIT ?)", (RETENTION_SCAN_SLICE_ENTRIES + 1,)).fetchone()[0] if db.execute("SELECT 1 FROM sqlite_schema WHERE name='retention_pin_steps'").fetchone() else 0
     pending.retire |= bool(rem)
