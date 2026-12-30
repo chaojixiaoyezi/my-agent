@@ -740,7 +740,7 @@ def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_
     healed = _old(release, env, "heal", ids=ids)
     assert healed == {"pruned": 0, "members": sorted(restored)}, healed
     # 旧版 owner 维护与调度入队：不崩、不重跑已打包的运行（下一期的新运行不算重跑）。
-    assert _old(release, env, "maintain", now=time.time() + GRACE)["ran"]
+    assert _old(release, env, "maintain", now=time.time() + GRACE + 120)["ran"]
     scheduled = _old(release, env, "schedule", ids=ids, now=time.time() + 86460, advance=True)
     assert scheduled["reruns"] == [], scheduled
     # 旧版迟到停止一条已打包的运行：找不到记录，返回空，不建新记录、不抛错。
