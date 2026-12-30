@@ -47,6 +47,7 @@ from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signatu
 from ..common.cancellation import ToolCancelled
 from ..common.heartbeat import process_start_time, start_time_relation
 from ..common.json_io import (
+    _sync_parent_directory,
     check_io_deadline,
     locked_json_path,
     write_text_file_atomic_unlocked,
@@ -54,6 +55,7 @@ from ..common.json_io import (
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
+    open_private_lock_beneath,
     open_readonly_file_beneath,
     regular_file_exists_beneath,
     stat_regular_file_beneath,
@@ -738,11 +740,14 @@ class _SchedulerJobOperations:
                 require_current_monitor(normalized)
                 from .monitor_state import next_alias
                 normalized["alias"] = self.due_index.allocate_job_alias() if self.due_index is not None else next_alias(store)
-                if (self._history_source_seen and not store["jobs"] and not store["runs"]
-                        and self._fast_store_stat_signature() is None):
-                    self._reset_history_for_new_store()
+                # 共享索引可能仍记着上一代。首笔建账同时发表历史起点，其他实例也能按原件核验。
+                start_history = (not store["jobs"] and not store["runs"]
+                                 and (self._history_source_seen or self._history_read_index is not None
+                                      or self.due_index is not None)
+                                 and self._fast_store_stat_signature() is None)
                 store["jobs"][str(normalized["job_id"])] = normalized
-                self._write_store_unlocked(store, admission, source_changed_job_ids=(normalized['job_id'],))
+                self._write_store_unlocked(store, admission, start_history=start_history,
+                                           source_changed_job_ids=(normalized['job_id'],))
         return deepcopy(normalized), False
 
     # LLM: 复用同代只读快照，schema/owner校验和原排序保留；公开结果仍为独立可变记录。
@@ -3924,6 +3929,7 @@ class _SchedulerStoreSupport:
         admission: OwnerQuotaAdmission,
         *,
         history_records: list[dict[str, object]] | None = None,
+        start_history: bool = False,
         bounded_control_growth_bytes: int = 65536,
         source_changed_job_ids: tuple[str, ...] = (),
         prepared: _SchedulerStoreEncoding | None = None,
@@ -3956,7 +3962,7 @@ class _SchedulerStoreSupport:
                             and self.store_path.exists())
         if preimage_pending:
             changes.append(OwnerQuotaChange(preimage, self.store_path.stat().st_size))
-        if history_blob:
+        if history_blob or start_history:
             changes.append(
                 OwnerQuotaChange(
                     self.history_path,
@@ -3965,6 +3971,8 @@ class _SchedulerStoreSupport:
                 )
             )
         admission.check(changes, bounded_control_growth_bytes=bounded_control_growth_bytes)
+        if start_history:
+            self._start_history_for_new_store()
         # The SQLite row is a wake-up projection, not job authority.  Publish it
         # before the owner ledger so a failed index update cannot return a false
         # "scheduled" success; a stale projection from a later owner-write
@@ -4304,20 +4312,20 @@ class _SchedulerStoreSupport:
     def _tick_history_is_new(self):
         return self._tick_history_info() is None
 
-    def _reset_history_for_new_store(self):
-        """首笔建账持有原写锁。账本和历史同时消失时才结束上一代的核验。"""
+    def _start_history_for_new_store(self):
+        """沿用私有文件独占创建原语。旧账本缺失不能成为覆盖历史的依据。"""
         try:
-            self.history_path.lstat()
-        except FileNotFoundError:  # absent: 新账没有旧运行，旧目录的终态证明不再适用。
-            with self._store_payload_cache_lock:
-                self._history_source_seen = False
-                self._history_maintenance_complete = None
-                self._recovery_history_absent = None
-                self._history_prefixes.clear()
+            fd = open_private_lock_beneath(self.root, (self.history_path.name,), exclusive=True)
+        except FileExistsError:  # keep: 只补空起点，现存历史始终由原读写入口核验。
+            return
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _sync_parent_directory(self.history_path)
+        if self._history_source_seen:
             _LOGGER.warning("SCHEDULER_HISTORY_SOURCE_MISSING owner=%s path=%s action=new_store",
                             self.owner["id"], self.history_path)
-        except OSError as exc:
-            raise _history_read_error(exc) from exc
 
     def _tick_history_info(self):
         try:

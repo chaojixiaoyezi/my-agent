@@ -203,7 +203,12 @@ def test_resume_through_linked_data_root(tmp_path, channel):
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
-def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel):
+@pytest.mark.parametrize("mode", ["direct", "indexed", "writer"])
+def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel, mode):
+    from agent_py_agent.agent.local_storage.owner_read_index import OwnerReadIndex
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+    from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaEnforcer
+
     base = ensure_my_agent_home(tmp_path.resolve() / "home")
     who = OwnerIdentity.local_main() if channel == "local" else OwnerIdentity.provider_user("feishu", "ou_monitor")
     home = home_paths_with_owner(base, ensure_owner_home(base.root, who))
@@ -211,8 +216,13 @@ def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel
     root = home.owner_home_dir / "data" / "scheduler"
 
     def open_service():
+        options = {}
+        if mode != "direct":
+            options = dict(quota_enforcer=OwnerQuotaEnforcer(home.owner_home_dir, max_bytes=0),
+                           due_index=SchedulerDueIndex(home.global_index_dir / "scheduler_due.sqlite3"),
+                           due_owner_id=home.owner_home_dir.name)
         repo = SchedulerRepository(root, owner_provider=home.owner_provider, owner_kind=home.owner_kind,
-                                   owner_id=home.owner_id, conversation_store=store)
+                                   owner_id=home.owner_id, conversation_store=store, **options)
         return SchedulerService(repo, conversation_store=store, monitor_jitter_window_seconds=0)
 
     def publish(service, now=1010):
@@ -231,10 +241,15 @@ def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel
     store.wakes.mark_handled(signal.wake_signal_id, now=1003)
     if not service.repository.history_path.is_file() or store.wakes.pending():
         pytest.fail("上一监控未结清")
+    if mode == "indexed":
+        index = OwnerReadIndex(home.owner_home_dir, owner_id=home.owner_id)
+        view = index.advance("scheduler", ("data", "scheduler", "history.jsonl"))
+        assert view["status"] == "complete" and view["reason"] == "covered"
 
     root.rename(tmp_path / "old")
     service.prepare_tick_slice(now=1004, deadline=time.monotonic() + 1, limit=16, direct_history=True)
-    second = _create(service.repository, thread, name="second")
+    writer = open_service() if mode == "writer" else service
+    second = _create(writer.repository, thread, name="second")
     published = publish(service)
     # 原地重开同一份账本作对照，不能补写旧历史或重新创建任务。
     if not published and publish(open_service()) != [second["job_id"]]:
@@ -242,6 +257,7 @@ def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel
     assert published == [second["job_id"]]
     signal, = store.wakes.pending()
     claim = service.claim_wake(signal, lease_seconds=60, now=1011).claim
+    assert claim is not None
     service.finish(claim, status="done", response="完成", delivery_status="sent", now=1012)
     store.wakes.mark_handled(signal.wake_signal_id, now=1013)
 
@@ -253,6 +269,12 @@ def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel
     assert not publish(service, 1015)
     saved.rename(history)
     assert publish(service, 1016) == [third["job_id"]]
+
+    # 反过来仅缺账本时，建账不得覆盖已结清运行的原始历史。
+    inode, entries = history.stat().st_ino, history.read_bytes()
+    service.repository.store_path.rename(tmp_path / "saved-store")
+    _create(service.repository, thread, name="fourth")
+    assert entries and (history.stat().st_ino, history.read_bytes()) == (inode, entries)
 
 
 @pytest.fixture
