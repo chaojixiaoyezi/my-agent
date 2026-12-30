@@ -13,7 +13,7 @@ from . import fr_export_state as journal
 from . import owner_state as state
 from . import run_dir_pack as runs
 from .fr_domain_registry import DOMAINS
-from .fr_export_files import read_loose_output
+from .fr_export_files import check_pending_link, read_loose_output
 from .fr_export_old import OldReader, Probe
 from .fr_export_state import RUN_DOMAINS, TASK_DOMAINS, Output, Page
 
@@ -194,7 +194,10 @@ def page(source, stage, cursor):
             for record, member in journal.task_pairs(db, source.root, mark.owner, after):
                 key, revision, store = record if name == 'run_task' else member
                 output = _output(source, store, key, revision)
-                if name == 'run_task' and step_looks.entry(source.root / key) is not None:
+                if name == 'run_task' and (info := step_looks.entry(source.root / key)) is not None:
+                    if info.st_nlink == 2:
+                        check_pending_link(db, source, output, journal.read_segment(store, key, revision)[0])
+                        return Page((output,), key)
                     # 迟到写只放回任务，历史成员仍在包里。导回中断留下的原样副本沿用原计划。
                     row = _loose(source, key)
                     journal.need(row is not None, 'RUN_SOURCE_INCOMPLETE', name)

@@ -388,3 +388,53 @@ def test_claim_finish_survives_renew_and_second_takeover(owner, monkeypatch, whe
     second = claims.load(owner.thread)
     assert [first["status"], renewed, second["status"]] == ["finished", None, "finished"]
     assert second["claim_id"] == request["claim_id"]
+
+
+def _packed_monitor(env, *, legacy=True):
+    run = monitor._run(env, 1)
+    if legacy:
+        monitor._strip_mark(env, run, days=31)
+    task, _, member = monitor._files(env, [run])
+    saved = task.read_bytes(), member.read_bytes()
+    _pack_tasks(env, time.time() + 7200)
+    assert not task.exists() and not member.exists()
+    return run, task, member, saved
+
+
+def test_resume_between_task_link_and_unlink(owner):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.user_space import kept_files
+
+    _, task, member, saved = _packed_monitor(owner)
+    kept_files.close_connections()
+    # 子进程要按同一个安装前缀重新建立自己的进程盘点替身。
+    (owner.ctx.prefix / "runtime-toy").rename(owner.ctx.prefix / "first-runtime")
+    child = subprocess.run([sys.executable, "-B", "-c", """
+from pathlib import Path
+import os, sys
+import pytest
+from agent_py_agent.agent.common import nofollow_fs
+from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.tests.test_cxn6_revstore import local_store_short_body, storage_control, wiring
+with pytest.MonkeyPatch.context() as patch, kept_files.writable_process_scope():
+    entries = storage_control.ENABLED
+    wiring.setup_toy(Path(sys.argv[1]), patch)
+    patch.setattr(storage_control, "ENABLED", entries)
+    patch.setattr(local_store_short_body, "discover_runtime_processes", wiring.fence.discover_runtime_processes)
+    patch.setattr(nofollow_fs, "_exclusive_rename", lambda: None)
+    link = os.link
+    def publish(source, target, **kw):
+        link(source, target, **kw)
+        if target == sys.argv[2]:
+            os._exit(72)
+    patch.setattr(os, "link", publish)
+    wiring.main(["storage", "export-back", "--all", "--json"])
+""", str(owner.ctx.prefix), task.name], capture_output=True, text=True, timeout=150)
+    assert child.returncode == 72, (child.stdout[-600:], child.stderr[-600:])
+    temp, = [p for p in task.parent.glob(".export-*") if p.samefile(task)]
+    assert task.stat().st_nlink == 2 and task.read_bytes() == saved[0]
+    _export(owner)
+    assert not temp.exists() and task.stat().st_nlink == 1
+    assert (task.read_bytes(), member.read_bytes()) == saved

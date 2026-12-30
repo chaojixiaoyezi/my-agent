@@ -136,6 +136,25 @@ def matches(fd, output, previous=None):
         return False
 
 
+def check_pending_link(db, source, output, body):
+    """硬链接发布留下双名时，盘点只认本批已落盘的候选，清掉暂名仍由正式发布步骤负责。"""
+    mark, relative = source.watermark, output.relative
+    old = journal.read_intent(db, mark, 'file/' + journal.digest(relative))
+    plan = journal.read_mark(db, mark)
+    journal.need(old and old[0] == 'applied' and plan, 'RUN_SOURCE_UNREADABLE', mark.domain)
+    saved = old[1]
+    with directory(source, relative) as (fd, chain, verify):
+        base = '.export-' + journal.digest([plan, mark.token, relative, chain[-1]])
+        attempt = saved['attempt']
+        journal.need(saved['binding'] == journal.digest([asdict(output), chain, plan])
+                     and type(attempt) is int and 0 <= attempt <= legacy._EXPORT_TEMP_RETRY_COUNT,
+                     'WATERMARK_CHANGED', mark.domain)
+        item = legacy._File(relative, body, False, None, chain[-1], output.sha256)
+        candidate = legacy._Candidate(legacy._attempt_name(base, attempt), tuple(saved['stamp']), False, attempt)
+        legacy._verify_link(fd, item, candidate)
+        verify()
+
+
 def install_output(source, output, identity, *, content, check):
     """Ledger writes bracket each material effect; 419 retry policy never claims an unregistered temp."""
     mark = source.watermark
