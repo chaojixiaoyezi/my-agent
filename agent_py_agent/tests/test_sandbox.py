@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -90,7 +91,9 @@ def test_process_and_file_isolation(tmp_path) -> None:
         (argv[i + 1], argv[i + 2]) for i, flag in enumerate(argv) if flag == "--bind"
     }
     assert (str(home), str(home)) in binds
-    assert (str(home / ".sandbox-tmp"), "/tmp") in binds
+    source = _tmp_source(argv)
+    assert source.parent == home / "cache/.sandbox-tmp"
+    assert ("--ro-bind", str(source.parent), str(source.parent)) in zip(argv, argv[1:], argv[2:])
 
 
 def test_persona_files_are_readonly_inside_owner_shell(tmp_path) -> None:
@@ -810,29 +813,111 @@ def test_proc_mount_falls_back_to_empty_dir_when_procfs_probe_fails(tmp_path, mo
     assert "--unshare-pid" in argv
 
 
-# LLM: SANDBOX-01(2026-08-15 真机): 沙箱 /tmp 映射根必须落在任务 write_roots[0]
-# (任务 work 目录)而非 workspace(项目目录)——否则项目目录被污染且任务收口无从发布。
-# 函数用途: 验证有 write_roots 时 tmp 根在 write_roots[0]/.sandbox-tmp。
-def test_sandbox_tmp_root_uses_write_roots(tmp_path):
-    from agent_py_agent.agent.tooling.sandbox import SandboxSpec, build_bwrap_argv
+def _tmp_source(argv):
+    sources = [Path(argv[i + 1]) for i, flag in enumerate(argv)
+               if flag == "--bind" and argv[i + 2] == "/tmp"]
+    assert len(sources) == 1
+    return sources[0]
 
-    workspace = tmp_path / "project"
-    work_dir = tmp_path / "tasks" / "t1" / "work"
-    workspace.mkdir(parents=True)
-    work_dir.mkdir(parents=True)
-    spec = SandboxSpec(
-        workspace=workspace,
-        write_roots=[work_dir],
-        owner_home=tmp_path / "owner",
-        network_access=False,
-        bwrap_path="/usr/bin/bwrap",  # 本机无 bwrap，测试只验证 argv 构造
+
+@pytest.mark.parametrize("identity", ["providers/feishu/users/A", "local/main"])
+@pytest.mark.parametrize("linked_data", [False, True])
+@pytest.mark.parametrize("root_kind", ["work", "root"])
+def test_sandbox_tmp_root_uses_write_roots(tmp_path, identity, linked_data, root_kind):
+    from agent_py_agent.agent.agent_core.run_task_workspace_writer import (
+        _publish_sandbox_tmp_outputs,
     )
+
+    data = tmp_path / "data"
+    if linked_data:
+        actual = tmp_path / "volume"
+        actual.mkdir()
+        data.symlink_to(actual, target_is_directory=True)
+    home = data / "owners" / identity
+    task = home / "runs/2026-12-29/run"
+    work = task / "work" if root_kind == "work" else task
+    project = task / "work/project"
+    project.mkdir(parents=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    (work / ".sandbox-tmp").symlink_to(other, target_is_directory=True)
+    spec = SandboxSpec(owner_home=home, workspace=project, write_roots=(work,), bwrap_path="/fake/bwrap")
     argv = build_bwrap_argv(spec)
-    joined = " ".join(argv)
-    assert str(work_dir / ".sandbox-tmp") in joined
-    assert "/tmp" in joined
-    # 项目目录不应被当作 tmp 根
-    assert str(workspace / ".sandbox-tmp") not in joined
+    first = _tmp_source(argv)
+    assert first.samefile(task / "tmp/.sandbox-tmp" / root_kind)
+    assert not first.is_symlink()
+    assert not (project / ".sandbox-tmp").exists()
+    if root_kind == "root":
+        parent = first.parent.resolve()
+        triples = list(zip(argv, argv[1:], argv[2:]))
+        guard = triples.index(("--ro-bind", str(parent), str(parent)))
+        assert triples.index(("--bind", str(parent.parent), str(parent.parent))) < guard
+    (first / "saved.txt").write_text("上次命令")
+    second = _tmp_source(build_bwrap_argv(spec))
+    assert (second / "saved.txt").read_text() == "上次命令"
+    assert not list(other.iterdir())
+    assert (work / ".sandbox-tmp").is_symlink()
+    assert _publish_sandbox_tmp_outputs(task, "run") == ["saved.txt"]
+    assert (task / "output/.sandbox-tmp/saved.txt").read_text() == "上次命令"
+
+
+@pytest.mark.parametrize("scope", ["implicit", "empty", "explicit"])
+def test_sandbox_tmp_separates_shared_workspaces_and_owners(tmp_path, scope):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    other = tmp_path / "second"
+    other.mkdir()
+
+    def source(owner, work):
+        home = tmp_path / "owners" / owner
+        home.mkdir(parents=True, exist_ok=True)
+        roots = {"implicit": None, "empty": (), "explicit": (work,)}[scope]
+        spec = SandboxSpec(owner_home=home, workspace=work, write_roots=roots, bwrap_path="/fake/bwrap")
+        directory = _tmp_source(build_bwrap_argv(spec))
+        assert directory.is_relative_to(home / "cache")
+        return directory
+
+    first = source("local/main", shared)
+    (first / "local").touch()
+    for separate in (source("providers/feishu/users/A", shared), source("local/main", other)):
+        assert not separate.samefile(first)
+        assert not (separate / "local").exists()
+    assert (source("local/main", shared) / "local").is_file()
+    assert not list(shared.iterdir())
+
+
+@pytest.mark.parametrize("position", ["tmp", "tmp/.sandbox-tmp", "tmp/.sandbox-tmp/work"])
+def test_sandbox_tmp_refuses_links_inside_host_tree(tmp_path, position):
+    home = tmp_path / "owners/local/main"
+    task = home / "tasks/2026-12-29/test"
+    work = task / "work"
+    work.mkdir(parents=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    link = task / position
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(other, target_is_directory=True)
+    spec = SandboxSpec(owner_home=home, workspace=work, write_roots=(work,), bwrap_path="/fake/bwrap")
+    with pytest.raises(SandboxUnavailable, match="SANDBOX_TMP_UNAVAILABLE"):
+        build_bwrap_argv(spec)
+    assert not list(other.iterdir())
+
+
+def test_linux_commands_share_sandbox_tmp(tmp_path):
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("需要 Linux bwrap")
+    ready = probe_sandbox()
+    if not ready.ready:
+        pytest.skip(f"bwrap 未就绪：{ready.code}")
+    home = tmp_path / "owners/local/main"
+    work = home / "runs/2026-12-29/run/work"
+    work.mkdir(parents=True)
+    spec = SandboxSpec(owner_home=home, workspace=work, write_roots=(work,), bwrap_path=ready.bwrap_path)
+    for command in ("printf saved > /tmp/marker", "cat /tmp/marker"):
+        result = subprocess.run(wrap_shell_command(command, spec), check=True, capture_output=True, timeout=15)
+    assert result.stdout == b"saved"
 
 
 def test_allowlisted_directory_skips_missing_roots_without_raising(tmp_path) -> None:

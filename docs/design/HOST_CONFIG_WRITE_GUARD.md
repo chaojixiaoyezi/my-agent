@@ -89,6 +89,8 @@
 
 ### 2.2 命令类工具（沙箱只读覆盖）
 
+- Linux 用户隔离命令按首个授权写根选取持久 `/tmp`，没有写根时按工作目录区分。规范任务使用任务根下的 `tmp/.sandbox-tmp/`，其他工作区使用本人 `cache/.sandbox-tmp/` 下的路径摘要目录，分别沿用任务临时区和个人缓存的回收策略。个人目录起逐层拒绝链接。原路径的父目录若可写，挂成只读并固定可改名的上级，命令仍可写 `/tmp` 内的内容。
+- 任务收口按同一规则查找工作目录和任务根对应的临时区，缺失时仍可从旧任务的 `work/.sandbox-tmp` 和 `.sandbox-tmp` 发布到 `output/.sandbox-tmp`。新命令不挂回旧位置。Full Access、整根只读模式和 macOS 的挂载策略不变。
 - 入口：`run_command` 的前台和后台、`terminal_session`，都经 `shell._sandbox_exec` 进 `AttemptExecutionSandbox`。
 - **管理员 Full Access 下 `run_command` 也进沙箱**，走 `full_access` 档。这一档不加全局写拒绝，但支持精确的只读覆盖：macOS 用 Seatbelt 的 `deny file-write*`，Linux 用 bwrap 的 `--ro-bind`。
 - `host_sandbox_paths` 的只读声明并进 `protected_write_paths`，覆盖范围按模式分：

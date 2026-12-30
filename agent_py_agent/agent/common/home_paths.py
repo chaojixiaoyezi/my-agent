@@ -320,6 +320,17 @@ def owner_run_storage_key(identity: str) -> str:
     return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
 
 
+def sandbox_tmp_parts(work: Path, *, task: bool) -> tuple[str, ...]:
+    """任务内传相对任务根的位置，挂载和收口共用。任务外的共享工作区按绝对路径在本人缓存中分开。"""
+    if task and work == Path("work"):
+        key = "work"
+    elif task and work == Path("."):
+        key = "root"
+    else:
+        key = hashlib.sha256(os.fsencode(work)).hexdigest()
+    return ("tmp" if task else "cache", ".sandbox-tmp", key)
+
+
 def resolved_work_paths(owner_home: str | Path, task_path: str | Path) -> tuple[Path, Path]:
     """发布和回收也用这里，须现查。完整目录已证实无链接时，其祖先无需另查。"""
     owner, path = Path(owner_home).expanduser(), Path(task_path).expanduser()

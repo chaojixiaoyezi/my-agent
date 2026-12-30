@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..common import step_looks
-from ..common.home_paths import owner_run_storage_key
+from ..common.home_paths import owner_run_storage_key, sandbox_tmp_parts
 from ..common.nofollow_fs import (
     NoFollowPathError,
     _openat_directory,
@@ -177,7 +177,7 @@ def finish_run_task_workspace_if_needed(agent, params: object, result: object) -
         if finished is None:
             return ""
         _register_finished_run_task_ref(agent, params, finished, finish_request)
-        # SANDBOX-01(2026-08-15 真机): 沙箱 /tmp 映射在任务 work/.sandbox-tmp,
+        # 沙箱 /tmp 随任务保留，
         # 收口时必须发布到任务交付目录, 否则模型视角完成、用户视角产物消失。
         _publish_sandbox_tmp_outputs(finished.root, finish_request.run_id)
         return str(finished.root)
@@ -229,11 +229,14 @@ _PUBLISH_CHUNK_BYTES = 1024 * 1024
 _PRIVATE_CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 
 
-# LLM: 主位置 work/.sandbox-tmp 任一段真实不存在才回落任务根 .sandbox-tmp（working_dir 未指定时的沙箱 tmp 根）；
+# LLM: 先找宿主临时区，缺失时仍按原顺序读取旧任务的两个位置；
 #   任一段是链接或非目录属于不安全，NoFollowPathError 交调用方整体拒绝，不回落。
-# 函数用途: 按原两处布局打开沙箱临时区目录描述符，返回描述符与相对任务根的段。
+# 函数用途: 打开沙箱临时区目录描述符，返回描述符与相对任务根的段。
 def _open_sandbox_tmp_source(root_fd: int) -> tuple[int, tuple[str, ...]] | None:
-    for parts in (("work", _SANDBOX_TMP_DIR), (_SANDBOX_TMP_DIR,)):
+    for parts in (
+        sandbox_tmp_parts(Path("work"), task=True), sandbox_tmp_parts(Path("."), task=True),
+        ("work", _SANDBOX_TMP_DIR), (_SANDBOX_TMP_DIR,),
+    ):
         try:
             return _open_directory_chain(root_fd, parts, create=False), parts
         except FileNotFoundError:
