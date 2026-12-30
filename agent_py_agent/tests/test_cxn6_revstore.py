@@ -61,8 +61,6 @@ def _export(env):
     assert wiring.markers(env.root)[0] == "1"
 
 
-@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="未导回新展示"),
-                   reason="按日长输出没有导回 .3 和 1208 唯一会找的展示目录")
 def test_display_after_export(owner):
     _activate(owner)
     text = "调度报告原文\n" * 4096
@@ -281,8 +279,6 @@ def test_run_changed_before_retirement(owner, monkeypatch, preserve_metadata):
 
 
 @pytest.mark.parametrize("size", [45_000, 450_000])
-@pytest.mark.xfail(strict=True, raises=pytest.RaisesExc(AssertionError, match="枚举量随历史增长"),
-                   reason="1117 平铺展示目录每续一页都被 nsmallest 全部重新枚举")
 def test_legacy_display_page_cost(owner, monkeypatch, size):
     from contextlib import closing
 
