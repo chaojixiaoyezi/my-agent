@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 
@@ -207,6 +207,7 @@ def install_output(source, output, identity, *, content, check):
                 save('done', {})
             return saved['attempt']
 
+        placeholder = source.placeholders.get(output.relative)
         item = legacy._File(output.relative, body, False, None, parent, output.sha256)
         while True:
             check()
@@ -221,7 +222,10 @@ def install_output(source, output, identity, *, content, check):
                 legacy._finish_link(fd, item, candidate)
                 os.fsync(fd)
                 final = legacy._stat(fd, Path(output.relative).name)
-            if final is not None:
+            if placeholder is not None:
+                if final is None or not _same_leaf(placeholder, final):
+                    conflict()
+            elif final is not None:
                 if not matches(fd, output):
                     conflict()
                 os.fsync(fd)
@@ -271,10 +275,21 @@ def install_output(source, output, identity, *, content, check):
                 legacy._check_temp(fd, item, candidate, links=1)
             else:
                 legacy._require(_same_leaf(info, os.stat(temp, dir_fd=fd, follow_symlinks=False)), "TEMP_UNVERIFIED")
-            try:
-                publish_exclusive(temp, Path(output.relative).name, directory=fd)
-            except FileExistsError:
-                conflict()
+            from ..common.json_io import locked_json_path
+
+            path = source.root / output.relative
+            with locked_json_path(path, blocking=False) if placeholder is not None else nullcontext():
+                if placeholder is not None:
+                    check()
+                    verify()
+                    current = legacy._stat(fd, path.name)
+                    if current is None or not _same_leaf(placeholder, current):
+                        conflict()
+                    os.unlink(path.name, dir_fd=fd)
+                try:
+                    publish_exclusive(temp, path.name, directory=fd)
+                except FileExistsError:
+                    conflict()
             legacy._sync_directory(fd, verify)
             save('done', {})
         source.folders.push(publish)

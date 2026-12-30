@@ -201,6 +201,9 @@ def page(source, stage, cursor):
                     # 迟到写只放回任务，历史成员仍在包里。导回中断留下的原样副本沿用原计划。
                     row = _loose(source, key)
                     journal.need(row is not None, 'RUN_SOURCE_INCOMPLETE', name)
+                    if not row.content:
+                        source.placeholders[key] = row.stat
+                        return Page((output,), key)
                     current = Output(key, row.stat.st_size, hashlib.sha256(row.content).hexdigest(), row.stat.st_mtime_ns)
                     if current != output:
                         before = _object(source, key, journal.read_segment(store, key, revision)[0])

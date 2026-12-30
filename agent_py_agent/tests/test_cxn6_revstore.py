@@ -643,3 +643,26 @@ def test_staging_page_name_budget(owner, monkeypatch, count):
     print(count, reads)
     assert reads == [pack._STAGING_SWEEP_MAX_DIRS]
     assert len(listing(base)) == count
+
+
+@pytest.mark.parametrize("change", [False, True])
+def test_empty_task_placeholder_export(owner, monkeypatch, change):
+    from agent_py_agent.agent.user_space import fr_export
+
+    run, task, member, saved = _packed_monitor(owner)
+    task.touch(mode=0o600)
+    assert owner.store.tasks.load(run).status == "completed"
+    if change:
+        stage = fr_export._export_stage
+
+        def replace_before_install(source, index, stage_name, pages, fence):
+            if source.watermark.domain == "run_task" and any(row[3] for row in pages):
+                task.write_bytes(b"broken")
+            return stage(source, index, stage_name, pages, fence)
+
+        monkeypatch.setattr(fr_export, "_export_stage", replace_before_install)
+        assert wiring.main(["storage", "export-back", "--all", "--json"]) == 1
+        assert task.read_bytes() == b"broken"
+        return
+    _export(owner)
+    assert (task.read_bytes(), member.read_bytes()) == saved

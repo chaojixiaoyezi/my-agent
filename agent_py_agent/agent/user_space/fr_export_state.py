@@ -132,6 +132,12 @@ class Source:
     locations: dict = field(default_factory=dict, compare=False, repr=False)
     folders: ExitStack | None = None
     parts: dict = field(default_factory=dict, compare=False, repr=False)
+    placeholders: dict = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def capacity_plan(self):
+        # 零字节占位只约束本轮停服前后的盘点，发布完成或中断后仍使用相同的持久导回计划。
+        return self.plan, {key: file_stamp(info) for key, info in self.placeholders.items()}
 
 
 def require_supported_pack_files(root):
