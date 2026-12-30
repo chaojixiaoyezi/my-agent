@@ -25,8 +25,6 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_archive.agent_run_workspace import (
     _write_final_report,
     ensure_agent_run_workspace,
-    read_agent_run_bytes_nofollow,
-    write_agent_run_text_nofollow,
 )
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents.manager import (
@@ -429,6 +427,11 @@ def test_f1_debrief_link_refused_and_work_log_kept(
 def test_f2_explicit_owner_home_blocks_cross_owner_and_gateway_config(
     tmp_path: Path, home_rel: str
 ) -> None:
+    from agent_py_agent.agent.memory_archive.agent_run_workspace import (
+        read_agent_run_bytes_nofollow,
+        write_agent_run_text_nofollow,
+    )
+
     data_root, person, other = _two_homes(tmp_path, home_rel)
     other_soul = other / "SOUL.md"
     other_soul.write_text("other-soul\n", encoding="utf-8")
@@ -481,6 +484,11 @@ def test_f2_explicit_owner_home_blocks_cross_owner_and_gateway_config(
 def test_f3_intra_home_link_to_home_blocks_protected_host_and_h2_files(
     tmp_path: Path, home_rel: str
 ) -> None:
+    from agent_py_agent.agent.memory_archive.agent_run_workspace import (
+        read_agent_run_bytes_nofollow,
+        write_agent_run_text_nofollow,
+    )
+
     _data_root, person, _other = _two_homes(tmp_path, home_rel)
     perm = person / "permissions.json"
     perm.write_text('{"role":"user"}\n', encoding="utf-8")
