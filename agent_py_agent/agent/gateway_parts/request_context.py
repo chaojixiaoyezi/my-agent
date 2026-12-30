@@ -1719,6 +1719,35 @@ def revalidated_request_workspace(agent, request: dict, *, thread=None):
     )
 
 
+def _same_moved_workspace(inputs, record, thread):
+    """只在新受理与原线程路径不同时，逐根核对上次受理身份和原路径现在的落点。"""
+    from ..common.opaque_id import is_opaque_id
+    from ..tooling.registry_workspace import read_workspace_ref
+    from .input_delivery_service import read_gateway_input_receipt
+    from .paths import gateway_paths
+    from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY, revalidate_gateway_workspace_receipt
+
+    prior = thread.last_user_request_id
+    if (not thread.cwd or not inputs.request_id or prior == inputs.request_id
+            or request_binding.gateway_request_is_active_turn_recovery(inputs.request, inputs.request_id)
+            or not is_opaque_id(prior, kind="request_id") or not thread.owner_id
+            or thread.owner_id != inputs.request.get("owner_id") or thread.owner_id != inputs.agent.home_paths.owner_id):
+        return False
+    saved = read_gateway_input_receipt(gateway_paths(inputs.agent), prior, snapshot_only=True)
+    if saved is None or saved.prepared_request.get("owner_id") != thread.owner_id:
+        return False
+    old = saved.prepared_request.get(GATEWAY_WORKSPACE_RECEIPT_KEY)
+    roots = list(thread.runtime_workspace_roots or (thread.cwd,))
+    if not isinstance(old, dict) or old.get("workspace_path") != thread.cwd or old.get("workspace_roots") != roots:
+        return False
+    previous = read_workspace_ref(old.get("workspace_ref"))
+    if (previous is None or previous.roots != tuple(dict.fromkeys(map(Path, (thread.cwd, *roots))))
+            or previous.root_identities != read_workspace_ref(record["workspace_ref"]).root_identities):
+        return False
+    revalidate_gateway_workspace_receipt(inputs.agent, record, request={"workspace": {"cwd": thread.cwd, "roots": roots}})
+    return True
+
+
 # LLM: 与控制入口共用workspace_scope；真实用户request在等待车道前记活动（不用等的随用户消息一起记），同request重复加载不增代，
 #   后台原文不走此入口。
 # 函数用途: 校验普通请求的执行目录并读取或绑定 canonical 会话线程。
@@ -1740,8 +1769,10 @@ def _load_gateway_thread(
         cwd, runtime_workspace_roots = receipt["workspace_path"], tuple(receipt["workspace_roots"])
         validate = {"validate": partial(require_gateway_workspace_thread, receipt)}
         allow_initial_workspace = MANAGED_BUSINESS_INGRESS_KEY not in inputs.request
+        confirm_move = partial(_same_moved_workspace, inputs, receipt) if allow_initial_workspace else None
         validate_existing = {"validate_existing": partial(
-            require_gateway_workspace_thread, receipt, allow_metadata_unbound=allow_initial_workspace)}
+            require_gateway_workspace_thread, receipt, allow_metadata_unbound=allow_initial_workspace,
+            confirm_move=confirm_move)}
     explicit_tid = str(spec.get("thread_id") or "").strip()
     if explicit_tid:
         thread, error = store.threads.load_report(explicit_tid)
@@ -1752,6 +1783,13 @@ def _load_gateway_thread(
                 thread.thread_id, cwd=cwd, roots=runtime_workspace_roots,
                 validate=validate_existing["validate_existing"],
             )
+        elif allow_initial_workspace and (thread.cwd != cwd
+                                          or (thread.runtime_workspace_roots or (thread.cwd,)) != runtime_workspace_roots):
+            def follow_move(latest):
+                require_gateway_workspace_thread(receipt, latest, confirm_move=confirm_move)
+                return replace(latest, cwd=cwd, workspace_root=cwd, runtime_workspace_roots=runtime_workspace_roots)
+
+            thread = store.threads.update_atomic(thread.thread_id, follow_move)
         if validate:
             validate["validate"](thread)
         thread = store.threads.adopt_verbose_default(thread, initial_verbose_settings(

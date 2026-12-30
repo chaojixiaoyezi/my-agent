@@ -1,4 +1,4 @@
-"""服务路径复现。用 --runxfail 查看原始失败，修复时移除相应的严格预期失败标记。"""
+"""验证停服导回、部署链接、调度目录重建和同一项目搬迁后的服务行为。"""
 
 import json
 import subprocess
@@ -255,8 +255,8 @@ def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel
     assert publish(service, 1016) == [third["job_id"]]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="项目原地留链接后，旧会话拒绝同一目录上的下一次新受理")
-def test_tui_next_turn_after_project_move(tmp_path):
+@pytest.fixture
+def project_gateway(tmp_path):
     from dataclasses import replace
 
     from agent_py_agent.agent.gateway_parts import (
@@ -275,17 +275,18 @@ def test_tui_next_turn_after_project_move(tmp_path):
     from agent_py_agent.tests.test_steer_delivery_recovery import _free_port, _gateway_agent
 
     agent, paths = _gateway_agent(tmp_path)
-    project, moved = tmp_path / "project", tmp_path / "moved"
+    project = tmp_path / "project"
     project.mkdir()
+    roots = [project]
     port = _free_port()
     client = GatewayChatClientAgent(SimpleNamespace(), replace(agent.config, gateway_port=port),
-                                    project, [project], agent.home_paths)
+                                    project, roots, agent.home_paths)
     server = GatewayHTTPServer(port, paths, params=GatewayHTTPServerParams(
         agent=agent, auth_middleware=_build_gateway_auth_middleware(agent.config)))
 
     def ask(session, prompt):
         params = GatewayAskParams(prompt=prompt, chat_session_id=session, save=False,
-                                  workspace_root=str(project), workspace_roots=[str(project)])
+                                  workspace_root=str(project), workspace_roots=list(map(str, roots)))
         _, queued, response = submit_gateway_ask(
             paths, params=params, submit_request=lambda body: client.post_gateway_json("/ask", body, timeout=5))
         ref = read_json_file(queued)[GATEWAY_WORKSPACE_RECEIPT_KEY]["workspace_ref"]
@@ -294,13 +295,133 @@ def test_tui_next_turn_after_project_move(tmp_path):
 
     server.start()
     try:
-        before, first = ask("original", "检查项目")
-        project.rename(moved)
-        project.symlink_to(moved, target_is_directory=True)
-        after, second = ask("original", "接着检查")
-        comparison, other = ask("fresh", "检查新位置")
+        yield agent, project, client, ask
     finally:
         server.stop()
+
+
+@pytest.mark.parametrize("extra_root", [False, True])
+def test_tui_next_turn_after_project_move(tmp_path, project_gateway, extra_root):
+    agent, project, client, ask = project_gateway
+    roots = client.workspace_roots
+    moved = tmp_path / "moved"
+    if extra_root:
+        second_root, unrelated = tmp_path / "assets", tmp_path / "unrelated"
+        second_root.mkdir()
+        unrelated.mkdir()
+        roots.append(second_root)
+    before, first = ask("original", "检查项目")
+    original, = agent.conversation_store.threads.list()
+    project.rename(moved)
+    project.symlink_to(moved, target_is_directory=True)
+    if extra_root:
+        assets = second_root.rename(tmp_path / "moved-assets")
+        second_root.symlink_to(unrelated, target_is_directory=True)
+        changed, refused = ask("original", "检查附加目录")
+        assert changed != before and refused["error_code"] == "GATEWAY_WORKSPACE_INVALID"
+        assert agent.conversation_store.threads.require(original.thread_id).cwd == original.cwd
+        second_root.unlink()
+        second_root.symlink_to(assets, target_is_directory=True)
+    after, second = ask("original", "接着检查")
+    continued, = agent.conversation_store.threads.list()
+    comparison, other = ask("fresh", "检查新位置")
     if not first["ok"] or not other["ok"] or before != after or before != comparison:
         pytest.fail("对照会话未成功或目录身份已变")
     assert second["ok"], (second.get("error_code"), second.get("error"))
+    assert continued.thread_id == original.thread_id and continued.cwd == str(moved)
+    assert continued.runtime_workspace_roots == tuple(str(root.resolve()) for root in roots)
+
+
+def test_explicit_thread_only_follows_a_new_acceptance(tmp_path, project_gateway):
+    from agent_py_agent.agent.gateway_parts.request_context import (
+        GatewayConversationLoadRequest,
+        _load_gateway_thread,
+    )
+    from agent_py_agent.agent.gateway_parts.workspace_scope import (
+        GATEWAY_WORKSPACE_RECEIPT_KEY,
+        GatewayWorkspaceScopeError,
+        prepare_gateway_workspace_receipt,
+    )
+
+    agent, project, _, ask = project_gateway
+    _, first = ask("explicit", "检查项目")
+    assert first["ok"]
+    store = agent.conversation_store
+    original, = store.threads.list()
+    moved = project.rename(tmp_path / "moved")
+    project.symlink_to(moved, target_is_directory=True)
+    spec = {"thread_id": original.thread_id}
+    request = {"owner_id": original.owner_id, "conversation": spec, "workspace": {"cwd": str(project)}}
+    request[GATEWAY_WORKSPACE_RECEIPT_KEY] = prepare_gateway_workspace_receipt(agent, request)
+
+    def load(payload):
+        inputs = GatewayConversationLoadRequest(agent, payload, "explicit-next", "接着检查")
+        return _load_gateway_thread(inputs, store, spec)
+
+    with pytest.raises(GatewayWorkspaceScopeError):
+        load(dict(request, priority="recovery", requeued_at=time.time()))
+    assert store.threads.require(original.thread_id) == original
+    continued, error = load(request)
+    assert error is None and continued.thread_id == original.thread_id
+    assert (continued.cwd, continued.runtime_workspace_roots) == (str(moved), (str(moved),))
+
+
+def test_moved_project_keeps_controls_on_the_right_turn(tmp_path, project_gateway, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
+    from agent_py_agent.agent.conversation.control_commands import parse_conversation_command
+    from agent_py_agent.cli.chat_parts.control_runtime import (
+        ChatControlExecution,
+        ChatControlState,
+        execute_chat_control,
+    )
+
+    agent, project, client, ask = project_gateway
+    session = "move-and-stop"
+    _, first = ask(session, "检查旧位置")
+    assert first["ok"]
+    original, = agent.conversation_store.threads.list()
+    moved = project.rename(tmp_path / "continued")
+    project.symlink_to(moved, target_is_directory=True)
+    entered, release = Event(), Event()
+
+    def control(raw, message_id, target=None):
+        request_id = target["turn_id"] if target else ""
+        state = ChatControlState(bool(target), 0, "", 0, session, request_id, expected_execution=target)
+        return execute_chat_control(ChatControlExecution(client, True, state, tui_streaming=True),
+                                    parse_conversation_command(raw), message_id=message_id)
+
+    # 只替换模型。搬迁后在同一轮生成期间通过真实客户端插话和停止。
+    def generate(_backend, prompt, **options):
+        entered.set()
+        assert release.wait(75)
+        return ModelResponse(text="本轮已停止", backend="echo")
+
+    with monkeypatch.context() as provider, ThreadPoolExecutor(max_workers=1) as worker:
+        provider.setattr(EchoBackend, "generate", generate)
+        active = worker.submit(ask, session, "沿用搬迁后的项目")
+        active.add_done_callback(lambda _: entered.set())
+        try:
+            assert entered.wait(120)
+            if active.done():
+                pytest.fail(f"插话前请求已结束，错误码 {active.result()[1].get('error_code')}")
+            target = client.request_background_notices(session, after=0)["execution_target"]
+            steer = control("/btw 小结一下", "move-steer", target)
+            stopped = control("/stop", "move-stop", target)
+        finally:
+            release.set()
+        _, interrupted = active.result(timeout=75)
+    assert interrupted["status"] == "interrupted", interrupted.get("error_code")
+    assert steer.ok and steer.guidance_dedupe_key and stopped.ok
+    assert steer.request_id == interrupted["id"] == target["turn_id"]
+    assert not client.request_background_notices(session, after=0).get("execution_target")
+    reset = control("/new", "move-new")
+    assert reset.ok and reset.details["predecessor_thread_id"] == original.thread_id
+    _, result = ask(session, "检查下一轮")
+    assert result["ok"] and result["id"] != steer.request_id
+    current = agent.conversation_store.threads.resolve(
+        channel="chat", channel_user_id="local-agent", channel_conversation_id=session)
+    assert current.thread_id == reset.details["thread_id"] != original.thread_id
+    assert current.cwd == str(moved) and current.last_user_request_id == result["id"]

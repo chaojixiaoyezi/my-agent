@@ -146,7 +146,7 @@ def prepare_gateway_workspace_receipt(
 
 
 def require_gateway_workspace_thread(record: dict[str, object], thread: object, *,
-                                     allow_metadata_unbound: bool = False) -> None:
+                                     allow_metadata_unbound: bool = False, confirm_move=None) -> None:
     """在调用方持有线程原锁时核对当前 cwd 和根，不读写线程文件。"""
     if allow_metadata_unbound:
         from ..conversation.store_threads import metadata_workspace_is_unbound
@@ -158,6 +158,8 @@ def require_gateway_workspace_thread(record: dict[str, object], thread: object, 
     # 旧线程空根的原执行语义是以已记录 cwd 为唯一根。
     if (cwd != record["workspace_path"] or not isinstance(roots, (tuple, list))
             or list(roots or (cwd,)) != record["workspace_roots"]):
+        if confirm_move is not None and confirm_move(thread):
+            return
         raise GatewayWorkspaceScopeError("线程工作目录已变化或与请求声明不一致")
 
 
