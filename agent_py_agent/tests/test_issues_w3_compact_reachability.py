@@ -486,7 +486,7 @@ def test_positive_retirement_cleans_side_tree_even_when_ledger_directory_is_miss
     ) == {'legacy': True}
     before_migration = maintain_compact_reachability_lane(request_for(home, now=now))
     assert not before_migration['complete'] and before_migration['deleted_items'] == 0
-    assert target.exists() and (root / "conversations/retired-legacy.jsonl.lock").exists()
+    assert target.exists() and not (root / "conversations").exists()
     # 先由封段迁移核验并保留旧原件，冷静期到期后才可完成退休回收。
     first = _evidence_slices_until_complete(root, now=now)
     assert first['packed'] == 1 and first['unlinked'] == 0 and target.is_file()
@@ -500,7 +500,7 @@ def test_positive_retirement_cleans_side_tree_even_when_ledger_directory_is_miss
             break
         cursor = result["cursor"]
     assert result["complete"] and retired_segment_path(root, "retired-legacy") is None
-    assert (root / "conversations/retired-legacy.jsonl.lock").exists()
+    assert not (root / "conversations/retired-legacy.jsonl.lock").exists()
 
 
 @pytest.mark.parametrize("state", ["waiting", "unknown"])

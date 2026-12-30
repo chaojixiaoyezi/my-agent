@@ -842,7 +842,7 @@ TUI 稳定窗口换代时，块缓存按原版本键淘汰，所有宽度/普通
 用户明确长期容量目标，并将本轮验收收敛为本机既有历史上的十TUI单轮实测、资源增量相乘估算；不把外推称作五千用户实压。LLM算力不纳入，但后台常驻、历史增长及停止回落须实测。模型/用例/停止边界见[本机实测](docs/tasks/R8_LOCAL_TUI_TEST.md)。
 
 - [发现、空闲核对及进度](docs/design/R8_DISCOVERY_AND_PROGRESS.md)：owner目录分片排序、孤立claim有界核对、日志游标签名派生、真实模型等待展示心跳。
-- [Compact历史存储](docs/design/R8_COMPACT_HISTORY.md)：事务内容仓与引用队列、提交链pin恢复、跨进程持久地址投影；必要历史仍保留，不能将页复用冒充磁盘释放。
+- [Compact历史存储](docs/design/R8_COMPACT_HISTORY.md)：事务内容仓与引用队列、提交链pin恢复、进程内有界行地址索引；必要历史仍保留，不能将页复用冒充磁盘释放。
 - [线程与候选账本](docs/design/R8_RECORD_LEDGERS.md)：128项历史页、活动集合与精确成员索引，候选当前根增量写及原quota/回滚边界。
 - [旧账维护续作](docs/design/R8_LEDGER_GC.md)：初始归档、链接自愈与退休共用既有owner维护通道；原生目录位置和任务历史页保存续点，稳定锁不随归档迁移。
 - [SQLite恢复与退役](docs/design/R8_RECOVERY_RETENTION.md)：四文件保全、完整候选验证、输入引用与已终态来源清理、后台日志退出证明。

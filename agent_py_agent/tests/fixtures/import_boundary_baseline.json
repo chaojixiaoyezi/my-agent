@@ -389,7 +389,6 @@
       "agent_py_agent.agent.conversation.bot_sessions",
       "agent_py_agent.agent.conversation.bot_tool_policy",
       "agent_py_agent.agent.conversation.capability_selection_state",
-      "agent_py_agent.agent.conversation.checkpoint_offset_store",
       "agent_py_agent.agent.conversation.claim_execution_binding",
       "agent_py_agent.agent.conversation.compact",
       "agent_py_agent.agent.conversation.compact_carry",

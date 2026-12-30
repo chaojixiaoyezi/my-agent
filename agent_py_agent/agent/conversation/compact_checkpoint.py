@@ -399,9 +399,8 @@ def _append_checkpoint(agent, row: dict[str, object]) -> str:
         _seal_torn_ledger_tail(path)
         append_private_jsonl_records_unlocked(path, [row], sort_keys=True)
         _maintain_active_checkpoints(root, row['thread_id'], path)
-        # 持久地址只在原追加写门内发表；普通来源读取不得出生/修复SQLite。
-        # 与head读取同一域校验器发表：投影身份一致，每次加载按ID寻址，不再全量重扫并重核热账本摘要。
-        with checkpoint_row_lookup(path, validator=_validate_hot_checkpoint_row, publish_projection=True):
+        # 轮转后仍在追加锁内严格校验热账本，供后续读头复用。
+        with checkpoint_row_lookup(path, validator=_validate_hot_checkpoint_row):
             pass
     return row["checkpoint_id"]
 

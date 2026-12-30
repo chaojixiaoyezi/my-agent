@@ -1068,7 +1068,7 @@ scripts/
 agent_py_agent/
 `-- agent/
     |-- conversation/
-    |   |-- compact_reachability.py       # W3 从存活线程、检查点与待归档根计算 compact 证据树可达集与宽限期清扫
+    |   |-- compact_reachability.py       # W3 核对证据树可达集，按宽限期回收孤儿，沿原目录页退役旧检查点行地址库
     |   |-- hamt_reachability.py          # W3 从存活会话根追踪 HAMT 持久化节点/载荷可达集并清扫孤儿块
     |   |-- transcript_index_gc.py        # W3 清理指向已删除会话或孤儿偏移量的转录二级索引条目
     |   |-- store_ledger_retention.py     # W4 已处理唤醒回执、归档记录与退役线程 guidance 账本的有界留存清理
@@ -1682,7 +1682,7 @@ agent_py_agent/
 - `gateway_parts/http_body_readiness.py` 只预读有界传输前缀，保留原套接字与 HTTP 处理器；详见 `R8_HTTP_BODY_READINESS.md`。
 
 - `docs/tasks/R8_AUDIT_FOLLOWUPS.md`：14项功能、历史失败、最终验收与交付的统一状态入口。
-- `conversation/immutable_node_store.py`、`checkpoint_offset_store.py`、`task_history.py`：历史节点共享与回收、冷读定位和任务分页。
+- `conversation/immutable_node_store.py`、`task_history.py`：历史节点共享与回收、任务分页。
 - `conversation/usage_sources.py`、`usage_source_maintenance.py`、`user_space/directory_paging.py`：来源时间索引与可续作后台维护，读口不迁移。
 - `conversation/ledger_gc.py`：旧账归档和链接自愈的有界片，续点归原 owner maintenance 通道。
 - `io/sqlite_recovery.py`、`io/bounded_process_log.py`：原件保全与代次恢复、真实进程输出的容量及退出证明。
@@ -2256,7 +2256,6 @@ agent_py_agent/tests/
 |-- agent_py_agent/tests/test_r8_model_activity_cost.py # 流 chunk 活动明细与累计统计的差分及并发验证。
 |-- agent_py_agent/tests/test_r8_fts_cold_discovery.py # 无热提示的旧库发现、首片预算和多owner公平性。
 |-- agent_py_agent/agent/agent_core/orchestration/background/log_retention.py # 派工日志随实际进程退出留存；未知执行体和未收口业务证据永不按年龄删除。
-|-- agent_py_agent/agent/conversation/checkpoint_offset_store.py # 检查点物理行地址的可重建投影；只封存已完成严格扫描的固定源水位。
 |-- agent_py_agent/agent/conversation/claim_activity_projection.py # 只读分片核对当前 claim 目录；未完成或变化中的扫描不能签发空闲事实。
 |-- agent_py_agent/agent/conversation/compact_index_lifecycle.py # Compact 节点仓的提交 pin、可续迁移与有界回收；不以时间猜测提交链。
 |-- agent_py_agent/agent/conversation/compact_progress_pulse.py # 摘要等待展示心跳：复用共享调度器，只重报真实覆盖数，不签发完成事实。
@@ -5549,7 +5548,7 @@ docs/
 
 - `agent_py_agent/tests/test_model_selection_isolation.py`：复用原Gateway、线程CAS、模型目录与校准入口验证并发隔离和窗口变化；仅HTTP与决策回复为替身。
 
-- `agent_py_agent/agent/conversation/compact_checkpoint_scan.py`：固定单次账本描述符及EOF，完整解析后按行地址/hash读取已提交候选，内存索引随作用域释放。
+- `agent_py_agent/agent/conversation/compact_checkpoint_scan.py`：固定单次账本描述符及EOF，完整解析后按行地址/hash读取已提交候选，进程内只留有界地址窗口。
 - `agent_py_agent/tests/test_compact_checkpoint_stream.py`：对照原检查点读取峰值并验证坏orphan、重复ID、Unicode/末行、晚追加、改写和异常关闭。
 
 - `agent_py_agent/tests/test_native_history_projection_memory.py`：单次隔离复制与完整Compact投影内存对照、不同调用及匿名重复输出隔离、原生往返与孤儿修补保真。

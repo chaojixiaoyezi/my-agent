@@ -482,12 +482,7 @@ def test_waiting_retirement_closes_compact_pass(compact_case):
 
     stores = [ImmutableNodeStore(home.owner_compact_dir, ("evidence", tid, namespace))
               for tid in (case.thread_id, live.thread_id) for namespace in ("indexes", "timeline")]
-    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
-
     node_facts, mutable_files = {}, set()
-    for tid in (case.thread_id, live.thread_id):
-        projection = CheckpointOffsetStore(home.owner_compact_dir / "conversations" / (tid + ".jsonl")).path
-        mutable_files.update(projection.with_name(projection.name + suffix) for suffix in ("", "-wal", "-shm"))
     for store in stores:
         if store.exists():
             with store.connection() as conn:

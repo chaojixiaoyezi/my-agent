@@ -2,23 +2,34 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
+import struct
+import sys
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..common.json_io import locked_json_path, read_json_object_report
-from ..common.nofollow_fs import open_directory_beneath
+from ..common.json_io import (
+    _descriptor_matches_lock_path,
+    locked_json_path,
+    read_json_object_report,
+)
+from ..common.nofollow_fs import _openat_file, _tightened_lock, open_directory_beneath
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..memory_store.retired_thread_journal import (
     RetiredThreadPage,
     iter_retired_threads,
     retired_thread_state,
 )
+from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
 from ..user_space.storage_lanes import (
     StorageLaneRequest,
     lane_cycle_generation,
@@ -243,6 +254,43 @@ def _sweep_spaces(work, root, tid, marks, *, preview):
     return "complete"
 
 
+@contextmanager
+def _ledger_write(request, ledger):
+    """只退本次补的空锁。排队写者拿到 flock 后仍会核对名字，旧锁不动。"""
+    lock = ledger.with_name(ledger.name + ".lock")
+    temporary = None
+
+    def open_at_parent():
+        nonlocal temporary
+        # flock 后发现换代会重开，只有最终那次排他新建才能授权摘锁。
+        temporary = None
+        with _Directory(lock.parent) as parent:
+            try:
+                return _tightened_lock(_openat_file(parent.fd, lock.name, os.O_RDWR, 0o600))
+            except FileNotFoundError:  # absent: 打开时无锁，按原权限排他新建
+                flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                try:
+                    temporary = os.open(lock.name, flags, 0o600, dir_fd=parent.fd)
+                except FileExistsError as exc:
+                    raise BlockingIOError(f"另一写者刚创建账本锁 {lock.name}") from exc
+                return temporary
+
+    def birth(open_lock):
+        return request.run_write(open_lock if os.name == "nt" else open_at_parent)
+
+    def retire():
+        with _Directory(lock.parent) as parent:
+            if not os.fstat(temporary).st_size and _descriptor_matches_lock_path(temporary, lock, directory_fd=parent.fd):
+                parent.unlink(lock.name)
+
+    with locked_json_path(ledger, blocking=False, birth_commit=birth):
+        try:
+            yield
+        finally:
+            if temporary is not None:
+                request.run_write(retire)
+
+
 # LLM: 锁出生前必须既有完整根又有到期叶；锁内重收根，不能用无锁观察授权删除。
 # 函数用途: 无变更零写门，有变更才在原账本锁下清扫活线程。
 def _live_thread(work, root, tid, thread):
@@ -260,21 +308,18 @@ def _live_thread(work, root, tid, thread):
 
         if not index_store_due(work, root, thread, stores):
             return True
-        ledger = root / 'conversations' / (tid + '.jsonl')
-        with locked_json_path(ledger, blocking=False, birth_commit=work.request.run_write):
-            current = _thread_record(work, tid)
-            if current is None:
-                raise OSError('thread record disappeared')
-            return maintain_index_store(work, root, current)
-    marks = _collect_roots(work, root, thread)
-    stage = _sweep_spaces(work, root, tid, marks, preview=True)
-    if stage != "ready":
-        return stage == "complete"
+    else:
+        marks = _collect_roots(work, root, thread)
+        stage = _sweep_spaces(work, root, tid, marks, preview=True)
+        if stage != "ready":
+            return stage == "complete"
     ledger = root / "conversations" / (tid + ".jsonl")
-    with locked_json_path(ledger, blocking=False, birth_commit=work.request.run_write):
+    with _ledger_write(work.request, ledger):
         current = _thread_record(work, tid)
         if current is None:
             raise OSError("thread record disappeared")
+        if indexed:
+            return maintain_index_store(work, root, current)
         marks = _collect_roots(work, root, current)
         return _sweep_spaces(work, root, tid, marks, preview=False) == "complete"
 
@@ -394,14 +439,143 @@ def _latest_retirement(work, row, next_offset, cursor):
 _LIVE_SOURCES = ("conversations", "evidence", "archive", "segments")
 
 
-def _live_candidate(root, source, name):
+# 损坏副本没有固定尾名，借原目录页逐个处理。中断后散落的旁件也由同一页接管。
+_OFFSET_SIDE = re.compile(
+    r"\.(.+\.jsonl)\.offsets\.sqlite3((?:-wal|-shm)?\.damaged-[0-9a-fA-F]{32}|-wal|-shm|\.generation\.lock)"
+)
+
+
+def _offset_file(directory, name):
+    try:
+        info = directory.stamp(name)
+    except FileNotFoundError:  # absent: 旧线程也可能从来没有建过这个派生文件
+        return None
+    if not _regular(info):
+        raise OSError(f"检查点偏移文件不是单链接普通文件: {name}")
+    return info
+
+
+def _exact_name(directory, name):
+    """不区分大小写的卷上，同一 inode 也可能来自别名。不能为查名字开关 SQLite 文件。"""
+    if sys.platform == "darwin":
+        # getattrlistat 只取 ATTR_CMN_NAME，FSOPT_NOFOLLOW。返回长度、相对偏移和含 NUL 的名字长度。
+        attrs = struct.pack("=HH5I", 5, 0, 1, 0, 0, 0, 0)
+        encoded = os.fsencode(name)
+        buf = ctypes.create_string_buffer(12 + len(encoded) + 4)
+        if ctypes.CDLL(None, use_errno=True).getattrlistat(directory.fd, encoded, attrs, buf, len(buf), 1):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), name)
+        offset, size = struct.unpack_from("=iI", buf, 4)
+        return buf[4 + offset:4 + offset + size] == encoded + b"\0"
+    if os.name == "nt":
+        return (directory.path / name).resolve(strict=True).name == name
+    from ..path_access_policy import NAME_ONLY, directory_real_path
+
+    if not NAME_ONLY:
+        return False
+    fd = os.open(name, NAME_ONLY | os.O_NOFOLLOW, dir_fd=directory.fd)
+    try:
+        return os.path.basename(directory_real_path(fd) or b"") == os.fsencode(name)
+    finally:
+        os.close(fd)
+
+
+def _unlink_offset(directory, name):
+    """首次 SQL 之前外部读者还没有字节锁，必须由同一次摘除排除已打开的句柄。"""
+    if sys.platform == "darwin":
+        # sys/fcntl.h 的 AT_NODELETEBUSY。不能先打开数据库探测，否则自己的描述符也会阻止摘除。
+        if ctypes.CDLL(None, use_errno=True).unlinkat(directory.fd, os.fsencode(name), 0x4000):
+            code = ctypes.get_errno()
+            if code == errno.EBUSY:
+                raise BlockingIOError(code, os.strerror(code), name)
+            raise OSError(code, os.strerror(code), name)
+    elif os.name != "nt" and name.endswith(".offsets.sqlite3"):
+        raise RuntimeDatabaseDeferred("physical_close_unconfirmed")
+    else:
+        # Windows 的 SQLite 句柄本身拒绝删除已打开的库。
+        directory.unlink(name)
+
+
+def _retire_offsets(work, directory, name):
+    """原账本来访只探一次主库，命中后在账本锁及原代次独占门内退役。"""
+    if name.endswith(".jsonl"):
+        ledger, extra = name, ""
+    elif match := _OFFSET_SIDE.fullmatch(name):
+        ledger, extra = match.groups()
+        if _offset_file(directory, ledger) is None or not _exact_name(directory, ledger):
+            return
+    else:
+        return
+    db = directory.path / ("." + ledger + ".offsets.sqlite3")
+    original = _offset_file(directory, db.name)
+    if original is None and not extra:
+        return
+    if original is not None and extra and ".damaged-" not in extra:
+        return  # 固定旁件随主库一起收，不从每个旁件重复进写门。
+    if original is not None and not _exact_name(directory, db.name):
+        return
+    lock = db.with_name(db.name + ".generation.lock")
+
+    def erase():
+        existing = _offset_file(directory, lock.name)
+        if existing is not None and extra != ".generation.lock" and not _exact_name(directory, lock.name):
+            return
+        retire_lock = existing is None
+        # EX 自带闲置连接排空。这里不签发恢复意图，否则忙库旁还会多出意图和锁。
+        with runtime_db_generation_guard(db, exclusive=True, create_intent=False) as fd:
+            try:
+                if (not _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd)
+                        or (original is None and _offset_file(directory, db.name) is not None)):
+                    work.skip("offset_database_changed")
+                    return
+                # 先摘主库，忙时整组原样保留。中断后的旁件仍由原目录页发现。
+                files = {db.name: original} if original is not None else {}
+                suffixes = ("-wal", "-shm") if original is not None else ()
+                if extra and extra != ".generation.lock":
+                    suffixes += (extra,)
+                for suffix in suffixes:
+                    leaf = db.name + suffix
+                    info = _offset_file(directory, leaf)
+                    if info is not None:
+                        files[leaf] = info
+                for leaf, info in files.items():
+                    if leaf != db.name and not _exact_name(directory, leaf):
+                        continue
+                    if directory.stamp(leaf) != info or (leaf == db.name and not _exact_name(directory, leaf)):
+                        work.skip("offset_database_changed")
+                        return
+                    _unlink_offset(directory, leaf)
+                    work.deleted += 1
+                    work.freed += info.st_size
+                retire_lock = retire_lock or original is not None or extra == ".generation.lock"
+            finally:
+                if (retire_lock and os.name != "nt" and _descriptor_matches_lock_path(fd, lock, directory_fd=directory.fd)
+                        and _exact_name(directory, lock.name)):
+                    directory.unlink(lock.name)
+                    if existing is not None:
+                        work.deleted += 1
+                        work.freed += existing.st_size
+
+    with _ledger_write(work.request, directory.path / ledger):
+        work.request.run_write(erase)
+
+
+def _live_candidate(work, root, source, name):
     """各来源按原优先级归并，已在前置来源发现的线程只做一次维护。"""
     if _LIVE_SOURCES[source] != 'segments':
         try:
             with _Directory(root / _LIVE_SOURCES[source]) as directory:
                 info = directory.stamp(name)
                 if source == 0:
-                    return name if name.endswith(".jsonl") and _regular(info) else None
+                    if _regular(info):
+                        try:
+                            _retire_offsets(work, directory, name)
+                        except (RuntimeDatabaseDeferred, BlockingIOError):  # keep: 记 offset_database_busy，留待原读者退出
+                            work.skip("offset_database_busy")
+                        except OSError:  # keep: 记 offset_database_unverifiable，未能核验或摘除的文件留到下一轮
+                            work.error("offset_database_unverifiable", "conversations/" + name)
+                        return name if name.endswith(".jsonl") else None
+                    return None
                 if not stat.S_ISDIR(info.st_mode):
                     return None
         except FileNotFoundError:
@@ -444,21 +618,12 @@ def _retired_tree_entries(path, depth=0):
         return
 
 
-# LLM: 同一写门内复核四态、所有会话根和候选 inode；不递归，不跟随叶链接。
-# 函数用途: 删除一个仍由退休证明覆盖的文件或空目录。
-def _delete_retired_entry(work, row, path, initial, directory, proof):
-    home = work.request.home
-    if (
-        work.exhausted()
-        or _journal_stamp(home) != proof
-        or retired_thread_state(home, row) != "purged"
-    ):
-        return False
-    if _thread_record(work, row["thread_id"]) is not None:
-        return False
-    evidence_root = Path(home.owner_compact_dir) / 'evidence'
-    if not directory and path.is_relative_to(evidence_root) and path.name.endswith('.json'):
-        return False
+class _PendingOffsets(BlockingIOError):
+    """只有 live 扫描能确认旧库排空并收走它，须保留账本和当前退休行。"""
+
+
+def _delete_retired_entry(work, path, initial, directory, *, ledger=None):
+    """退休写门已核台账与会话根，摘除前再核候选 inode。"""
     with _Directory(path.parent) as parent:
         try:
             current = parent.stamp(path.name)
@@ -476,9 +641,15 @@ def _delete_retired_entry(work, row, path, initial, directory, proof):
         else:
             if not _regular(current):
                 return False
+            if path == ledger:
+                # 主库先摘，中断后可能只剩旁件。仅在最终移除退休账本时复核，日常查看不探旁件。
+                for suffix in ("", "-wal", "-shm", ".generation.lock"):
+                    if os.name == "nt" and suffix == ".generation.lock":
+                        continue  # Windows 持锁期间无法摘锁，保留的锁锚不阻塞退休。
+                    leaf = "." + ledger.name + ".offsets.sqlite3" + suffix
+                    if _offset_file(parent, leaf) is not None and _exact_name(parent, leaf):
+                        raise _PendingOffsets(leaf)
             if path.name.startswith('.nodes.sqlite3') and not path.name.endswith('.lock'):
-                from ..runtime_db.recovery_guard import runtime_db_generation_guard
-
                 database = path.with_name('.nodes.sqlite3')
                 with runtime_db_generation_guard(database, exclusive=True):
                     parent.unlink(path.name)
@@ -502,80 +673,60 @@ def _packed_compact(work, tid, action):
         raise OSError("compact packed copies of a retired thread are unverifiable") from exc
 
 
-# LLM: 预算中断保留当前台账字节位置，下片重扫已变小的同一棵树；原锁叶永不删除。
-# 函数用途: 在原 compact ledger 锁下分批清除一个已清空回收站的退休线程旁树。
 def _purge_retired(work, root, row, proof):
+    """只剩锁锚或未封段的旧证据时不建锁。首项写入后沿用同一账本锁到本片结束。"""
     tid = row["thread_id"]
     if _thread_record(work, tid) is not None:
         return False
+    home = work.request.home
     ledger = root / "conversations" / (tid + ".jsonl")
-    packed = retired_segment_path(root, tid)
-    objects = packed is not None
-    for name in ("evidence", "archive"):
-        try:
-            _owner_path(work.request.home, root / name / tid)
-        except FileNotFoundError:
-            continue
-        objects = True
+
+    # 先核验全部元数据，异常叶不能授权同线程的任何删除。
+    metadata = []
     try:
-        with _Directory(_owner_path(work.request.home, ledger.parent)) as directory:
-            for name in (tid + ".jsonl", tid + ".meta.json", tid + ".jsonl.meta.json"):
+        with _Directory(ledger.parent) as parent:
+            for name in (tid + ".meta.json", tid + ".jsonl.meta.json", tid + ".jsonl"):
                 try:
-                    info = directory.stamp(name)
-                except FileNotFoundError:
+                    info = parent.stamp(name)
+                except FileNotFoundError:  # absent: 已清完的账本或元数据不触发写门
                     continue
                 if not _regular(info):
                     raise OSError("untrusted retired compact metadata")
-                objects = True
-    except FileNotFoundError:
-        pass  # best-effort: 无账本目录仍继续检查已确认存在的退休旁树。
-    # 打包副本只在散叶全部清完后才查 owner 状态，清除途中的每片不付这次读取。
-    packs = not objects and _packed_compact(work, tid, "present")
-    if not objects and not packs:
-        return True
-    # 不因一条过期台账就新建 conversations 目录或空锁。
-    try:
-        _owner_path(work.request.home, ledger.parent)
-    except FileNotFoundError:
-        has_tree = packed is not None or packs
-        for name in ("evidence", "archive"):
-            try:
-                _owner_path(work.request.home, root / name / tid)
-            except FileNotFoundError:
-                continue
-            has_tree = True
-        if not has_tree:
-            return True
+                metadata.append((ledger.parent / name, info))
+    except FileNotFoundError:  # absent: 没有账本目录时仍要检查旁树和打包副本
+        pass
 
-        def birth():
-            # 原目录已消失但退休旁树仍在时，只在正面证明仍成立的写门内恢复规范锁目录。
-            if (
-                _journal_stamp(work.request.home) != proof
-                or retired_thread_state(work.request.home, row) != "purged"
-                or _thread_record(work, tid) is not None
-            ):
-                return False
-            parts = ledger.parent.relative_to(work.request.home.owner_home_dir).parts
-            descriptor = open_directory_beneath(
-                work.request.home.owner_home_dir, parts, create=True
-            )
-            os.close(descriptor)
-            return True
+    def current():
+        return (_journal_stamp(home) == proof and retired_thread_state(home, row) == "purged"
+                and _thread_record(work, tid) is None)
 
-        if not work.request.run_write(birth):
+    def birth():
+        if not current():
             return False
-    with locked_json_path(ledger, blocking=False, birth_commit=work.request.run_write):
+        parts = ledger.parent.relative_to(home.owner_home_dir).parts
+        os.close(open_directory_beneath(home.owner_home_dir, parts, create=True))
+        return True
+
+    with ExitStack() as held:
+        locked = False
+
+        def write(operation, *, final_batch=False):
+            nonlocal locked
+            if not locked:
+                try:
+                    _owner_path(home, ledger.parent)
+                except FileNotFoundError:
+                    # 旁树还在而账本目录已消失时，须先在写门内重新证明退休。
+                    if not work.request.run_write(birth):
+                        return False
+                held.enter_context(_ledger_write(work.request, ledger))
+                locked = True
+            # 在复核之前判断本片是否还能开工，不能因复核本身耗时放弃已准入的单项。
+            return work.request.run_write(lambda: (final_batch or not work.exhausted()) and current() and operation())
+
+        packed = retired_segment_path(root, tid)
         while packed is not None:
-            if work.exhausted():
-                return False
-
-            def erase_packed():
-                if (_journal_stamp(work.request.home) != proof or retired_thread_state(work.request.home, row) != 'purged'
-                        or _thread_record(work, tid) is not None):
-                    return False
-                return purge_retired_segment_path(root, tid, packed)
-
-            if not work.request.run_write(erase_packed):
+            if work.exhausted() or not write(lambda: purge_retired_segment_path(root, tid, packed)):
                 return False
             work.items += 1
             work.deleted += 1
@@ -583,44 +734,26 @@ def _purge_retired(work, root, row, proof):
         for name in ("evidence", "archive"):
             path = root / name / tid
             try:
-                _owner_path(work.request.home, path)
-            except FileNotFoundError:
+                _owner_path(home, path)
+            except FileNotFoundError:  # absent: 退休线程可能没有这类旁树
                 continue
             for target, info, directory in _retired_tree_entries(path):
-                if work.exhausted():
+                if work.exhausted() or (name == "evidence" and not directory and target.name.endswith(".json")):
                     return False
-                if not work.request.run_write(
-                    lambda: _delete_retired_entry(work, row, target, info, directory, proof)
-                ):
+                if not write(lambda: _delete_retired_entry(work, target, info, directory)):
                     return False
                 work.items += 1
-        for name in (tid + ".meta.json", tid + ".jsonl.meta.json", tid + ".jsonl"):
-            with _Directory(ledger.parent) as parent:
-                try:
-                    info = parent.stamp(name)
-                except FileNotFoundError:
-                    continue
-            if work.exhausted() or not _regular(info):
-                return False
-            target = ledger.parent / name
-            if not work.request.run_write(
-                lambda: _delete_retired_entry(work, row, target, info, False, proof)
-            ):
+        for target, info in metadata:
+            if work.exhausted() or not write(lambda: _delete_retired_entry(work, target, info, False, ledger=ledger)):
                 return False
             work.items += 1
 
         def erase_compact_packs():
-            # 散叶清完后，在同一台账证明下撤本线程的打包定位并删除它的月分片；中断后下片因分片仍在而重入。
-            # 这一步有界（一个线程的定位与分片），不再看片预算，免得高负载下每片都在此前耗尽而永不收尾。
-            if (_journal_stamp(work.request.home) != proof or retired_thread_state(work.request.home, row) != 'purged'
-                    or _thread_record(work, tid) is not None):
-                return False
+            # 本线程的分片收尾仍沿用原有界批次，不会因片预算耗尽而永远无法收尾。
             work.deleted += _packed_compact(work, tid, "purge")
             return True
 
-        if not packs:
-            packs = _packed_compact(work, tid, "present")
-        if packs and not work.request.run_write(erase_compact_packs):
+        if _packed_compact(work, tid, "present") and not write(erase_compact_packs, final_batch=True):
             return False
     return True
 
@@ -678,6 +811,10 @@ def _retired_slice(work, root, cursor):
                 done = _purge_retired(work, root, row, proof)
                 if work.items == before and not work.exhausted():
                     work.items += 1
+            except _PendingOffsets:
+                work.skip("retired_offset_database_pending")
+                cursor.update(source=0, directory={})
+                return True, "retired_offset_database_pending"
             except BlockingIOError:
                 work.skip("lock_busy")
                 return False, "lock_busy"
@@ -742,7 +879,7 @@ def maintain_compact_reachability_lane(request: StorageLaneRequest) -> dict:
                         continue
                     work.items += visited
                     cursor["directory"] = resume
-                    name = _live_candidate(root, source, name) if name is not None else None
+                    name = _live_candidate(work, root, source, name) if name is not None else None
                     if name is None:
                         continue
                     cursor.update(after=name, thread_file=name)

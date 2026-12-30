@@ -1,11 +1,9 @@
 """R8：持久历史根、分叉、崩溃搬迁与冷启动定位的运行时回归。"""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
-import sqlite3
 import subprocess
 import sys
 import time
@@ -37,13 +35,6 @@ def _drive_compact_lane(case, *, predicate=lambda: True, cursor=None, **kwargs):
             return result
     raise AssertionError(f'bounded maintenance slices did not converge: {result}')
 
-
-def _legacy_offsets_db(path):
-    """451 起压缩和发布不再新建每线程 offsets 库；本文件验证的是既有旧库，先按旧写法建出库与代锁再发布。"""
-    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
-
-    with CheckpointOffsetStore(path).connection(write=True):
-        pass
 
 def test_ten_thousand_checkpoint_roots_use_constant_inodes_and_keep_branches(tmp_path):
     index = ImmutableJsonIndex(tmp_path, ('nodes',), durable_nodes=True)
@@ -94,22 +85,18 @@ def test_parent_edges_and_committed_pins_protect_shared_nodes_and_failed_candida
         assert not conn.execute('SELECT 1 FROM pins WHERE checkpoint="loser"').fetchone()
 
 
-def test_cold_offset_projection_survives_process_restart_and_window_eviction(tmp_path, monkeypatch):
+def test_scan_survives_process_restart_and_window_eviction(tmp_path, monkeypatch):
     path = tmp_path / 'checkpoints.jsonl'
     path.write_bytes(b''.join(json.dumps({'checkpoint_id': str(i), 'payload': 'x' * 64}).encode() + b'\n'
                               for i in range(5000)))
     monkeypatch.setattr(scan, '_MAX_CACHED_OFFSETS', 2)
-    _legacy_offsets_db(path)
-    with scan.checkpoint_row_lookup(path, publish_projection=True) as lookup:
+    with scan.checkpoint_row_lookup(path) as lookup:
         assert lookup('0')['checkpoint_id'] == '0'
     scan._CHECKPOINT_OFFSETS.clear()
     code = '''
 import sys
 from pathlib import Path
 from agent_py_agent.agent.conversation import compact_checkpoint_scan as scan
-def forbidden(*args):
-    raise AssertionError('cold restart rescanned source history')
-scan._checkpoint_byte_rows = forbidden
 with scan.checkpoint_row_lookup(Path(sys.argv[1])) as lookup:
     assert lookup('0')['checkpoint_id'] == '0'
     assert lookup('4999')['checkpoint_id'] == '4999'
@@ -122,10 +109,10 @@ with scan.checkpoint_row_lookup(Path(sys.argv[1])) as lookup:
                    env=env, check=True, timeout=30)
 
 
-def test_persisted_offset_does_not_hide_new_bad_validator_rows_or_source_replacement(tmp_path):
+def test_cached_offset_does_not_hide_new_bad_validator_rows_or_source_replacement(tmp_path):
     path = tmp_path / 'checkpoints.jsonl'
     path.write_bytes(b'{"checkpoint_id":"old"}\n')
-    with scan.checkpoint_row_lookup(path, publish_projection=True):
+    with scan.checkpoint_row_lookup(path):
         pass
     with path.open('ab') as handle:
         handle.write(b'{"checkpoint_id":"bad"}\n')
@@ -143,26 +130,6 @@ def test_persisted_offset_does_not_hide_new_bad_validator_rows_or_source_replace
     with scan.checkpoint_row_lookup(path) as lookup:
         assert lookup('old') is None
         assert lookup('replacement') is not None
-
-
-def test_index_address_tamper_is_not_returned_as_a_different_checkpoint(tmp_path):
-    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
-
-    path = tmp_path / 'checkpoints.jsonl'
-    rows = [b'{"checkpoint_id":"one"}\n', b'{"checkpoint_id":"two"}\n']
-    path.write_bytes(b''.join(rows))
-    _legacy_offsets_db(path)
-    with scan.checkpoint_row_lookup(path, publish_projection=True):
-        pass
-    projection = CheckpointOffsetStore(path)
-    with projection.connection() as conn:
-        conn.execute('UPDATE offsets SET offset=?,length=?,digest=? WHERE identity="one"',
-                     (999, len(rows[1]), hashlib.sha256(rows[1]).digest()))
-        conn.commit()
-    scan._CHECKPOINT_OFFSETS.clear()
-    with scan.checkpoint_row_lookup(path) as lookup:
-        with pytest.raises(OSError, match='address is invalid'):
-            lookup('one')
 
 
 def test_legacy_migration_crash_keeps_source_and_resumes_without_full_mark(compact_case, monkeypatch):
@@ -255,31 +222,6 @@ from agent_py_agent.tests.test_compact_scoped_checkpoint import compact_case as 
 compact_case = _compact_case
 
 
-def test_structurally_bad_projection_is_retired_only_after_strict_source_scan(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
-
-    path = tmp_path / 'ledger.jsonl'
-    path.write_bytes(b'{"checkpoint_id":"one"}\n')
-    _legacy_offsets_db(path)
-    with scan.checkpoint_row_lookup(path, publish_projection=True):
-        pass
-    projection = CheckpointOffsetStore(path)
-    projection.path.write_bytes(b'not a sqlite projection')
-    scan._CHECKPOINT_OFFSETS.clear()
-    with scan.checkpoint_row_lookup(path, publish_projection=True) as lookup:
-        assert lookup('one')['checkpoint_id'] == 'one'
-    assert not projection.path.exists()
-    assert list(tmp_path.glob('*.damaged-*'))
-    # 451：退役后发布不再重建旧库，查找照常读账本。
-    with scan.checkpoint_row_lookup(path, publish_projection=True):
-        pass
-    assert not projection.path.exists()
-    scan._CHECKPOINT_OFFSETS.clear()
-    with scan.checkpoint_row_lookup(path) as lookup:
-        assert lookup('one')['checkpoint_id'] == 'one'
-    assert not projection.path.exists()
-
-
 def test_collected_unpublished_node_cannot_be_pinned_or_linked_later(tmp_path):
     index = ImmutableJsonIndex(tmp_path, ('nodes',), durable_nodes=True)
     store = ImmutableNodeStore(tmp_path, ('nodes',))
@@ -342,38 +284,12 @@ def test_object_gc_rechecks_pin_in_transaction_without_enumerating_history(compa
     assert result['deleted_items'] == 0
 
 
-def test_unchanged_cold_projection_uses_only_read_only_connection(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
-
-    path = tmp_path / 'ledger.jsonl'
-    path.write_bytes(b'{"checkpoint_id":"one"}\n')
-    _legacy_offsets_db(path)
-    with scan.checkpoint_row_lookup(path, publish_projection=True):
-        pass
-    projection = CheckpointOffsetStore(path)
-    before = projection.path.stat().st_mtime_ns
-    scan._CHECKPOINT_OFFSETS.clear()
-    original = CheckpointOffsetStore.connection
-
-    def read_only(self, *, write=True):
-        assert not write, 'unchanged cold lookup attempted projection mutation'
-        return original(self, write=False)
-
-    monkeypatch.setattr(CheckpointOffsetStore, 'connection', read_only)
-    with scan.checkpoint_row_lookup(path) as lookup:
-        assert lookup('one')['checkpoint_id'] == 'one'
-    assert projection.path.stat().st_mtime_ns == before
-
-
-@pytest.mark.parametrize('kind', ['nodes', 'offsets'])
-def test_bad_database_initialization_closes_physical_connection_while_error_is_held(tmp_path, monkeypatch, kind):
+def test_bad_database_initialization_closes_physical_connection_while_error_is_held(tmp_path, monkeypatch):
     import sqlite3
 
-    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
     from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
 
-    store = (ImmutableNodeStore(tmp_path, ('nodes',)) if kind == 'nodes'
-             else CheckpointOffsetStore(tmp_path / 'ledger.jsonl'))
+    store = ImmutableNodeStore(tmp_path, ('nodes',))
     store.path.parent.mkdir(parents=True, exist_ok=True)
     store.path.write_bytes(b'not a sqlite database')
     physical = []
@@ -397,12 +313,11 @@ def test_bad_database_initialization_closes_physical_connection_while_error_is_h
         assert retained.value.__traceback__ is not None
 
 
-@pytest.mark.parametrize('kind', ['nodes', 'offsets'])
-def test_initialization_close_failure_retains_generation_until_creator_retires(tmp_path, monkeypatch, kind):
+def test_initialization_close_failure_retains_generation_until_creator_retires(tmp_path, monkeypatch):
     import sqlite3
     from threading import Event, Thread
 
-    from agent_py_agent.agent.conversation import checkpoint_offset_store, immutable_node_store
+    from agent_py_agent.agent.conversation import immutable_node_store
     from agent_py_agent.agent.runtime_db.recovery_guard import (
         close_runtime_connection,
         runtime_db_generation_guard,
@@ -417,10 +332,8 @@ def test_initialization_close_failure_retains_generation_until_creator_retires(t
                 raise sqlite3.OperationalError('physical close deferred')
             return super().close()
 
-    module = immutable_node_store if kind == 'nodes' else checkpoint_offset_store
-    monkeypatch.setattr(module, 'sqlite_connection_factory', lambda: FirstCloseFails)
-    store = (ImmutableNodeStore(tmp_path, ('nodes',)) if kind == 'nodes'
-             else checkpoint_offset_store.CheckpointOffsetStore(tmp_path / 'ledger.jsonl'))
+    monkeypatch.setattr(immutable_node_store, 'sqlite_connection_factory', lambda: FirstCloseFails)
+    store = ImmutableNodeStore(tmp_path, ('nodes',))
     store.path.parent.mkdir(parents=True, exist_ok=True)
     store.path.write_bytes(b'not a sqlite database')
     failed, release = Event(), Event()
@@ -529,7 +442,6 @@ def test_persistent_node_read_write_connections_do_not_grow_with_history(tmp_pat
 
 
 def test_read_only_checkpoint_lookup_never_births_or_repairs_projection(tmp_path):
-    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
 
     path = tmp_path / 'ledger.jsonl'
     path.write_bytes(b'{"checkpoint_id":"one"}\n')
@@ -537,56 +449,10 @@ def test_read_only_checkpoint_lookup_never_births_or_repairs_projection(tmp_path
     with scan.checkpoint_row_lookup(path) as lookup:
         assert lookup('one')['checkpoint_id'] == 'one'
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
-    with scan.checkpoint_row_lookup(path, publish_projection=True):
+    with scan.checkpoint_row_lookup(path):
         pass
-    projection = CheckpointOffsetStore(path)
-    projection.path.write_bytes(b'bad sqlite content')
+    (tmp_path / '.ledger.jsonl.offsets.sqlite3').write_bytes(b'bad sqlite content')
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
     with scan.checkpoint_row_lookup(path) as lookup:
         assert lookup('one')['checkpoint_id'] == 'one'
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
-
-
-@pytest.mark.parametrize('platform', ['posix', 'nt'])
-@pytest.mark.parametrize('change', ['none', 'bad_header', 'symlink', 'hardlink', 'replaced_before_connect', 'replaced_after_connect'])
-def test_projection_header_belongs_to_the_file_the_connection_opened(tmp_path, monkeypatch, platform, change):
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.conversation import checkpoint_offset_store as module
-
-    path = tmp_path / 'ledger.jsonl'
-    path.write_bytes(b'{"checkpoint_id":"one"}\n')
-    _legacy_offsets_db(path)
-    with scan.checkpoint_row_lookup(path, publish_projection=True):
-        pass
-    store = module.CheckpointOffsetStore(path)
-    replacement = tmp_path / 'replacement.sqlite3'
-    replacement.write_bytes(store.path.read_bytes())
-    if change == 'bad_header':
-        store.path.write_bytes(b'not SQLite form' + store.path.read_bytes()[15:])
-    elif change == 'symlink':
-        store.path.unlink()
-        store.path.symlink_to(replacement)
-    elif change == 'hardlink':
-        os.link(store.path, tmp_path / 'second-name.sqlite3')
-    connect = sqlite3.connect
-
-    def connecting(*args, **kwargs):
-        if change == 'replaced_before_connect':
-            os.replace(replacement, store.path)
-        conn = connect(*args, **kwargs)
-        if change == 'replaced_after_connect':
-            os.replace(replacement, store.path)
-        return conn
-
-    monkeypatch.setattr(module, 'os', SimpleNamespace(**{**vars(os), 'name': platform}))
-    monkeypatch.setattr(sqlite3, 'connect', connecting)
-    names = {entry.name for entry in tmp_path.iterdir()} - {replacement.name}
-    if change == 'none':
-        with store.connection(write=False) as conn:
-            assert conn.execute('SELECT count(*) FROM offsets').fetchone()[0] == 1
-        return
-    with pytest.raises(OSError, match='untrusted checkpoint offset projection'), store.connection(write=False):
-        raise AssertionError('changed projection was accepted')
-    # 只读借用不登记恢复意图，也不留下侧车。
-    assert {entry.name for entry in tmp_path.iterdir()} - {replacement.name} == names

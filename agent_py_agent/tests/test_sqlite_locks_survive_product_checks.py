@@ -68,20 +68,6 @@ def _pending_card(root: Path):
     return cards / ".plugin-pending" / "index.sqlite3", lambda: publish("second.json")
 
 
-def _checkpoint_offsets(root: Path):
-    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
-
-    store = CheckpointOffsetStore(root / "checkpoints.jsonl")
-    with store.connection():
-        pass
-
-    def read():
-        with store.connection(write=False):
-            pass
-
-    return store.path, read
-
-
 def _plugin_memory(root: Path):
     """插件每次查记忆，都要核对永久删除账前后还是同一份。"""
     from agent_py_agent.agent.memory_store.generation_manifest import MemoryGenerationStore
@@ -102,7 +88,7 @@ def _plugin_memory(root: Path):
 
 
 @pytest.mark.parametrize("product", [
-    _artifact_locator, _token_turn, _token_export, _pending_card, _checkpoint_offsets, _plugin_memory])
+    _artifact_locator, _token_turn, _token_export, _pending_card, _plugin_memory])
 def test_live_locks_survive(tmp_path, product):
     root = tmp_path / "owner"
     root.mkdir(mode=0o700)
@@ -381,13 +367,6 @@ def _node_store(root: Path):
     return store.path, partial(store.connection, write=True)
 
 
-def _offset_store(root: Path):
-    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
-
-    store = CheckpointOffsetStore(root / "checkpoints.jsonl")
-    return store.path, store.connection
-
-
 def _usage_sources(root: Path):
     from agent_py_agent.agent.conversation.usage_index import UsageIndex
 
@@ -421,7 +400,7 @@ def _subagent_maintenance(root: Path):
 
 
 @pytest.mark.parametrize("product", [
-    _claim_clock, _memory_index, _runtime_files, _session_list, _node_store, _offset_store, _usage_sources,
+    _claim_clock, _memory_index, _runtime_files, _session_list, _node_store, _usage_sources,
     _task_locator, _compact_evidence, _subagent_maintenance,
 ])
 def test_neighbour_that_connects_during_birth_keeps_its_lock(tmp_path, monkeypatch, product):

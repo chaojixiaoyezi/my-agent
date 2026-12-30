@@ -32,7 +32,6 @@ _PROVEN = {
     ("agent/common/offline_data_modes.py", "open_entry"): "安装器自己的进程，网关已停",
     ("agent/user_space/storage_rebind.py", "_stamp"): "只由导出命令调用，网关已停；还有 -wal、-shm、-journal 就拒绝",
     ("agent/io/sqlite_recovery.py", "_build_projection_candidate"): "候选库的名字只有本线程知道，唯一的连接刚关闭",
-    ("agent/conversation/checkpoint_offset_store.py", "_require_header"): "只在 Windows 上这样读库头，那里用句柄锁",
 }
 # 导入时抓好的底层函数；测试把 os 上的同名属性换掉也影响不到这些引用。
 _ABSPATH, _REALPATH, _LEXISTS = os.path.abspath, os.path.realpath, os.path.lexists
