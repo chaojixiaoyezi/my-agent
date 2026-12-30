@@ -4040,28 +4040,31 @@ def _merge_reappeared_rows_in_tx(
     switched = conn.execute("SELECT switched_ns FROM kept_families WHERE family=?", (family.name,)).fetchone()
     switched_ns = int(switched[0]) if switched is not None and switched[0] is not None else 0
     save = _save_gateway_row if family.scope == "gateway" else _save_user_row
-    accepts_finish = family.accepts_finish
+    apply_reappeared = family.apply_reappeared
     for key, path in items:
         row = conn.execute("SELECT mtime_ns FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
         if row is None and _untouched_since(path, switched_ns):
             _LOGGER.error("OLDER_SOURCE_HELD source=%s reason=no_row_and_older_than_switch", path)
             continue
-        if row is not None and accepts_finish is None and older.note_if_before(path, row[0]):
+        if row is not None and apply_reappeared is None and older.note_if_before(path, row[0]):
             continue  # 库里这一行严格更新，旧件不必重读。
         with older.one_source(path, conn):
             body = older.read(path)
             if body is None:
                 continue
             modified = older.mtime_ns(path)
+            previous = None
             if row is not None and modified <= row[0]:
-                if modified < row[0] and accepts_finish is None:
+                if modified < row[0] and apply_reappeared is None:
                     continue
                 stored, = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
                 previous = family.plain(stored)
                 if previous == body:
                     continue
-                if accepts_finish is None or not accepts_finish(previous, body):
+                if apply_reappeared is None:
                     raise ValueError(f"旧件与库中记录冲突，保留原件供核对 family={family.name} key={key}")
+            if apply_reappeared is not None and not apply_reappeared(previous, body):
+                continue
             save(conn, family, key, body, modified)
             updated += 1
     return updated

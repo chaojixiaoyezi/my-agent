@@ -391,6 +391,54 @@ def test_claim_finish_survives_renew_and_second_takeover(owner, monkeypatch, whe
     assert second["claim_id"] == request["claim_id"]
 
 
+def test_waiting_1208_writer_cannot_erase_claim(owner, releases):
+    import subprocess
+
+    from agent_py_agent.agent.user_space import kept_files as kept
+    from agent_py_agent.cli.kept_export import export_person
+
+    claims = owner.store.claims
+    active = claims.acquire(dict(thread_id=owner.thread, task_id="scheduled", reason="scheduled_job_due"))
+    path = owner.store.storage.background_claim_path(owner.thread)
+    assert path in export_person(owner.root)
+    family = kept.resolve_kept_path(path).family
+    # 让真实旧写者在确认原件存在之后才遇到移交，收尾没有匹配到领取时会写回空对象。
+    script = """
+import sys
+from pathlib import Path
+from agent_py_agent.agent.conversation import store_claims
+from agent_py_agent.agent.conversation.store import ConversationStore
+assert Path(store_claims.__file__).resolve().is_relative_to(Path.cwd())
+store = ConversationStore(Path(sys.argv[1]), initialize=False)
+update = store_claims.update_json_file_atomic
+def after_stat(*args, **kw):
+    print('checked', flush=True)
+    assert sys.stdin.read(1) == 'x'
+    return update(*args, **kw)
+store_claims.update_json_file_atomic = after_stat
+assert store.claims.finish(dict(thread_id=sys.argv[2], claim_id=sys.argv[3], status='finished')) is None
+"""
+    tree, env = releases["1208"]
+    cmd = [sys.executable, "-B", "-c", script, str(owner.store.storage.root), owner.thread, active["claim_id"]]
+    with subprocess.Popen(cmd, cwd=tree, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as writer:
+        assert writer.stdout.readline().strip() == "checked"
+        kept.switch_family(owner.root, family)
+        assert not path.exists()
+        writer.communicate("x")
+        assert writer.returncode == 0
+    assert json.loads(path.read_bytes()) == {}
+    kept.close_connections(owner.root, scope="user")
+    kept.take_over_family(owner.root, family)
+    current = claims.load(owner.thread)
+    assert current and current["claim_id"] == active["claim_id"] and current["status"] == "running"
+    assert not path.exists()
+    request = dict(thread_id=owner.thread, claim_id=active["claim_id"])
+    assert claims.finish({**request, "status": "finished"})["status"] == "finished"
+    kept.close_connections(owner.root, scope="user")
+    kept.take_over_family(owner.root, family)
+    assert claims.load(owner.thread)["status"] == "finished" and claims.renew(request) is None
+
+
 def _packed_monitor(env, *, legacy=True):
     run = monitor._run(env, 1)
     if legacy:
