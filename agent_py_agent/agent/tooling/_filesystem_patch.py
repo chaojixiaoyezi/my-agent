@@ -725,19 +725,20 @@ def _apply_add_patch(
 def _unlink_patch_file(target: Path, tool: FileSystemTool, expected_version: str | None = None) -> None:
     parent_fd: int | None = None
     try:
-        parent_fd = _fw._open_anchored_dir(target, tool.granted_external_roots)
+        parent_fd = _fw._open_anchored_dir(target, tool)
+        if parent_fd is None and expected_version is not None:
+            check_file_version(target, expected_version)
         info = (_fw._stat_anchored_leaf(parent_fd, target, expected_version) if parent_fd is not None
                 else (target.stat() if target.exists() else None))
         if info is None:
             raise FileNotFoundError(target)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"删除目标不是文件: {tool.display_path(target)}")
-        os.unlink(target.name if parent_fd is not None else target, dir_fd=parent_fd)
+        os.unlink(target.name, dir_fd=parent_fd) if parent_fd is not None else target.unlink()
     except FileNotFoundError as exc:
         raise PatchTargetMissingError(f"删除文件不存在: {tool.display_path(target)}") from exc
     except OSError as exc:
-        if parent_fd is None or expected_version is None or not isinstance(exc, StaleFileVersionError):
-            exc.write_not_started = True
+        exc.write_not_started = True
         raise
     finally:
         if parent_fd is not None:
@@ -778,7 +779,6 @@ def _apply_update_patch(
     touched.append(tool.display_path(destination))
     update_syntax_diagnostics(diagnostics, observation)
     if destination != target:
-        check_file_version(target, observed_version)
         _unlink_patch_file(target, tool, expected_version=observed_version)
         touched.append(tool.display_path(target))
         update_syntax_diagnostics(diagnostics, deleted_path=target)

@@ -17,8 +17,10 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from types import MethodType
 from typing import Any, BinaryIO
 
+from ..common import nofollow_fs as _nf
 from ..common.cancellation import ToolCancelled
 from ..common.encoding_detect import (
     copy_and_encode_append,
@@ -26,12 +28,11 @@ from ..common.encoding_detect import (
 )
 from ..common.file_version import StaleFileVersionError, check_file_version, file_version
 from ..common.json_io import _locked_json_path
-from ..common.nofollow_fs import _DIR_FD_SUPPORTED, NoFollowPathError, open_directory_beneath
 from ..common.step_looks import step_real_path
 from ..contracts.artifact_acceptance import ArtifactAcceptanceRequest, validate_artifact
 from ..contracts.recovery import RecoveryAction
 from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
-from ..path_access_policy import owner_home_by_layout
+from ..path_access_policy import PathAccessPolicy, owner_home_containing
 from ..run_intent import prepare_run_intent_locators, reference_write_feedback
 from ..user_space.owner_quota import (
     OwnerQuotaChange,
@@ -599,19 +600,33 @@ def _system_ledger_write_blocked_result(message: str) -> ToolHandlerOutcome:
     )
 
 
-def _open_anchored_dir(target: Path, extra: tuple[Path, ...] = (), *, parent: bool = True, create: bool = False) -> int | None:
-    raw = Path(os.path.abspath(target)) if _DIR_FD_SUPPORTED else None
-    allowed = target.allowed if raw is not None and isinstance(target, ReadablePath) else None
-    roots = (*extra, *(allowed.keywords.get("granted_external_roots", ()) if isinstance(allowed, partial) else ()))
-    home = owner_home_by_layout(raw) if raw is not None else None
-    base = home or (next((item for item in roots if raw.is_relative_to(item)), None) if raw is not None else None)
-    if raw is None or base is None or (parent and raw == base):
+def _anchor_and_parts(target: Path, tool: FileSystemTool | None = None) -> tuple[Path, tuple[str, ...]] | None:
+    raw = Path(os.path.abspath(target)) if _nf._DIR_FD_SUPPORTED else None
+    fn = target.allowed if raw is not None and tool is None and isinstance(target, ReadablePath) else None
+    policy = tool.path_access_policy if tool is not None else (fn.func.__self__ if isinstance(fn, partial) and isinstance(fn.func, MethodType) else None)
+    roots = tool.granted_external_roots if tool is not None else (fn.keywords.get("granted_external_roots", ()) if isinstance(fn, partial) else ())
+    scope = policy.owner_scope_root if isinstance(policy, PathAccessPolicy) else None
+    base = None if raw is None else (scope if scope is not None and raw.is_relative_to(scope) else next((r for r in roots if raw.is_relative_to(r)), None))
+    if raw is not None and base is None and isinstance(policy, PathAccessPolicy) and policy.agent_home_root is not None:
+        home = owner_home_containing(raw, policy.agent_home_root)
+        base = _nf.resolve_existing_symlink_anchor(home) if home is not None and home.is_dir() else None
+    return (base, raw.relative_to(base).parts) if raw is not None and base is not None else None
+
+
+def _open_anchored_dir(target: Path, tool: FileSystemTool | None = None, *, parent: bool = True, create: bool = False) -> int | None:
+    if (anchored := _anchor_and_parts(target, tool)) is None or (parent and not anchored[1]):
         return None
-    anchor, parts = (Path(os.path.realpath(home.parent)) / home.name if home is not None else base), raw.relative_to(base).parts
+    anchor, parts = anchored[0], (anchored[1][:-1] if parent else anchored[1])
     try:
-        return open_directory_beneath(anchor, parts[:-1] if parent else parts, create=create, mode=0o777, require_dir_fd=True)
-    except NoFollowPathError as exc:
-        raise NoFollowPathError("目标目录在核验后包含符号链接，已拒绝越界操作；请恢复普通目录或检查路径后重试。") from exc
+        return _nf.open_directory_beneath(anchor, parts, create=create, mode=0o777, require_dir_fd=True)
+    except _nf.NoFollowPathError as exc:
+        cur = anchor
+        for part in parts:
+            if stat.S_ISLNK((st := (cur := cur / part).lstat()).st_mode):
+                break
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(cur)) from exc
+        raise _nf.NoFollowPathError("目标目录在核验后包含符号链接，已拒绝越界操作；请恢复普通目录或检查路径后重试。") from exc
 
 
 def _stat_anchored_leaf(parent_fd: int, target: Path, expected: object = None) -> os.stat_result | None:
@@ -622,7 +637,7 @@ def _stat_anchored_leaf(parent_fd: int, target: Path, expected: object = None) -
     except FileNotFoundError:  # absent: 目标文件尚未存在，按 absent 版本参与比较与新建
         info = None
     if info is not None and stat.S_ISLNK(info.st_mode):
-        raise NoFollowPathError("目标文件在核验后变为符号链接，已拒绝越界操作；请重新核验最新路径。")
+        raise _nf.NoFollowPathError("目标文件在核验后变为符号链接，已拒绝越界操作；请重新核验最新路径。")
     actual = "absent" if info is None else "file-v1:" + hashlib.sha256(repr((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)).encode("ascii")).hexdigest()
     if expected is not None and actual != expected:
         raise StaleFileVersionError("STALE_VERSION: 文件已变化，请重新 read_file 并合并修改，不要重放旧内容", changed_path=target if info is not None else None)
@@ -630,10 +645,7 @@ def _stat_anchored_leaf(parent_fd: int, target: Path, expected: object = None) -
 
 
 def _prepare_write_target(tool: WriteFileTool, target: Path) -> Path:
-    if (fd := _open_anchored_dir(target, tool.granted_external_roots, create=True)) is None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        os.close(fd)
+    os.close(fd) if (fd := _open_anchored_dir(target, tool, create=True)) is not None else target.parent.mkdir(parents=True, exist_ok=True)
     return tool.resolve_write_path(target)
 
 
@@ -852,11 +864,8 @@ def _atomic_write_bytes(
                 raise IsADirectoryError(errno.EISDIR, "目标是目录", str(target))
             existing_stream = (os.fdopen(os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd), "rb")
                                if parent_fd is not None else target.open("rb"))
-        if parent_fd is None:
-            fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=_temp_suffix_for(target), dir=str(target.parent))
-        else:
-            tmp_name = f".{target.name}.{secrets.token_hex(8)}{_temp_suffix_for(target)}"
-            fd = os.open(tmp_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        fd, tmp_name = (tempfile.mkstemp(prefix=f".{target.name}.", suffix=_temp_suffix_for(target), dir=str(target.parent)) if parent_fd is None
+                        else (os.open(t := f".{target.name}.{secrets.token_hex(8)}{_temp_suffix_for(target)}", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd), t))
     except OSError as exc:
         if existing_stream is not None:
             existing_stream.close()
@@ -873,10 +882,12 @@ def _atomic_write_bytes(
             if original_mode is not None:
                 os.chmod(tmp_name, original_mode & 0o777)
         # 仅宿主管理的精确报告叶与closeout共用锁；普通用户文件不产生锁sidecar。
-        with _locked_json_path(target) if _readable_agent_final_report(target) else nullcontext():
+        anchored = _anchor_and_parts(target) if (is_report := _readable_agent_final_report(target)) and parent_fd is not None else None
+        birth = (lambda _o: _nf.open_private_lock_beneath_tightened(anchored[0], (*anchored[1][:-1], f"{target.name}.lock"))) if anchored else None
+        with _locked_json_path(target, birth_commit=birth) if is_report else nullcontext():
             _stat_anchored_leaf(parent_fd, target, expected_version) if parent_fd is not None else check_file_version(target, expected_version)
             if create_only:
-                os.link(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                os.link(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd) if parent_fd is not None else os.link(tmp_name, target)
                 _unlink_temp_file(tmp_name, parent_fd)
             else:
                 candidate = os.stat(tmp_name, dir_fd=parent_fd, follow_symlinks=False)

@@ -103,23 +103,11 @@ class ListFilesTool(FileSystemTool):
             exists, is_file = _list_target_state(self, target)
             if not exists:
                 return missing_path_result(MissingPathRequest(
-                    tool_name="list_files",
-                    raw_path=request.raw_path,
-                    target=target,
-                    workspace_roots=self.workspace_roots,
-                    display_path=self.display_path(target),
-                    expected_kind="any",
-                    retry_tool="list_files",
-                    decide_access=self.check_path_access,
+                    tool_name="list_files", raw_path=request.raw_path, target=target, workspace_roots=self.workspace_roots,
+                    display_path=self.display_path(target), expected_kind="any", retry_tool="list_files", decide_access=self.check_path_access,
                 ))
-            internal_ref = _internal_agent_status_ref(target, include_agent_directory=True)
-            if internal_ref:
-                return ToolHandlerOutcome(
-                    "list_files",
-                    False,
-                    json.dumps(internal_ref, ensure_ascii=False, indent=2),
-                    error_code="WRONG_STATUS_SURFACE",
-                )
+            if internal_ref := _internal_agent_status_ref(target, include_agent_directory=True):
+                return ToolHandlerOutcome("list_files", False, json.dumps(internal_ref, ensure_ascii=False, indent=2), error_code="WRONG_STATUS_SURFACE")
             if is_file:
                 return ToolHandlerOutcome("list_files", True, self.display_path(target))
             return self._list_target(target, request)
@@ -343,16 +331,16 @@ class _ListWalkNode(NamedTuple):
 
 def _list_target_state(tool: ListFilesTool, target: Path) -> tuple[bool, bool]:
     try:
-        if (fd := _open_anchored_dir(target, tool.granted_external_roots)) is not None:
+        if (fd := _open_anchored_dir(target, tool)) is not None:
             try:
                 info = _stat_anchored_leaf(fd, target)
                 return info is not None, info is not None and stat.S_ISREG(info.st_mode)
             finally:
                 os.close(fd)
-        if (root_fd := _open_anchored_dir(target, tool.granted_external_roots, parent=False)) is not None:
+        if (root_fd := _open_anchored_dir(target, tool, parent=False)) is not None:
             os.close(root_fd)
             return True, False
-    except FileNotFoundError:  # absent: 路径的父级或根尚不存在，按缺失目标交由恢复提示处理
+    except (FileNotFoundError, NotADirectoryError):  # absent: 路径的父级或根尚不存在或非目录，按缺失目标交由恢复提示处理
         return False, False
     return target.exists(), target.is_file()
 
@@ -612,7 +600,7 @@ class _LazyListWalk:
         dir_fd: int | None = None
         try:
             # 下钻目录必须仍是父目录选取时记录的同一目录；根目录首轮选取记录身份，供其续扫批次比对。
-            dir_fd = _open_anchored_dir(Path(directory), self._tool.granted_external_roots, parent=False)
+            dir_fd = _open_anchored_dir(Path(directory), self._tool, parent=False)
             opened = os.fstat(dir_fd) if dir_fd is not None else None
             identity = (opened.st_dev, opened.st_ino) if opened is not None else _directory_identity(directory)
             opened_location = directory_real_path(dir_fd) if dir_fd is not None else None
