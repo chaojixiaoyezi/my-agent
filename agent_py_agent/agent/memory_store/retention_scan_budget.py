@@ -137,7 +137,7 @@ def save_scan_cursor(home, cursor: dict) -> None:
                        "slot INTEGER PRIMARY KEY, source BLOB, digest BLOB, page BLOB)")
             db.executemany("INSERT OR REPLACE INTO retention_pin_steps VALUES (?,?,?,?)", pending.rows)
             if pending.retire:
-                db.execute("DELETE FROM retention_pin_steps WHERE slot=(SELECT max(slot) FROM retention_pin_steps)")
+                db.execute("DELETE FROM retention_pin_steps WHERE slot IN (SELECT slot FROM retention_pin_steps ORDER BY slot DESC LIMIT ?)", (RETENTION_SCAN_SLICE_ENTRIES,))
         pending.rows.clear()
         pending.retire = False
     with CoreStateIO.cursor.writer(path) as current:

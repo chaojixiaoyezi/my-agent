@@ -679,12 +679,7 @@ def _owner_conversation_roots_safe(home) -> tuple[Path, ...]:
 
 # 函数用途: 计算规范引用视图内容的稳定指纹，用于检测规划与删除或片间的 pin 变更。
 def _pins_digest(pins) -> str:
-    paths_obj = getattr(pins, 'paths', ())
-    exact = sorted(str(item) for item in getattr(paths_obj, 'exact', ()))
-    values = sorted(str(item) for item in getattr(paths_obj, 'values', paths_obj))
-    ids = sorted(str(item) for item in getattr(pins, 'ids', ()))
-    payload = json.dumps({'exact': exact, 'values': values, 'ids': ids}, separators=(',', ':'), sort_keys=True)
-    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+    return pins.content_digest()
 
 
 # 函数用途: 打开 owner runtime.db 只读连接用于批量解析 attempt/run 到 task 归属；缺失返回 (None, False)，不可读返回 (None, True)。

@@ -1393,7 +1393,7 @@ def test_maintenance_returns_at_first_slice_boundary_after_stop(tmp_path, clock,
     def stopping(projection, errors, *, target=None):
         result = current(projection, errors, target=target)
         calls.append(projection.pacing(False)["progress"])
-        if len(calls) == 2:
+        if len(calls) == 1:
             stop.set()
         return result
 
@@ -1403,7 +1403,8 @@ def test_maintenance_returns_at_first_slice_boundary_after_stop(tmp_path, clock,
     monkeypatch.setattr(scan._PinProjection, "current", stopping)
     with scan._PIN_MAINTENANCE_STOP.set(stop):
         partial = plan({})
-    assert not partial.errors and partial.scan_partial and len(calls) == 2 and calls[0] < calls[1]
-    resumed = plan(partial.scan_cursor)
-    assert not resumed.errors and len(calls) == 3 and calls[2] > calls[1]
+    assert not partial.errors and partial.scan_partial and len(calls) == 1
+    with scan._PIN_MAINTENANCE_STOP.set(Event()):
+        resumed = plan(partial.scan_cursor)
+    assert not resumed.errors and len(calls) == 3 and calls[0] < calls[1] < calls[2]
     assert partial.scan_cursor[scan._PIN_CURSOR_KEY]["token"] == resumed.scan_cursor[scan._PIN_CURSOR_KEY]["token"]
