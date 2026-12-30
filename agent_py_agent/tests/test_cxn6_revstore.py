@@ -230,6 +230,10 @@ assert result["status"] == "finished"
     assert result["status"] == "finished" or path.exists(), "已确认的收尾被回滚且原件被删除"
     if path.exists():
         assert same_mtime and json.loads(path.read_bytes())["status"] == "finished"
+    assert claims.renew(dict(thread_id=owner.thread, claim_id=active["claim_id"])) is None
+    kept_files.close_connections(owner.root, scope="user")
+    kept_files.take_over_family(owner.root, family)
+    assert claims.load(owner.thread)["status"] == "finished"
 
 
 @pytest.mark.parametrize("preserve_metadata", [False, True])
@@ -328,3 +332,59 @@ def test_legacy_display_page_cost(owner, monkeypatch, size):
     print(owner.channel, size, counts)
     assert counts[0] > 0
     assert max(counts) < size, f"枚举量随历史增长 {counts}"
+
+
+@pytest.mark.parametrize("when", ["same_time", "retire"])
+def test_claim_finish_survives_renew_and_second_takeover(owner, monkeypatch, when):
+    from agent_py_agent.agent.common import json_io
+    from agent_py_agent.agent.user_space import kept_files as kept
+    from agent_py_agent.cli.kept_export import export_person
+
+    claims = owner.store.claims
+    active = claims.acquire(dict(thread_id=owner.thread, task_id="scheduled", reason="scheduled_job_due"))
+    path = owner.store.storage.background_claim_path(owner.thread)
+    assert path in export_person(owner.root)
+    family = kept.resolve_kept_path(path).family
+    original = path.stat().st_mtime_ns
+    request = dict(thread_id=owner.thread, claim_id=active["claim_id"])
+    gone = kept._gone_from
+    attempted = []
+
+    def finish():
+        # 沿用原件写者的文件锁。此时库内的切换标记不能改变旧写者选取的路径。
+        with json_io._locked_file_path(path, blocking=False):
+            row = json.loads(path.read_bytes())
+            assert row["claim_id"] == request["claim_id"]
+            row.update(status="finished", finished_at=time.time())
+            replacement = path.with_suffix(".writing")
+            replacement.write_bytes(json.dumps(row).encode())
+            replacement.chmod(0o600)
+            replacement.replace(path)
+            if when == "same_time":
+                os.utime(path, ns=(original, original))
+
+    def at_unlink(place, target):
+        if target == path and not attempted:
+            attempted.append(True)
+            try:
+                finish()
+            except BlockingIOError:
+                attempted.append(False)
+        return gone(place, target)
+
+    monkeypatch.setattr(kept, "_gone_from", at_unlink)
+    kept.switch_family(owner.root, family, _crash_hook=lambda stage:
+                       finish() if stage == "after_import" and when == "same_time" else None)
+    if when == "retire":
+        assert attempted
+        if attempted == [True, False]:
+            assert claims.finish({**request, "status": "finished"})["status"] == "finished"
+    kept.close_connections(owner.root, scope="user")
+    kept.take_over_family(owner.root, family)
+    first = claims.load(owner.thread)
+    renewed = claims.renew(request)
+    kept.close_connections(owner.root, scope="user")
+    kept.take_over_family(owner.root, family)
+    second = claims.load(owner.thread)
+    assert [first["status"], renewed, second["status"]] == ["finished", None, "finished"]
+    assert second["claim_id"] == request["claim_id"]

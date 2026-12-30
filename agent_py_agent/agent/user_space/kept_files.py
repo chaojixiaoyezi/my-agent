@@ -3745,13 +3745,22 @@ def retire_empty_lock_at(place: int | None, name: str, inode: int | None = None)
 
 def _unlink_legacy_file_and_lock(file_path: Path, stamp: _FileStamp) -> bool | None:
     """原件还是读的时候那一份就连同锁文件删掉，返回删没删；变过了不删，返回 None。看和删用同一个目录句柄。"""
+    from ..common import json_io
+
     try:
         with _older_place(file_path) as place:
-            if _stamp_in(place, file_path) not in (stamp, None):
-                return None
-            removed = _gone_from(place, file_path)
-            retire_empty_lock_at(place, (str(file_path) if place is None else file_path.name) + ".lock")
-            return removed
+            # 旧进程仍能在切换提交后用原文件锁发布收尾。不能在核对和删除之间放开它。
+            lock = file_path.with_name(file_path.name + ".lock")
+            with json_io._locked_file_path(file_path, blocking=False) as fd:
+                if (not json_io._descriptor_matches_lock_path(fd, lock, directory_fd=place)
+                        or _stamp_in(place, file_path) not in (stamp, None)):
+                    return None
+                removed = _gone_from(place, file_path)
+                if not os.fstat(fd).st_size:
+                    os.unlink(str(lock) if place is None else lock.name, dir_fd=place)
+                return removed
+    except BlockingIOError:  # keep: 原写者正在收尾，原件和锁一起留给下次接管。
+        return None
     except FileNotFoundError:  # absent: 连它所在的文件夹都没有了
         return False
 
@@ -4031,12 +4040,13 @@ def _merge_reappeared_rows_in_tx(
     switched = conn.execute("SELECT switched_ns FROM kept_families WHERE family=?", (family.name,)).fetchone()
     switched_ns = int(switched[0]) if switched is not None and switched[0] is not None else 0
     save = _save_gateway_row if family.scope == "gateway" else _save_user_row
+    claims = family.relative_dir[-1] == "background_claims"
     for key, path in items:
         row = conn.execute("SELECT mtime_ns FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
         if row is None and _untouched_since(path, switched_ns):
             _LOGGER.error("OLDER_SOURCE_HELD source=%s reason=no_row_and_older_than_switch", path)
             continue
-        if row is not None and older.note_if_before(path, row[0]):
+        if row is not None and not claims and older.note_if_before(path, row[0]):
             continue  # 库里这一行严格更新，旧件不必重读。
         with older.one_source(path, conn):
             body = older.read(path)
@@ -4044,11 +4054,24 @@ def _merge_reappeared_rows_in_tx(
                 continue
             modified = older.mtime_ns(path)
             if row is not None and modified <= row[0]:
-                if modified == row[0]:
-                    stored, = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
-                    if family.plain(stored) != body:
-                        raise ValueError(f"修改时间相同但正文不同，保留原件供核对 family={family.name} key={key}")
-                continue
+                stored, = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
+                previous = family.plain(stored)
+                if previous == body:
+                    continue
+                if claims:
+                    from ..conversation.store_claims import _FINISH_STATUSES
+
+                    # 同一次领取的收尾不能被续租覆盖，文件系统时间精度不足以判定先后。
+                    current, incoming = json.loads(previous), json.loads(body)
+                    if not (isinstance(current, dict) and isinstance(incoming, dict)
+                            and current.get("status") == "running" and incoming.get("status") in _FINISH_STATUSES
+                            and incoming.get("claim_id") and incoming["claim_id"] == current.get("claim_id")
+                            and incoming.get("thread_id") == current.get("thread_id")):
+                        raise ValueError(f"领取内容冲突，保留原件供核对 family={family.name} key={key}")
+                elif modified == row[0]:
+                    raise ValueError(f"修改时间相同但正文不同，保留原件供核对 family={family.name} key={key}")
+                else:
+                    continue
             save(conn, family, key, body, modified)
             updated += 1
     return updated
