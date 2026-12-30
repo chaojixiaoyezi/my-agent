@@ -6,14 +6,15 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import partial
-from pathlib import Path
 
 from ...action_protocol import RunScope
 from ...backends.bounded_call import BoundedCallExitUnconfirmedError
+from ...common.nofollow_fs import NoFollowPathError
 from ...common.owner_write_errors import ToolWriteContextUnavailable
 from ...concurrency.interrupt import is_interrupted
 from ...conversation.agent_thread import (
@@ -30,6 +31,7 @@ from ...conversation.authority import (
 )
 from ...conversation.compact_progress import COMPACT_TRIGGER_PREFLIGHT
 from ...conversation.host_actor import task_host_actor
+from ...memory_archive import agent_run_workspace as _run_ws
 from ...runtime_context import RunScopeBinding, bind_run_scope, run_scope_for_owner
 from ...subagents.context_bundle_refs import runtime_task_attributes
 from ...turn_end import result_turn_end_reason
@@ -149,9 +151,11 @@ def _persist_runner_prompt_before_model(agent, run_id: str, prompt: str) -> None
     prompt_file = str(getattr(task, "runner_prompt_file", "") or "")
     if not prompt_file:
         return
-    path = Path(prompt_file)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(prompt, encoding="utf-8")
+    try:
+        _run_ws.write_agent_run_text_nofollow(
+            prompt_file, prompt, task_root=_run_ws.field_path_text(task, "task_workspace_dir"), owner_home=_run_ws.field_path_text(agent.subagents, "owner_scope_root", "owner_home_dir"))
+    except NoFollowPathError as exc:  # keep: 提示词副本属辅助文件，遇链接拒写不阻断子代理运行
+        logging.getLogger(__name__).warning("%s", exc)
 
 
 # LLM: 同一执行轮绑定原线程；后端退出与写入来源未确认时保留原异常。

@@ -12,9 +12,10 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from functools import partial
-from pathlib import Path
 
+from ...common import nofollow_fs
 from ...common.disk_full import is_disk_full
+from ...memory_archive import agent_run_workspace as _run_ws
 from ...runtime_db.executor_liveness import (
     attempt_result_owed,
     retain_attempt_result,
@@ -44,14 +45,13 @@ from ..models import (
 )
 from ..result_processors import (
     RunnerResultContext,
-    _append_runner_debrief_content,
     _build_runner_result,
     _process_structured_output,
     _write_runner_result_files,
     merge_actual_tools_for_unparsed,
 )
 from ..result_registered_artifacts import collect_registered_artifacts
-from ..runner_rendering import render_runner_result_markdown
+from ..runner_rendering import _render_runner_item_line, render_runner_result_markdown
 from ..runner_result_admission import reject_stale_runner_result
 from ..tool_failure_ledger import record_tool_failure_ledger
 from ..utils import _apply_missing_paths
@@ -96,9 +96,17 @@ def recover_unwritten_runner_results(manager) -> set[tuple[str, str]]:
     return pending
 
 
-def _runner_append_debrief(task, parsed):
-    """Append runner debrief content."""
-    _append_runner_debrief_content(task, parsed)
+def _runner_append_debrief(task, parsed, owner_home: str = "") -> None:
+    """Append runner debrief content without following symlinks."""
+    groups = (("## Runner Artifacts", parsed.artifacts, _render_runner_item_line), ("## Runner Tests", parsed.tests, _render_runner_item_line),
+              ("## Runner Patches", parsed.patches, _render_runner_item_line), ("## Runner Lessons", parsed.lessons, lambda x: f"- {x}"),
+              ("## Runner Next Actions", parsed.next_actions, lambda x: f"- {x}"))
+    sections = [line for title, items, fn in groups if items for line in (title, *(fn(x) for x in items))]
+    if not sections or not task.debrief_file:
+        return
+    root, parts = _run_ws.resolve_agent_run_subpath(task.debrief_file, task_root=task.task_workspace_dir, owner_home=owner_home, create_home=True, for_write=True)
+    head = "" if nofollow_fs.regular_file_exists_beneath(root, parts) else "# DEBRIEF\n\n"
+    nofollow_fs.append_text_beneath(root, parts, f"{head}\n## Runner Structured Output\n\n- created_at: {time.time()}\n- run_id: {task.id}\n\n" + "\n\n".join(sections) + "\n")
 
 
 # LLM: 只处理“该 run 已无在途 attempt、结果却带着一个未登记为放弃的 attempt”这一种重复结果：
@@ -233,8 +241,11 @@ class SubAgentRunnerResultService:
     # LLM: 只收拢main原两条文件写入，最后同T核准；不得把纯build、模型等待或其它正文变成新状态机。
     # 函数用途: 在原执行仍开放时写已有runner结果文件，撤权后正文及canonical均不落盘。
     def _persist_result_files(self, ctx, result):
-        _write_runner_result_files(ctx.task, result, ctx.output_payload, prompt=ctx.params.prompt, response=ctx.params.response)
-        Path(ctx.task.runner_result_file).write_text(render_runner_result_markdown(result), encoding="utf-8")
+        _run_ws.run_aux_write(lambda: _write_runner_result_files(ctx.task, result, ctx.output_payload, prompt=ctx.params.prompt, response=ctx.params.response))
+        if ctx.task.runner_result_file:
+            _run_ws.run_aux_write(lambda: _run_ws.write_agent_run_text_nofollow(
+                ctx.task.runner_result_file, render_runner_result_markdown(result),
+                task_root=ctx.task.task_workspace_dir, owner_home=_run_ws.field_path_text(self.manager, "owner_scope_root", "owner_home_dir")))
 
     # LLM: 结构化输出是可选内容，工具账本是独立事实源；自然 final 同样交付产物与 lesson 账本经验，不要求模型复述 JSON。
     # 函数用途: 收集合规的结果字段、真实文件记录与 lesson 账本，修改 task 的交接投影但不代写业务文件。
@@ -324,12 +335,9 @@ class SubAgentRunnerResultService:
         output_payload = params.output_payload
         parsed = params.parsed
         if parsed.found and parsed.ok:
-            _runner_append_debrief(task, parsed)
-        self.manager.actions._append_task_work_log(
-            task,
-            f"subagent_runner: dry_run={params.dry_run} ok={result.ok} status={task.status} "
-            f"message={result.message}{_lesson_ledger_note(params.lesson_ledger)}",
-        )
+            _run_ws.run_aux_write(lambda: _runner_append_debrief(task, parsed, _run_ws.field_path_text(self.manager, "owner_scope_root", "owner_home_dir")))
+        _run_ws.run_aux_write(lambda: self.manager.actions._append_task_work_log(
+            task, f"subagent_runner: dry_run={params.dry_run} ok={result.ok} status={task.status} message={result.message}{_lesson_ledger_note(params.lesson_ledger)}"))
         self.manager.indexing.index_runner_result(result, output_payload)
 
     # LLM: 此处装配原 RuntimeDB、save 及只持四项必要依赖的通知器；提交和终态通知均不接收 manager；

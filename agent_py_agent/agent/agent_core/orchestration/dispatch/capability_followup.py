@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from ....memory_archive import agent_run_workspace as _run_ws
 from ....runtime_errors import runtime_error_report
 from .runner_batches import run_dispatch_runner_stage
 from .service import make_capability_route_records
@@ -79,6 +80,7 @@ def _granted_run_ids(records: list) -> list[str]:
 
 def _granted_task_snippets(agent: Any, run_ids: list[str]) -> list[str]:
     snippets: list[str] = []
+    owner_home = _run_ws.field_path_text(agent.subagents, "owner_scope_root", "owner_home_dir")
     for run_id in run_ids[:5]:
         try:
             task = agent.subagents.load(run_id)
@@ -87,7 +89,7 @@ def _granted_task_snippets(agent: Any, run_ids: list[str]) -> list[str]:
             continue
         tools = sorted({tool for grant in getattr(task, "capability_grants", []) for tool in getattr(grant, "tools", [])})
         blockers = [str(item) for item in (getattr(task, "blockers", []) or []) if str(item).strip()]
-        next_actions = _task_next_actions(task)
+        next_actions = _task_next_actions(task, owner_home)
         paths = [str(item) for item in (getattr(task, "artifact_refs", []) or []) if str(item).strip()]
         snippets.append(
             f"- run_id={run_id}; granted_tools={','.join(tools[:8]) or 'none'}; "
@@ -187,16 +189,18 @@ def _record_grant_wake_error(agent: Any, run_id: str, exc: BaseException) -> Non
         return
 
 
-def _task_next_actions(task: Any) -> list[str]:
+def _task_next_actions(task: Any, owner_home: str = "") -> list[str]:
     import json
-    from pathlib import Path
 
     path = str(getattr(task, "next_actions_json", "") or "").strip()
     if not path:
         return []
     try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    except Exception as exc:
+        raw = _run_ws.read_agent_run_bytes_nofollow(path, task_root=_run_ws.field_path_text(task, "task_workspace_dir"), owner_home=owner_home)
+        if raw is None:
+            raise FileNotFoundError(f"未找到后续动作文件: {path}")
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
         report = runtime_error_report(exc, context="dispatch_capability_followup.next_actions.load")
         return [
             "next_actions_load_error="
