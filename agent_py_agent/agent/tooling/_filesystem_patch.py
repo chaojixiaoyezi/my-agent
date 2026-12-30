@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,13 @@ from ._filesystem_read import (
     WriteScopeError,
     owner_quota_error_result,
 )
-from ._filesystem_write import _atomic_write_bytes, _write_scope_denied_outcome
+from ._filesystem_write import (
+    _atomic_write_bytes,
+    _open_anchored_parent,
+    _stat_anchored_leaf,
+    _write_scope_denied_outcome,
+    write_not_started,
+)
 from ._persona_write_guard import _persona_approval_write_error
 from .file_syntax_diagnostics import (
     FileSyntaxDiagnostics,
@@ -489,7 +497,7 @@ def _apply_simple_patch(changes: list[dict[str, Any]], tool: FileSystemTool, *, 
         except (OSError, ValueError) as exc:
             if isinstance(exc, WriteScopeError) and not touched:
                 raise
-            unchanged = isinstance(exc, StaleFileVersionError) or _patch_target_proven_unchanged(
+            unchanged = isinstance(exc, StaleFileVersionError) or (write_not_started(exc) and len(touched) == previous_count) or _patch_target_proven_unchanged(
                 target,
                 destination=destination,
                 expected_target_version=expected_target_version,
@@ -719,15 +727,37 @@ def _apply_add_patch(
     update_syntax_diagnostics(diagnostics, observation)
 
 
+def _unlink_patch_file(target: Path, tool: FileSystemTool, expected_version: str | None = None) -> None:
+    parent_fd: int | None = None
+    try:
+        parent_fd = _open_anchored_parent(target, tool.granted_external_roots)
+        if parent_fd is None:
+            if not target.exists():
+                raise PatchTargetMissingError(f"删除文件不存在: {tool.display_path(target)}")
+            if not target.is_file():
+                raise ValueError(f"删除目标不是文件: {tool.display_path(target)}")
+            return target.unlink()
+        if (info := _stat_anchored_leaf(parent_fd, target, expected_version)) is None:
+            raise FileNotFoundError(target)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"删除目标不是文件: {tool.display_path(target)}")
+        os.unlink(target.name, dir_fd=parent_fd)
+    except FileNotFoundError as exc:
+        raise PatchTargetMissingError(f"删除文件不存在: {tool.display_path(target)}") from exc
+    except OSError as exc:
+        if parent_fd is None or expected_version is None or not isinstance(exc, StaleFileVersionError):
+            exc.write_not_started = True
+        raise
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
 # LLM: unlink 成功才记提交并移除观察；隔离 discard 普通异常，诊断不可用时不输出旧地址，取消仍传播。
 # 函数用途: 删除补丁文件并更新可选诊断，不因观察清理失败中止真实文件修改。
 def _apply_delete_patch(target: Path, tool: FileSystemTool, touched: list[str],
                         diagnostics: FileSyntaxDiagnostics | None = None) -> None:
-    if not target.exists():
-        raise PatchTargetMissingError(f"删除文件不存在: {tool.display_path(target)}")
-    if not target.is_file():
-        raise ValueError(f"删除目标不是文件: {tool.display_path(target)}")
-    target.unlink()
+    _unlink_patch_file(target, tool)
     touched.append(tool.display_path(target))
     update_syntax_diagnostics(diagnostics, deleted_path=target)
 
@@ -758,7 +788,7 @@ def _apply_update_patch(
     update_syntax_diagnostics(diagnostics, observation)
     if destination != target:
         check_file_version(target, observed_version)
-        target.unlink()
+        _unlink_patch_file(target, tool, expected_version=observed_version)
         touched.append(tool.display_path(target))
         update_syntax_diagnostics(diagnostics, deleted_path=target)
 

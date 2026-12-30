@@ -599,21 +599,20 @@ def _system_ledger_write_blocked_result(message: str) -> ToolHandlerOutcome:
     )
 
 
-def _anchored_root_and_parts(target: Path, extra_roots: tuple[Path, ...] = ()) -> tuple[Path, tuple[str, ...]] | None:
+def _open_anchored_parent(target: Path, extra_roots: tuple[Path, ...] = (), *, create: bool = False) -> int | None:
     if not _DIR_FD_SUPPORTED:
         return None
     raw = Path(os.path.abspath(target))
     if (home := owner_home_by_layout(raw)) is not None:
-        return Path(os.path.realpath(home.parent)) / home.name, raw.relative_to(home).parts
-    allowed = target.allowed if isinstance(target, ReadablePath) else None
-    granted = allowed.keywords.get("granted_external_roots", ()) if isinstance(allowed, partial) else ()
-    root = next((item for item in (*extra_roots, *granted) if raw.is_relative_to(item)), None)
-    return (root, raw.relative_to(root).parts) if root is not None else None
-
-
-def _open_anchored_parent(anchored: tuple[Path, tuple[str, ...]], *, create: bool = False) -> int:
+        anchor, parts = Path(os.path.realpath(home.parent)) / home.name, raw.relative_to(home).parts[:-1]
+    else:
+        allowed = target.allowed if isinstance(target, ReadablePath) else None
+        granted = allowed.keywords.get("granted_external_roots", ()) if isinstance(allowed, partial) else ()
+        if (root := next((item for item in (*extra_roots, *granted) if raw.is_relative_to(item)), None)) is None:
+            return None
+        anchor, parts = root, raw.relative_to(root).parts[:-1]
     try:
-        return open_directory_beneath(anchored[0], anchored[1][:-1], create=create, mode=0o777, require_dir_fd=True)
+        return open_directory_beneath(anchor, parts, create=create, mode=0o777, require_dir_fd=True)
     except NoFollowPathError as exc:
         raise NoFollowPathError("目标目录在核验后包含符号链接，已拒绝越界操作；请恢复普通目录或检查路径后重试。") from exc
 
@@ -636,10 +635,10 @@ def _stat_anchored_leaf(parent_fd: int, target: Path, expected: object = None) -
 
 
 def _prepare_write_target(tool: WriteFileTool, target: Path) -> Path:
-    if (anchored := _anchored_root_and_parts(target, tool.granted_external_roots)) is None:
+    if (fd := _open_anchored_parent(target, tool.granted_external_roots, create=True)) is None:
         target.parent.mkdir(parents=True, exist_ok=True)
     else:
-        os.close(_open_anchored_parent(anchored, create=True))
+        os.close(fd)
     return tool.resolve_write_path(target)
 
 
@@ -846,11 +845,10 @@ def _atomic_write_bytes(
 ) -> FileSyntaxObservation | None:
     missing_dirs = _missing_parent_dirs(target)
     existing_stream: BinaryIO | None = None
-    anchored = _anchored_root_and_parts(target)
     parent_fd: int | None = None
     try:
-        if anchored is not None:
-            parent_fd = _open_anchored_parent(anchored, create=True)
+        parent_fd = _open_anchored_parent(target, create=True)
+        if parent_fd is not None:
             info = _stat_anchored_leaf(parent_fd, target, expected_version)
             original_mode = file_mode if file_mode is not None else (info.st_mode & 0o777 if info is not None else None)
             if mode == "append" and info is not None:
