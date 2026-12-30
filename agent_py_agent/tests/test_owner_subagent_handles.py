@@ -25,6 +25,8 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_archive.agent_run_workspace import (
     _write_final_report,
     ensure_agent_run_workspace,
+    read_agent_run_bytes_nofollow,
+    write_agent_run_text_nofollow,
 )
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents.manager import (
@@ -34,6 +36,7 @@ from agent_py_agent.agent.subagents.manager import (
 from agent_py_agent.agent.subagents.manager_runner_result_payload import (
     RecordRunnerResultParams,
 )
+from agent_py_agent.agent.subagents.models import SubAgentParsedOutput
 
 HOMES = (
     "owners/local/main",
@@ -375,3 +378,266 @@ def test_claim12_capability_followup_refuses_outside_next_actions_link(
     assert "OTHER_OWNER_PRIVATE_STEP" not in instruction
     assert "next_actions_load_error=" in instruction
     assert "拒绝" in instruction and "链接" in instruction
+
+
+@pytest.mark.parametrize("home_rel", HOMES)
+def test_f1_debrief_link_refused_and_work_log_kept(
+    tmp_path: Path, home_rel: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    _data_root, person, other = _two_homes(tmp_path, home_rel)
+    other_soul = other / "SOUL.md"
+    other_soul.write_text("other-soul\n", encoding="utf-8")
+
+    manager = _person_manager(person)
+    task = manager.create_run(goal="核对复盘文件链接拒写与工作日志保留", allowed_tools=["read_file"])
+    prepared = manager.lifecycle.prepare_runner_attempt(task.id)
+
+    debrief_path = Path(prepared.debrief_file)
+    debrief_path.parent.mkdir(parents=True, exist_ok=True)
+    debrief_path.unlink(missing_ok=True)
+    debrief_path.symlink_to(other_soul)
+
+    parsed = SubAgentParsedOutput(
+        found=True,
+        ok=True,
+        summary="done",
+        status="DONE",
+        lessons=["CROSS_OWNER_DEBRIEF_WRITE"],
+    )
+    with caplog.at_level(logging.WARNING):
+        recorded = manager.runner_result.record_runner_result(
+            RecordRunnerResultParams(
+                run_id=task.id,
+                attempt_id=prepared.runner_active_attempt_id,
+                dry_run=False,
+                ok=True,
+                status="DONE",
+                message="复盘拒写测试",
+                backend="echo",
+                response="完成",
+                structured_output=parsed,
+            )
+        )
+
+    assert other_soul.read_text(encoding="utf-8") == "other-soul\n"
+    assert recorded.status == "DONE"
+    assert "subagent_runner:" in Path(prepared.work_log_file).read_text(encoding="utf-8")
+    assert any("拒绝" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("home_rel", HOMES)
+def test_f2_explicit_owner_home_blocks_cross_owner_and_gateway_config(
+    tmp_path: Path, home_rel: str
+) -> None:
+    data_root, person, other = _two_homes(tmp_path, home_rel)
+    other_soul = other / "SOUL.md"
+    other_soul.write_text("other-soul\n", encoding="utf-8")
+    admin_pwd = data_root / "config/admin-password.json"
+    admin_pwd.parent.mkdir(parents=True, exist_ok=True)
+    admin_pwd.write_text('{"hash":"secret"}\n', encoding="utf-8")
+
+    for victim, orig in ((other_soul, "other-soul\n"), (admin_pwd, '{"hash":"secret"}\n')):
+        with pytest.raises(NoFollowPathError):
+            read_agent_run_bytes_nofollow(victim, owner_home=person)
+        with pytest.raises(NoFollowPathError):
+            write_agent_run_text_nofollow(victim, "OVERWRITTEN", owner_home=person)
+        assert victim.read_text(encoding="utf-8") == orig
+
+        rows = child_result_index_from_nodes(
+            [
+                {
+                    "run_id": "r-f2",
+                    "status": "DONE",
+                    "workspace_refs": {
+                        "task_root": str(person / "tasks/t1"),
+                        "agent_work_dir": str(person / "tasks/t1/work/agents/r-f2"),
+                        "final_report": str(victim),
+                    },
+                }
+            ]
+        )
+        assert rows[0]["read_order"] == []
+
+    other_next = other / "next_actions.json"
+    other_next.write_text(json.dumps({"next_actions": ["LEAKED_STEP"]}), encoding="utf-8")
+    tampered_task = SimpleNamespace(
+        id="r-tampered",
+        next_actions_json=str(other_next),
+        capability_grants=[],
+        blockers=[],
+        artifact_refs=[],
+    )
+    fake_agent = SimpleNamespace(
+        subagents=SimpleNamespace(owner_scope_root=str(person), load=lambda _rid: tampered_task)
+    )
+    instruction = _capability_followup_instruction(
+        fake_agent, [SimpleNamespace(step="capability_route", action="granted", run_id="r-tampered")]
+    )
+    assert "LEAKED_STEP" not in instruction
+    assert "next_actions_load_error=" in instruction
+
+
+@pytest.mark.parametrize("home_rel", HOMES)
+def test_f3_intra_home_link_to_home_blocks_protected_host_and_h2_files(
+    tmp_path: Path, home_rel: str
+) -> None:
+    _data_root, person, _other = _two_homes(tmp_path, home_rel)
+    perm = person / "permissions.json"
+    perm.write_text('{"role":"user"}\n', encoding="utf-8")
+    h2_key = person / "data/private_interactions/key.json"
+    h2_key.parent.mkdir(parents=True, exist_ok=True)
+    h2_key.write_text('{"k":"priv"}\n', encoding="utf-8")
+
+    to_home = person / "to_home"
+    to_home.symlink_to(person, target_is_directory=True)
+
+    with pytest.raises(NoFollowPathError):
+        write_agent_run_text_nofollow(to_home / "permissions.json", '{"role":"admin"}', owner_home=person)
+    assert perm.read_text(encoding="utf-8") == '{"role":"user"}\n'
+
+    with pytest.raises(NoFollowPathError):
+        write_agent_run_text_nofollow(to_home / "logs/runner_prompt.md", "INJECTED", owner_home=person)
+    assert not (person / "logs/runner_prompt.md").exists()
+
+    with pytest.raises(NoFollowPathError):
+        read_agent_run_bytes_nofollow(
+            to_home / "data/private_interactions/key.json", task_root=to_home, owner_home=person
+        )
+
+
+@pytest.mark.parametrize("home_rel", HOMES)
+def test_f4_child_result_index_enforces_policy_on_external_and_ownerless_nodes(
+    tmp_path: Path, home_rel: str
+) -> None:
+    data_root, person, other = _two_homes(tmp_path, home_rel)
+    other_soul = other / "SOUL.md"
+    other_soul.write_text("other-soul\n", encoding="utf-8")
+    admin_pwd = data_root / "config/admin-password.json"
+    admin_pwd.parent.mkdir(parents=True, exist_ok=True)
+    admin_pwd.write_text('{"hash":"secret"}\n', encoding="utf-8")
+
+    ext_proj = tmp_path / "ext_proj"
+    ext_proj.mkdir()
+    ext_sneak = ext_proj / "sneak.json"
+    ext_sneak.symlink_to(admin_pwd)
+    node_rows = child_result_index_from_nodes(
+        [
+            {
+                "run_id": "r-ext",
+                "status": "DONE",
+                "artifact_refs": [str(ext_sneak)],
+                "workspace_refs": {"owner_workspace_dir": str(ext_proj)},
+            },
+            {
+                "run_id": "r-unanchored",
+                "status": "DONE",
+                "artifact_refs": [str(ext_sneak)],
+                "workspace_refs": {},
+            },
+        ]
+    )
+    assert node_rows[0]["primary_artifact_stats"] == []
+    assert node_rows[1]["primary_artifact_stats"] == []
+
+    link_other = person / "workspace/link_other.md"
+    link_admin = person / "workspace/link_admin.json"
+    link_other.symlink_to(other_soul)
+    link_admin.symlink_to(admin_pwd)
+
+    for wide_root in (data_root, tmp_path):
+        mgr = SubAgentManager(
+            person / "agents",
+            params=SubAgentManagerInitParams(
+                workspace_root=wide_root,
+                owner_home_dir=str(person),
+                owner_scope_root=str(person),
+            ),
+        )
+        task = mgr.create_run(
+            goal="核对宽外部根下的策略拦截",
+            allowed_tools=["read_file"],
+            attributes={"output_files": [str(link_other), str(link_admin)]},
+        )
+        task.artifact_refs = [str(link_other), str(link_admin)]
+        task.status = "DONE"
+        mgr.save(task)
+        row = child_result_index(SimpleNamespace(subagents=mgr), [mgr.load(task.id)])[0]
+        assert row["primary_artifact_stats"] == []
+
+
+@pytest.mark.parametrize("home_rel", HOMES)
+def test_f6_auxiliary_workspace_file_links_do_not_block_context_or_result(
+    tmp_path: Path, home_rel: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    _data_root, person, other = _two_homes(tmp_path, home_rel)
+    other_soul = other / "SOUL.md"
+    other_soul.write_text("other-soul\n", encoding="utf-8")
+
+    manager = _person_manager(person)
+    task = manager.create_run(goal="核对辅助报告链接不阻断启动与收口", allowed_tools=["read_file"])
+    prepared = manager.lifecycle.prepare_runner_attempt(task.id)
+
+    for aux in (Path(prepared.agent_run_final_report_md), Path(prepared.agent_run_workspace_dir) / "agent.yaml"):
+        aux.unlink(missing_ok=True)
+        aux.symlink_to(other_soul)
+
+    with caplog.at_level(logging.WARNING):
+        ctx = manager.runner_context.write_execution_context(task.id)
+        recorded = manager.runner_result.record_runner_result(
+            RecordRunnerResultParams(
+                run_id=task.id,
+                attempt_id=prepared.runner_active_attempt_id,
+                dry_run=False,
+                ok=True,
+                status="DONE",
+                message="子代理完成",
+                backend="echo",
+                response="结果正文",
+            )
+        )
+
+    assert ctx.run_id == task.id
+    assert recorded.status == "DONE"
+    assert manager.load(task.id).status == "DONE"
+    assert other_soul.read_text(encoding="utf-8") == "other-soul\n"
+    assert any("拒绝" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("home_rel", HOMES)
+def test_f10_partial_manager_namespace_and_prompt_return_none(
+    tmp_path: Path, home_rel: str
+) -> None:
+    data_root, person, _other = _two_homes(tmp_path, home_rel)
+    admin_pwd = data_root / "config/admin-password.json"
+    admin_pwd.parent.mkdir(parents=True, exist_ok=True)
+    admin_pwd.write_text('{"hash":"secret"}\n', encoding="utf-8")
+
+    ok_prompt = person / "tasks/t-ok/runner_prompt.md"
+    ok_prompt.parent.mkdir(parents=True, exist_ok=True)
+    ok_task = SimpleNamespace(
+        id="r-ok",
+        task_workspace_dir=str(person / "tasks/t-ok"),
+        runner_prompt_file=str(ok_prompt),
+    )
+    only_home_mgr = SimpleNamespace(owner_home_dir=str(person), load=lambda _rid: ok_task)
+    ret = _persist_runner_prompt_before_model(SimpleNamespace(subagents=only_home_mgr), "r-ok", "HELLO")
+    assert ret is None
+    assert ok_prompt.read_text(encoding="utf-8") == "HELLO"
+
+    bad_task = SimpleNamespace(id="r-bad", runner_prompt_file=str(admin_pwd))
+    only_scope_mgr = SimpleNamespace(owner_scope_root=str(person), load=lambda _rid: bad_task)
+    _persist_runner_prompt_before_model(SimpleNamespace(subagents=only_scope_mgr), "r-bad", "PWNED")
+    assert admin_pwd.read_text(encoding="utf-8") == '{"hash":"secret"}\n'
+
+    art = person / "workspace/crlf.txt"
+    art.write_bytes("甲\r\nβ\u2028".encode("utf-8"))
+    idx_task = SimpleNamespace(
+        id="r-idx",
+        status="DONE",
+        task_workspace_dir=str(person / "tasks/t-ok"),
+        attributes={"output_files": [str(art)]},
+    )
+    rows = child_result_index(SimpleNamespace(subagents=SimpleNamespace(owner_home_dir=str(person))), [idx_task])
+    assert rows[0]["primary_artifact_stats"] == [
+        {"path": str(art), "size_bytes": 10, "line_count": 2, "char_count": 4}
+    ]

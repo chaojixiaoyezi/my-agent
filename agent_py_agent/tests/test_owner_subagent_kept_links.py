@@ -89,7 +89,7 @@ def test_linked_data_root_and_intra_home_moved_project_keep_working(
     assert Path(ctx.execution_context_file).is_file()
 
     fake_agent = SimpleNamespace(subagents=manager)
-    assert _persist_runner_prompt_before_model(fake_agent, task.id, "PROMPT-OK") == ""
+    assert _persist_runner_prompt_before_model(fake_agent, task.id, "PROMPT-OK") is None
     assert Path(task.runner_prompt_file).read_text(encoding="utf-8") == "PROMPT-OK"
 
     prepared = manager.lifecycle.prepare_runner_attempt(task.id)
@@ -228,19 +228,139 @@ def test_intra_home_file_links_project_links_and_granted_roots_keep_working(
             {
                 "run_id": task.id,
                 "status": "DONE",
-                "artifact_refs": [str(latest_link), str(cli_link), str(sneak_link)],
+                "artifact_refs": [str(latest_link), str(cli_link), str(ext_file), str(ext_bin_link), str(sneak_link)],
                 "workspace_refs": {
-                    "owner_workspace_dir": str(ws),
                     "task_root": task.task_workspace_dir,
                     "agent_work_dir": task.agent_run_workspace_dir,
                 },
             }
-        ]
+        ],
+        external_roots=(granted_ext,),
     )
     assert [item["path"] for item in node_rows[0]["primary_artifact_stats"]] == [
         str(latest_link),
         str(cli_link),
+        str(ext_file),
+        str(ext_bin_link),
     ]
+
+
+@pytest.mark.parametrize("home_rel", HOMES)
+def test_f8_moved_project_symlink_in_workspace_keeps_working(
+    tmp_path: Path, home_rel: str
+) -> None:
+    data_root = tmp_path / "data"
+    person = data_root / home_rel
+    ws = person / "workspace"
+    ws.mkdir(parents=True)
+
+    real_moved = tmp_path / "external_disk/my_moved_proj"
+    real_moved.mkdir(parents=True)
+    moved_out = real_moved / "deliverable.md"
+    moved_out.write_text("搬迁项目产物\n", encoding="utf-8")
+    moved_link = ws / "my_moved_proj"
+    moved_link.symlink_to(real_moved, target_is_directory=True)
+
+    manager = SubAgentManager(
+        person / "agents",
+        params=SubAgentManagerInitParams(
+            workspace_root=ws,
+            owner_home_dir=str(person),
+            owner_scope_root=str(person),
+        ),
+    )
+    ref = str(moved_link / "deliverable.md")
+    task = manager.create_run(
+        goal="核对个人工作区内指向外部盘的已授权搬迁项目软链接",
+        allowed_tools=["read_file"],
+        extra_write_roots=[str(moved_link)],
+        attributes={"output_files": [ref]},
+    )
+    task.status = "DONE"
+    manager.save(task)
+    loaded = manager.load(task.id)
+    loaded.capability_grants.append(
+        CapabilityGrant(
+            id="g-moved",
+            request_id="req-moved",
+            grant_to_run_id=task.id,
+            grant_type="filesystem",
+            tools=["read_file"],
+            path_scope=[str(moved_link)],
+        )
+    )
+    row = child_result_index(SimpleNamespace(subagents=manager), [loaded])[0]
+    assert row["primary_artifact_refs"] == [ref]
+    assert [item["path"] for item in row["primary_artifact_stats"]] == [ref]
+
+
+def test_f7_child_result_index_syscall_budget_at_n_and_10n(tmp_path: Path) -> None:
+    import os as _os
+
+    data_root = tmp_path / "data"
+    person = data_root / "owners/local/main"
+    other = data_root / "owners/local/users/other"
+    ws = person / "workspace"
+    ws.mkdir(parents=True)
+    other.mkdir(parents=True)
+    secret = other / "secret.md"
+    secret.write_text("secret\n", encoding="utf-8")
+    escape = ws / "escape.md"
+    escape.symlink_to(secret)
+
+    manager = SubAgentManager(
+        person / "agents",
+        params=SubAgentManagerInitParams(
+            workspace_root=ws,
+            owner_home_dir=str(person),
+            owner_scope_root=str(person),
+        ),
+    )
+
+    def measure(count: int) -> tuple[int, dict[str, object]]:
+        refs: list[str] = []
+        for idx in range(count):
+            p = ws / f"art_{count}_{idx}.md"
+            p.write_text(f"line-{idx}\n", encoding="utf-8")
+            refs.append(str(p))
+        refs.append(str(escape))
+        task = manager.create_run(
+            goal=f"计量 {count} 个产物的系统调用数",
+            allowed_tools=["read_file"],
+            attributes={"output_files": refs},
+        )
+        task.status = "DONE"
+        manager.save(task)
+        loaded = manager.load(task.id)
+        agent = SimpleNamespace(subagents=manager)
+        names = ("open", "stat", "lstat", "fstat", "readlink", "scandir", "mkdir", "rename", "replace", "unlink")
+        total = 0
+        originals = {name: getattr(_os, name) for name in names if hasattr(_os, name)}
+
+        def wrap(fn):
+            def counted(*a, **kw):
+                nonlocal total
+                total += 1
+                return fn(*a, **kw)
+            return counted
+
+        try:
+            for name, fn in originals.items():
+                setattr(_os, name, wrap(fn))
+            row = child_result_index(agent, [loaded])[0]
+        finally:
+            for name, fn in originals.items():
+                setattr(_os, name, fn)
+        return total, row
+
+    calls_5, row_5 = measure(5)
+    calls_50, row_50 = measure(50)
+    assert len(row_5["primary_artifact_stats"]) == 5
+    assert len(row_50["primary_artifact_stats"]) == 50
+    assert str(escape) not in [item["path"] for item in row_50["primary_artifact_stats"]]
+    assert calls_5 <= 120, f"5 artifacts took {calls_5} syscalls"
+    assert calls_50 <= 550, f"50 artifacts took {calls_50} syscalls"
+    assert (calls_50 - calls_5) <= 45 * 10, f"marginal calls too high: {calls_5} -> {calls_50}"
 
 
 @pytest.mark.parametrize("home_rel", HOMES)
