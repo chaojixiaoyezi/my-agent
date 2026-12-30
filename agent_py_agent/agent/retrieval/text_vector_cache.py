@@ -41,6 +41,8 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from weakref import WeakValueDictionary
 
+from ..common.json_io import read_private_text
+
 
 class _TextSnapshot(Mapping):
     """同进程同代只读 float64；调用方只展开实际命中的向量。"""
@@ -113,7 +115,7 @@ class TextVectorCache:
     def _load(self) -> dict[str, list[float]]:
         self.last_read_error = None
         try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            raw = json.loads(read_private_text(self._path))
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as exc:
@@ -184,7 +186,6 @@ class TextVectorCache:
                     return
                 if admit is not None:
                     admit(self._path, len(json.dumps(on_disk, ensure_ascii=False).encode()), append=False)
-                self._path.parent.mkdir(parents=True, exist_ok=True)
                 if not _write_atomic_unlocked(self._path, on_disk):
                     # 拿到了锁但 rename 失败（如磁盘满）：必须留下错误（W1），否则健康状态看不出来。
                     self.last_write_error = OSError("cache write failed")
@@ -420,6 +421,5 @@ def index_text(content: str, attributes: object) -> str:
 # LLM: 调用方已持缓存文件锁；复用原子写入并把False转换成错误，不隐藏删除清理欠账。
 # 函数用途: 保存回收后的缓存，失败交回retain_matching记录。
 def _persist_reclaimed(path, on_disk) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
     if not _write_atomic_unlocked(path, on_disk):
         raise OSError("cache reclaim write failed")

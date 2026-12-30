@@ -27,6 +27,7 @@ from ..common.json_io import (
     formal_pin_publication,
     locked_json_path,
     read_jsonl_objects_report,
+    read_private_text,
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir
@@ -3173,7 +3174,7 @@ def _write_compacted_memory(memory, history, events, pending, admission, *, comm
         else:
             commit(lambda: write_private_text_file_atomic_unlocked(path, raw, replace_once=True))
 
-    if archived and (not archive_path.exists() or archive_path.read_text(encoding="utf-8") != archive_text):
+    if archived and (not archive_path.exists() or read_private_text(archive_path) != archive_text):
         write(archive_path, archive_text)
     with formal_pin_publication(memory.path, memory.path, memory.path):
         write(memory.path, text)

@@ -11,10 +11,13 @@ import hashlib
 import json
 import os
 import re
+import stat
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+
+from ..common.nofollow_fs import open_private_observed, open_private_regular, resolve_owner_path
 
 # 宿主认识、能做字段比对的格式名。
 FIELD_MATCH_FORMAT_JSON = "json"
@@ -109,7 +112,7 @@ def file_readable(path: Path, field_match: object) -> bool:
     if field_match is not None and field_match.format == FIELD_MATCH_FORMAT_JSON:
         return _json_document(path) is not None
     try:
-        with path.open("rb") as handle:
+        with os.fdopen(open_private_regular(path), "rb") as handle:
             handle.read(1)
     except OSError:
         return False
@@ -119,9 +122,11 @@ def file_readable(path: Path, field_match: object) -> bool:
 # 函数用途: 在字节上限内把文件解析成 JSON，失败返回 None。
 def _json_document(path: Path) -> object:
     try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FIELD_MATCH_FILE_BYTES:
+        if not stat.S_ISREG((info := path.lstat()).st_mode) or info.st_size > MAX_FIELD_MATCH_FILE_BYTES:
             return None
-        return json.loads(path.read_bytes())
+        with os.fdopen(open_private_observed(path, os.O_RDONLY, info)[0], "rb") as handle:
+            data = handle.read(MAX_FIELD_MATCH_FILE_BYTES + 1)
+        return json.loads(data) if len(data) <= MAX_FIELD_MATCH_FILE_BYTES else None
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -140,10 +145,12 @@ def file_state(path: Path) -> FileState | None:
     try:
         if path.is_symlink() or not path.is_file():
             return None
-        size = path.stat().st_size
-        if size > MAX_SCAN_HASHED_FILE_BYTES:
-            return FileState("", size)
-        return FileState(hashlib.sha256(path.read_bytes()).hexdigest(), size)
+        with os.fdopen(open_private_regular(path), "rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
+            if size > MAX_SCAN_HASHED_FILE_BYTES:
+                return FileState("", size)
+            data = handle.read(size + 1)
+            return FileState(hashlib.sha256(data).hexdigest(), size) if len(data) == size else None
     except OSError:
         return None
 
@@ -152,6 +159,7 @@ def file_state(path: Path) -> FileState | None:
 #   不跟随符号链接目录，跳过符号链接文件；走访条目或匹配文件超限即停，truncated=True。
 # 函数用途: 对工作区做一次有界快照。
 def scan_workspace(root: Path, patterns: tuple[str, ...]) -> WorkspaceScan:
+    root = resolve_owner_path(root)
     files: dict[str, FileState] = {}
     visited = 0
     for directory, dirnames, filenames in os.walk(root):
@@ -169,6 +177,7 @@ def scan_workspace(root: Path, patterns: tuple[str, ...]) -> WorkspaceScan:
 def scan_workspace_candidates(root: Path, written: Iterable[str], patterns: tuple[str, ...]) -> WorkspaceScan:
     paths = sorted({path for path in written if isinstance(path, str)}, key=_walk_order_key)
     truncated = len(paths) > MAX_SCAN_VISITED_ENTRIES_COUNT
+    root = resolve_owner_path(root)
     files: dict[str, FileState] = {}
     for relpath in paths[:MAX_SCAN_VISITED_ENTRIES_COUNT]:
         path = _candidate_path(root, relpath)

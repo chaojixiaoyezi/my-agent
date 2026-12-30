@@ -20,6 +20,8 @@ from ..common.nofollow_fs import (
     _supports_dir_fd,
     ensure_private_dir,
     open_directory_beneath,
+    private_tree,
+    resolve_owner_path,
     write_text_atomic_beneath,
 )
 from ..common.opaque_id import validate_opaque_id
@@ -53,9 +55,10 @@ def create_external_mailbox_layout(
             f"MAILBOX_SECURITY_VIOLATION: Invalid actor_id {actor_id!r}: {exc}",
             error_code="PATH_TRAVERSAL_FORBIDDEN",
         ) from exc
-    root = Path(root_dir).resolve()
+    root = resolve_owner_path(Path(root_dir))
     actor_dir = root / actor_clean
-    ensure_private_dir(actor_dir)
+    ensure_private_dir(root)
+    ensure_private_dir(actor_dir, canonical_root=root)
     outbox = actor_dir / "coordinator_outbox.jsonl"
     inbox = actor_dir / "actor_inbox.jsonl"
     return ExternalMailboxLayout(
@@ -378,7 +381,7 @@ class ExternalMailboxAdapter:
     ) -> None:
         if type(max_file_bytes) is not int or max_file_bytes <= 0:
             raise ValueError("max_file_bytes must be a positive integer window size")
-        self.allowed_roots = tuple(Path(r).resolve() for r in allowed_roots)
+        self.allowed_roots = tuple(resolve_owner_path(Path(r)) for r in allowed_roots)
         self.max_file_bytes = max_file_bytes
 
     @staticmethod
@@ -447,12 +450,16 @@ class ExternalMailboxAdapter:
         self.validate_confined_path(target.parent)
         root, parts = self._confined_file(target)
         target = root.joinpath(*parts)
-        ensure_private_dir(target.parent)
+        ensure_private_dir(target.parent, canonical_root=root)
         packet = dict(message)
         if not packet.get("message_id"):
             packet["message_id"] = uuid.uuid4().hex
         data = (json.dumps(packet, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-        with locked_json_path(target), _mailbox_file(root, parts, os.O_WRONLY | os.O_APPEND | os.O_CREAT) as (fd, info, _):
+        with (
+            private_tree(root),
+            locked_json_path(target),
+            _mailbox_file(root, parts, os.O_WRONLY | os.O_APPEND | os.O_CREAT) as (fd, info, _),
+        ):
             written = os.write(fd, data)
             if written != len(data):
                 # 单写者锁内回收本次短写的尾部，保留此前已经追加的行。
@@ -469,7 +476,7 @@ class ExternalMailboxAdapter:
         now: float | None = None,
     ) -> dict[str, Any]:
         cursor_path = self.validate_confined_path(layout.actor_inbox_path.parent) / ".coordinator_cursor.json"
-        with locked_json_path(cursor_path):
+        with private_tree(layout.root_dir), locked_json_path(cursor_path):
             return self._sync_locked(handoff_service, layout, cursor_path, now)
 
     @staticmethod

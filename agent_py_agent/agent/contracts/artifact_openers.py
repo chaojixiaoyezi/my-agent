@@ -18,9 +18,11 @@ import json
 import os
 import zlib
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
+from ..common.nofollow_fs import open_user_binary, read_user_text
 from ..runtime_errors import runtime_error_report
 from .artifact_acceptance_models import ArtifactFinding
 from .artifact_xlsx_contract import workbook_text, worksheet_tables
@@ -82,7 +84,7 @@ class OpenedArtifact:
 
 def open_csv(path: Path) -> OpenedArtifact:
     try:
-        rows = list(csv.reader(path.read_text(encoding="utf-8-sig").splitlines()))
+        rows = list(csv.reader(read_user_text(path, encoding="utf-8-sig").splitlines()))
     except csv.Error as exc:
         return OpenedArtifact("csv", finding=ArtifactFinding(code="CSV_INVALID", severity="hard", message=f"Invalid CSV: {exc}"))
     return OpenedArtifact("csv", view=TabularView(rows=rows))
@@ -93,7 +95,7 @@ def open_csv(path: Path) -> OpenedArtifact:
 def open_xlsx(path: Path, *, with_cells: bool = True) -> OpenedArtifact:
     text, tables = "", []
     try:
-        with ZipFile(path) as workbook:
+        with open_user_binary(path) as source, ZipFile(source) as workbook:
             names = set(workbook.namelist())
             checked = sum(part.file_size for part in workbook.infolist()) <= ARTIFACT_CONTENT_MAX_BYTES
             if checked and with_cells:
@@ -101,9 +103,12 @@ def open_xlsx(path: Path, *, with_cells: bool = True) -> OpenedArtifact:
                 tables = worksheet_tables(workbook, names)
             elif checked and (damaged := workbook.testzip()) is not None:
                 raise BadZipFile(f"Bad CRC-32 for file {damaged!r}")
+            missing_parts = _missing_xlsx_parts(names)
+            if checked and not missing_parts:
+                source.seek(0)
+                open_finding = _xlsx_workbook_open_finding(source)
     except (BadZipFile, OSError, zlib.error) as exc:
         return OpenedArtifact("xlsx", finding=ArtifactFinding(code="XLSX_INVALID", severity="hard", message=f"Invalid XLSX package: {exc}"))
-    missing_parts = _missing_xlsx_parts(names)
     if missing_parts:
         return OpenedArtifact("xlsx", finding=ArtifactFinding(
             code="XLSX_INVALID_PACKAGE",
@@ -113,14 +118,14 @@ def open_xlsx(path: Path, *, with_cells: bool = True) -> OpenedArtifact:
         ))
     if not checked:
         return OpenedArtifact("xlsx", view=TabularView(names=names, content_checked=False))
-    open_finding = _xlsx_workbook_open_finding(path)
     if open_finding is not None:
         return OpenedArtifact("xlsx", finding=open_finding)
     return OpenedArtifact("xlsx", view=TabularView(names=names, text=text, tables=tables))
 
 
 def open_pdf(path: Path) -> OpenedArtifact:
-    data = path.read_bytes()
+    with open_user_binary(path) as source:
+        data = source.read()
     if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-2048:]:
         return OpenedArtifact("pdf", finding=ArtifactFinding(
             code="PDF_INVALID_SIGNATURE",
@@ -132,7 +137,7 @@ def open_pdf(path: Path) -> OpenedArtifact:
 
 def open_docx(path: Path) -> OpenedArtifact:
     try:
-        with ZipFile(path) as docx:
+        with open_user_binary(path) as source, ZipFile(source) as docx:
             names = set(docx.namelist())
     except (BadZipFile, OSError) as exc:
         return OpenedArtifact("docx", finding=ArtifactFinding("DOCX_INVALID", "hard", f"Invalid DOCX package: {exc}"))
@@ -143,7 +148,7 @@ def open_docx(path: Path) -> OpenedArtifact:
 
 def open_json(path: Path) -> OpenedArtifact:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = json.loads(read_user_text(path))
     except json.JSONDecodeError as exc:
         return OpenedArtifact("json", finding=ArtifactFinding(
             code="JSON_INVALID",
@@ -171,13 +176,13 @@ def _missing_xlsx_parts(names: set[str]) -> list[str]:
     return missing
 
 
-def _xlsx_workbook_open_finding(path: Path) -> ArtifactFinding | None:
+def _xlsx_workbook_open_finding(source) -> ArtifactFinding | None:
     try:
         from openpyxl import load_workbook
     except ImportError:
         return None
     try:
-        return _xlsx_sheet_presence_finding(load_workbook(path, read_only=True, data_only=True))
+        return _xlsx_sheet_presence_finding(load_workbook(source, read_only=True, data_only=True))
     except Exception as exc:
         return ArtifactFinding(
             code="XLSX_INVALID_PACKAGE",
@@ -202,11 +207,12 @@ def open_fallback(path: Path) -> OpenedArtifact:
     （读不出字节才退回上层第 0 层），所以这里只产视图、不产打不开 finding。
     """
     try:
-        data = path.read_bytes()
+        with open_user_binary(path) as source:
+            data = source.read()
     except OSError:
         return OpenedArtifact("generic")
     if data[:4] in (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"):
-        return OpenedArtifact("generic", view=_zip_member_view(path))
+        return OpenedArtifact("generic", view=_zip_member_view(data))
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
@@ -214,9 +220,9 @@ def open_fallback(path: Path) -> OpenedArtifact:
     return OpenedArtifact("generic", view=GenericView(text=text))
 
 
-def _zip_member_view(path: Path) -> GenericView:
+def _zip_member_view(data: bytes) -> GenericView:
     try:
-        with ZipFile(path) as archive:
+        with ZipFile(BytesIO(data)) as archive:
             return GenericView(zip_names=set(archive.namelist()))
     except (BadZipFile, OSError):
         return GenericView(is_binary=True)

@@ -19,6 +19,7 @@ from pathlib import Path
 
 from ..common.cache_freshness import cache_stat_signature
 from ..common.home_paths import owner_run_storage_key
+from ..common.nofollow_fs import open_private_regular
 from .usage_fingerprints import SHELL_TOOL_NAMES, classify_shell_call, command_mix_bucket
 
 _LOGGER = logging.getLogger(__name__)
@@ -519,7 +520,7 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
                     continue
             else:
                 # absent: 部分平台没有禁止跟随链接的打开标志，沿用平台提供的只读标志
-                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                descriptor = open_private_regular(path, os.O_RDONLY | os.__dict__.get("O_NOFOLLOW", 0))
         except FileNotFoundError:
             if run_id is not None:
                 deferred.add(run_id)
@@ -583,7 +584,7 @@ def file_hasher(*, max_bytes: int = 4 * 1024 * 1024):
             if path in cache and cache[path][0] == signature:
                 return cache[path][1]
             # absent: 系统可能不提供禁止跟随链接或非阻塞标志，仍在打开前后核实文件身份
-            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            descriptor = open_private_regular(path, os.O_RDONLY | os.__dict__.get("O_NOFOLLOW", 0) | os.__dict__.get("O_NONBLOCK", 0))
             try:
                 if cache_stat_signature(os.fstat(descriptor)) != signature:
                     return ""

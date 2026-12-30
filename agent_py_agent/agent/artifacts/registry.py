@@ -28,10 +28,13 @@ from ..common.nofollow_fs import (
     append_text_beneath,
     inspect_file_snapshot_beneath,
     open_readonly_file_beneath,
+    private_file_digest,
     read_bytes_beneath,
     read_text_beneath,
+    resolve_owner_path,
     write_bytes_atomic_beneath,
 )
+from ..path_access_policy import owner_home_by_layout
 from ..runtime_errors import runtime_error_report
 from .registry_projection_cache import detached_payload, registry_projection, trusted_root_identity
 from .registry_reader import lookup_record_with_errors, registry_text
@@ -124,26 +127,17 @@ def register_artifact(request: ArtifactRegistration) -> ArtifactRegistryRecord:
 
     root = _workspace_root_path(request.workspace_root)
     path = Path(request.path).expanduser()
-    resolved = path.resolve(strict=False) if path.is_absolute() else (root / path).resolve(strict=False)
-    record = ArtifactRegistryRecord(
-        schema_version=SCHEMA_VERSION,
-        artifact_id=_artifact_id(request, resolved),
-        run_id=str(request.run_id or ""),
-        task_id=str(request.task_id or ""),
-        agent_id=str(request.agent_id or ""),
-        kind=str(request.kind or _kind_from_path(resolved)),
-        mime_type=str(request.mime_type or ""),
-        path=str(resolved),
-        sha256=_sha256_file(resolved),
-        size_bytes=_size_bytes(resolved),
-        status=_status_from_request(request, resolved),
-        source=str(request.source or ""),
-        created_by_tool=str(request.created_by_tool or ""),
-        updated_at=time.time(),
-        metadata=dict(request.metadata or {}),
+    resolved = resolve_owner_path(root / path)
+    home = owner_home_by_layout(root)
+    source_home = owner_home_by_layout(resolved)
+    if home and source_home and home != source_home and home.parent.resolve() / home.name != source_home:
+        raise NoFollowPathError("产物不属于当前用户，未登记，请选择本人目录中的文件。")
+    digest, size = private_file_digest(resolved) if resolved.is_file() else ("", 0)
+    status = str(request.status or "").strip() or ("ready" if digest else "missing")
+    return register_observed_artifact(
+        replace(request, path=resolved, artifact_id=_artifact_id(request, resolved), status=status),
+        observed_sha256=digest, observed_size_bytes=size, owner_anchor=home,
     )
-    _append_record(root, record)
-    return record
 
 
 def register_existing_file(
@@ -582,30 +576,6 @@ def _artifact_id(request: ArtifactRegistration, path: Path) -> str:
 def _kind_from_path(path: Path) -> str:
     suffix = path.suffix.lower().lstrip(".")
     return suffix or "artifact"
-
-
-def _status_from_request(request: ArtifactRegistration, path: Path) -> str:
-    explicit = str(request.status or "").strip()
-    if explicit:
-        return explicit
-    return "ready" if path.is_file() else "missing"
-
-
-def _sha256_file(path: Path) -> str:
-    if not path.is_file():
-        return ""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(32 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _size_bytes(path: Path) -> int:
-    try:
-        return path.stat().st_size if path.is_file() else 0
-    except OSError:
-        return 0
 
 
 def _relative_path(root: Path, path: Path) -> str:

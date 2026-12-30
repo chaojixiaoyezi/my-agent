@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 
+from ..common.nofollow_fs import open_private_regular
 from ..path_access_policy import (
     HOST_CONFIG_HOME_PARTS,
     HOST_CONFIG_OWNER_PARTS,
@@ -78,7 +80,9 @@ def permission_path(value: str, forbidden_roots, *, program: bool = False):
         # 项目支持 Python 3.10，hashlib.file_digest 是 3.11 才有的（3.10 上整条插件启用会以 AttributeError 失败，CI 修复
         # 2026-10-07），这里按块流式读，结果相同。
         hasher = hashlib.sha256()
-        with path.open("rb") as stream:
+        with os.fdopen(open_private_regular(path), "rb") as stream:
+            if not os.path.samestat(stat, os.fstat(stream.fileno())):
+                raise ValueError("授权程序已变化，未读取，请重新选择程序")
             for chunk in iter(lambda: stream.read(_DIGEST_CHUNK_BYTES), b""):
                 hasher.update(chunk)
         digest = hasher.hexdigest()

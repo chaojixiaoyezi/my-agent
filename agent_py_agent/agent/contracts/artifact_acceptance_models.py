@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..action_protocol import ArtifactRef
+from ..common.nofollow_fs import private_file_digest, resolve_owner_path
 from .contract_validation_recovery import recovery_for_findings
 
 
@@ -71,10 +72,11 @@ class ArtifactAcceptanceReport:
     recovery: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
+        denied = any(item.code in {"ARTIFACT_PATH_OUTSIDE_WORKSPACE", "ARTIFACT_PATH_UNSAFE"} for item in self.findings)
         payload = {
             "ok": self.ok,
             "artifact_ref": self.artifact_ref,
-            "artifact_ref_payload": artifact_ref_payload(self.artifact_ref, self.artifact_kind).to_dict(),
+            "artifact_ref_payload": artifact_ref_payload(self.artifact_ref, self.artifact_kind, read_file=not denied).to_dict(),
             "artifact_kind": self.artifact_kind,
             "findings": [item.to_dict() for item in self.findings],
         }
@@ -84,16 +86,22 @@ class ArtifactAcceptanceReport:
         return payload
 
 
-def artifact_ref_payload(path: str | Path, kind: str = "") -> ArtifactRef:
+def artifact_ref_payload(path: str | Path, kind: str = "", *, read_file: bool = True) -> ArtifactRef:
     artifact_path = Path(path)
-    digest = _artifact_hash(artifact_path)
+    resolved, digest, size = artifact_path.absolute(), "", 0
+    if read_file:
+        try:
+            resolved = resolve_owner_path(artifact_path)
+            digest, size = private_file_digest(resolved)
+        except OSError:  # absent: 缺失或不可信的文件没有已核实的摘要和长度。
+            resolved = artifact_path.absolute()
     suffix_kind = kind or kind_for_path(artifact_path)
     return ArtifactRef(
-        artifact_id=_artifact_id(artifact_path, digest),
+        artifact_id=_artifact_id(resolved, digest),
         path=str(artifact_path),
         kind=suffix_kind,
         hash=digest,
-        size_bytes=_artifact_size(artifact_path),
+        size_bytes=size,
     )
 
 
@@ -101,22 +109,8 @@ def kind_for_path(path: Path) -> str:
     return path.suffix.lower().lstrip(".") or "generic"
 
 
-def _artifact_hash(path: Path) -> str:
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except OSError:
-        return ""
-
-
-def _artifact_size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
-
-
 def _artifact_id(path: Path, digest: str) -> str:
-    seed = f"{path.resolve(strict=False)}:{digest}"
+    seed = f"{path}:{digest}"
     return f"artifact:{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:16]}"
 
 

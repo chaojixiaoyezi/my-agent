@@ -5,16 +5,17 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
-import tempfile
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from ..common.home_paths import home_paths, owner_root_path_fields, v2_home_path_fields
+from ..common.json_io import _private_parent, _same_stage
+from ..common.nofollow_fs import NoFollowPathError, publish_exclusive
 from .owner_policy_seed_payloads import (
     default_memory_policy_payload,
     default_permissions_payload,
@@ -157,23 +158,39 @@ def restore_owner_memory_seed(root: Path, owner: Path, path: Path) -> bool:
 
 def publish_owner_seed(path: Path, content: bytes) -> bool:
     """同目录完整写入、刷盘后原子发布；并发创建者先发布则放弃，绝不截短已有文件。"""
-    descriptor, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".seed", dir=path.parent)
+    with _private_parent(path) as parent:
+        return publish_owner_seed_at(parent, path, content)
+
+
+def publish_owner_seed_at(parent: int | None, path: Path, content: bytes) -> bool:
+    """同批文件沿用初始化者已打开的父目录，发布成功后临时名已消失。"""
+    stage = path.with_name(f".{path.name}.{secrets.token_hex(16)}.seed")
+    temporary = stage if parent is None else stage.name
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    original = None
     try:
         try:
+            original = os.fstat(descriptor)
             view = memoryview(content)
             while view:
-                view = view[os.write(descriptor, view):]
+                count = os.write(descriptor, view)
+                if not count:
+                    raise OSError(f"种子文件写入不完整，未发布：{path}")
+                view = view[count:]
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        if not _same_stage(parent, stage, original):
+            raise NoFollowPathError(f"种子文件暂存名已变化，未发布：{path}")
         try:
-            os.link(temporary, path)
-        except FileExistsError:
+            publish_exclusive(temporary, path if parent is None else path.name, directory=parent)
+            original = None
+        except FileExistsError:  # absent: 本次没有创建种子，保留先发布的文件。
             return False
         return True
     finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(temporary)
+        if original is not None and _same_stage(parent, stage, original):
+            os.unlink(temporary, dir_fd=parent)
 
 
 def _owner_persona_seed(template_path: Path, default: str, owner_kind: object, index: int) -> str:

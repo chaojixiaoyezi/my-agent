@@ -25,6 +25,7 @@ from ..capability.package_output_projection import preserve_package_page_view
 from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
 from ..common.log_redaction import redact_sensitive_text, redact_sensitive_value
+from ..common.nofollow_fs import resolve_owner_path
 from ..conversation.input_media import (
     import_input_media_bytes,
     input_media_root,
@@ -701,7 +702,7 @@ def _register_tool_result_artifacts(
     scope = output_record.get("run_scope")
     scope = scope if isinstance(scope, dict) else {}
     workspace_root = current_run_artifact_registry_root(agent, record.params)
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[Path, str]] = set()
     for index, ref in enumerate(refs):
         if not isinstance(ref, dict):
             continue
@@ -710,10 +711,6 @@ def _register_tool_result_artifacts(
         if path is None:
             continue
         status = "deleted" if deleted and not path.exists() else ""
-        identity = (str(path), status)
-        if identity in seen:
-            continue
-        seen.add(identity)
         kind = str(ref.get("kind") or "")
         metadata = {"call_id": str(output_record.get("call_id") or "")}
         if kind == "tool_output":
@@ -724,10 +721,14 @@ def _register_tool_result_artifacts(
                 }
             )
         try:
+            resolved = resolve_owner_path(path)
+            if (resolved, status) in seen:
+                continue
+            seen.add((resolved, status))
             registered = register_artifact(
                 ArtifactRegistration(
                     workspace_root=workspace_root,
-                    path=path,
+                    path=resolved,
                     run_id=str(scope.get("run_id") or record.params.run_id or ""),
                     task_id=str(scope.get("task_id") or record.params.task_id or ""),
                     agent_id=str(scope.get("owner_id") or scope.get("run_id") or record.params.run_id or ""),
@@ -786,7 +787,7 @@ def _existing_file_ref(value: object, *, allow_deleted: bool = False) -> Path | 
         path = Path(text).expanduser()
         if allow_deleted and not path.is_absolute():
             return None
-        path = path.resolve(strict=False)
+        path = path.absolute()
     except OSError:
         return None
     return path if path.is_file() or (allow_deleted and not path.exists() and not path.is_symlink()) else None

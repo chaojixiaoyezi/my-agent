@@ -10,12 +10,16 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.json_io import (
+    _read_raw_file_bytes,
+    write_private_text_file_atomic_unlocked,
+)
+from ..common.nofollow_fs import ensure_private_dir, private_directory
 from ..common.path_segments import safe_path_segment
 from ..io.verified_read_cache import resolve_directory_cached
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
 from .home_layout import MyAgentHomePaths, _write_seed_file, reset_damaged_quota
-from .home_layout_v2 import owner_memory_navigation, publish_owner_seed
+from .home_layout_v2 import owner_memory_navigation, publish_owner_seed_at
 from .owner_policy_seed_payloads import (
     default_memory_policy_payload,
     default_permissions_payload,
@@ -153,8 +157,7 @@ def ensure_owner_home(root: str | Path, identity: OwnerIdentity | None = None) -
     for path, content in _owner_seed_files(result):
         _write_seed_file(path, content, canonical_root=result.root)
     _upgrade_untouched_group_persona(result)
-    for path, payload in _owner_seed_jsons(result, permissions):
-        _write_seed_json(path, payload)
+    _write_seed_jsons(result, permissions)
     if (result.identity.provider, result.identity.owner_kind) != ("local", "user"):
         # 受管本机用户的上限由管理员逐个设定，默认值会比它宽，坏了照旧拒绝写入，等管理员重设。
         reset_damaged_quota(result.quota_json)
@@ -447,26 +450,32 @@ def _upgrade_untouched_group_persona(result: OwnerHomeResult) -> None:
         strict=True,
     ):
         try:
-            if path.read_bytes() == old.encode("utf-8"):
-                path.write_text(new, encoding="utf-8")
+            if _read_raw_file_bytes(path) == old.encode("utf-8"):
+                write_private_text_file_atomic_unlocked(path, new)
         except (OSError, UnicodeDecodeError):
             continue
 
 
 # LLM: 种子文件只在「不存在」时创建，绝不覆盖（mc4-3107：并发 append 如学习排除名单先建文件时放弃写入）。
-#   先在同目录写完整私有临时文件并刷盘，再用 os.link 原子“仅在目标不存在时发布”：最终路径一出现即为完整 JSON，
+#   先在同目录写完整私有临时文件并刷盘，再用 publish_exclusive 原子“仅在目标不存在时发布”：最终路径一出现即为完整 JSON，
 #   写入/刷盘中途失败（如 ENOSPC）只留下自己的临时文件并清掉，下次初始化可重试，不会留下 0 字节或半截的最终文件。
 # 函数用途: 不存在时原子发布种子 JSON（不覆盖既有文件）。
-def _write_seed_json(path: Path, payload: dict[str, object]) -> None:
-    if path.exists():
-        _release_interrupted_seed_link(path)
-        return
-    content = (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    publish_owner_seed(path, content)
+def _write_seed_jsons(result: OwnerHomeResult, permissions: dict[str, object] | None) -> None:
+    missing = []
+    for path, payload in _owner_seed_jsons(result, permissions):
+        if path.exists():
+            _release_interrupted_seed_link(path)
+        else:
+            missing.append((path, payload))
+    if missing:
+        with private_directory(result.home_dir) as parent:
+            for path, payload in missing:
+                content = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+                publish_owner_seed_at(parent, path, content.encode("utf-8"))
 
 
 # LLM: 发布在 os.link 之后、删临时名之前被强杀时，最终文件多出一个同目录临时名（st_nlink==2），no-follow 读取方按
-#   多链接拒绝且下次初始化见文件已存在不再重写。只在目标是普通文件且链接数>1 时扫描同目录 _write_seed_json 自己的
+#   多链接拒绝且下次初始化见文件已存在不再重写。只在目标是普通文件且链接数>1 时扫描同目录 _write_seed_jsons 自己的
 #   临时名（.<name>.*.seed），删掉与目标同 (st_dev, st_ino) 的普通文件；外部硬链接与其它名字不动，仍按原规则拒绝。
 # 函数用途: 清理种子原子发布中断后残留的同 inode 临时名，恢复最终文件的单一链接。
 def _release_interrupted_seed_link(path: Path) -> None:
@@ -477,7 +486,7 @@ def _release_interrupted_seed_link(path: Path) -> None:
     if not stat.S_ISREG(target.st_mode) or target.st_nlink < 2:
         return
     prefix = "." + path.name + "."
-    with os.scandir(path.parent) as entries:
+    with private_directory(path.parent) as parent, os.scandir(path.parent if parent is None else parent) as entries:
         for entry in entries:
             if not (entry.name.startswith(prefix) and entry.name.endswith(".seed")):
                 continue
@@ -487,7 +496,7 @@ def _release_interrupted_seed_link(path: Path) -> None:
                 continue
             if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == (target.st_dev, target.st_ino):
                 with contextlib.suppress(FileNotFoundError):
-                    os.unlink(entry.path)
+                    os.unlink(entry.path, dir_fd=parent)
 
 
 __all__ = [

@@ -6,14 +6,17 @@ from __future__ import annotations
 from ..common.json_io import (
     append_private_jsonl_records,
     append_private_jsonl_records_unlocked,
+    appended_file_stat,
     jsonl_lines,
     locked_json_path,
+    read_private_text,
     write_private_json_file_atomic,
     write_private_text_file_atomic,
 )
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
+    open_private_regular,
     open_readonly_file_beneath,
     open_verified_nofollow_directory,
 )
@@ -92,9 +95,11 @@ def _append_verified_jsonl_records(path: Path, records: list[dict[str, Any]], *,
 
     ensure_private_dir(path.parent)
     if append_private_jsonl_records is _default_append_private_jsonl_records:
+        def verify(descriptor, opened):
+            _verify_records_exist(path, records, key=key, appended=(descriptor, opened))
+
         with locked_json_path(path):
-            append_private_jsonl_records_unlocked(path, records, sort_keys=True)
-            _verify_records_exist(path, records, key=key)
+            append_private_jsonl_records_unlocked(path, records, sort_keys=True, verify=verify)
         return
     append_private_jsonl_records(path, records, sort_keys=True)
     with locked_json_path(path):
@@ -135,7 +140,7 @@ def append_raw_events(root: str | Path, events: list[RawMemoryEvent]) -> list[Pa
 
 # LLM: JSONL 审计与快照尾部回读只验证刚追加的记录；从文件末尾有界切片回扫，不再回退整文件全量读取，保持完整相等校验与 LF 切分语义。
 # 函数用途: 从末尾倒序核对刚写入的 JSONL 记录已完整落盘，避免每次追加都把整日大文件全量读入内存。
-def _verify_records_exist(path: Path, records: list[dict[str, Any]], *, key: str) -> None:
+def _verify_records_exist(path: Path, records: list[dict[str, Any]], *, key: str, appended=None) -> None:
     """Read a JSONL file backwards once and confirm every just-written record is present.
 
     顺序必须是"先按 LF 切记录、再倒序"：把 reversed 结果交给 jsonl_lines 会得到
@@ -144,7 +149,7 @@ def _verify_records_exist(path: Path, records: list[dict[str, Any]], *, key: str
 
     expected = [(str(record.get(key) or ""), _normalized_json(record)) for record in records]
     min_tail_bytes = max(256 * 1024, sum(len(text.encode("utf-8")) for _value, text in expected) * 2 + 4096)
-    tail_text = _read_tail_jsonl_text(path, min_bytes=min_tail_bytes)
+    tail_text = _read_tail_jsonl_text(path, min_bytes=min_tail_bytes, appended=appended)
     for value, normalized in expected:
         if tail_text is None or not _scan_verified_jsonl_lines(
             tail_text,
@@ -156,19 +161,24 @@ def _verify_records_exist(path: Path, records: list[dict[str, Any]], *, key: str
 
 
 # LLM: 从文件尾部有界切片读取；仅当 start > 0 时丢弃首段残行并保证切在物理 LF 之后（不破坏多字节 UTF-8），
-#   当 start == 0 时完整保留第 0 行；失败时返回 None 由调用方抛 MemoryArchiveError，不做全文件读取回退。
+#   当 start == 0 时完整保留第 0 行。独立读取失败返回 None，写后读取失败须保留已追加的事实和原因。
 # 函数用途: 读取大 JSONL 文件尾部有界窗口内的完整行文本。
-def _read_tail_jsonl_text(path: Path, *, min_bytes: int) -> str | None:
+def _read_tail_jsonl_text(path: Path, *, min_bytes: int, appended=None) -> str | None:
     try:
-        with path.open("rb") as handle:
-            size = os.fstat(handle.fileno()).st_size
+        fd = open_private_regular(path) if appended is None else appended[0]
+        with os.fdopen(fd, "rb", closefd=appended is None) as handle:
+            # 写后核对必须仍是账本当前指向的文件，正文只从追加时的句柄读取。
+            info = os.fstat(fd) if appended is None else appended_file_stat(path, appended[1])
+            size = info.st_size
             if size <= 0:
                 return None
             start = max(0, size - max(0, int(min_bytes)))
-            if start:
-                handle.seek(start)
+            handle.seek(start)
             raw = handle.read(size - start)
-    except OSError:
+    except OSError as exc:
+        if appended is not None:
+            reason = str(exc) if isinstance(exc, NoFollowPathError) else f"已追加但回读未确认，请核对原件 {path}（{exc}）"
+            raise MemoryArchiveError(f"readback failed {reason}") from exc
         return None
     if start > 0:
         first_nl = raw.find(b"\n")
@@ -209,7 +219,7 @@ def _scan_verified_jsonl_lines(
 def _verify_json_file_payload(path: Path, *, expected: dict[str, Any]) -> None:
     """Ensure an authoritative JSON snapshot file can be read back exactly."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (OSError, json.JSONDecodeError) as exc:
         raise MemoryArchiveError(f"readback failed for snapshot file {path}: {exc}") from exc
     if _normalized_json(payload) != _normalized_json(expected):

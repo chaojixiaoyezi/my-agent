@@ -149,11 +149,13 @@ def verify_written_files(agent: object, params: object, paths: list[Path]) -> li
     scope = _run_scope(agent, params)
     if scope is None:
         return []
-    written = [relpath for relpath in (workspace_relpath(path, scope.root) for path in paths) if relpath is not None]
+    relative = [workspace_relpath(path, scope.root) for path in paths]
+    written = [name for name in relative if name is not None]
     if written and scope.ledger.append({"kind": "written", "paths": written}):
         # 写工具回执是“本回合写过它”的结构化证据；基线截断时靠它区分新写的文件和漏扫的老文件
         scope = replace(scope, written=scope.written | frozenset(written))
-    checked = [item for path in paths[:MAX_POST_WRITE_TARGETS_COUNT] for item in _verify_target(scope, path, TRIGGER_POST_WRITE)]
+    targets = (scope.root / name for name in relative[:MAX_POST_WRITE_TARGETS_COUNT] if name is not None)
+    checked = [item for path in targets for item in _verify_target(scope, path, TRIGGER_POST_WRITE)]
     return [result.summary() for _, result in checked]
 
 
@@ -291,7 +293,7 @@ def _run_once(scope: _RunScope, pair: tuple, target: Path, trigger: str) -> tupl
     package, verifier = pair
     inputs, matches = _resolve_inputs(scope, verifier, target, trigger)
     key = _cache_key(package, verifier, target, inputs)
-    cached = scope.ledger.cached_fact(key)
+    cached = scope.ledger.cached_fact(key) if key else None
     request = PackVerifierRequest(scope.owner, package.installation, verifier.id, target, scope.root, inputs,
                                   scope.host_credential_env_names)
     if cancellation_requested():
@@ -359,8 +361,11 @@ def _uncertain_paths(scope: _RunScope) -> list[str]:
 # 函数用途: 由包摘要、检查程序、目标和各输入的路径与摘要生成复用键。
 def _cache_key(package: PinnedVerificationPackage, verifier: VerifierDeclaration, target: Path, inputs: tuple) -> str:
     state = file_state(target)
-    parts = [package.installation.package_sha256, verifier.id, str(target), state.sha256 if state else "",
-             [[flag, str(path), getattr(file_state(path), "sha256", "")] for flag, path in inputs]]
+    sources = [(flag, str(path), file_state(path)) for flag, path in inputs]
+    if not state or not state.sha256 or any(not item or not item.sha256 for _, _, item in sources):
+        return ""
+    parts = [package.installation.package_sha256, verifier.id, str(target), state.sha256,
+             [[flag, path, item.sha256] for flag, path, item in sources]]
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
 
 

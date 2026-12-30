@@ -11,11 +11,10 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import os
 import sqlite3
 import threading
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -25,10 +24,18 @@ from ..common.json_io import (
     append_private_jsonl_records,
     locked_json_path,
 )
-from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    ensure_private_dir,
+    private_file_parts,
+    private_scandir,
+    private_tree,
+    read_bytes_beneath,
+)
 from ..common.opaque_id import validate_opaque_id
 from ..gateway_parts.io import read_json_file, write_json_file_atomic
 from ..io.unused_store import holds_nothing
+from ..path_access_policy import owner_home_by_layout
 from ..runtime_errors import runtime_error_report
 from .coverage import case_response_coverage
 from .history_index import CollaborationHistoryIndex, file_signature
@@ -121,7 +128,9 @@ class CollaborationBaseStore:
     # LLM: 原目录和账本仍保留；旧 case 在后台固定批次迁移，构造不读取整份旧 JSON 名册。
     # 函数用途: 初始化协作存储及按行索引的唯一生产维护入口。
     def __init__(self, root: str | Path):
-        self.root = Path(root)
+        self.root = Path(root).absolute()
+        if owner_home_by_layout(self.root) is None:
+            self.root = self.root.parent.resolve() / self.root.name
         self.cases_dir = self.root / "cases"
         self.requests_dir = self.root / "requests"
         self.evidence_dir = self.root / "evidence"
@@ -129,11 +138,12 @@ class CollaborationBaseStore:
         self.decisions_dir = self.root / "decisions"
         self.handoff_items_dir = self.root / "handoff_items"
         self.capabilities_path = self.root / "agent_capabilities.json"
-        self._ensure_dirs()
         self._history_index = None
         self._history_worker_lock = threading.Lock()
         self._history_worker = None
         self._history_maintenance_report = {}
+        with private_tree(self.root):
+            self._ensure_dirs()
         if self.has_collaborated() or self._has_older_ledger():
             self._start_history_maintenance()
 
@@ -162,7 +172,7 @@ class CollaborationBaseStore:
     def _has_older_ledger(self) -> bool:
         if self.capabilities_path.exists() or self.handoff_items_dir.exists():
             return True
-        with os.scandir(self.cases_dir) as entries:
+        with private_tree(self.root), private_scandir(self.cases_dir) as entries:
             return next(entries, None) is not None
 
     def _ensure_dirs(self) -> None:
@@ -180,7 +190,8 @@ class CollaborationBaseStore:
     def _write_case(self, case: CollaborationCase) -> None:
         self._prepare_history_write(case.case_id)
         self.history_index.mark_dirty(case.case_id, published=self._case_path(case.case_id).exists())
-        write_json_file_atomic(self._case_path(case.case_id), case.to_dict())
+        with private_tree(self.root):
+            write_json_file_atomic(self._case_path(case.case_id), case.to_dict())
         self.history_index.commit_event(case.case_id, self._history_signature(case.case_id), case=case)
 
     # LLM: 精确三文件 stat 是一致性门；不用目录/正文标题推断业务身份。
@@ -197,7 +208,8 @@ class CollaborationBaseStore:
             with self._case_update_lock(case_id):
                 return self._sync_history_case(case_id, already_locked=True)
         before = self._history_signature(case_id)
-        data = read_bytes_beneath(self.root, ("cases", f"{case_id}.json"), require_dir_fd=True)
+        with private_tree(self.root):
+            data = read_bytes_beneath(*private_file_parts(self._case_path(case_id)), require_dir_fd=True)
         if data is None:
             if self.history_index.discard_unpublished(case_id):
                 return
@@ -323,8 +335,16 @@ class CollaborationBaseStore:
     @contextmanager
     def _case_update_lock(self, case_id: str):
         index = self.history_index
-        with locked_json_path(self.cases_dir / f"{case_id}.update"):
+        with private_tree(self.root), locked_json_path(self.cases_dir / f"{case_id}.update"):
             yield index
+
+    def _append_record(self, path, record):
+        with private_tree(self.root):
+            append_private_jsonl_records(path, [record.to_dict()], sort_keys=True)
+
+    def _read_ledger(self, path, *, context):
+        with private_tree(self.root):
+            return read_jsonl_report(path, context=context)
 
     def _requests_path(self, case_id: str) -> Path:
         return self.requests_dir / f"{case_id}.jsonl"
@@ -361,7 +381,7 @@ class CollaborationEvidenceStore(CollaborationBaseStore):
             metadata=request.get("metadata") or {},
         )
         # 私有追加：0600/0700，存量宽权限协作账下次写入即收紧；内容逐字节不变。
-        append_private_jsonl_records(self._participants_path(participant.case_id), [participant.to_dict()], sort_keys=True)
+        self._append_record(self._participants_path(participant.case_id), participant)
         return participant
 
     # LLM: 证据格式及私有追加不变；同一原 case 锁内先标 dirty，再发表规范证据和精确回应投影。
@@ -392,7 +412,7 @@ class CollaborationEvidenceStore(CollaborationBaseStore):
         with self._case_update_lock(case_id):
             self._prepare_history_write(case_id)
             self.history_index.mark_dirty(case_id, published=True)
-            append_private_jsonl_records(self._evidence_path(case_id), [evidence.to_dict()], sort_keys=True)
+            self._append_record(self._evidence_path(case_id), evidence)
             self.history_index.commit_event(case_id, self._history_signature(case_id), evidence=evidence)
         return evidence
 
@@ -401,18 +421,18 @@ class CollaborationEvidenceStore(CollaborationBaseStore):
         return evidence
 
     def case_evidence_report(self, case_id: str) -> tuple[list[EvidencePacket], list[dict[str, Any]]]:
-        report = read_jsonl_report(self._evidence_path(case_id), context="collaboration.evidence.read")
+        report = self._read_ledger(self._evidence_path(case_id), context="collaboration.evidence.read")
         return [EvidencePacket.from_dict(row) for row in report.rows], report.load_errors
 
     def case_participants_report(self, case_id: str) -> tuple[list[CaseParticipant], list[dict[str, Any]]]:
-        report = read_jsonl_report(self._participants_path(case_id), context="collaboration.participants.read")
+        report = self._read_ledger(self._participants_path(case_id), context="collaboration.participants.read")
         return [CaseParticipant.from_dict(row) for row in report.rows], report.load_errors
 
     # LLM: 裁决记录追加写私有账本（0600/0700）；只记录结构化字段，不解析自然语言。
     # 函数用途: 把一条 case 裁决追加进裁决账。
     def append_decision(self, decision: CaseDecision) -> CaseDecision:
         # 私有追加：0600/0700，存量宽权限协作账下次写入即收紧；内容逐字节不变。
-        append_private_jsonl_records(self._decisions_path(decision.case_id), [decision.to_dict()], sort_keys=True)
+        self._append_record(self._decisions_path(decision.case_id), decision)
         return decision
 
     def case_decisions(self, case_id: str) -> list[CaseDecision]:
@@ -420,7 +440,7 @@ class CollaborationEvidenceStore(CollaborationBaseStore):
         return decisions
 
     def case_decisions_report(self, case_id: str) -> tuple[list[CaseDecision], list[dict[str, Any]]]:
-        report = read_jsonl_report(self._decisions_path(case_id), context="collaboration.decisions.read")
+        report = self._read_ledger(self._decisions_path(case_id), context="collaboration.decisions.read")
         return [CaseDecision.from_dict(row) for row in report.rows], report.load_errors
 
 
@@ -496,7 +516,8 @@ class CollaborationCaseStore(CollaborationCapabilityStore):
         return case
 
     def load_case(self, case_id: str) -> CollaborationCase:
-        data = read_json_file(self._case_path(case_id))
+        with private_tree(self.root):
+            data = read_json_file(self._case_path(case_id))
         if not data:
             raise KeyError(f"unknown collaboration case: {case_id}")
         return CollaborationCase.from_dict(data)
@@ -504,8 +525,9 @@ class CollaborationCaseStore(CollaborationCapabilityStore):
     def read_case_snapshot(self, case_id: str) -> CollaborationCase:
         """原 case 由原子替换提交，可在不创建锁侧车的情况下验证其存在。"""
         case_id = validate_opaque_id(case_id, kind="case_id")
-        raw = read_bytes_beneath(self.root, ("cases", f"{case_id}.json"), max_bytes=16 * 1024 * 1024,
-                                 snapshot_retries=2)
+        with private_tree(self.root):
+            raw = read_bytes_beneath(*private_file_parts(self._case_path(case_id)), max_bytes=16 * 1024 * 1024,
+                                     snapshot_retries=2)
         if raw is None:
             raise KeyError(f"unknown collaboration case: {case_id}")
         case = CollaborationCase.from_dict(json.loads(raw))
@@ -589,10 +611,11 @@ class CollaborationCaseStore(CollaborationCapabilityStore):
         rows: list[CollaborationCase] = []
         if not self.cases_dir.exists():
             return rows
-        for path in sorted(self.cases_dir.glob("*.json")):
-            case = _read_cached_case(path)
-            if case is not None:
-                rows.append(case)
+        with private_tree(self.root), private_scandir(self.cases_dir) as entries:
+            for name in sorted(entry.name for entry in entries if entry.name.endswith(".json")):
+                case = _read_cached_case(self.cases_dir / name)
+                if case is not None:
+                    rows.append(case)
         return rows
 
     def _validate_terminal_case_status(self, case_id: str, status_text: str, kwargs: dict[str, Any]) -> None:
@@ -643,7 +666,7 @@ class CollaborationRequestStore(CollaborationCaseStore):
 
     def case_requests_report(self, case_id: str) -> tuple[list[CollaborationRequest], list[dict[str, Any]]]:
         requests: dict[str, CollaborationRequest] = {}
-        report = read_jsonl_report(self._requests_path(case_id), context="collaboration.requests.read")
+        report = self._read_ledger(self._requests_path(case_id), context="collaboration.requests.read")
         for row in report.rows:
             request = CollaborationRequest.from_dict(row)
             if request.request_id:
@@ -651,7 +674,7 @@ class CollaborationRequestStore(CollaborationCaseStore):
         return list(requests.values()), report.load_errors
 
     def case_request_history_report(self, case_id: str) -> tuple[list[CollaborationRequest], list[dict[str, Any]]]:
-        report = read_jsonl_report(self._requests_path(case_id), context="collaboration.requests.read")
+        report = self._read_ledger(self._requests_path(case_id), context="collaboration.requests.read")
         return [CollaborationRequest.from_dict(row) for row in report.rows], report.load_errors
 
 class CollaborationRequestStatusStore(CollaborationRequestStore):
@@ -689,7 +712,7 @@ class CollaborationRequestStatusStore(CollaborationRequestStore):
         # 私有追加：0600/0700，存量宽权限协作账下次写入即收紧；内容逐字节不变。
         self._prepare_history_write(case_id)
         self.history_index.mark_dirty(case_id, published=True)
-        append_private_jsonl_records(self._requests_path(case_id), [updated.to_dict()], sort_keys=True)
+        self._append_record(self._requests_path(case_id), updated)
         self.history_index.commit_event(case_id, self._history_signature(case_id), request=updated)
 
     def _request_by_id(self, case_id: str, request_id: str) -> CollaborationRequest:
@@ -1093,8 +1116,11 @@ class CollaborationStore(CollaborationPendingRequestStore):
     """Public collaboration store — the single entry point."""
 
     def __init__(self, root: str | Path):
-        super().__init__(root)
-        self._start_handoff_maintenance()
+        try:
+            super().__init__(root)
+            self._start_handoff_maintenance()
+        except NoFollowPathError as exc:  # keep: 仅跳过协作维护，后续实际读写仍逐次校验。
+            logging.getLogger(__name__).warning("COLLABORATION_DIRECTORY_REFUSED 未启动协作维护 %s，请检查目录：%s", root, exc)
 
     def overview(self) -> dict[str, Any]:
         statuses = [self.case_status(case.case_id) for case in self.list_cases()]
@@ -1141,11 +1167,12 @@ class CollaborationStore(CollaborationPendingRequestStore):
             raise ValueError("invalid collaboration case_id")
         clean_case_id = validate_opaque_id(case_id, kind="case_id")
         index = self.history_index
-        ensure_private_dir(self.handoff_items_dir)
+        with private_tree(self.root):
+            ensure_private_dir(self.handoff_items_dir)
         # 原版本从此逻辑名派生 case.lock.lock。只要旧写者可能存在，
         # 就保留这一目录项和 inode，不能以改名或删除侧车切换锁域。
         legacy_lock_target = self.handoff_items_dir / f"{clean_case_id}.lock"
-        with locked_json_path(legacy_lock_target):
+        with private_tree(self.root), locked_json_path(legacy_lock_target):
             yield index
 
     def _start_handoff_maintenance(self):
@@ -1166,18 +1193,17 @@ class CollaborationStore(CollaborationPendingRequestStore):
                 with self.handoff_case_lock(case_id):
                     self._sync_handoff_projection(case_id)
             if not complete:
-                try:
-                    entries = os.scandir(self.handoff_items_dir)
-                except FileNotFoundError:
-                    entries = None
-                if entries is not None:
-                    with entries:
-                        for entry in entries:
-                            if not entry.name.endswith(".jsonl"):
-                                continue
-                            case_id = validate_opaque_id(entry.name[:-6], kind="case_id")
-                            with self.handoff_case_lock(case_id):
-                                self._sync_handoff_projection(case_id)
+                with private_tree(self.root), ExitStack() as stack:
+                    try:
+                        entries = stack.enter_context(private_scandir(self.handoff_items_dir))
+                    except FileNotFoundError:  # absent: 没有交接记录，继续提交空投影。
+                        entries = ()
+                    for entry in entries:
+                        if not entry.name.endswith(".jsonl"):
+                            continue
+                        case_id = validate_opaque_id(entry.name[:-6], kind="case_id")
+                        with self.handoff_case_lock(case_id):
+                            self._sync_handoff_projection(case_id)
                 self.history_index.complete_handoffs()
         except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
             logging.getLogger(__name__).warning(
@@ -1197,14 +1223,15 @@ class CollaborationStore(CollaborationPendingRequestStore):
         path = self._handoff_items_path(item.case_id)
         current = file_signature(path)
         previous = self.history_index.mark_handoff_dirty(item.case_id)
-        ensure_private_dir(self.handoff_items_dir)
+        with private_tree(self.root):
+            ensure_private_dir(self.handoff_items_dir)
         # 缺旧指纹也可能是中断恢复，整 case 投影必须以原账本重建。
         rebuild = previous != current
         if rebuild:
             items, errors = self.case_handoff_items_report(item.case_id)
             if errors:
                 raise OSError("交接账本无法完整回放")
-        append_private_jsonl_records(path, [item.to_dict()], sort_keys=True)
+        self._append_record(path, item)
         if rebuild:
             by_id = {stored.item_id: stored for stored in items}
             by_id[item.item_id] = item
@@ -1233,7 +1260,7 @@ class CollaborationStore(CollaborationPendingRequestStore):
     ) -> tuple[list[HandoffBoardItem], list[dict[str, Any]]]:
         items: dict[str, HandoffBoardItem] = {}
         path = self._handoff_items_path(case_id)
-        report = read_jsonl_report(path, context="collaboration.handoff_items.read")
+        report = self._read_ledger(path, context="collaboration.handoff_items.read")
         for row in report.rows:
             item = HandoffBoardItem.from_dict(row)
             if item.item_id:

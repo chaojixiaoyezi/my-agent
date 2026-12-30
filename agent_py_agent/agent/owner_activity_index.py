@@ -16,6 +16,7 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 from .common.step_looks import step_real_path
+from .path_access_policy import real_path
 from .storage_backend import ensure_sqlite_wal
 
 _DEADLINES = {"runtime_wake": "next_wake_at", "scheduler_due": "next_job_due_at", "maintenance": "next_maintenance_at"}
@@ -92,7 +93,7 @@ def _default_gateway_root_for_home(home_key: Path) -> Path:
     from .user_space.runtime_paths import runtime_paths_for_agent
 
     home = home_paths(home_key)
-    return Path(os.path.realpath(runtime_paths_for_agent(None, home.owner_home_dir, home)["gateway_workspace"]))
+    return real_path(runtime_paths_for_agent(None, home.owner_home_dir, home)["gateway_workspace"])
 
 
 def _gateway_root_for_home(home_root: Path | str) -> Path | None:

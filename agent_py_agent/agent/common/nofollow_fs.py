@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
+import io
 import os
 import secrets
 import stat
 import sys
 from collections.abc import Callable, Iterable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -48,7 +50,7 @@ _DIR_FD_SUPPORTED = all(function in os.supports_dir_fd for function in (os.open,
 #   系统报出的真实路径与要的一字不差（路上没有链接），再从这个句柄打开，开到的就是看过的那一个。别的系统先看后开，打开后再核一遍。
 #   有一条不成立就返回 None，由逐级核对的老路给出确切的错误，所以放行的标准和逐级核对相同；文件不存在时照常抛出。
 # 函数用途: 按完整路径打开一个已有的受管文件，返回句柄和元数据。
-def _open_regular_directly(target: str, flags: int) -> tuple[int, os.stat_result] | None:
+def _open_regular_directly(target: str, flags: int, observed: os.stat_result | None = None) -> tuple[int, os.stat_result] | None:
     name = -1
     try:
         if NAME_ONLY:
@@ -57,7 +59,7 @@ def _open_regular_directly(target: str, flags: int) -> tuple[int, os.stat_result
             if not _single_regular(info) or not descriptor_is_at(name, target):
                 return None
             return os.open(f"/proc/self/fd/{name}", flags | os.O_NONBLOCK), info
-        if not _single_regular(os.lstat(target)):
+        if not _single_regular(observed if observed is not None else os.lstat(target)):
             return None
         descriptor = os.open(target, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -225,12 +227,111 @@ def read_text_beneath(
     return decode(content) if content is not None else None
 
 
+_PRIVATE_TREES: ContextVar[tuple[Path, ...]] = ContextVar("private_trees", default=())
+
+
+@contextmanager
+def private_tree(directory: Path):
+    """外部授权项目只把受管子树交给私有读写和原有锁，退出时恢复上一层边界。"""
+    token = _PRIVATE_TREES.set((*_PRIVATE_TREES.get(), Path(directory).absolute()))
+    try:
+        yield
+    finally:
+        _PRIVATE_TREES.reset(token)
+
+
+def private_root_for(target: Path) -> Path | None:
+    home = owner_home_by_layout(target)
+    if home is not None:
+        return home
+    return next((root for root in _PRIVATE_TREES.get() if target.is_relative_to(root)), None)
+
+
+# 函数用途: 补齐私有文件所在的文件夹；个人目录里从这个人的目录起逐级不跟链接，别处照旧。
+def _ensure_private_parent(ensure_parent: Callable, parent: Path) -> None:
+    home = private_root_for(parent)
+    if home is None:
+        ensure_parent(parent)
+        return
+    ensure_parent(home.parent)
+    ensure_parent(parent, canonical_root=home.parent)
+
+
+@contextmanager
+def private_scandir(directory: Path):
+    with private_directory(directory) as fd, os.scandir(directory if fd is None else fd) as entries:
+        yield entries
+
+
+@contextmanager
+def private_directory(directory: Path, ensure_parent: Callable | None = None):
+    folder = Path(os.path.abspath(directory))
+    if os.name == "nt":
+        if ensure_parent is not None and not folder.exists():
+            _ensure_private_parent(ensure_parent, folder)
+        yield None
+        return
+    try:
+        parent = open_private_directory(folder)
+    except FileNotFoundError:  # absent: 文件夹还没建，只有允许建的写入口才补齐。
+        if ensure_parent is None:
+            raise
+        _ensure_private_parent(ensure_parent, folder)
+        parent = open_private_directory(folder)
+    try:
+        yield parent
+    finally:
+        os.close(parent)
+
+
+def private_file_parts(path: Path) -> tuple[Path, tuple[str, ...]]:
+    """受管文件从个人目录入口开始核对，入口以上保留部署时的链接。"""
+    target = path.absolute()
+    home = private_root_for(target)
+    root = target.parent if home is None else home.parent
+    return root, target.relative_to(root).parts
+
+
+def open_user_binary(path: Path, *, buffering: int = -1, max_bytes: int | None = None):
+    """为项目文件保留个人目录内的链接，交给解析器的是已核对的流。"""
+    info = path.stat() if max_bytes is not None else None
+    if info is not None and info.st_size > max_bytes:
+        raise OSError(errno.EFBIG, "文件超过读取上限", path)
+    descriptor, _ = open_private_observed(resolve_owner_path(path), os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0), info)
+    return os.fdopen(descriptor, "rb", buffering=buffering)
+
+
+def read_user_text(path: Path, *, encoding: str = "utf-8", errors: str = "strict") -> str:
+    with open_user_binary(path) as source, io.TextIOWrapper(source, encoding=encoding, errors=errors) as text:
+        return text.read()
+
+
+def private_file_digest(path: Path) -> tuple[str, int]:
+    """摘要和长度来自同一份已打开的原件。"""
+    digest, size = hashlib.sha256(), 0
+    descriptor = open_private_regular(path, os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as source:
+        while chunk := source.read(256 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def resolve_owner_path(path: Path) -> Path:
+    """用户文件允许个人目录内的别名。解析只选名字，内容仍须从受管句柄读取。"""
+    home = owner_home_by_layout(path.absolute())
+    target = path.resolve()
+    if home is not None and not target.is_relative_to(home) and not target.is_relative_to(home.parent.resolve() / home.name):
+        raise NoFollowPathError(f"路径或链接离开个人目录，未访问文件，请改用本人目录内的路径：{path}")
+    return target
+
+
 # LLM: 个人目录里的文件夹，命令改得到：从这个人的目录起逐级不跟链接，中途换成指向别处的链接就拒绝。
 #   数据根怎么到达都行；个人目录以外（配置、日志、网关状态）命令写不到，运维可以挪走后留一个链接，照系统的走法。
 # 函数用途: 打开私有文件所在的文件夹，返回的句柄交调用方关闭。
 def open_private_directory(directory: str | Path) -> int:
     target = Path(os.path.abspath(directory))
-    home = owner_home_by_layout(target)
+    home = private_root_for(target)
     if home is None:
         return os.open(target, os.O_RDONLY | os.O_DIRECTORY)
     return open_directory_beneath(home.parent, target.relative_to(home.parent).parts, require_dir_fd=True)
@@ -239,19 +340,26 @@ def open_private_directory(directory: str | Path) -> int:
 # LLM: 边界与 open_private_directory 相同，个人目录里还要求是单链接普通文件。新建时先认准文件夹，不会在链接那头留下空文件。
 # 函数用途: 打开私有文件来读、追加或独占新建，返回的句柄交调用方关闭；验证之前不许截断。
 def open_private_regular(path: str | Path, flags: int = os.O_RDONLY) -> int:
+    return open_private_observed(path, flags)[0]
+
+
+def open_private_observed(
+    path: str | Path, flags: int, observed: os.stat_result | None = None,
+) -> tuple[int, os.stat_result | None]:
+    """复用调用方的叶子预检，始终核对打开的文件。有句柄元数据时一并交给读方。"""
     if flags & os.O_TRUNC:
         raise ValueError("核验私有文件前不能截断")
     target = Path(os.path.abspath(path))
-    home = owner_home_by_layout(target)
+    home = private_root_for(target)
     if home is None:
-        return os.open(target, flags | os.__dict__.get("O_BINARY", 0), 0o600)
+        return os.open(target, flags | os.__dict__.get("O_BINARY", 0), 0o600), None
     if _supports_dir_fd():
         flags &= ~os.O_NOFOLLOW
-        if not flags & os.O_CREAT and (opened := _open_regular_directly(str(target), flags)) is not None:
-            return opened[0]
+        if not flags & os.O_CREAT and (opened := _open_regular_directly(str(target), flags, observed)) is not None:
+            return opened
         parent = open_private_directory(target.parent)
         try:
-            return _openat_file(parent, target.name, flags, 0o600)
+            return _openat_file(parent, target.name, flags, 0o600), None
         finally:
             os.close(parent)
     _portable_directory(home.parent, target.relative_to(home.parent).parts[:-1], create=False)
@@ -260,7 +368,7 @@ def open_private_regular(path: str | Path, flags: int = os.O_RDONLY) -> int:
         info = os.fstat(descriptor)
         if not _single_regular(info) or not os.path.samestat(target.lstat(), info):
             raise NoFollowPathError(f"私有文件必须是同一单链接普通文件 {target}")
-        return descriptor
+        return descriptor, info
     except BaseException:
         os.close(descriptor)
         raise
@@ -896,21 +1004,24 @@ def split_existing_anchor(path: str | Path, *, resolve_parent: bool = False) -> 
 # LLM: canonical_root仅由规范Home初始化显式传入；此分支从原根逐段no-follow，不接受内部链接；默认锚点规则不变。
 # 函数用途: 缺失目录按0700逐级新建，既有权限不动；显式规范根时拒绝受管子目录链接。
 def ensure_private_dir(directory: str | Path, *, canonical_root: str | Path | None = None) -> None:
+    target = Path(os.path.abspath(directory))
     if canonical_root is not None:
         root = Path(os.path.abspath(canonical_root))
-        parts = Path(os.path.abspath(directory)).relative_to(root).parts
-        if not _supports_dir_fd():
-            _portable_directory(root, parts, create=True)
-        else:
-            os.close(open_directory_beneath(root, parts, create=True))
-        return
-    root, parts = split_existing_anchor(Path(os.path.abspath(directory)), resolve_parent=True)
-    if not parts:
-        return
-    if not _supports_dir_fd():
+        parts = target.relative_to(root).parts
+    else:
+        home = private_root_for(target)
+        root, parts = split_existing_anchor(target, resolve_parent=home is None)
+        if not parts:
+            return
+        if home is not None:
+            if root.is_relative_to(home):
+                root, parts = home.parent, target.relative_to(home.parent).parts
+            else:
+                root = resolve_existing_symlink_anchor(root)
+    if _supports_dir_fd():
+        os.close(open_directory_beneath(root, parts, create=True))
+    else:
         _portable_directory(root, parts, create=True)
-        return
-    os.close(open_directory_beneath(root, parts, create=True))
 
 
 # LLM: ensure_private_dir 按约定不改已存在目录；存量目录若按旧 umask 建成 0755，只读投影门（要求 0700）会永久拒读。
@@ -1119,7 +1230,7 @@ def open_private_lock_at_path_tightened(lock_path: str | Path) -> int:
     target = Path(os.path.abspath(lock_path))
     if (opened := _open_lock_directly(str(target))) is not None:
         return _tightened_lock(*opened)
-    home = owner_home_by_layout(target)
+    home = private_root_for(target)
     top = target.parent if home is None else home.parent
     anchor, missing = split_existing_anchor(top)
     return _tightened_lock(_walk_to_private_lock(anchor, (*missing, *target.relative_to(top).parts)))
@@ -1362,7 +1473,7 @@ def _reopen_observed_directory(
 def _openat_directory(parent_fd: int, name: str, *, observations: list[tuple[int, int]] | None = None) -> int:
     before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     if stat.S_ISLNK(before.st_mode) or not stat.S_ISDIR(before.st_mode):
-        raise NoFollowPathError("managed path contains a non-directory or symlink component")
+        raise NoFollowPathError(f"目录 {name} 是链接或不是目录，未访问文件，请改用真实目录")
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(name, flags, dir_fd=parent_fd)
     try:
@@ -1414,7 +1525,7 @@ def _require_regular_leaf(parent_fd: int, name: str, before: os.stat_result) -> 
         return
     # Linux 可能在路径查找后、复制 stat 元数据前完成原子替换。
     transient = stat.S_ISREG(before.st_mode) and before.st_nlink == 0 and _leaf_replaced(parent_fd, name)
-    error = NoFollowPathError("managed file is not a regular file", transient_open_race=transient)
+    error = NoFollowPathError(f"文件 {name} 是链接或不是普通文件，未打开，请改用普通文件", transient_open_race=transient)
     error.unlinked_during_open = stat.S_ISREG(before.st_mode) and before.st_nlink == 0 and not transient
     raise error
 
@@ -1716,6 +1827,15 @@ __all__ = [
     "list_names_beneath",
     "open_directory_beneath",
     "open_private_directory",
+    "private_tree",
+    "private_directory",
+    "private_scandir",
+    "open_private_observed",
+    "private_file_parts",
+    "private_file_digest",
+    "open_user_binary",
+    "read_user_text",
+    "resolve_owner_path",
     "open_private_regular",
     "open_readonly_file_beneath",
     "publish_exclusive",

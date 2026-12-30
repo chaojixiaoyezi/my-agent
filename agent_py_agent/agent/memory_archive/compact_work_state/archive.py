@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ...common.json_io import jsonl_lines
+from ...common.json_io import jsonl_lines, read_private_text
 from ...common.value_parsing import dedupe_strings
 from ...runtime_errors import runtime_error_report
 
@@ -142,7 +142,7 @@ def _read_jsonl_dicts_report(path: Path, *, context: str) -> tuple[list[dict[str
     load_errors: list[dict[str, object]] = []
     try:
         # JSONL 记录边界只能是物理 LF：splitlines() 会在 U+0085/U+2028/U+2029 等合法正文字符处切开记录。
-        lines = jsonl_lines(path.read_text(encoding="utf-8"))
+        lines = jsonl_lines(read_private_text(path))
     except (OSError, UnicodeDecodeError) as exc:
         return [], [_load_error(path, exc, context=context)]
     for line_no, line in enumerate(lines, start=1):
@@ -160,7 +160,7 @@ def _read_json_dict_report(path: Path, *, context: str) -> tuple[dict[str, Any],
     if not path.exists():
         return {}, _load_error(path, FileNotFoundError(str(path)), context=context)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(read_private_text(path))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return {}, _load_error(path, exc, context=context)
     if isinstance(payload, dict):

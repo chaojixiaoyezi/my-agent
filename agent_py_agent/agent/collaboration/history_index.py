@@ -19,6 +19,9 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
     open_readonly_file_beneath,
+    private_file_parts,
+    private_scandir,
+    private_tree,
     tighten_private_dir,
 )
 from ..io.readonly_sqlite import (
@@ -71,12 +74,13 @@ class CollaborationHistoryIndex:
     # 函数用途: 建立私有库及显式覆盖元数据，不改变旧账本原件。
     def __init__(self, root):
         self.root = Path(root)
-        ensure_private_dir(self.root)
+        with private_tree(self.root):
+            ensure_private_dir(self.root)
         self.path = self.root / self.filename
         self._write_revision = 0
         self._coordinator_idle_state: tuple | None = None
         self._last_tick_min_due: float | None = None
-        with locked_json_path(self.root / ".history-init"):
+        with private_tree(self.root), locked_json_path(self.root / ".history-init"):
             try:
                 self._open()
             except sqlite3.DatabaseError as error:
@@ -204,7 +208,7 @@ class CollaborationHistoryIndex:
             db.execute("INSERT INTO meta VALUES ('handoffs_complete',?)", (complete,))
         if not db.execute("SELECT 1 FROM meta WHERE key='cases_complete'").fetchone():
             try:
-                with os.scandir(self.root / "cases") as entries:
+                with private_scandir(self.root / "cases") as entries:
                     legacy = next(entries, None) is not None
             except FileNotFoundError:
                 legacy = False
@@ -331,10 +335,10 @@ class CollaborationHistoryIndex:
     def connect(self, *, deadline=None, blocking=True):
         """写者沿原独占门，SQLite 文件只由 SQLite 持有句柄。"""
         from ..io.sqlite_pool import open_budgeted_sqlite
-        with locked_json_path(self.root / ".history-access", blocking=blocking, deadline_s=deadline), ExitStack() as resources:
+        with private_tree(self.root), locked_json_path(self.root / ".history-access", blocking=blocking, deadline_s=deadline), ExitStack() as resources:
             root_fd = None
             if nofollow_fs._supports_dir_fd():
-                root_fd = open_directory_beneath(self.root, (), require_dir_fd=True)
+                root_fd = open_directory_beneath(*private_file_parts(self.root), require_dir_fd=True)
                 resources.callback(os.close, root_fd)
                 root_info = os.fstat(root_fd)
             else:
@@ -435,7 +439,7 @@ class CollaborationHistoryIndex:
     def migrate_roster(self):
         parts = ("agent_capabilities.json",)
         path = self.root.joinpath(*parts)
-        with locked_json_path(self.root / ".history-roster-migration"):
+        with private_tree(self.root), locked_json_path(self.root / ".history-roster-migration"):
             signature = file_signature(path)
             with self.connect() as db:
                 meta = dict(db.execute("SELECT key,value FROM meta WHERE key LIKE 'roster_%'"))
@@ -453,7 +457,7 @@ class CollaborationHistoryIndex:
                 elif meta["roster_work"] != signature:
                     db.execute("UPDATE meta SET value=? WHERE key='roster_work'", (signature,))
             if signature:
-                descriptor = open_readonly_file_beneath(self.root, (path.name,))
+                descriptor = open_readonly_file_beneath(*private_file_parts(path))
                 page, count = [], 0
                 with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
                     for count, item in enumerate(_legacy_values(stream, self.MAX_LEGACY_ITEM_CHARS), 1):
@@ -721,7 +725,7 @@ class CollaborationHistoryIndex:
     # 函数用途: 建立可重启的 case 库存，每次内存及 SQL 参数为固定页。
     def inventory_batch(self):
         self._note_case_write()
-        with locked_json_path(self.root / ".history-inventory"):
+        with private_tree(self.root), locked_json_path(self.root / ".history-inventory"):
             with self.connect() as db:
                 ready = db.execute("SELECT value FROM meta WHERE key='inventory_ready'").fetchone()[0] == "1"
                 if not ready:
@@ -730,7 +734,7 @@ class CollaborationHistoryIndex:
                         db.executemany("INSERT OR IGNORE INTO inventory(case_id) VALUES (?)", page)
             if not ready:
                 page = []
-                with os.scandir(self.root / "cases") as entries:
+                with private_scandir(self.root / "cases") as entries:
                     for entry in entries:
                         if entry.name.endswith(".json"):
                             page.append((entry.name[:-5],))

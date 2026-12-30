@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from typing import Any
 
+from ..common.nofollow_fs import open_private_regular
 from ._context_paths import _ReadTarget
 
 
@@ -27,7 +29,8 @@ def _read_authority_file(
             receipt["status"] = "not_file"
             receipt["error"] = f"authority path is not a file: {target.path}"
             return "", _finish_receipt(receipt, started)
-        content = target.absolute_path.read_text(encoding="utf-8")
+        with os.fdopen(open_private_regular(target.absolute_path), "r", encoding="utf-8") as handle:
+            content = handle.read()
     except (OSError, UnicodeError) as exc:
         receipt["status"] = "error"
         receipt["error"] = str(exc)

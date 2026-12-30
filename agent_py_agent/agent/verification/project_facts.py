@@ -14,6 +14,8 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..common.nofollow_fs import open_user_binary, resolve_owner_path
+
 _PROJECT_MARKERS = (
     ".git",
     "pyproject.toml",
@@ -100,7 +102,7 @@ class ClassifiedVerification:
 # 函数用途: 从工作目录向上找到最近的代码项目根目录。
 def project_facts_for(cwd: str | Path | None) -> ProjectFacts | None:
     try:
-        start = Path(cwd or ".").expanduser().resolve(strict=False)
+        start = resolve_owner_path(Path(cwd or ".").expanduser())
     except (OSError, RuntimeError, ValueError):
         return None
     if start.is_file():
@@ -246,9 +248,9 @@ def _verify_commands(root: Path) -> list[str]:
 
 def _read_small(path: Path) -> str:
     try:
-        if not path.is_file() or path.stat().st_size > _MAX_FACT_FILE_BYTES:
-            return ""
-        return path.read_text(encoding="utf-8", errors="replace")
+        with open_user_binary(path, max_bytes=_MAX_FACT_FILE_BYTES) as source:
+            data = source.read(_MAX_FACT_FILE_BYTES + 1)
+        return data.decode("utf-8", errors="replace") if len(data) <= _MAX_FACT_FILE_BYTES else ""
     except OSError:
         return ""
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ..common.nofollow_fs import read_bytes_beneath
+from ..common.nofollow_fs import private_file_parts, read_bytes_beneath
 from ..conversation.input_media import InputMediaError, import_input_media_bytes
 
 
@@ -45,7 +45,7 @@ class InboundImagePreparation:
         from ..conversation.input_media_images import inspect_input_image
 
         try:
-            data = read_bytes_beneath(path.parent, (path.name,), max_bytes=self.download_limit(), require_dir_fd=True)
+            data = read_bytes_beneath(*private_file_parts(path), max_bytes=self.download_limit(), require_dir_fd=True)
         except ValueError as exc:
             raise InboundMediaInputError('本条消息图片总大小超过上限，请压缩图片后重新发送。') from exc
         if data is None:

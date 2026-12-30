@@ -11,10 +11,18 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
+import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    private_file_parts,
+    read_bytes_beneath,
+    resolve_owner_path,
+    write_bytes_atomic_beneath,
+)
 from .pack_verification_matching import WorkspaceScan, file_matches
 
 INPUT_POLICY_PRESERVE_ORIGINALS = "preserve_originals"
@@ -47,7 +55,8 @@ class OriginalFile:
 # 函数用途: 读出本任务的原件清单（没有清单时返回 None，表示还没记过）。
 def load_task_originals(pack_root: Path) -> dict[str, OriginalFile] | None:
     try:
-        payload = json.loads((Path(pack_root) / ORIGINALS_MANIFEST).read_text(encoding="utf-8"))
+        raw = read_bytes_beneath(*private_file_parts(Path(pack_root) / ORIGINALS_MANIFEST))
+        payload = json.loads(raw) if raw is not None else None
     except (OSError, ValueError):
         return None
     rows = payload.get("files") if isinstance(payload, dict) else None
@@ -71,6 +80,7 @@ def capture_task_originals(roots: tuple[Path, Path], scan: WorkspaceScan, packag
     manifest = Path(pack_root) / ORIGINALS_MANIFEST
     if manifest.exists():
         return
+    workspace_root = resolve_owner_path(workspace_root)
     matched = [(relpath, ids) for relpath, ids in ((relpath, _matching_packages(packages, relpath, workspace_root))
                                                    for relpath, state in sorted(scan.files.items()) if state.sha256) if ids]
     originals, budget = [], MAX_ORIGINAL_COPIES_TOTAL_BYTES
@@ -94,36 +104,37 @@ def _matching_packages(packages: list[tuple[str, list]], relpath: str, workspace
 # LLM: 副本可能被改动或删掉；只有内容摘要仍等于原件摘要时才返回路径。
 # 函数用途: 返回一个原件可用的副本路径，没有或对不上时为 None。
 def original_copy_path(pack_root: Path, original: OriginalFile) -> Path | None:
-    if not original.copied:
+    if not original.copied or not re.fullmatch("[0-9a-f]{64}", original.sha256):
         return None
     path = Path(pack_root) / ORIGINAL_COPIES_DIRECTORY / original.sha256
+    data = _copy_bytes(path)
+    return path if data is not None and hashlib.sha256(data).hexdigest() == original.sha256 else None
+
+
+def _copy_bytes(path: Path) -> bytes | None:
     try:
-        return path if hashlib.sha256(path.read_bytes()).hexdigest() == original.sha256 else None
-    except OSError:
+        return read_bytes_beneath(*private_file_parts(path), max_bytes=MAX_ORIGINAL_COPY_BYTES)
+    except (OSError, ValueError) as exc:  # keep: 读不到可信副本时只记原件摘要，校验程序据此报告缺少输入。
+        logging.getLogger(__name__).warning("ORIGINAL_COPY_UNAVAILABLE 已跳过 %s：%s", path, exc)
         return None
 
 
 # 函数用途: 按内容摘要存一份副本（同内容只存一次）；读写失败或内容和摘要对不上返回 False。
 def _store_copy(source: Path, pack_root: Path, sha256: str) -> bool:
     target = Path(pack_root) / ORIGINAL_COPIES_DIRECTORY / sha256
-    try:
-        data = source.read_bytes()
-    except OSError:
+    data = _copy_bytes(source)
+    if data is None or hashlib.sha256(data).hexdigest() != sha256:
         return False
-    if hashlib.sha256(data).hexdigest() != sha256:
-        return False
-    return target.exists() or _write_private(target, data)
+    return _copy_bytes(target) == data or _write_private(target, data)
 
 
 # 函数用途: 以 600 权限原子写一个文件（目录 700）；失败返回 False。
 def _write_private(path: Path, data: bytes) -> bool:
-    temporary = path.with_name(path.name + ".tmp")
     try:
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(data)
-        os.replace(temporary, path)
-    except OSError:
+        root, parts = private_file_parts(path)
+        ensure_private_dir(root)
+        write_bytes_atomic_beneath(root, parts, data, durable=False)
+    except OSError as exc:  # keep: 只省略这个原件副本或清单，保留任务和源文件。
+        logging.getLogger(__name__).warning("ORIGINAL_WRITE_FAILED 未保存 %s：%s", path, exc)
         return False
     return True

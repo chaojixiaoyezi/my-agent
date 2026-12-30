@@ -23,19 +23,21 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
-from ..path_access_policy import owner_home_by_layout
 from . import cache_freshness, settled_files, step_looks, text_file_window
 from .cache_freshness import cache_stat_signature
 from .fast_dataclass import fast_frozen
 from .home_paths import canonical_task_root
 from .nofollow_fs import (
     NoFollowPathError,
+    _read_descriptor,
     descriptor_is_at,
     ensure_private_dir,
     open_directory_beneath,
     open_private_directory,
     open_private_lock_at_path_tightened,
+    open_private_observed,
     open_private_regular,
+    private_directory,
     read_bytes_beneath,
 )
 from .value_parsing import decode_json_document
@@ -53,28 +55,15 @@ def _kept_files():
 
 _O_BINARY = int(os.__dict__.get("O_BINARY", 0))
 _O_NOFOLLOW = int(os.__dict__.get("O_NOFOLLOW", 0))
-_O_DIRECTORY = int(os.__dict__.get("O_DIRECTORY", 0))
 _FCHMOD = os.__dict__.get("fchmod")
 _PC_CASE_SENSITIVE = os.pathconf_names.get("PC_CASE_SENSITIVE") if "pathconf_names" in os.__dict__ else None
 _CASE_INSENSITIVE_DEVS: dict[int, bool] = {}
 
 
 def _read_raw_file_bytes(path: str | os.PathLike[str]) -> bytes:
-    descriptor = open_private_regular(path)
+    descriptor, opened = open_private_observed(path, os.O_RDONLY)
     try:
-        size = int(os.fstat(descriptor).st_size)
-        if size > 0:
-            first = os.read(descriptor, size + 1)
-            if len(first) == size:
-                return first
-            chunks = [first] if first else []
-        else:
-            chunks = []
-        while True:
-            chunk = os.read(descriptor, 65536)
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
+        return _read_descriptor(descriptor, None, expected=(opened or os.fstat(descriptor)).st_size)
     finally:
         os.close(descriptor)
 
@@ -93,35 +82,8 @@ def _write_all_bytes(descriptor: int, data: bytes) -> None:
         view = view[written:]
 
 
-# 函数用途: 补齐私有文件所在的文件夹；个人目录里从这个人的目录起逐级不跟链接，别处照旧。
-def _ensure_private_parent(ensure_parent: Callable, parent: Path) -> None:
-    home = owner_home_by_layout(parent)
-    if home is None:
-        ensure_parent(parent)
-        return
-    ensure_parent(home.parent)
-    ensure_parent(parent, canonical_root=home.parent)
-
-
-@contextmanager
 def _private_parent(path: Path, ensure_parent: Callable | None = None):
-    folder = Path(os.path.abspath(path.parent))
-    if os.name == "nt":
-        if ensure_parent is not None and not folder.exists():
-            _ensure_private_parent(ensure_parent, folder)
-        yield None
-        return
-    try:
-        parent = open_private_directory(folder)
-    except FileNotFoundError:  # absent: 文件夹还没建，只有允许建的写入口才补齐。
-        if ensure_parent is None:
-            raise
-        _ensure_private_parent(ensure_parent, folder)
-        parent = open_private_directory(folder)
-    try:
-        yield parent
-    finally:
-        os.close(parent)
+    return private_directory(path.parent, ensure_parent)
 
 
 def _same_stage(parent, tmp, original) -> bool:
@@ -833,12 +795,15 @@ def append_private_text_unlocked(path: Path, content: str, *, deadline: float | 
 
 
 # 函数用途: 锁内私有追加的共用叶；newline="" 时按 content 的 UTF-8 字节原样落盘（不做平台换行转换）。
-def _append_private_unlocked(path: Path, content: str, *, deadline: float | None, newline: str | None) -> None:
-    descriptor = open_private_regular(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+def _append_private_unlocked(path: Path, content: str, *, deadline: float | None, newline: str | None,
+                             verify: Callable[[int, os.stat_result], None] | None = None) -> None:
+    mode = os.O_WRONLY if verify is None else os.O_RDWR
+    descriptor = open_private_regular(path, mode | os.O_APPEND | os.O_CREAT)
     try:
+        info = os.fstat(descriptor) if verify is not None or _FCHMOD is not None else None
         if os.name == "nt":
             _tighten_private_file(path)
-        elif _FCHMOD is not None and stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o077:
+        elif _FCHMOD is not None and stat.S_IMODE(info.st_mode) & 0o077:
             try:
                 _FCHMOD(descriptor, 0o600)
             except OSError:  # keep: append still proceeds when existing owner cannot fchmod
@@ -847,14 +812,25 @@ def _append_private_unlocked(path: Path, content: str, *, deadline: float | None
         data = _encode_text(content, newline=newline)
         check_io_deadline(deadline)
         _write_all_bytes(descriptor, data)
+        if verify is not None:
+            verify(descriptor, info)
     finally:
         os.close(descriptor)
+
+
+def appended_file_stat(path: Path, opened: os.stat_result) -> os.stat_result:
+    """写后确认名字仍指向追加句柄，避免将新占用同名的文件误记为已提交。"""
+    current = path.lstat()
+    if current.st_nlink != 1 or not os.path.samestat(opened, current):
+        raise NoFollowPathError(f"已追加但账本路径已变更，提交未确认，请核对原件：{path}")
+    return current
 
 
 # LLM: 仅将原JSONL编码交给已有锁内append叶，调用方已准备父目录/原锁；不改sort_keys、尾换行或原异常。
 # 直接追加时顺带返回尾部检查用过的写前文件信息。新建、封尾和通用写口没有这份证明。
 def append_private_jsonl_records_unlocked(
     path: Path, records: list[dict[str, object]], *, sort_keys: bool = True, deadline: float | None = None,
+    verify: Callable[[int, os.stat_result], None] | None = None,
 ) -> os.stat_result | None:
     if not records:
         return None
@@ -877,12 +853,14 @@ def append_private_jsonl_records_unlocked(
                     data = _encode_text(blob, newline="")
                     check_io_deadline(deadline)
                     _write_all_bytes(descriptor, data)
+                    if verify is not None:
+                        verify(descriptor, info)
                     return info
             finally:
                 os.close(descriptor)
     seal_private_jsonl_tail_unlocked(path)
     # 按大小/长度记行定位的调用方（如调度历史索引）要求物理字节与 UTF-8 长度一致；Windows 文本模式会把 LF 写成 CRLF。
-    _append_private_unlocked(path, blob, deadline=deadline, newline="")
+    _append_private_unlocked(path, blob, deadline=deadline, newline="", verify=verify)
     return None
 
 
@@ -1730,8 +1708,7 @@ def _windows_lock_descriptor(descriptor: int, *, blocking: bool) -> None:
 def _sync_parent_directory(path: Path) -> None:
     if os.name == "nt":
         return
-    parent_str = os.path.abspath(os.fspath(path.parent))
-    descriptor = os.open(parent_str, os.O_RDONLY | _O_DIRECTORY)
+    descriptor = open_private_directory(path.parent)
     try:
         os.fsync(descriptor)
     finally:
@@ -1909,6 +1886,7 @@ def workspace_pin_commit(owner: Path, expected: bytes | None):
 
 __all__ = [
     "JsonObjectReadReport", "JsonlObjectsReadReport", "PrivateDirectoryChainResult",
+    "appended_file_stat",
     "append_private_jsonl_capped",
     "append_private_jsonl_records", "append_private_jsonl_records_unlocked",
     "append_private_text", "append_private_text_unlocked", "check_io_deadline",

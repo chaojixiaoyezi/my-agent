@@ -28,11 +28,13 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 from agent_py_agent.agent.common.json_io import (
-    _replace_with_retry,
-    _sync_parent_directory,
-    _unlink_tmp_file,
-    ensure_private_dir,
     locked_json_path,
+    write_private_bytes_file_atomic_unlocked,
+)
+from agent_py_agent.agent.common.nofollow_fs import (
+    open_private_regular,
+    private_file_parts,
+    unlink_file_beneath,
 )
 
 # 快照文件 schema 版本；不是这个版本的 JSON 对象按 P14 之前的旧格式（整份就是 id→条目、没有身份）读入。
@@ -310,26 +312,14 @@ def _parse_store(raw):
 
 def _write_private_snapshot_unlocked(path, payload):
     """沿原私有临时文件和原子替换合同写字节，调用方持原路径锁。"""
-    ensure_private_dir(path.parent)
-    temporary = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            os.chmod(temporary, 0o600)
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        _replace_with_retry(temporary, path, keep_mode=False)
-        _sync_parent_directory(path)
-    finally:
-        _unlink_tmp_file(temporary)
+    write_private_bytes_file_atomic_unlocked(path, payload)
 
 
 # LLM: 调用方持 self._lock 与 locked_json_path；不跟随符号链接，打开后先核对文件仍是刷新时那一代（指纹一致），
 #   有崩溃残尾先截回已提交末尾，再写一条完整记录并 fsync。写入失败尽力截回原末尾再抛出，调用方不发布实例状态。
 # 函数用途: 在已提交末尾追加一条记录，返回追加后的文件指纹。
 def _append_record_unlocked(path: Path, expected: tuple[int, int, int] | None, end: int, payload: bytes) -> tuple[int, int, int]:
-    descriptor = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    descriptor = open_private_regular(path, os.O_WRONLY | os.__dict__.get("O_NOFOLLOW", 0))
     try:
         info = os.fstat(descriptor)
         current = _file_stamp(info)
@@ -411,7 +401,7 @@ class VectorStore:
 
     def _reload(self) -> None:
         try:
-            with self._path.open("rb") as handle:
+            with os.fdopen(open_private_regular(self._path), "rb") as handle:
                 info = os.fstat(handle.fileno())
                 stamp = _file_stamp(info)
                 path = self._path.absolute()
@@ -779,8 +769,7 @@ def _discard_vector_projection(path, *, admit=None, commit=None) -> None:
         admit(path, 0, append=False)
 
     def discard():
-        path.unlink()
-        _sync_parent_directory(path)
+        unlink_file_beneath(*private_file_parts(path))
 
     if commit is not None:
         commit(discard)
