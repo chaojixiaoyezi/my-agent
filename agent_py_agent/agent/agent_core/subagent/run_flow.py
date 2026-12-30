@@ -31,7 +31,7 @@ from ...conversation.authority import (
 )
 from ...conversation.compact_progress import COMPACT_TRIGGER_PREFLIGHT
 from ...conversation.host_actor import task_host_actor
-from ...memory_archive.agent_run_workspace import write_agent_run_text_nofollow
+from ...memory_archive import agent_run_workspace as _run_ws
 from ...runtime_context import RunScopeBinding, bind_run_scope, run_scope_for_owner
 from ...subagents.context_bundle_refs import runtime_task_attributes
 from ...turn_end import result_turn_end_reason
@@ -146,19 +146,16 @@ def _probe_subagent_channel(lifecycle, options: SubagentRunParams, active_attemp
 
 # LLM: 原child prompt属于已受理attempt；只在原短事务门内写文件，撤权后不得落盘迟到提示。
 # 函数用途: 模型执行前保存本次原提示，保持原路径和缺省无文件行为。
-def _persist_runner_prompt_before_model(agent, run_id: str, prompt: str) -> str:
+def _persist_runner_prompt_before_model(agent, run_id: str, prompt: str) -> None:
     task = agent.subagents.load(run_id)
     prompt_file = str(getattr(task, "runner_prompt_file", "") or "")
     if not prompt_file:
-        return ""
-    mgr = agent.subagents
-    home = (mgr.owner_scope_root or mgr.owner_home_dir) if "owner_home_dir" in dir(mgr) else ""
+        return
     try:
-        write_agent_run_text_nofollow(prompt_file, prompt, task_root=task.task_workspace_dir if "task_workspace_dir" in dir(task) else "", owner_home=home)
+        _run_ws.write_agent_run_text_nofollow(
+            prompt_file, prompt, task_root=_run_ws.field_path_text(task, "task_workspace_dir"), owner_home=_run_ws.field_path_text(agent.subagents, "owner_scope_root", "owner_home_dir"))
     except NoFollowPathError as exc:  # keep: 提示词副本属辅助文件，遇链接拒写不阻断子代理运行
         logging.getLogger(__name__).warning("%s", exc)
-        return str(exc)
-    return ""
 
 
 # LLM: 同一执行轮绑定原线程；后端退出与写入来源未确认时保留原异常。
