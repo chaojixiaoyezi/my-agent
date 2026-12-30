@@ -266,9 +266,11 @@ def private_scandir(directory: Path):
 @contextmanager
 def private_directory(directory: Path, ensure_parent: Callable | None = None):
     folder = Path(os.path.abspath(directory))
-    if os.name == "nt":
-        if ensure_parent is not None and not folder.exists():
+    if not _supports_dir_fd():
+        if ensure_parent is not None and not os.path.lexists(folder):
             _ensure_private_parent(ensure_parent, folder)
+        if (home := private_root_for(folder)) is not None:
+            _portable_directory(home.parent, folder.relative_to(home.parent).parts, create=False)
         yield None
         return
     try:
