@@ -670,6 +670,7 @@ def _operator_child(fd, part, parent, verify, observe):
 def _operator_home(base, parts, *, optional):
     """仅从受信父目录确认缺席；有件则用同一 FD 的前后身份及正文，不再按路径重开。"""
     from ..agent.common.nofollow_fs import read_bytes_snapshot_beneath
+    from ..agent.common.step_looks import step_real_directory
     from ..agent.io.readonly_sqlite import _projection_directory
     from ..agent.settings.config_io import parse_simple_yaml_text
     from ..agent.settings.defaults import default_config_value
@@ -677,7 +678,7 @@ def _operator_home(base, parts, *, optional):
     if not base.is_absolute() or ".." in base.parts:
         raise ValueError("storage_inventory_unknown")
     parents = []
-    path = base = base.resolve(strict=True)
+    path = base = step_real_directory(base)
     with ExitStack() as stack:
         for index, part in enumerate(parts):
             path /= part
@@ -742,7 +743,7 @@ def package_scope(prefix: Path | None, config_path=None):
     from ..agent.io.readonly_sqlite import _projection_directory
 
     if prefix is not None:
-        default = (prefix / "data").resolve()
+        default = prefix / "data"
         value, evidence, service = _operator_home(prefix, ("data", "config", "agent_config.yaml"), optional=True)
         env = {"MY_AGENT_HOME": str(default)}
     else:
@@ -754,10 +755,12 @@ def package_scope(prefix: Path | None, config_path=None):
         value, evidence, service = _operator_home(path.parent, (path.name,), optional=False)
         default, env = None, None
     selected = configured_home_root(SimpleNamespace(my_agent_home=value), env=env)
-    root = Path(selected or "~/.my-agent").expanduser()
-    if not root.is_absolute() or ".." in root.parts:
+    declared = Path(selected or "~/.my-agent").expanduser()
+    if not declared.is_absolute() or ".." in declared.parts:
         raise ValueError("storage_inventory_unknown")
     root = resolve_my_agent_home(selected, env=env)
+    if default is not None:
+        default = root if declared == default else resolve_my_agent_home(default)
     if root == default:
         return OperatorScope((root,), evidence, service)
     with _projection_directory(root / "runtime.db", read_only=True, require_private_directory=False) as (fd, verify):

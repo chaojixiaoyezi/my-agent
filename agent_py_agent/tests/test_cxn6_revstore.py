@@ -804,3 +804,33 @@ def test_late_task_inventory_reads_each_frame_once(owner, monkeypatch, count):
         assert len({key for key, _ in calls}) == count
         assert sum(not planning for _, planning in calls) == count
         assert len(calls) == count * 3
+
+
+@pytest.mark.parametrize("count", [1, 10])
+def test_default_package_scope_single_resolution(owner, count, monkeypatch):
+    from agent_py_agent.cli.storage_export import package_scope
+
+    config = owner.ctx.home / "config" / "agent_config.yaml"
+    config.parent.mkdir(mode=0o700, exist_ok=True)
+    config.write_text("# default\n")
+    config.chmod(0o600)
+    prefix = owner.ctx.prefix
+    calls = []
+    expected = package_scope(prefix)
+
+    def count_call(name, fn):
+        def wrapped(*args, **kwargs):
+            calls.append(name)
+            return fn(*args, **kwargs)
+        return wrapped
+
+    with monkeypatch.context() as patch:
+        for name in ("lstat", "open", "close", "fstat", "stat", "readlink"):
+            patch.setattr(os, name, count_call(name, getattr(os, name)))
+        for _ in range(count):
+            assert package_scope(prefix) == expected
+    print(count, len(prefix.parts) - 1, calls.count("lstat"), len(calls))
+    assert calls.count("lstat") <= count * len(prefix.parts)
+    moved = config.rename(prefix / "moved-config")
+    config.symlink_to(moved)
+    assert package_scope(prefix) != expected
