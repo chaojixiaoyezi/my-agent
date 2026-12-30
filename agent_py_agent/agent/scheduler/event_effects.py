@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import threading
 import time
 import uuid
@@ -98,13 +99,16 @@ class SchedulerEventEffectOperations:
                 )
 
                 try:
-                    self.history_path.lstat()
+                    info = self.history_path.lstat()
                 except FileNotFoundError:
                     # 没有历史源时不需要索引即可证明没有归档运行。
                     return None
                 except OSError as exc:
                     raise SchedulerHistoryIndexPending() from exc
-                if {"SCHEDULER_HISTORY_INDEX_INCOMPLETE", "SCHEDULER_HISTORY_INDEX_PENDING"}.intersection(errors):
+                if ({"SCHEDULER_HISTORY_INDEX_INCOMPLETE", "SCHEDULER_HISTORY_INDEX_PENDING"}.intersection(errors)
+                        and "NoFollowPathError" not in errors):
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0:
+                        return None
                     raise SchedulerHistoryIndexPending()
                 raise SchedulerHistoryIndexUnreadable(errors)
             return None
