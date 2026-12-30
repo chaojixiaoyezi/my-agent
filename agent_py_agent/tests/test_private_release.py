@@ -422,7 +422,9 @@ def test_orphan_cleanup_terminates_wrapper_and_child_not_tty(fake_install_proc, 
     script = case.prefix / 'tools/hourly_loop.sh'
     script.parent.mkdir()
     script.write_text('synthetic loop')
-    _proc_entry(case.proc, 703, case.executable, ppid=701, argv=['python3', 'tools/fetch.py'])
+    (script.parent / 'fetch.py').touch()
+    child = _proc_entry(case.proc, 703, case.executable, ppid=701, argv=['python3', 'tools/fetch.py'])
+    (child / 'cwd').symlink_to(case.prefix)
     _proc_entry(case.proc, 702, case.executable, tty=34816, argv=['python3', '-m', 'agent_py_agent'])
     sent = []
 
@@ -632,7 +634,7 @@ def test_proc_stat_right_parenthesis_in_name_does_not_hide_tty(fake_install_proc
 
 def test_cleanup_without_safe_pid_handle_does_not_use_bare_kill(fake_install_proc, monkeypatch):
     case = fake_install_proc
-    _proc_entry(case.proc, 703, case.executable, argv=['python3', 'tools/fetch.py'])
+    _proc_entry(case.proc, 703, case.executable, argv=['python3', '-m', 'agent_py_agent'])
     monkeypatch.delattr(installer.os, 'pidfd_open', raising=False)
     # 无Python入口不等于没有Linux安全syscall；同时证明内核入口不可用，绝不申请真实PID句柄。
     syscall = Mock(return_value=-1)
@@ -656,7 +658,7 @@ def test_cleanup_does_not_signal_unowned_or_old_parent(fake_install_proc, monkey
     shared.write_text('synthetic shared task')
     parent = _proc_entry(case.proc, 701, shell, argv=['bash', str(shared), 'config.sh'])
     (parent / 'cwd').symlink_to(case.prefix)
-    child = _proc_entry(case.proc, 703, case.executable, ppid=701, argv=['python3'])
+    child = _proc_entry(case.proc, 703, case.executable, ppid=701, argv=['python3', '-m', 'agent_py_agent'])
     if parent_case == 'shared':
         (parent / 'cmdline').write_bytes(f'bash\0{shared}.sh\0'.encode())
     if parent_case == 'reparented':
@@ -727,7 +729,7 @@ def test_pidfd_identity_change_skips_signal_and_closes_handle(fake_install_proc,
     sender = Mock(side_effect=AssertionError('不能给新进程发信号'))
     monkeypatch.setattr(installer.os, 'pidfd_open', changed_open)
     monkeypatch.setattr(installer.signal, 'pidfd_send_signal', sender)
-    installer._signal_process(703, identity, signal.SIGTERM)
+    installer._signal_process(case.prefix, 703, identity, signal.SIGTERM)
     sender.assert_not_called()
     with pytest.raises(OSError):
         os.fstat(handles[0])
@@ -735,7 +737,7 @@ def test_pidfd_identity_change_skips_signal_and_closes_handle(fake_install_proc,
 
 def test_foreign_uid_interpreter_is_not_automatically_stopped(fake_install_proc, monkeypatch):
     case = fake_install_proc
-    _proc_entry(case.proc, 703, case.executable, argv=['python3'])
+    _proc_entry(case.proc, 703, case.executable, argv=['python3', '-m', 'agent_py_agent'])
     identity = installer._process_identity(703)
     monkeypatch.setattr(installer, '_process_identity', lambda _: (identity[0] + 1, *identity[1:]))
     sent = []
@@ -1088,7 +1090,7 @@ def test_prepare_runtime_removes_all_python3_managed_markers_only_from_copy(tmp_
 @pytest.fixture
 def c4_signal_case(fake_install_proc, monkeypatch):
     case = fake_install_proc
-    _proc_entry(case.proc, 703, case.executable, argv=['python3'])
+    _proc_entry(case.proc, 703, case.executable, argv=['python3', '-m', 'agent_py_agent'])
     case.identity, case.opened = installer._process_identity(703), []
     original_open = installer.os.pidfd_open
 
@@ -1109,7 +1111,7 @@ def test_c4_pidfd_native_signal_is_preferred(c4_signal_case, monkeypatch):
     sender, loader = Mock(), Mock(side_effect=AssertionError('native接口存在时不能调用syscall'))
     monkeypatch.setattr(signal, 'pidfd_send_signal', sender, raising=False)
     monkeypatch.setattr(ctypes, 'CDLL', loader)
-    installer._signal_process(703, case.identity, signal.SIGTERM)
+    installer._signal_process(case.prefix, 703, case.identity, signal.SIGTERM)
     sender.assert_called_once_with(case.opened[0], signal.SIGTERM)
     loader.assert_not_called()
     with pytest.raises(OSError):
@@ -1130,10 +1132,10 @@ def test_c4_pidfd_syscall_fallback_and_errno(c4_signal_case, monkeypatch, machin
     monkeypatch.setattr(ctypes, 'get_errno', get_errno)
     if error == errno.EPERM:
         with pytest.raises(OSError) as caught:
-            installer._signal_process(703, case.identity, signal.SIGTERM)
+            installer._signal_process(case.prefix, 703, case.identity, signal.SIGTERM)
         assert caught.value.errno == error
     else:
-        installer._signal_process(703, case.identity, signal.SIGTERM)
+        installer._signal_process(case.prefix, 703, case.identity, signal.SIGTERM)
     loader.assert_called_once_with(None, use_errno=True)
     syscall.assert_called_once_with(424, case.opened[0], int(signal.SIGTERM), None, 0)
     assert get_errno.call_count == bool(error)
@@ -1151,7 +1153,7 @@ def test_c4_pidfd_unsupported_fallback_closes_handle(c4_signal_case, monkeypatch
     loader = Mock(side_effect=AssertionError('不能在未支持架构执行424'))
     monkeypatch.setattr(ctypes, 'CDLL', loader)
     with pytest.raises(ValueError, match='pidfd'):
-        installer._signal_process(703, case.identity, signal.SIGTERM)
+        installer._signal_process(case.prefix, 703, case.identity, signal.SIGTERM)
     assert len(case.opened) == 1
     with pytest.raises(OSError):
         os.fstat(case.opened[0])
@@ -1164,7 +1166,7 @@ def test_c4_pidfd_open_syscall_fallback_when_os_pidfd_open_missing(fake_install_
     from unittest.mock import Mock
 
     case = fake_install_proc
-    _proc_entry(case.proc, 703, case.executable, argv=['python3'])
+    _proc_entry(case.proc, 703, case.executable, argv=['python3', '-m', 'agent_py_agent'])
     identity = installer._process_identity(703)
     monkeypatch.delattr(installer.os, 'pidfd_open', raising=False)
     monkeypatch.delattr(signal, 'pidfd_send_signal', raising=False)
@@ -1184,7 +1186,7 @@ def test_c4_pidfd_open_syscall_fallback_when_os_pidfd_open_missing(fake_install_
         raise AssertionError(f'unexpected syscall {number}')
 
     monkeypatch.setattr(ctypes, 'CDLL', Mock(return_value=SimpleNamespace(syscall=fake_syscall)))
-    installer._signal_process(703, identity, signal.SIGTERM)
+    installer._signal_process(case.prefix, 703, identity, signal.SIGTERM)
     assert calls == [(434, (703, 0)), (424, (r_fd, int(signal.SIGTERM), None, 0))]
     with pytest.raises(OSError):
         os.fstat(r_fd)

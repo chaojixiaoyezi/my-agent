@@ -1,9 +1,11 @@
 """临时安装、合成权限与模拟时钟。不会启动服务或调用宿主机的服务管理器。"""
+import json
 import os
 import stat
 import subprocess
 import sys
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -64,6 +66,61 @@ def old_install(tmp_path, monkeypatch):
     # 服务边界完全由夹具接管，保留停止后的真实安装、持久树和 current 发表路径。
     monkeypatch.setattr(installer, "update_services", lambda *_a, **_kw: (False, False, "all"))
     return prefix
+
+
+@pytest.mark.parametrize("suffix,entries,old_list", [
+    ("py", 1_000, "legacy"), ("pyc", 10_000, "missing"), ("py", 1_000, "malformed"), ("pyc", 1_000, "unreadable"),
+    ("pyc", 1_000, "linked"),
+])
+def test_update_walk_depends_on_replaced_release(old_install, tmp_path, monkeypatch, capsys, suffix, entries, old_list):
+    from agent_py_agent.agent.common import offline_data_modes
+
+    prefix = old_install
+    previous = prefix / "current/release.json"
+    manifest = json.loads(previous.read_bytes())
+    if old_list == "missing":
+        del manifest["files"]
+    elif old_list == "malformed":
+        manifest["files"] = ["agent_py_agent/agent/common/offline_data_modes.py"]
+    previous.write_text("{" if old_list == "unreadable" else json.dumps(manifest))
+    source = tmp_path / "with-modes"
+    module = source / f"runtime/lib/python3.14/site-packages/agent_py_agent/agent/common/offline_data_modes.{suffix}"
+    module.parent.mkdir(parents=True)
+    module.touch()
+    bundle = _bundle(source, "with-modes")
+    monkeypatch.setattr(installer, "__file__", str(bundle / "installer.py"))
+    history = prefix / "data/history"
+    history.mkdir()
+    for index in range(entries):
+        (history / str(index)).touch()
+    sample = history / "0"
+    sample.chmod(0o664)
+    walk = Mock(wraps=offline_data_modes.tighten_offline_data_modes)
+    monkeypatch.setattr(offline_data_modes, "tighten_offline_data_modes", walk)
+    message = "旧数据的权限上一版已收紧，这次不用再走全部文件"
+    assert installer.main() == 0
+    assert walk.call_count == 1 and mode(sample) == 0o644 and message not in capsys.readouterr().out
+    walk.reset_mock()
+    if old_list == "linked":
+        data = prefix / "data"
+        data.symlink_to(data.rename(tmp_path / "mounted-data"))
+    monkeypatch.setattr(installer, "__file__", str(tmp_path / "after/installer.py"))
+    replace = os.replace
+
+    def interrupt(src, dst, **kwargs):
+        if dst == prefix / "current":
+            raise KeyboardInterrupt
+        return replace(src, dst, **kwargs)
+
+    with monkeypatch.context() as stopped:
+        stopped.setattr(os, "replace", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            installer.main()
+    assert (prefix / "current").resolve().name == "with-modes"
+    assert walk.call_count == 0 and message in capsys.readouterr().out
+    assert installer.main() == 0
+    assert walk.call_count == 0
+    assert capsys.readouterr().out.splitlines().count(message) == 1
 
 
 def test_update_repairs_only_eligible_entries_each_time(old_install, monkeypatch, capsys):

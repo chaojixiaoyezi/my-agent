@@ -180,6 +180,9 @@ def svc(tmp_path, monkeypatch):
 
     monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', cleanup)
     monkeypatch.setattr(installer, '_process_identity', case.kernel_identity)
+    case.argv = [b'python3', b'-m', b'agent_py_agent']
+    monkeypatch.setattr(installer, '_process_parent_tty', lambda pid: (1, case.kernel_identity(pid)[3]), raising=False)
+    monkeypatch.setattr(installer, '_process_argv', lambda pid: case.argv, raising=False)
     monkeypatch.setattr(installer, '_open_pidfd', case.open_pidfd)
     monkeypatch.setattr(installer, '_send_pidfd_signal', case.send)
     monkeypatch.setattr(installer, 'time', case.clock)
@@ -397,8 +400,19 @@ def test_adapter_grace_exit_keeps_old_quiet_success(svc, capsys, verified):
     assert '旧版停止命令未正常完成' not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('change', ['unknown', 'reused', 'missing', 'rewritten', 'changed_state'])
-def test_no_kill_without_an_unchanged_live_registration_and_no_exit_from_a_missing_file(svc, change):
+def test_borrowers_never_receive_old_stop_or_restart(svc, monkeypatch):
+    for pid, role in enumerate(('adapter', 'gateway', 'supervisor'), 701):
+        svc.register(role, pid)
+    svc.argv, svc.stop_code, svc.systemd = [bytes(svc.exe)], 0, True
+    monkeypatch.setattr(installer, '_feishu_configured', lambda _: True)
+    monkeypatch.setattr(installer, '_installed_supervisor_unit', lambda *_: 'test.service')
+    original = installer.update_services(svc.prefix)
+    installer.update_services(svc.prefix, restore=installer.CompletedUpdateRestore(original))
+    assert svc.commands == ['cleanup'] and not svc.sent and not any(original[:2])
+
+
+@pytest.mark.parametrize('change', ['unknown', 'reused', 'missing', 'rewritten', 'changed_state', 'exec', 'tty', 'stat'])
+def test_no_kill_without_an_unchanged_live_registration_and_no_exit_from_a_missing_file(svc, change, monkeypatch):
     path = svc.register('adapter', 701)
 
     def mutate(pid):
@@ -406,6 +420,9 @@ def test_no_kill_without_an_unchanged_live_registration_and_no_exit_from_a_missi
             svc.unknown.add(pid)
         elif change == 'reused':
             svc.register('adapter', pid, 50001)
+        elif change in ('exec', 'tty', 'stat'):
+            svc.argv = [str(svc.exe).encode()]
+            monkeypatch.setattr(installer, '_process_parent_tty', lambda _: {'tty': (1, 42), 'exec': (1, 0)}.get(change))
         elif change == 'missing':
             path.unlink()
         elif change == 'rewritten':

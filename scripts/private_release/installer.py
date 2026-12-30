@@ -113,7 +113,7 @@ def restore_damaged_files(target: Path, bundle: Path, manifest: dict) -> list[st
     return restored
 
 
-# LLM: 只按本安装releases下真实exe发现PID；stat或命令行不可读也不能绕过最后安装阻断，不发信号。
+# 只发现本发行的真实 exe。清理和阻断切换均须再核实程序归属。
 # 函数用途: 兼容返回排序PID集合；无proc的平台没有Linux观察结果。
 def active_processes(prefix: Path) -> list[int]:
     running = []
@@ -140,73 +140,147 @@ def inspect_active_processes(prefix: Path) -> list[dict]:
     return sorted((row for row in rows if row is not None), key=lambda row: row['pid'])
 
 
-# LLM: cmdline仅供诊断，不能作为安装身份；读失败为空，NUL分隔按proc协议转空格，不读取环境或文件内容。
-# 函数用途: 读取一个进程公开的命令参数以展示遗留脚本来源。
-def _process_cmdline(pid):
+def _process_argv(pid):
     try:
-        return Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode('utf-8', errors='replace').strip()
-    except OSError:
-        return ''
+        raw = Path(f'/proc/{pid}/cmdline').read_bytes().rstrip(b'\0')
+    except OSError:  # absent: 命令行不可读，不能据此排除本安装进程。
+        return []
+    return raw.split(b'\0') if raw else []
+
+
+def _command_text(argv):
+    return b' '.join(argv).decode('utf-8', errors='replace').strip()
 
 
 # LLM: stat从comm的最后右括号取内核位置；无法读出的样本不当无终端，父命令行可缺失。
 # 函数用途: 取得一条公开进程详情，供安装诊断与脚本父进程检查。
-def _process_details(pid):
+def _process_parent_tty(pid):
     try:
         state = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
-        ppid, tty = int(state[1]), int(state[4])
-    except (OSError, ValueError, IndexError):
+        return int(state[1]), int(state[4])
+    except (OSError, ValueError, IndexError):  # absent: 无法核对父进程和终端，不能当作无终端。
         return None
+
+
+def _process_details(pid):
+    if (status := _process_parent_tty(pid)) is None:
+        return None
+    ppid, tty = status
     return {'pid': pid, 'ppid': ppid, 'tty_nr': tty, 'interactive': tty != 0,
-        'cmdline': _process_cmdline(pid), 'parent_cmdline': _process_cmdline(ppid)}
+        'cmdline': _command_text(_process_argv(pid)), 'parent_cmdline': _command_text(_process_argv(ppid))}
 
 
-# LLM: 出生时间、exe、uid与tty一起固定，comm可含右括号；发送和升级前均重核，缺证据不发信号。
-# 函数用途: 捕获Linux进程的准确一代身份，退出或不可核验时返回None。
-def _process_identity(pid):
+def _process_snapshot(pid):
     try:
         entry = Path(f'/proc/{pid}')
         state = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
-        return (entry.stat().st_uid, str((entry / 'exe').resolve(strict=True)), state[19], int(state[4]))
-    except (OSError, ValueError, IndexError):
-        return None
+        return (entry.stat().st_uid, str((entry / 'exe').resolve(strict=True)), state[19], int(state[4])), int(state[1])
+    except (OSError, ValueError, IndexError):  # absent: 无法核对内核身份，不能发信号。
+        return None, None
 
 
-# LLM: 只解析不带命令串/输入选项的shell首个脚本参数；绝对位置或cwd解析后须是本prefix的真实文件。
-# 函数用途: 证明包装脚本归属，不把共享批处理或普通.sh参数当成本安装专用脚本。
-def _wrapper_identity(pid, prefix):
+def _process_identity(pid):
+    return _process_snapshot(pid)[0]
+
+
+def _wrapper_identity(pid, prefix, identity=None):
     if pid <= 1 or pid in (os.getpid(), os.getppid()):
         return None
-    identity = _process_identity(pid)
+    identity = identity or _process_identity(pid)
     if identity is None or identity[0] != os.getuid() or identity[3] != 0 or Path(identity[1]).name not in ('bash', 'sh', 'dash'):
         return None
     try:
-        arguments = [value.decode('utf-8') for value in Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')[1:] if value]
+        argv = _process_argv(pid)
+        arguments = [value.decode('utf-8') for value in argv[1:] if value]
         while arguments and re.fullmatch(r'-[euxv]+', arguments[0]):
             arguments.pop(0)
         if arguments and arguments[0] == '--':
             arguments.pop(0)
         if not arguments or arguments[0].startswith('-'):
             return None
-        script = Path(arguments[0])
-        if not script.is_absolute():
-            script = Path(f'/proc/{pid}/cwd').resolve(strict=True) / script
-        script = script.resolve(strict=True)
-    except (OSError, UnicodeDecodeError):
-        # 非UTF-8参数无法证明是本安装脚本；直接扫描会遇到任意shell，不能因此让清理整体失败。
+        script = _argument_file(pid, arguments[0])
+    except UnicodeDecodeError:  # absent: 非 UTF-8 参数不能证明是本安装的包装脚本。
         return None
-    return identity if script.is_relative_to(prefix) and script.is_file() else None
+    return identity if _installation_file(prefix, script) else None
 
 
-# LLM: 安装器自身及整条祖先链（含包装脚本、无tty自动化调用的更新链）永不作为清理目标；读不到父进程即止，不猜。
-# 函数用途: 返回当前安装器进程链上的PID集合。
+def _argument_file(pid, value):
+    path = Path(f'/proc/{pid}/cwd') / os.fsdecode(value)
+    return path.resolve() if path.is_file() else None
+
+
+def _installation_file(prefix, script, *, data_only=False):
+    if not script:
+        return False
+    data = (prefix / 'data').resolve()
+    if script.is_relative_to(data):
+        return data.stat().st_uid == os.getuid()
+    return not data_only and script.is_relative_to(prefix)
+
+
+def _command_script(pid, argv):
+    # 只有入口脚本需要手动重启。模块、命令串和脚本后面的数据参数不算入口。
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == b'--':
+            return _argument_file(pid, next(args, b''))
+        if not arg.startswith(b'-'):
+            return _argument_file(pid, arg)
+        if arg == b'--check-hash-based-pycs' or re.fullmatch(br'-[^cmWX-]*[WX]', arg):
+            next(args, None)
+        elif arg == b'-' or re.match(br'-[^WX-]*[cm]', arg):
+            break
+    return None
+
+
+def _belongs_to_installation(prefix, pid, argv, status):
+    """调用方已确认本进程的 exe。只用原始参数和最多八级父进程取证，解释器自己不算脚本。"""
+    def matches(process, args):
+        return (not args or any(b'agent_py_agent' in arg for arg in args[1:])
+                or any(_installation_file(prefix, _argument_file(process, arg)) for arg in args[1:]))
+
+    if status is None or status[1]:
+        return None  # 不能发信号，也不能据此放行切换。
+    if matches(pid, argv):
+        return True
+    parent = status[0]
+    for _ in range(8):
+        if parent <= 1:
+            break
+        pid = parent
+        identity, parent = _process_snapshot(pid)
+        if identity is None:
+            break
+        if Path(identity[1]).is_relative_to(prefix / 'releases'):
+            if matches(pid, _process_argv(pid)):
+                return True
+        elif _wrapper_identity(pid, prefix, identity) is not None:
+            return True
+    return False
+
+
+def _borrower_notice(pid, argv):
+    return (f"没有停 PID {pid}：{_command_text(argv)[:200]}。它用着本安装自带的 Python，"
+            "但不是 my-agent 的程序；它会继续用旧版目录，方便时请自己重启它。")
+
+
+def _blocking_pids(prefix: Path, *, polling=False) -> tuple[list[int], bool]:
+    busy, interactive = [], False
+    for pid in active_processes(prefix):
+        status = _process_parent_tty(pid)
+        if _belongs_to_installation(prefix, pid, _process_argv(pid), status) is not False:
+            busy.append(pid)
+            interactive |= bool(status and status[1])
+    return busy, polling and bool(busy) and not interactive
+
+
 def _installer_ancestors():
     chain, pid = {os.getpid(), os.getppid()}, os.getppid()
     while pid > 1 and len(chain) < 256:
-        details = _process_details(pid)
-        if details is None or details['ppid'] in chain:
+        status = _process_parent_tty(pid)
+        if status is None or status[0] in chain:
             break
-        pid = details['ppid']
+        pid = status[0]
         chain.add(pid)
     return chain
 
@@ -226,21 +300,24 @@ def _sleeping_wrapper_targets(prefix, excluded):
     return targets
 
 
-# LLM: 原观察须仍属同uid本prefix且无tty，父子关系在父身份捕获前后重核；旧PPID不授予停止权。
-# 函数用途: 汇总本安装遗留子进程及可确认的shell父进程，不扩展到整进程组。
 def _orphan_targets(prefix, rows):
     targets = {}
     for row in rows:
-        identity = _process_identity(row['pid'])
+        pid = row['pid']
+        identity = _process_identity(pid)
         if (identity is None or identity[0] != os.getuid() or identity[3] != 0
                 or not Path(identity[1]).is_relative_to(prefix / 'releases')):
             continue
-        current = _process_details(row['pid'])
-        parent = _wrapper_identity(row['ppid'], prefix) if current and current['ppid'] == row['ppid'] else None
-        after = _process_details(row['pid'])
-        if parent is not None and after and after['ppid'] == row['ppid'] and _process_identity(row['pid']) == identity:
+        current, argv = _process_parent_tty(pid), _process_argv(pid)
+        owned = _belongs_to_installation(prefix, pid, argv, current)
+        if not owned:
+            if owned is False and _UPDATE_ORPHAN_OBSERVATIONS.get() is None and _MAIN_INSTALL_OPTIONS.get() is None:
+                print(_borrower_notice(pid, argv), flush=True)
+            continue
+        parent = _wrapper_identity(row['ppid'], prefix) if current[0] == row['ppid'] else None
+        if parent is not None and _process_parent_tty(pid) == current and _process_identity(pid) == identity:
             targets.setdefault(row['ppid'], parent)
-        targets[row['pid']] = identity
+        targets[pid] = identity
     return targets
 
 
@@ -283,31 +360,56 @@ def _open_pidfd(pid: int) -> int:
     return descriptor
 
 
-# LLM: 必须拿到pidfd且打开前后身份一致才发送；句柄与发送器均可走受限syscall，finally关FD，绝不裸PID发信号。
-# 函数用途: 给原一代进程发TERM或KILL，退出/换代无信号，缺安全句柄时拒绝自动清理。
-def _signal_process(pid, identity, sig):
+def _signal_process(prefix, pid, identity, sig, sleeping=False):
     if _process_identity(pid) != identity:
-        return
+        return None
     try:
         descriptor = _open_pidfd(pid)
         try:
-            if _process_identity(pid) == identity:
-                _send_pidfd_signal(descriptor, sig)
+            if _process_identity(pid) != identity:
+                return None
+            # 同代进程可换入口、工作目录或父进程，不能沿用发现时的停止权限。
+            status, argv = _process_parent_tty(pid), _process_argv(pid)
+            if Path(identity[1]).is_relative_to(prefix / 'releases'):
+                if not _belongs_to_installation(prefix, pid, argv, status):
+                    return None
+            elif not status or status[1] or not _wrapper_identity(pid, prefix, identity):
+                return None
+            notice = _cleanup_notice(prefix, pid, status[0], argv, sleeping)
+            _send_pidfd_signal(descriptor, sig)
+            return notice
         finally:
             os.close(descriptor)
-    except ProcessLookupError:
-        pass
+    except ProcessLookupError:  # absent: 打开或发送时这一代已退出，没有发出信号。
+        return None
 
 
-# LLM: 单调时钟有界等待已固定身份消失，PID复用不是原进程仍活；不借等待扩大清理集合。
-# 函数用途: 为优雅退出和强制退出各留出调用方指定的超时窗口。
+def _same_generation(pid, identity):
+    if (current := _process_identity(pid)) is not None:
+        return current[2] == identity[2]
+    # stat 暂不可读不证明退出；进程消失或已成僵尸时 exe 才消失。
+    try:
+        Path(f'/proc/{pid}/exe').stat()
+        return True
+    except (FileNotFoundError, ProcessLookupError):  # absent: 进程已无执行映像。
+        return False
+
+
 def _wait_for_processes(targets, timeout):
     deadline = time.monotonic() + timeout
-    while any(_process_identity(pid) == identity for pid, identity in targets.items()):
+    while any(_same_generation(pid, identity) for pid, identity in targets.items()):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
         time.sleep(min(0.05, remaining))
+
+
+def _cleanup_notice(prefix, pid, ppid, argv, sleeping):
+    label = '已清理本安装休眠包装脚本' if sleeping else '已清理遗留后台进程'
+    line = f"{label}：PID {pid} PPID {ppid} ({_command_text(argv) or 'unknown'})"
+    if _installation_file(prefix, _command_script(pid, argv), data_only=True):
+        line += '。这个不会自己回来，需要的话请重新拉起'
+    return line
 
 
 # LLM: 在原服务停止命令之后调用（旧CLI失败/超时亦然）；先同uid无tty包装器再子进程，超时才KILL，未退出不谎报成功。
@@ -320,26 +422,25 @@ def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 1.5) -
     rows = [row for row in inspect_active_processes(prefix) if not row['interactive']]
     targets = _orphan_targets(prefix, rows)
     moved = {row['ppid'] for row in rows
-             if (current := _process_details(row['pid'])) is not None and current['ppid'] != row['ppid']}
+             if (current := _process_parent_tty(row['pid'])) is not None and current[0] != row['ppid']}
     sleeping = _sleeping_wrapper_targets(prefix, _installer_ancestors() | moved | set(targets))
-    wrappers = [row for row in map(_process_details, sleeping) if row is not None]
     targets = {**sleeping, **targets}
     excluded = {pid: targets.pop(pid) for pid in sorted(_reused_update_pids(prefix, targets))}
+    notices = {}
     for sig in (signal.SIGTERM, signal.SIGKILL):
-        for pid, identity in targets.items():
-            _signal_process(pid, identity, sig)
+        for pid, identity in tuple(targets.items()):
+            if line := _signal_process(prefix, pid, identity, sig, pid in sleeping):
+                notices[pid] = line
+            elif sig == signal.SIGTERM or _same_generation(pid, identity):
+                del targets[pid]
         _wait_for_processes(targets, timeout)
-    remaining = [pid for pid, identity in {**targets, **excluded}.items() if _process_identity(pid) == identity]
+    remaining = [pid for pid, identity in {**targets, **excluded}.items() if _same_generation(pid, identity)]
+    for pid in targets:
+        if pid not in remaining:
+            print(notices[pid])
     if remaining:
         raise ValueError(f'遗留后台进程清理未完成，活动 PID: {remaining}')
-    for row in wrappers:
-        if row['pid'] not in targets:
-            continue
-        print(f"已清理本安装休眠包装脚本：PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})")
-    cleaned = [row for row in rows if row['pid'] in targets]
-    for row in cleaned:
-        print(f"已清理遗留后台进程：PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})")
-    return cleaned
+    return [row for row in rows if row['pid'] in targets]
 
 
 # 更新切换前的有界沉降：每轮先等短命脚本自然退出，再按原边界清理；2轮×(0.5秒+2×0.5秒)≈3秒上限。
@@ -362,10 +463,8 @@ def _settle_update_background(prefix: Path) -> tuple[list[int], BaseException | 
     for _ in range(_UPDATE_SETTLE_PASSES):
         deadline = time.monotonic() + _UPDATE_SETTLE_WAIT_SECONDS
         while True:
-            pids = active_processes(prefix)
-            if not pids:
-                return [], cleanup_error
-            if any(row is not None and row['interactive'] for row in map(_process_details, pids)):
+            pids, waiting = _blocking_pids(prefix, polling=True)
+            if not waiting:
                 return pids, cleanup_error
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -375,17 +474,29 @@ def _settle_update_background(prefix: Path) -> tuple[list[int], BaseException | 
             cleanup_orphan_background_processes(prefix, timeout=_UPDATE_SETTLE_CLEANUP_TIMEOUT)
         except (OSError, ValueError) as error:
             cleanup_error = error
-    return active_processes(prefix), cleanup_error
+    return _blocking_pids(prefix)[0], cleanup_error
 
 
-# LLM: 旧错误前缀逐字保留供调用方识别；详情补父命令行，末尾给出查看父进程的准确ps命令，不推测、不停止外部父进程。
-# 函数用途: 生成活动进程阻断安装时的可操作诊断。
-def _busy_installation_error(prefix: Path, pids: list[int], cleanup_error: BaseException | None = None) -> ValueError:
-    rows = inspect_active_processes(prefix)
-    details = '; '.join(f"PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})"
+def _busy_installation_error(prefix, pids, cleanup_error=None, *, final=False):
+    # 枚举后进程可能退出或脱离终端。只用最后一轮核实的集合决定是否阻断及提示谁。
+    observed = {row['pid']: row for row in inspect_active_processes(prefix)}
+    missing = set(pids) - observed.keys()
+    if missing:
+        missing.intersection_update(active_processes(prefix))
+    borrowers = {pid: argv for pid, row in observed.items()
+                 if _belongs_to_installation(prefix, pid, argv := _process_argv(pid), (row['ppid'], row['tty_nr'])) is False}
+    pids = sorted((observed.keys() - borrowers.keys()) | missing)
+    if final or pids:
+        for pid, argv in borrowers.items():
+            print(_borrower_notice(pid, argv), flush=True)
+    if not pids:
+        return None
+    rows = [observed[pid] for pid in pids if pid in observed]
+    details = '; '.join(f"PID {row['pid']} ({row['cmdline'] or 'unknown'})" if row['ppid'] in borrowers else
+        f"PID {row['pid']} PPID {row['ppid']} ({row['cmdline'] or 'unknown'})"
         + (f" 父进程: {row['parent_cmdline']}" if row.get('parent_cmdline') else '') for row in rows)
     cleanup = f"；自动清理未完成：{cleanup_error}" if cleanup_error is not None else ''
-    parents = sorted({row['ppid'] for row in rows if row['ppid'] > 1})
+    parents = sorted({row['ppid'] for row in rows if row['ppid'] > 1} - borrowers.keys())
     hint = (f"；下一步：用 ps -fp {','.join(map(str, parents))} 查看父进程" if parents
             else f"；下一步：用 ps -fp {','.join(map(str, pids))} 查看进程来源")
     return ValueError(f"请先退出本安装的 TUI 并停止 Gateway 后重试；活动 PID: {pids}；详情: {details}{cleanup}{hint}"
@@ -883,7 +994,7 @@ def _resolve_adoption_roots(prefix: Path) -> tuple[list[Path], object | None]:
     from agent_py_agent.agent.user_space.home_root import configured_home_root
     from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_config
 
-    default_data = prefix / "data"
+    default_data = (prefix / "data").resolve()
     config_path = default_data / "config" / "agent_config.yaml"
     try:
         os.lstat(config_path)
@@ -891,28 +1002,12 @@ def _resolve_adoption_roots(prefix: Path) -> tuple[list[Path], object | None]:
         return [default_data], None
     try:
         config = load_config(config_path)
-    except PermissionError:
-        raise
     except (UnicodeError, ValueError):
         return [default_data], None
-    except OSError:
-        raise
     configured = configured_home_root(config, env={"MY_AGENT_HOME": str(default_data)})
-    primary_root = Path(configured).expanduser() if configured else default_data
-    roots = [primary_root]
-    try:
-        os.lstat(default_data)
-        default_present = True
-    except FileNotFoundError:
-        default_present = False
-    except OSError:
-        # 保留权限/IO错误给下游枚举，避免悄然跳过不可核实的默认数据根。
-        default_present = True
-    if (
-        default_present
-        and default_data.resolve(strict=False) != primary_root.expanduser().resolve(strict=False)
-    ):
-        roots.append(default_data)
+    primary_root = Path(configured).expanduser().resolve() if configured else default_data
+    # 配置已从默认根读出。接管器本身区分缺失和不可读，根以下仍逐段禁止跟链。
+    roots = [primary_root] if primary_root == default_data else [primary_root, default_data]
     return roots, owner_identity_from_config(config)
 
 
@@ -972,6 +1067,16 @@ def _adoption_blocks_old_resume(prefix: Path, error: BaseException | None) -> bo
         error,
         current_link_path=prefix / "current",
     )
+
+
+def _current_release_has_data_modes(prefix: Path) -> bool:
+    try:
+        files = _update_json_object(prefix / "current/release.json").get("files")
+    except (OSError, ValueError):
+        # absent: 旧清单不可读，无法确认已收紧，仍按原流程检查旧数据。
+        return False
+    module = "/agent_py_agent/agent/common/offline_data_modes.py"
+    return isinstance(files, dict) and any(("/" + name).endswith((module, module + "c")) for name in files)
 
 
 def _current_release_dir(prefix: Path) -> Path | None:
@@ -1074,15 +1179,18 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         raise ValueError("目标目录非空且不属于本安装器。首装请选择空目录；更新请核对原账号和原安装目录，不要清空现有目录。")
     with (prefix / ".install.lock").open("a") as lock, ExitStack() as held:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if pids := active_processes(prefix):
-            cleanup_error = None
-            if settle_background_on_update:
-                pids, cleanup_error = _settle_update_background(prefix)
-            if pids:
-                raise _busy_installation_error(prefix, pids, cleanup_error)
+        if settle_background_on_update:
+            pids, cleanup_error = _settle_update_background(prefix)
+        else:
+            pids, cleanup_error = active_processes(prefix), None
+        if pids and (busy := _busy_installation_error(prefix, pids, cleanup_error)):
+            raise busy
         record = {"schema": SCHEMA, "prefix": str(prefix), "data": str(prefix / "data"), "workspace": str(workspace_path(prefix)), "owner_uid": os.getuid()}
         if marker.exists():
             existing = json.loads(marker.read_text(encoding="utf-8"))
+            workspace = existing.get("workspace")
+            if isinstance(workspace, str) and Path(workspace).is_absolute() and str(Path(workspace).resolve()) == record["workspace"]:
+                existing["workspace"] = record["workspace"]
             if ({key: value for key, value in existing.items() if key != 'config_migrations'} != record
                     or not isinstance(existing.get('config_migrations', {}), dict)):
                 raise ValueError("安装记录与目标路径不一致，请不要直接搬移运行中的安装目录")
@@ -1122,10 +1230,10 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         mode_update = scoped is not None and scoped['bundle'] == bundle and scoped['stopped_prefix'] == prefix
         pinned = None
         if mode_update:
-            from agent_py_agent.agent.common.nofollow_fs import open_directory_beneath
+            from agent_py_agent.agent.common.nofollow_fs import open_verified_nofollow_directory
 
             try:
-                pinned = open_directory_beneath(prefix, ("data",), require_dir_fd=True)
+                pinned = open_verified_nofollow_directory((prefix / "data").resolve())
             except FileNotFoundError:
                 pass  # 初装在建好标记但未建 data 时中断，原初始化流程仍可重试。
             else:
@@ -1142,7 +1250,9 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         record = json.loads(marker.read_text(encoding="utf-8"))
         state_path = prefix / ADOPTION_RECEIPT_FILENAME
         try:
-            if mode_update:
+            if mode_update and _current_release_has_data_modes(prefix):
+                print("旧数据的权限上一版已收紧，这次不用再走全部文件", flush=True)
+            elif mode_update:
                 # 原接管盘点先按自身协议记录缺口；改模式是新版本发表前的准备，失败沿原激活/恢复义务处理。
                 from agent_py_agent.agent.common.offline_data_modes import (
                     tighten_offline_data_modes,
@@ -1175,6 +1285,10 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
             current.unlink(missing_ok=True)
             try:
                 current.symlink_to(Path("releases") / manifest["version"])
+                if (pids := active_processes(prefix)) and (busy := _busy_installation_error(prefix, pids, final=True)):
+                    raise busy
+                if pinned is not None and not os.path.samestat((prefix / "data").stat(), os.fstat(pinned)):
+                    raise ValueError("更新未切换：原数据目录已变化。")
                 os.replace(current, prefix / "current")
             finally:
                 current.unlink(missing_ok=True)
@@ -1351,12 +1465,14 @@ def _verified_update_service(prefix, path, snapshot=None):
                 return None
         else:
             return None
+        prefix = prefix.resolve()
         executable = (prefix / 'current/runtime/bin/python3').resolve(strict=True)
-        if not executable.is_relative_to(prefix.resolve() / 'releases'):
+        if not executable.is_relative_to(prefix / 'releases'):
             return None
         kernel = _process_identity(pid)
         if (kernel != (os.getuid(), str(executable), str(identity['start_time']), 0)
-                or process_identity_is_live(identity) is not True):
+                or process_identity_is_live(identity) is not True
+                or not _belongs_to_installation(prefix, pid, _process_argv(pid), _process_parent_tty(pid))):
             return None
         return _ServiceRegistration(identity, stamp, kernel)
     except (OSError, ValueError, OverflowError, RuntimeError):
@@ -1729,6 +1845,15 @@ def _observed_stop_slot(snapshot):
     return _StopSlot(pid, str(birth) if type(birth) in (int, str) else None, host if type(host) is str else None)
 
 
+def _protected_service(prefix, path, slots=None):
+    # 旧命令自己也会发信号。登记仍指向本发行解释器时，必须核对当前程序和终端。
+    if sys.platform != 'linux':
+        return False
+    slot = slots.get(path) if slots is not None else _observed_stop_slot(_observe_update_record(path))
+    return bool(slot and (kernel := _process_identity(slot.pid)) and Path(kernel[1]).is_relative_to(prefix / 'releases')
+                and (kernel[3] or not _belongs_to_installation(prefix, slot.pid, _process_argv(slot.pid), _process_parent_tty(slot.pid))))
+
+
 def _observe_update_stops(handles, prefix, paths):
     slots, bindings = {}, {}
     if sys.platform == 'linux':
@@ -1766,11 +1891,15 @@ def _update_stop_error(command, detail):
 
 # LLM: 旧 CLI 和历史补等/诊断仍是主路径；只在固定原代 pidfd 且旧 CLI 失败后用该句柄接手。
 # 函数用途: 串行执行离线更新停止命令；保存旧失败说明和已经用句柄确认的原服务。
-def _run_update_stop_commands(prefix, commands, bindings):
+def _run_update_stop_commands(prefix, root, commands, bindings):
     launcher = str(prefix / 'bin' / 'my-agent-preview')
     failures, confirmed = [], []
     for arguments in commands:
         command = arguments[:2]
+        supervisor = command == ['gateway', 'supervisor-stop']
+        role = 'supervisor' if supervisor else arguments[0]
+        if _protected_service(prefix, root / f'{role}.pid'):
+            continue
         waiting = _update_step_waiting(arguments)
         print(f"离线更新步骤：{' '.join(command)}（{waiting}）", flush=True)
         try:
@@ -1780,9 +1909,7 @@ def _run_update_stop_commands(prefix, commands, bindings):
             code = None
         if code == 0:
             continue
-        supervisor = command == ['gateway', 'supervisor-stop']
         adapter = command == ['adapter', 'stop']
-        role = 'supervisor' if supervisor else arguments[0]
         target = bindings.get(role)
         if supervisor:
             print('Supervisor停止命令未成功，继续原服务停止与遗留进程核验（旧发行可能不支持该命令）')
@@ -1961,6 +2088,9 @@ def _restore_update_services(prefix, root, original):
     started = []
     for kind, value, label in operations:
         try:
+            role = 'supervisor' if kind == 'systemd' or value[1] == 'supervisor-start' else value[0]
+            if _protected_service(prefix, root / f'{role}.pid'):
+                continue
             if kind == 'systemd':
                 _control_supervisor_unit('start', value)
             else:
@@ -1988,11 +2118,13 @@ def update_services(prefix: Path, *, restore: tuple | None = None) -> tuple:
 
 
 def _stop_update_services(prefix, paths, slots, bindings):
-    adapter_alive = _service_alive(paths.adapter_pid)
+    adapter_alive = _service_alive(paths.adapter_pid) and not _protected_service(prefix, paths.adapter_pid, slots)
     channel = restore_channel(json.loads((paths.root / 'adapter_state.json').read_text(encoding='utf-8'))) if adapter_alive else 'all'
-    original = (_service_alive(paths.pid), adapter_alive, channel)
+    original = (_service_alive(paths.pid) and not _protected_service(prefix, paths.pid, slots), adapter_alive, channel)
     supervisor_alive = _service_alive(paths.root / 'supervisor.pid')
     unit_active, unit = _supervisor_unit_state(paths.root)
+    if _protected_service(prefix, paths.root / 'supervisor.pid', slots):
+        supervisor_alive = unit_active = False
     release = _update_json_object(prefix / 'current' / 'release.json')
     protocols = release.get('protocols')
     if protocols is None:
@@ -2003,11 +2135,11 @@ def _stop_update_services(prefix, paths, slots, bindings):
         original = (*original, supervisor_alive, unit_active, unit)
     _maintenance_lock(paths.root)
     try:
-        if unit_active:
+        if unit_active and not _protected_service(prefix, paths.root / 'supervisor.pid'):
             _control_supervisor_unit('stop', unit)
         commands = ([['gateway', 'supervisor-stop']] if supervisor_alive else []) + (
             [['adapter', 'stop']] if adapter_alive else []) + [['gateway', 'stop', '--timeout', '3', '--kill']]
-        failures, confirmed = _run_update_stop_commands(prefix, commands, bindings)
+        failures, confirmed = _run_update_stop_commands(prefix, paths.root, commands, bindings)
         if slots:
             token = _UPDATE_ORPHAN_OBSERVATIONS.set((prefix.resolve(), slots, tuple(stop.pid for stop in confirmed)))
             try:
