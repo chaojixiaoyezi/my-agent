@@ -556,6 +556,7 @@ class RunPackSession:
         self._stack = ExitStack()
         self.store = self.db = self.scope = None
         self.reason, self._gate = "", None
+        self.staging_cursor = {}
 
     def __enter__(self):
         return self
@@ -851,11 +852,11 @@ def _run_in_place(owner_root, day, key):
 
 def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> tuple[int, int]:
     """清掉回收站里上次中断留下的暂存树（其整目录清单已发表）；返回 (删掉的文件数, 删不了而留着的暂存树数)。门没开就不动。"""
+    from .directory_paging import directory_page
+
     base = Path(owner_root).joinpath(*_STAGING)
-    try:
-        names = sorted(os.listdir(base))[:_STAGING_SWEEP_MAX_DIRS]
-    except (FileNotFoundError, NotADirectoryError):  # absent: no trash/run_pack folder, so nothing was left over
-        return 0, 0
+    names, following, end = directory_page(Path(owner_root), _STAGING, session.staging_cursor, _STAGING_SWEEP_MAX_DIRS)
+    session.staging_cursor = {} if end else following
     if not names or not session.ready():
         return 0, 0
     removed = unremovable = 0

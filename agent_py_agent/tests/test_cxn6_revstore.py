@@ -578,3 +578,68 @@ def test_open_run_writer_keeps_staged_bytes(owner, monkeypatch, interrupted):
     staged, = written
     runs._page(owner)
     assert staged.read_bytes() == original + note
+
+
+def test_staging_cursor_passes_eight_conflicts(owner, monkeypatch):
+    from agent_py_agent.agent.user_space import run_dir_pack as pack
+    from agent_py_agent.tests import test_fr_monitor_run_pack as runs
+
+    _activate(owner)
+    for n in range(9):
+        monitor._run(owner, n, workspace=True)
+    base = owner.root.joinpath(*pack._STAGING)
+    with monkeypatch.context() as patch:
+        # 留下已提交清单且完成搬移的原件，模拟回收在删除前中断。
+        patch.setattr(pack, "_remove_tree", lambda *args: 0)
+        runs._page(owner)
+    folders = sorted(base.iterdir())
+    assert len(folders) == 9
+    for folder in folders[:-1]:
+        with (folder / "work/task.yaml").open("ab") as f:
+            f.write(b"\n# changed\n")
+    now = runs.NOW.timestamp()
+    cursor, pages = {}, []
+    for _ in range(3):
+        result = owner_maintenance._run_workspace_lock_page(
+            owner.home, SimpleNamespace(legal_hold=False, load_errors=()), now, cursor, {})
+        pages.append(result["kept"].get("staging_unverified", 0))
+        cursor = json.loads(json.dumps(result["cursor"]))
+        if not result["partial"] and not folders[-1].exists():
+            break
+    assert not folders[-1].exists(), pages
+    assert sum(pages) >= 8
+    assert all((p / "work/task.yaml").read_bytes().endswith(b"# changed\n") for p in folders[:-1])
+
+
+@pytest.mark.parametrize("count", [9, 90])
+def test_staging_page_name_budget(owner, monkeypatch, count):
+    from agent_py_agent.agent.user_space import directory_paging
+    from agent_py_agent.agent.user_space import run_dir_pack as pack
+
+    _activate(owner)
+    base = owner.root.joinpath(*pack._STAGING)
+    base.mkdir(parents=True, exist_ok=True)
+    for n in range(count):
+        (base / f"unrelated-{n}").touch()
+    page, listing = directory_paging.directory_page, os.listdir
+    reads = []
+
+    def listed(path):
+        names = listing(path)
+        if path == base:
+            reads.append(len(names))
+        return names
+
+    def paged(root, parts, *args, **kwargs):
+        result = page(root, parts, *args, **kwargs)
+        if root.joinpath(*parts) == base:
+            reads.append(len(result[0]))
+        return result
+
+    monkeypatch.setattr(os, "listdir", listed)
+    monkeypatch.setattr(directory_paging, "directory_page", paged)
+    with pack.RunPackSession(owner.root, time.time() + 7200) as session:
+        assert pack.sweep_run_pack_staging(owner.root, session) == (0, 0)
+    print(count, reads)
+    assert reads == [pack._STAGING_SWEEP_MAX_DIRS]
+    assert len(listing(base)) == count
