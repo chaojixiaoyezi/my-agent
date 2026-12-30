@@ -763,7 +763,14 @@ def package_scope(prefix: Path | None, config_path=None):
     with _projection_directory(root / "runtime.db", read_only=True, require_private_directory=False) as (fd, verify):
         info = os.fstat(fd)
         verify()
-    roots = (root,) if default is None else (default, root)
+    roots = (root,)
+    if default is not None:
+        # 不区分大小写的卷允许同一目录有两种真实拼写。保留两边盘点证据，只冻结一次。
+        with _projection_directory(default / "runtime.db", read_only=True, require_private_directory=False) as (fd, verify):
+            original = os.fstat(fd)
+            verify()
+        roots = (default,) if os.path.samestat(original, info) else (default, root)
+        evidence = (*evidence, (original.st_dev, original.st_ino))
     return OperatorScope(roots, (*evidence, (info.st_dev, info.st_ino)), service)
 
 

@@ -666,3 +666,30 @@ def test_empty_task_placeholder_export(owner, monkeypatch, change):
         return
     _export(owner)
     assert (task.read_bytes(), member.read_bytes()) == saved
+
+
+def test_two_spellings_of_one_installation_root(owner):
+    from agent_py_agent.cli.storage_export import package_scope
+
+    _activate(owner)
+    prefix = owner.ctx.prefix
+    alternate = prefix / "DATA"
+    if not alternate.exists():
+        pytest.skip("这个卷区分大小写，不存在同目录的两种大小写拼法")
+    assert alternate.samefile(owner.ctx.home)
+    alias = prefix / "other-name"
+    alias.symlink_to(alternate, target_is_directory=True)
+    config = owner.ctx.home / "config" / "agent_config.yaml"
+    config.parent.mkdir(mode=0o700, exist_ok=True)
+    config.write_text(f'my_agent_home: "{alias}"\n')
+    config.chmod(0o600)
+    scope = package_scope(prefix)
+    assert scope.roots == (owner.ctx.home,)
+    other = prefix / "other-data"
+    other.mkdir(mode=0o700)
+    alias.unlink()
+    alias.symlink_to(other, target_is_directory=True)
+    assert package_scope(prefix).roots == (owner.ctx.home, other)
+    alias.unlink()
+    alias.symlink_to(alternate, target_is_directory=True)
+    _export(owner)
