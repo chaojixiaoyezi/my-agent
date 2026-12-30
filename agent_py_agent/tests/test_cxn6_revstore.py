@@ -490,3 +490,17 @@ def test_promoted_task_cancelled_on_1208(owner, releases):
     assert owner.store.tasks.load(task).status == "cancelled"
     _export(owner)
     assert path.read_bytes() == saved
+
+
+def test_cancelled_marked_schedule_lists_on_1208(owner, releases):
+    _activate(owner)
+    run, task, member, saved = _packed_monitor(owner, legacy=False)
+    _cancel(owner, run)
+    loose = task.read_bytes()
+    assert json.loads(loose)["pack_origin"] and not member.exists()
+    _export(owner)
+    owner.kept = False
+    old = monitor._old(releases["1208"], owner, "read", ids=[run])
+    assert old["rows"][run]["status"] == "cancelled"
+    assert old["list"] == old["page"] == old["context"] == [run]
+    assert (task.read_bytes(), member.read_bytes()) == (loose, saved[1])

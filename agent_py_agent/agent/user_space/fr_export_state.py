@@ -263,14 +263,16 @@ def task_pairs(db, root, owner, after):
     for key in _keys(records, after):
         revision = _latest(records, key)
         link = load_strict_json(read_segment(records, key, revision)[0])
-        # 旧版写的记录没有标记，退回时要连同历史成员交还。带标记的仍只导回前台晋升的记录。
-        if 'pack_origin' in link and (link['pack_origin'] != TASK_LINK_PACK_ORIGIN or not link.get('task_path')):
+        if 'pack_origin' in link and link['pack_origin'] != TASK_LINK_PACK_ORIGIN:
             continue
         task, thread = link['task_id'], link['thread_id']
         path = root / key
         need(tasks._locate(path) == (records.stream, root, key) and path.stem == task
              and thread and Path(thread).name == thread and thread not in ('.', '..'),
              'TARGET_UNSUPPORTED', 'run_task')
+        # 纯调度任务留在包里。迟到写已放回原件的，核实散件时也要补上历史成员。
+        if 'pack_origin' in link and not link.get('task_path') and not tasks.task_record_written(path):
+            continue
         history = task_history.history_root(path.parents[1] / 'threads' / (thread + '.json'))
         member = history.joinpath(*task_history._member_parts(task)).relative_to(root).as_posix()
         member_rev = _latest(members, member)
