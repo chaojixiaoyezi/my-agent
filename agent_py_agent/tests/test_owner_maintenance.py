@@ -564,7 +564,8 @@ def test_projection_lanes_bind_default_home_and_reject_explicit_identity_conflic
     called = []
 
     def resolve(kind, *, projection_only=False):
-        assert projection_only is False
+        # 清理不用等全户扫描的通道按删除入口跑；工具调用索引另外跟一趟，只投影、不删。
+        assert projection_only is False or kind == "task_call_telemetry"
         assert kind in storage_lanes.LANE_BINDINGS and kind not in owner_maintenance._PIN_READING_LANES
         def lane(request):
             called.append(request.home)

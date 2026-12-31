@@ -222,6 +222,7 @@ def test_idle_history_cleanup_continues_after_complete_backfill(tmp_path, monkey
     monkeypatch.setattr(cache_freshness, "cache_entry_trustworthy", lambda _ns: True)
     repo, svc = _make_owner_scheduler(tmp_path, provider="local", kind="main", owner_id="main", jobs={})
     repo.history_path.touch(mode=0o600)
+    repo.history_path.write_text('{"run_id": "schedrun-1", "job_id": "job-1", "status": "succeeded"}\n')  # 空文件没有可清的
     calls = []
 
     def maintain(**kwargs):
