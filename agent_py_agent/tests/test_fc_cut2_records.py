@@ -3,8 +3,7 @@
 import hashlib
 import json
 import os
-from contextlib import nullcontext
-from pathlib import Path
+from contextlib import contextmanager
 from unittest.mock import Mock, patch
 
 import pytest
@@ -53,17 +52,26 @@ def test_jsonl_next_append_sees_external_complete_json_without_final_lf(tmp_path
     ]
 
 
-def test_small_archive_reads_identical_bytes_with_one_size_or_position_call(tmp_path):
+@pytest.mark.parametrize("rows", [1, 10])
+def test_small_archive_reads_identical_bytes_with_one_size_or_position_call(tmp_path, rows):
     path = tmp_path / "archive.jsonl"
-    text = '{"event_id":"a","text":"正常归档"}\n'
+    text = '{"event_id":"a","text":"正常归档"}\n' * rows
     path.write_text(text, encoding="utf-8")
-    with path.open("rb") as file:
-        observed = Mock(wraps=file)
-        with (
-            patch.object(Path, "open", return_value=nullcontext(observed)),
-            patch.object(os, "fstat", wraps=os.fstat) as stat_file,
-        ):
-            actual = _read_tail_jsonl_text(path, min_bytes=256 * 1024)
+    fdopen = os.fdopen
+    streams = []
+
+    @contextmanager
+    def observe(fd, mode, *, closefd):
+        with fdopen(fd, mode, closefd=closefd) as file:
+            streams.append(Mock(wraps=file))
+            yield streams[-1]
+
+    with (
+        patch.object(os, "fdopen", observe),
+        patch.object(os, "fstat", wraps=os.fstat) as stat_file,
+    ):
+        actual = _read_tail_jsonl_text(path, min_bytes=256 * 1024)
+    [observed] = streams
     assert actual == text
     assert observed.seek.call_count + observed.tell.call_count + stat_file.call_count == 1
     assert observed.read.call_count == 1

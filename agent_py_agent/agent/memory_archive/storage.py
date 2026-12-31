@@ -173,7 +173,9 @@ def _read_tail_jsonl_text(path: Path, *, min_bytes: int, appended=None) -> str |
             if size <= 0:
                 return None
             start = max(0, size - max(0, int(min_bytes)))
-            handle.seek(start)
+            # 新开句柄已在零位；借来的追加句柄即使读整份也要回到开头。
+            if start or appended is not None:
+                handle.seek(start)
             raw = handle.read(size - start)
     except OSError as exc:
         if appended is not None:
