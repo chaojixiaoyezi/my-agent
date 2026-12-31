@@ -15,7 +15,6 @@ takeover surface for the run.
 import logging
 import os
 import re
-from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -217,23 +216,19 @@ def write_agent_run_text_nofollow(
 def read_agent_run_bytes_nofollow(path: str | Path, *, task_root: object = "", owner_home: object = "") -> bytes | None:
     root, parts = resolve_agent_run_subpath(path, task_root=task_root, owner_home=owner_home, create_home=False, for_write=False)
     try:
-        return nofollow_fs.read_bytes_beneath(root, parts, require_dir_fd=True)
+        return nofollow_fs.read_bytes_beneath(root, parts)
     except nofollow_fs.NoFollowPathError as exc:
         raise nofollow_fs.NoFollowPathError(f"拒绝通过符号链接或非常规文件读取子代理文件: {path}") from exc
 
 
+# 函数用途: 建好运行目录和固定的几个子目录；从锚点起逐级不跟链接，已有的目录不动，没有目录句柄的平台也能建。
 def _ensure_directories(anchor_root: Path, root_parts: tuple[str, ...]) -> None:
+    root = anchor_root.joinpath(*root_parts)
     try:
-        with ExitStack() as stack:
-            fds = {(): nofollow_fs.open_directory_beneath(anchor_root, root_parts, create=True)}
-            stack.callback(os.close, fds[()])
-            for par, name in (((), "inbox"), ((), "outbox"), ((), "artifacts"), (("artifacts",), "tool_outputs"), (("artifacts",), "reports")):
-                with suppress(FileExistsError):  # absent: 子目录已存在时继续按不跟随句柄核验目录身份
-                    os.mkdir(name, 0o700, dir_fd=fds[par])
-                fds[(*par, name)] = fd = nofollow_fs._openat_directory(fds[par], name)
-                stack.callback(os.close, fd)
+        for sub in ((), ("inbox",), ("outbox",), ("artifacts", "tool_outputs"), ("artifacts", "reports")):
+            nofollow_fs.ensure_private_dir(root.joinpath(*sub), canonical_root=anchor_root)
     except nofollow_fs.NoFollowPathError as exc:
-        raise nofollow_fs.NoFollowPathError(f"拒绝跟随子代理运行工作区内的链接: {anchor_root.joinpath(*root_parts)}") from exc
+        raise nofollow_fs.NoFollowPathError(f"拒绝跟随子代理运行工作区内的链接: {root}") from exc
 
 
 def agent_run_artifact_records(
@@ -402,7 +397,7 @@ def _write_final_report(path: Path, task: Any, task_id: str, *, resolved: tuple[
 def _host_report_can_publish(root: Path, parts: tuple[str, ...], task: Any, task_id: str, has_result: bool) -> bool:
     """有界核对宿主旧模板；锁外只作跳过优化，发表前同锁重核。"""
     try:
-        previous = nofollow_fs.read_bytes_beneath(root, parts, max_bytes=2048, require_dir_fd=True)
+        previous = nofollow_fs.read_bytes_beneath(root, parts, max_bytes=2048)
     except nofollow_fs.NoFollowPathError as exc:
         raise nofollow_fs.NoFollowPathError(f"拒绝跟随链接读取或覆盖终态报告: {root.joinpath(*parts)}") from exc
     except ValueError:  # 超过旧模板上界的正文归用户/代理，不读全文。

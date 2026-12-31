@@ -654,13 +654,13 @@ class _MigrationLegacyProjectionMixin:
                     with locked_json_path(target):
                         restore_private_capped_jsonl_snapshot_unlocked(target, raw)
                         if backup_info is not None:
-                            _at_parent(anchor, parts, lambda fd, name, st=backup_info: os.utime(name, ns=(st.st_atime_ns, st.st_mtime_ns), dir_fd=fd, follow_symlinks=False))
+                            _at_parent(anchor, parts, lambda fd, name, st=backup_info: os.utime(name, ns=(st.st_atime_ns, st.st_mtime_ns), dir_fd=fd, follow_symlinks=fd is None))
                 elif backup is None:
                     nofollow_fs.unlink_file_beneath(anchor, parts)
                 else:
                     nofollow_fs.write_bytes_atomic_beneath(anchor, parts, backup.read_bytes())
                     st = backup.stat()
-                    _at_parent(anchor, parts, lambda fd, name, st=st: os.utime(name, ns=(st.st_atime_ns, st.st_mtime_ns), dir_fd=fd, follow_symlinks=False))
+                    _at_parent(anchor, parts, lambda fd, name, st=st: os.utime(name, ns=(st.st_atime_ns, st.st_mtime_ns), dir_fd=fd, follow_symlinks=fd is None))
             except OSError as exc:
                 errors.append(
                     MemoryMigrationError(
@@ -2075,12 +2075,11 @@ def _migration_target_parts(owner_home: Path, external_dirs: Iterable[Path], pat
     raise nofollow_fs.NoFollowPathError(f"迁移路径超出当前用户目录范围，已拒绝操作: {path}")
 
 
+# 函数用途: 从锚点逐级打开上级文件夹，在它里面处理一个名字；没有目录句柄的平台核对过上级后按完整路径处理。
 def _at_parent(anchor: Path, parts: tuple[str, ...], act) -> None:
-    fd = nofollow_fs.open_directory_beneath(anchor, parts[:-1], require_dir_fd=True)
-    try:
-        act(fd, parts[-1])
-    finally:
-        os.close(fd)
+    target = anchor.joinpath(*parts)
+    with nofollow_fs.private_tree(anchor), nofollow_fs.private_directory(target.parent) as fd:
+        act(fd, target if fd is None else target.name)
 
 
 def _copy_private_fd(src_fd: int, destination: Path) -> None:

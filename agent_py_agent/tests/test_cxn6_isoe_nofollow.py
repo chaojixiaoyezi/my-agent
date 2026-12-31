@@ -1,4 +1,4 @@
-"""别人的文件不能经提示文件、大输出正文、任务回收站和伪造的子代理状态被读到或写到（claims 2、3、4、7）。"""
+"""别人的文件不能经提示文件、大输出正文、任务回收站和伪造的子代理状态被读到或写到（claims 2、3、4、7），正常用法不受影响。"""
 from __future__ import annotations
 
 import errno
@@ -9,9 +9,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.agent_core.orchestration.child_result_index import (
+    child_result_index_from_nodes,
+)
 from agent_py_agent.agent.artifacts.registry import ArtifactRegistration, register_artifact
-from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.common import json_io, nofollow_fs
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError, resolve_owner_path
+from agent_py_agent.agent.memory_archive.agent_run_workspace import (
+    ensure_agent_run_workspace,
+    read_agent_run_bytes_nofollow,
+)
 from agent_py_agent.agent.memory_archive.compact_tool_output_refs import _stream_index_rows
 from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
     ExternalizeToolOutputRequest,
@@ -205,3 +212,28 @@ def test_only_the_administrator_may_link_to_a_project_elsewhere(people: SimpleNa
     assert record.status == "ready" and record.path == str(people.project / "report.md")
     with pytest.raises(NoFollowPathError):
         resolve_owner_path(people.alice / "workspace" / "proj" / "report.md")
+
+
+# 子代理交回的产物是用户文件，git、uv、cp -l 会给它第二个名字：照样列给父代理。
+def test_child_output_with_a_second_name_is_listed(people: SimpleNamespace) -> None:
+    report = people.alice / "workspace" / "report.md"
+    report.write_text("done\n", encoding="utf-8")
+    os.link(report, report.with_name("copy.md"))
+    row = child_result_index_from_nodes(
+        [{"run_id": "run-1", "status": "DONE", "expected_outputs": [str(report)]}], owner_home=people.alice)[0]
+    assert row["primary_artifact_refs"] == [str(report)]
+    assert row["primary_artifact_stats"] == [{"path": str(report), "size_bytes": 5, "line_count": 1, "char_count": 5}]
+
+
+# Windows 没有目录句柄：子代理的运行目录照样要能建好、写入并读回，产物照样列出。
+def test_child_run_folder_without_folder_handles(people: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(nofollow_fs, "_DIR_FD_SUPPORTED", False)
+    task_dir = people.alice / "tasks" / "d" / "t"
+    root = task_dir / "work" / "agents" / "run-1"
+    task = SimpleNamespace(id="run-1", status="RUNNING", result="", task_workspace_dir=str(task_dir), findings=[])
+    paths = ensure_agent_run_workspace(task=task, root=root, task_id="t", now=0.0)
+    assert paths.final_report_md.is_file() and paths.state_json.is_file() and (root / "artifacts" / "reports").is_dir()
+    assert read_agent_run_bytes_nofollow(paths.task_md, task_root=task_dir, owner_home=people.alice)
+    row = child_result_index_from_nodes(
+        [{"run_id": "run-1", "status": "DONE", "expected_outputs": [str(paths.task_md)]}], owner_home=people.alice)[0]
+    assert row["primary_artifact_refs"] == [str(paths.task_md)]

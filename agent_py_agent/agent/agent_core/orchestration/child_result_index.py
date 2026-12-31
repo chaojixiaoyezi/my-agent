@@ -10,7 +10,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ... import path_access_policy as _pap
-from ...common.nofollow_fs import read_bytes_beneath, regular_file_exists_beneath
+from ...common.nofollow_fs import (
+    open_user_regular,
+    private_tree,
+    regular_file_exists_beneath,
+)
 from ...common.text_file_window import artifact_row
 from ...memory_archive import agent_run_workspace as _run_ws
 from ...model_visible_refs import current_model_ref, current_model_ref_list
@@ -268,9 +272,12 @@ def _read_artifact_stat(raw: str, scope: SimpleNamespace) -> dict[str, object] |
         return dict(c) if (c := scope.stats[raw]) is not None else None
     data = None
     if (resolved := _resolve_artifact(raw, scope)) is not None:
+        root, parts = resolved
         try:
-            data = read_bytes_beneath(*resolved, require_dir_fd=True)
-        except (OSError, ValueError):  # absent: 产物缺失或非普通单链接文件时跳过统计
+            # 产物是用户文件，可以有第二个名字；从已核对的根逐级打开，途中的链接不跟。
+            with private_tree(root), os.fdopen(open_user_regular(root.joinpath(*parts)), "rb") as source:
+                data = source.read()
+        except OSError:  # absent: 产物缺失或不是普通文件时跳过统计
             data = None
     if data is None:
         return scope.stats.setdefault(raw, None)
