@@ -2067,7 +2067,8 @@ class ScriptRunner:
                     if skills.is_dir() and skills.resolve(strict=False) == skills:
                         shared_skill_roots = (skills,)
                 sandbox = AttemptExecutionSandbox(AttemptSandboxSpec(
-                    attempt_view=child_cwd, staging_root=folder, shared_workspace=shared_root, owner_home=shared_root,
+                    attempt_view=child_cwd, staging_root=folder, scratch_root=folder,
+                    shared_workspace=shared_root, owner_home=shared_root,
                     extra_write_roots=(folder, drawer_dir, *extra_writes),
                     public_read_roots=tuple(dict.fromkeys((folder, drawer_dir, *runtime_read_roots,
                                                           *self.public_read_roots, sdk_root,

@@ -260,6 +260,8 @@ class AttemptSandboxSpec:
     # 仅宿主源配置投影，同步 run 默认环境必须剥离这些准确来源，不影响文件/网络授权。
     host_credential_env_names: frozenset[str] = field(default_factory=frozenset, repr=False)
     restrict_process_info: bool = field(default=False, kw_only=True)
+    # 宿主只为这一次运行新建、用完即删的文件夹；Linux 的 /tmp 放在它里面，随它一起删。
+    scratch_root: Path | None = field(default=None, kw_only=True)
     # C4：仅当前受控子进程可见的只读无名凭据 FD 绑定（默认 None 保持既有规则逐字节不变）。
     credential_rpc: Path | None = field(default=None, kw_only=True, repr=False)
     credential_file: ChildCredentialFile | None = field(default=None, kw_only=True, repr=False)
@@ -486,6 +488,7 @@ class AttemptExecutionSandbox:
                           else self.spec.hidden_paths),
             credential_file=self.spec.credential_file,
             credential_rpc=self.spec.credential_rpc,
+            scratch_root=self.spec.scratch_root,
         )
         route = self.spec.egress_route if self.spec.network_access else None
         if route is not None:

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .capability_package_manifest import MAX_CAPABILITY_FILES
-from .common.nofollow_fs import open_user_regular, resolve_owner_path
+from .common.nofollow_fs import NoFollowPathError, open_user_regular, resolve_owner_path
 from .common.strict_json import load_strict_json
 from .plugin_manifest import PluginManifest, PluginPackageError
 
@@ -135,6 +135,8 @@ def read_plugin_package(
 ) -> PluginPackageSnapshot:
     try:
         content = _read_source(resolve_owner_path(source.parent) / source.name, limits.archive_bytes)
+    except NoFollowPathError as exc:
+        raise PluginPackageError("invalid_source", "插件包来源必须是本人目录内的普通文件。") from exc
     except OSError as exc:
         raise PluginPackageError("source_unavailable", "无法读取插件包来源。") from exc
     return inspect_plugin_package(content, limits=limits)

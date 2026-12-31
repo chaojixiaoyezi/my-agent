@@ -317,7 +317,7 @@ class TestValidateAuthorityPath:
     def test_authority_path_resolve_error(self, tmp_path):
         route = MemoryRoute(route_id="r1", topic="t", source_file="somefile.md")
         findings: list[str] = []
-        with patch("pathlib.Path.resolve", side_effect=OSError("resolve failed")):
+        with patch("agent_py_agent.agent.memory_routing.validator.step_real_path", side_effect=OSError("resolve failed")):
             _validate_authority_path(route, tmp_path, findings)
         assert any("cannot be resolved" in f for f in findings)
 

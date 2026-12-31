@@ -48,8 +48,11 @@ def test_upload_allows_local_alias_and_rejects_unbound_parent(home, tmp_path, mo
     feishu._upload_feishu(alias / "note.txt", "file", {}, "")
     alias.unlink()
     alias.symlink_to(tmp_path / "absent", target_is_directory=True)
-    with pytest.raises(NoFollowPathError, match="链接"):
-        feishu._upload_feishu(alias / "note.txt", "file", {}, "")
+    if home.parts[-2:] == ("local", "main"):  # 管理员的链接可以指到别处的项目；那里没有这个文件，就没有东西可发
+        assert feishu._upload_feishu(alias / "note.txt", "file", {}, "") is None
+    else:
+        with pytest.raises(NoFollowPathError, match="链接"):
+            feishu._upload_feishu(alias / "note.txt", "file", {}, "")
     assert received == [b"text"]
 
 

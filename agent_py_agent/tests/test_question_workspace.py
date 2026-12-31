@@ -27,7 +27,7 @@ def test_roots_resolved_once_per_check(tmp_path, monkeypatch, n):
 
     def counted(function):
         def call(path, *args, **kwargs):
-            if path.is_relative_to(tmp_path):
+            if Path(path).is_relative_to(tmp_path):
                 calls.append(str(path))
             return function(path, *args, **kwargs)
         return call

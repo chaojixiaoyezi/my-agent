@@ -861,6 +861,34 @@ def test_sandbox_tmp_root_uses_write_roots(tmp_path, identity, linked_data, root
     assert (task / "output/.sandbox-tmp/saved.txt").read_text() == "上次命令"
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_script_run_keeps_its_tmp_in_its_own_throwaway_folder(tmp_path, linked):
+    """脚本每次运行都有一个随机名文件夹，用完即删。/tmp 放在别处的话，每跑一次就在“抽屉”或个人缓存里多留一个目录。"""
+    home = tmp_path / "home"
+    folder = home / "tmp/script_exec/sync_0123456789abcdef"
+    drawer = home / "script_data/sync"
+    folder.mkdir(parents=True)
+    drawer.mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    if linked:
+        (folder / ".sandbox-tmp").symlink_to(elsewhere, target_is_directory=True)
+    for scope in (drawer, home):
+        spec = SandboxSpec(owner_home=scope, workspace=drawer, write_roots=(folder, drawer), scratch_root=folder,
+                           bwrap_path="/fake/bwrap")
+        if linked:
+            with pytest.raises(SandboxUnavailable, match="SANDBOX_TMP_UNAVAILABLE"):
+                build_bwrap_argv(spec)
+            continue
+        argv = build_bwrap_argv(spec)
+        assert _tmp_source(argv) == folder / ".sandbox-tmp"
+        bindings = list(zip(argv, argv[1:], argv[2:]))
+        assert ("--bind", str(folder), str(folder)) in bindings
+        assert ("--ro-bind", str(folder), str(folder)) not in bindings
+    assert not list(drawer.iterdir()) and not list(elsewhere.iterdir())
+    assert not (home / "cache").exists()
+
+
 @pytest.mark.parametrize("scope", ["implicit", "empty", "explicit"])
 def test_sandbox_tmp_separates_shared_workspaces_and_owners(tmp_path, scope):
     shared = tmp_path / "shared"

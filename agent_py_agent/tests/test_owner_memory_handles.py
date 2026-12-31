@@ -34,10 +34,14 @@ def test_route_index_does_not_consume_shared_inode(memory):
 
 
 def test_authority_revalidates_selected_file(memory):
-    item = second_name(memory / "detail.md", "正文")
+    item = second_name(memory / "detail.md", "正文")  # 用户文件可以有第二个名字
     target = _ReadTarget("id", item.name, item)
     section, receipt = _read_authority_file(target, max_chars_per_file=1024)
-    assert not section and receipt["status"] == "error" and "链接" in receipt["error"]
+    assert "正文" in section and receipt["status"] == "read"
+    item.unlink()
+    item.symlink_to(item.with_suffix(".copy"))
+    section, receipt = _read_authority_file(target, max_chars_per_file=1024)
+    assert not section and receipt["status"] == "error"
 
 
 def test_hot_reader_rejects_multiple_names(memory):

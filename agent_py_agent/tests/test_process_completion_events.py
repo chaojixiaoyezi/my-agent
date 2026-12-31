@@ -224,7 +224,7 @@ def test_macos_process_birth_matches_kernel_under_non_english_locale(monkeypatch
 def legacy_birth_probe(monkeypatch):
     from agent_py_agent.agent.tooling import process_registry as registry_module
 
-    pid = os.getpid()
+    pid = 4_194_305  # 不会有真进程用这个号；用自己的号会被“不结束自己”的保护先拦下
     legacy = "host:六 10/25 04:12:00 2026"
     current = "host:Sat Oct 25 04:12:00 2026"
     calls = []

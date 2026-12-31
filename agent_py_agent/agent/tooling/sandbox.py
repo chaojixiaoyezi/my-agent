@@ -348,6 +348,8 @@ class SandboxSpec:
     #   排在全部挂载之后、--chdir 之前。默认 None 时 argv 逐字节不变。
     credential_rpc: Path | None = field(default=None, kw_only=True, repr=False)
     egress_socket_dir: Path | None = field(default=None, kw_only=True)
+    # 宿主只为这一次运行新建、用完即删的文件夹。给出时 /tmp 放在它里面，随它一起删。
+    scratch_root: Path | None = field(default=None, kw_only=True)
     # 父进程冻结配置；启动器只给本次命令施加限制，不改变宿主或其它owner。
     resource_limits: ResourceLimits | None = None
 
@@ -367,6 +369,8 @@ class SandboxSpec:
 # LLM: 仅投影原底图既定的/tmp源，不创建目录或授予权限；人格核验必须与发出的同一scratch挂载匹配。
 # 函数用途: 统一临时区源路径的选择，避免构造器与权威根遮蔽判定各算一套。
 def _bwrap_tmp_root(spec: SandboxSpec) -> Path:
+    if spec.scratch_root is not None:
+        return Path(spec.scratch_root) / ".sandbox-tmp"
     home = Path(spec.owner_home)
     work = Path(spec.write_roots[0]) if spec.write_roots else spec.workspace
     task = task_root_containing(work, home) if work.is_relative_to(home) else None
@@ -376,18 +380,18 @@ def _bwrap_tmp_root(spec: SandboxSpec) -> Path:
 
 
 def _prepare_bwrap_tmp(spec: SandboxSpec) -> tuple[Path, Path]:
-    """个人目录由宿主安放，可以经链接到达；命令写得到的是它里面，从那里起只接受真实目录。"""
-    home = Path(spec.owner_home)
+    """个人目录和一次性文件夹由宿主安放，可以经链接到达；命令写得到的是它里面，从那里起只接受真实目录。"""
+    base = Path(spec.owner_home if spec.scratch_root is None else spec.scratch_root)
     target = _bwrap_tmp_root(spec)
     try:
-        real_home = home.resolve(strict=True)
-        parts = target.relative_to(home).parts
-        os.close(open_directory_beneath(real_home, parts, create=True, require_dir_fd=True))
+        real_base = base.resolve(strict=True)
+        parts = target.relative_to(base).parts
+        os.close(open_directory_beneath(real_base, parts, create=True, require_dir_fd=True))
     except (OSError, ValueError) as exc:
         raise SandboxUnavailable(
             f"SANDBOX_TMP_UNAVAILABLE: 命令未启动，检查临时目录 {target} 各级是否为可访问的真实目录：{exc}"
         ) from exc
-    return target, real_home.joinpath(*parts)
+    return target, real_base.joinpath(*parts)
 
 
 def _protect_bwrap_tmp(argv: list[str], target: Path, canonical: Path) -> None:
@@ -500,7 +504,8 @@ def _build_bwrap_base_argv(spec: SandboxSpec) -> list[str]:
     _append_write_scope_mounts(argv, write_roots, spec.write_scope_denied_roots)
     # Broad owner-home write access must not include host-authoritative policy and ledgers.
     # Apply these mounts after writable roots so the more specific read-only paths win.
-    _protect_bwrap_tmp(argv, tmp_root, canonical_tmp)
+    if spec.scratch_root is None:  # 一次性文件夹没有下一条命令，脚本自己还要往里写结果
+        _protect_bwrap_tmp(argv, tmp_root, canonical_tmp)
     _append_readonly_mounts(argv, spec.read_only_paths)
     # 无论 owner home 当前是 rw 还是 ro，都把需要真人确认的长期人格文件明确覆盖成
     # 只读挂载。update_persona 在宿主进程执行，不走 shell，确认后的正式写入仍可完成。
