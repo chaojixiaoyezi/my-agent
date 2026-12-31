@@ -5,6 +5,7 @@ import collections
 import json
 import os
 import sqlite3
+import threading
 import time
 from concurrent.futures import Future
 from contextlib import closing, contextmanager
@@ -28,15 +29,17 @@ _COUNTED = ("stat", "lstat", "fstat", "open", "scandir", "listdir")
 
 
 # LLM: 计数替身只包一层真实函数并放进 os.supports_* 集合，dir_fd/no-follow 分支与真实调用完全一致；退出时还原。
+#   others: 量之前就在跑的线程。同一进程里别的测试留下的心跳、清理线程偶尔也看一眼文件，不算在被量的这件事上。
 # 函数用途: 在作用域内统计 os 层 stat/lstat/fstat/open/scandir/listdir 调用次数。
 @contextmanager
-def _fs_calls():
+def _fs_calls(others=()):
     counts = collections.Counter()
     originals = {name: getattr(os, name) for name in _COUNTED}
     added = []
     for name, real in originals.items():
         def stand_in(*args, _real=real, _name=name, **kwargs):
-            counts[_name] += 1
+            if threading.current_thread() not in others:
+                counts[_name] += 1
             return _real(*args, **kwargs)
         for capability in (os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks):
             if real in capability:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -63,7 +64,8 @@ def _measure(home, now):
         conn.set_trace_callback(sql.append)
         return conn
 
-    with (patch.object(sqlite3, "connect", traced), _fs_calls() as files,
+    others = [thread for thread in threading.enumerate() if thread is not threading.current_thread()]
+    with (patch.object(sqlite3, "connect", traced), _fs_calls(others) as files,
           patch.object(os, "pread", wraps=os.pread) as reads,
           patch.object(usage, "collect_round_calls", wraps=usage.collect_round_calls) as collect):
         start = time.perf_counter()
