@@ -1,12 +1,16 @@
-"""启动读取只随待恢复数据和未合并的 WAL 增长。"""
+"""异常停机后先把共享库整份核对一遍再开门：只核一遍，坏在哪一页都当场修好。"""
 from __future__ import annotations
 
 import json
 import sqlite3
 from contextlib import closing
 
+import pytest
+
 from agent_py_agent.agent.gateway_parts.request_ready_index import select_ready_requests
 from agent_py_agent.agent.user_space import gateway_db_rescue, kept_files
+from agent_py_agent.cli import gateway_process as host
+from agent_py_agent.tests.test_m1_stop_during_startup import boot as boot
 
 
 def _populate(db, n):
@@ -19,20 +23,14 @@ def _populate(db, n):
     db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
 
 
-def test_unclean_open_only_visits_bounded_pages(tmp_path, monkeypatch):
+def test_unclean_open_checks_the_file_once_without_replaying_the_wal_twice(tmp_path, monkeypatch):
     connect = sqlite3.connect
     counts = []
     statements = []
-    ticks = 0
-
-    def tick():
-        nonlocal ticks
-        ticks += 1
 
     def instrument(path, *args, **kwargs):
         conn = connect(path, *args, **kwargs)
         opened.append(conn)
-        conn.set_progress_handler(tick, 1000)
         conn.set_trace_callback(statements.append)
         return conn
 
@@ -59,21 +57,19 @@ def test_unclean_open_only_visits_bounded_pages(tmp_path, monkeypatch):
             opened = []
             patch.setattr(sqlite3, "connect", instrument)
             patch.setattr(kept_files, "enable_gateway_on_startup", hand_over)
-            ticks = 0
             statements.clear()
             try:
                 gateway_db_rescue.open_gateway_records(root)
-                counts.append((ticks, len(statements)))
+                counts.append(len(statements))
+                assert statements.count("PRAGMA integrity_check(1)") == 1
                 with kept_files.read_connection(root) as db:
                     assert db.execute("SELECT revision FROM kept_files WHERE rowid=1").fetchone()[0] == n
             finally:
                 kept_files.close_connections(root)
-    print("每千条虚拟机指令计一次、SQL 条数", counts)
     assert counts[0] == counts[1]
-    assert not any("quick_check" in sql or "integrity_check" in sql for sql in statements)
 
 
-def test_unclean_open_recovers_the_dispatch_index_without_a_whole_database_scan(tmp_path, monkeypatch):
+def test_unclean_open_recovers_the_dispatch_index(tmp_path):
     root = tmp_path / "gateway"
     root.mkdir()
     pending = root / "requests/pending"
@@ -105,14 +101,7 @@ def test_unclean_open_recovers_the_dispatch_index_without_a_whole_database_scan(
         stream.seek((page - 1) * size)
         stream.write(b"\xff" * size)
 
-    statements, results = [], []
-
-    def trace(*args, **kwargs):
-        db = connect(*args, **kwargs)
-        db.set_trace_callback(statements.append)
-        return db
-
-    monkeypatch.setattr(sqlite3, "connect", trace)
+    results = []
     for _ in range(2):
         (root / "gateway_state.json").write_text('{"status":"running","pid":777}')
         try:
@@ -123,7 +112,36 @@ def test_unclean_open_recovers_the_dispatch_index_without_a_whole_database_scan(
         finally:
             kept_files.close_connections(root)
     assert results == [expected, expected]
-    assert not any("quick_check" in sql for sql in statements)
+
+
+def test_a_bad_page_met_while_starting_is_repaired_by_the_next_start(boot, monkeypatch, caplog):
+    """上次是正常停下的，平时不再核对。启动时读到坏页就退出并留个记号，监护或管理员再起一次就先修好再开门。"""
+    root, count = boot.paths.root, 4500
+    boot.interrupt = "attempts"
+    assert boot.invoke("run") == 0
+    path = kept_files.db_path_for_root(root)
+    kept_files.close_connections(root)
+    with closing(sqlite3.connect(path)) as db:
+        _populate(db, count)
+        size, = db.execute("PRAGMA page_size").fetchone()
+    whole = path.read_bytes()
+    leaves = [page for page in range(2, len(whole) // size) if whole.startswith(b"\n", page * size)]  # 索引的叶子页
+    page = leaves[len(leaves) // 2]
+    path.write_bytes(whole[:page * size] + b"\xff" * size + whole[(page + 1) * size:])
+    due = path.with_name(path.name + ".check-due")
+
+    def recover(*_args, **_kwargs):
+        raise LookupError(len(kept_files.listing(root / "requests/done")))  # 读得完就到此为止，不必真的开门
+
+    monkeypatch.setattr(host, "recover_gateway_processing_slice", recover)
+    with pytest.raises(sqlite3.DatabaseError):
+        boot.invoke("run")
+    assert due.exists() and "GATEWAY_DATABASE_CHECK_DUE" in caplog.text
+    kept_files.close_connections(root)  # 真的网关这时已经退出
+    with pytest.raises(LookupError, match=str(count)):
+        boot.invoke("run")
+    assert not due.exists() and list(path.parent.glob(f"{path.name}.damaged-*[0-9]"))
+    kept_files.close_connections(root)
 
 
 def test_sqlite_can_release_shared_memory_during_rescue(tmp_path, monkeypatch):

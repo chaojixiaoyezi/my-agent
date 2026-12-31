@@ -11,7 +11,6 @@ import os
 import sqlite3
 import subprocess
 import sys
-import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -114,46 +113,20 @@ def _marks(db: Path) -> list[str]:
                   if not path.name.endswith(gateway_db_rescue._SIDECARS))
 
 
-def test_a_bad_page_the_quick_look_misses_is_repaired_at_the_next_start(gateway: Path, monkeypatch, caplog) -> None:
-    monkeypatch.setattr(kept_files, "_LISTING_DEFAULT_PAGE_ROWS", 32)  # 抽查只读两头和中间各这么多条
+@pytest.mark.parametrize("kind, lost", [(b"\r\0\0\0\3", 3), (b"\n", 0)], ids=["records", "index"])
+def test_a_bad_page_in_the_middle_is_repaired_before_the_door_opens(gateway: Path, kind: bytes, lost: int) -> None:
+    """只抽查两头和中间会漏掉这一页。漏掉的要是启动途中得读的，网关每次都在开门前退出；别的页就一直读不出来。"""
     db = _sudden_end(gateway)
     with closing(sqlite3.connect(db)) as conn:
         size = conn.execute("PRAGMA page_size").fetchone()[0]
     whole = db.read_bytes()
-    page = next(page for page in range(len(whole) // size * 2 // 5, len(whole) // size)
-                if whole.startswith(b"\r\0\0\0\3", page * size))  # 表的叶子页，装着三条正文
+    pages = [page for page in range(2, len(whole) // size) if whole.startswith(kind, page * size)]
+    page = pages[len(pages) // 2]
     db.write_bytes(whole[:page * size] + b"\xff" * size + whole[(page + 1) * size:])
     before = db.stat().st_ino
     open_gateway_records(gateway)
-    assert (db.stat().st_ino, _marks(db)) == (before, [".check-due"])  # 不让大家等：先开门，欠着一次核对
-    gateway_db_rescue.check_whole_database(gateway, threading.Event())
-    assert "GATEWAY_DATABASE_PAGES_DAMAGED" in caplog.text and _marks(db) == [".damage-found"]
-    _sudden_end(gateway)
-    (gateway / "gateway_state.json").write_text('{"status": "stopped"}')  # 正常重启也要先抢救
-    open_gateway_records(gateway)
     assert db.stat().st_ino != before and _marks(db) == [f".damaged-{before}"]
-    assert len(_done(gateway)) == _MANY - 3
-    gateway_db_rescue.check_whole_database(gateway, threading.Event())
-    assert _marks(db) == [f".damaged-{before}"]
-
-
-def test_a_stop_during_the_full_check_leaves_it_for_the_next_start(gateway: Path) -> None:
-    class Stopping:
-        looks = 0
-
-        def is_set(self) -> bool:
-            self.looks += 1
-            return True
-
-    db, stopping = _sudden_end(gateway), Stopping()
-    open_gateway_records(gateway)
-    gateway_db_rescue.check_whole_database(gateway, stopping)
-    assert stopping.looks and _marks(db) == [".check-due"]
-    kept_files.close_connections()
-    (gateway / "gateway_state.json").write_text('{"status": "stopped"}')
-    open_gateway_records(gateway)
-    gateway_db_rescue.check_whole_database(gateway, threading.Event())
-    assert (_marks(db), len(_done(gateway))) == ([], _MANY)
+    assert len(_done(gateway)) == _MANY - lost
 
 
 def test_a_question_waiting_in_the_queue_is_still_there_after_the_repair(gateway: Path) -> None:
@@ -320,11 +293,9 @@ def test_one_bad_page_needs_no_per_row_queries(tmp_path, monkeypatch, count):
         seen.clear()
         open_gateway_records(root)
         kept_files.close_connections()
-        assert len(seen) == baseline + 2 * (status == "running")
-        assert not any("quick_check" in sql for sql in seen)
-        assert sum("SELECT min(rowid)" in sql for sql in seen) == (status == "running")
-        assert sum("WITH first_keys AS" in sql for sql in seen) == (status == "running")
-        assert "PRAGMA integrity_check(1)" not in seen
+        # 只多一条整份核对，条数不随记录数增长；正常停下的一条也不多。
+        assert len(seen) == baseline + (status == "running")
+        assert sum(sql == "PRAGMA integrity_check(1)" for sql in seen) == (status == "running")
         seen.clear()
     _wipe_a_middle_leaf(db, "kept_files")
     seen.clear()
@@ -350,7 +321,7 @@ def test_an_index_key_can_be_wrong_even_when_quick_check_says_ok(gateway, monkey
     db.write_bytes(data)
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("PRAGMA quick_check(1)").fetchone() == ("ok",)
-    assert not gateway_db_rescue._intact(db, full=True)
+    assert not gateway_db_rescue._intact(db)
     if not stopped:
         open_gateway_records(gateway)
         assert _done(gateway) == list(range(_MANY))

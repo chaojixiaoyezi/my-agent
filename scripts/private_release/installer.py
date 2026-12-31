@@ -218,26 +218,33 @@ def _installation_file(prefix, script, *, data_only=False):
     return not data_only and script.is_relative_to(prefix)
 
 
-def _command_script(pid, argv):
-    # 只有入口脚本需要手动重启。模块、命令串和脚本后面的数据参数不算入口。
+def _command_entry(argv):
+    """解释器这一行的入口，返回（脚本，模块名或命令串）。入口后面的都是那个程序自己的数据，不能拿来认亲。"""
     args = iter(argv[1:])
     for arg in args:
         if arg == b'--':
-            return _argument_file(pid, next(args, b''))
+            return next(args, b''), b''
         if not arg.startswith(b'-'):
-            return _argument_file(pid, arg)
+            return arg, b''
         if arg == b'--check-hash-based-pycs' or re.fullmatch(br'-[^cmWX-]*[WX]', arg):
             next(args, None)
-        elif arg == b'-' or re.match(br'-[^WX-]*[cm]', arg):
+        elif code := re.match(br'-[^cmWX-]*[cm](.*)', arg, re.DOTALL):
+            return b'', code[1] or next(args, b'')
+        elif arg == b'-':
             break
-    return None
+    return b'', b''
+
+
+def _command_script(pid, argv):
+    script, _ = _command_entry(argv)
+    return _argument_file(pid, script) if script else None
 
 
 def _belongs_to_installation(prefix, pid, argv, status):
-    """调用方已确认本进程的 exe。只用原始参数和最多八级父进程取证，解释器自己不算脚本。"""
+    """调用方已确认本进程的 exe。只看入口是不是我们的，再看最多八级父进程；解释器自己不算脚本。"""
     def matches(process, args):
-        return (not args or any(b'agent_py_agent' in arg for arg in args[1:])
-                or any(_installation_file(prefix, _argument_file(process, arg)) for arg in args[1:]))
+        return (not args or b'agent_py_agent' in _command_entry(args)[1]
+                or _installation_file(prefix, _command_script(process, args)))
 
     if status is None or status[1]:
         return None  # 不能发信号，也不能据此放行切换。

@@ -135,8 +135,7 @@ def test_directory_retirement_waits_for_the_background_lane(boot, monkeypatch, t
     assert boot.invoke("run") == 0
     print("旧通讯录", n, "开门前清退次数", len(seen))
     assert not seen and all(p.exists() for p in protected)
-    context = SimpleNamespace(agent=object(), older_data=SimpleNamespace(run=lambda stop: seen.append("continued")),
-                              paths=SimpleNamespace(root=tmp_path))
+    context = SimpleNamespace(agent=object(), older_data=SimpleNamespace(run=lambda stop: seen.append("continued")))
     worker = gateway_loops._start_older_data_pass(context, threading.Event())
     worker.join(5)
     assert not worker.is_alive()

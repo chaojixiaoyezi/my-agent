@@ -197,13 +197,20 @@ def test_borrowed_python_survives_cleanup_and_settle(race, capsys):
     outside = race.tmp / 'web server.py'
     outside.touch()
     (race.prefix / 'data/link').symlink_to(outside)
+    log = race.prefix / 'data/gateway.log'
+    log.touch()
+    # 入口后面的都是那个程序自己的数据：读我们的日志、参数里碰巧有我们的名字，都不算我们的进程。
     foreign = [[str(python), str(outside), '长' * 250], [str(python), '-m', 'uvicorn', 'other.app'],
-               ['python3', 'data/link'], ['python3', 'data']]
+               ['python3', 'data/link'], ['python3', 'data'],
+               [str(python), str(outside), '--follow', str(log)], [str(python), str(outside), '--job', 'agent_py_agent_daily'],
+               [str(python), '-Im', 'other.report', str(log)], [str(python), '-c', 'import report; report.main()', str(log)]]
     for offset, argv in enumerate(foreign):
         _proc_entry(race.proc, FAKE_PID + offset, python, argv=argv, cwd=race.prefix)
-    for offset, role in enumerate(('gateway', 'adapter'), 10):
-        _proc_entry(race.proc, FAKE_PID + offset, python, argv=['python3', '-m', 'agent_py_agent', role, 'run'])
-    (_proc_entry(race.proc, FAKE_PID + 12, python) / 'cmdline').unlink()
+    ours = [['python3', '-m', 'agent_py_agent', 'gateway', 'run'], ['python3', '-Imagent_py_agent', 'adapter', 'run'],
+            [str(python), '-I', '-c', 'from agent_py_agent.cli import main; main()']]
+    for offset, argv in enumerate(ours, 10):
+        _proc_entry(race.proc, FAKE_PID + offset, python, argv=argv)
+    (_proc_entry(race.proc, FAKE_PID + 13, python) / 'cmdline').unlink()
 
     def exit_together(pid, sig):
         _exit(race.proc, pid)
@@ -211,13 +218,13 @@ def test_borrowed_python_survives_cleanup_and_settle(race, capsys):
 
     race.on_signal = exit_together
     installer.cleanup_orphan_background_processes(race.prefix, timeout=0)
-    assert race.opened == [FAKE_PID + i for i in (10, 11, 12)]
+    assert race.opened == [FAKE_PID + i for i in (10, 11, 12, 13)]
     lines = capsys.readouterr().out.splitlines()
     for offset, argv in enumerate(foreign):
         assert (f"没有停 PID {FAKE_PID + offset}：{' '.join(argv)[:200]}。它用着本安装自带的 Python，"
                 "但不是 my-agent 的程序；它会继续用旧版目录，方便时请自己重启它。") in lines
     assert installer._settle_update_background(race.prefix) == ([], None)
-    assert race.clock.slept == 0 and len(race.sent) == 3
+    assert race.clock.slept == 0 and len(race.sent) == 4
 
 
 def test_busy_error_only_names_the_terminal_client(race):
@@ -342,11 +349,12 @@ def test_only_stopped_data_scripts_get_the_restart_notice(race, capsys, owner):
     _proc_entry(race.proc, FAKE_PID + 5, python, argv=['python3', '-m', 'agent_py_agent', str(script)])
     _proc_entry(race.proc, FAKE_PID + 6, python, tty=42, argv=['python3', str(script)])
     installer.cleanup_orphan_background_processes(race.prefix, timeout=0)
-    assert sorted(race.opened) == list(range(FAKE_PID, FAKE_PID + 6))
+    # 外面的程序拿我们的脚本当参数（+4），也还是外面的程序。
+    assert sorted(race.opened) == [FAKE_PID + offset for offset in (0, 1, 2, 3, 5)]
     notice = '这个不会自己回来，需要的话请重新拉起'
     lines = capsys.readouterr().out.splitlines()
     assert sum(notice in line for line in lines) == 4
-    for offset in range(6):
+    for offset in (0, 1, 2, 3, 5):
         line, = [line for line in lines if f'：PID {FAKE_PID + offset} PPID' in line]
         assert line.endswith(notice) == (offset < 4)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -306,7 +307,6 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
                     from ..agent.common.capacity_profile import gateway_hosted_scope
                     from ..agent.io.sqlite_pool import defer_wal_checkpoints
                     from ..agent.user_space.gateway_db_rescue import open_gateway_records
-
                     stack.enter_context(gateway_hosted_scope())
                     boot.preparation.enter_context(defer_wal_checkpoints())
                     boot.check(step="打开网关数据库")
@@ -329,6 +329,11 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
                             return host._run_standalone_gateway(args, lifecycle)
             except _StartupStopped:
                 return boot.stopped()
+            except sqlite3.DatabaseError as exc:
+                from ..agent.user_space.gateway_db_rescue import check_at_next_start
+
+                check_at_next_start(paths.root, exc)
+                raise
     except (StandaloneLifecycleUnavailable, dc.GatewayStartUnverified) as exc:
         print(json.dumps({"ok": False, "error_code": exc.error_code, "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2

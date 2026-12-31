@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import sqlite3
-import threading
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import ExitStack, closing
@@ -28,8 +27,8 @@ _LOGGER = logging.getLogger(__name__)
 #: SQLite 用这两种主码说“文件坏了”和“这不是数据库”；忙、满、没权限、读盘出错都不算坏。
 _DAMAGE_CODES = frozenset((sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB))
 _SIDECARS = ("-wal", "-shm", "-journal")
-#: 上次没走完停机，整份库就欠一次核对，旁边放前一个空文件；核对出坏页改成后一个名字，下次启动先抢救。
-_CHECK_DUE, _DAMAGE_FOUND = ".check-due", ".damage-found"
+#: 启动途中读到坏页就在库旁边留下这个空文件：下次启动即使前一次是正常停下的，也先整份核对。
+_CHECK_DUE = ".check-due"
 
 
 @dataclass
@@ -71,7 +70,7 @@ def open_gateway_records(root: Path, *, clean_stop: bool | None = None) -> None:
     root = Path(root)
     db = kept_files.db_path_for_root(root, "gateway")
     pending = db.with_name(db.name + ".damaged-pending")
-    due, found = (db.with_name(db.name + mark) for mark in (_CHECK_DUE, _DAMAGE_FOUND))
+    due = db.with_name(db.name + _CHECK_DUE)
     if _present(pending):
         require_plain_sqlite_files(pending)
         _LOGGER.warning("GATEWAY_DATABASE_RESCUE_RESUMED kept_as=%s", pending)
@@ -83,18 +82,16 @@ def open_gateway_records(root: Path, *, clean_stop: bool | None = None) -> None:
             with ExitStack() as opening:
                 if clean_stop is None:
                     clean_stop = _ended_by_itself(root)
-                present, damaged = _present(db), _present(found)
-                if present and not clean_stop:
-                    due.touch()
-                if not present or clean_stop and not damaged or _intact(db, full=damaged, opening=opening):
-                    found.unlink(missing_ok=True)
+                # 被杀掉、断过电的先整份核对再开门。抽查会漏，漏掉的那页要是开门前就得读，谁都进不来。
+                if not _present(db) or clean_stop and not _present(due) or _intact(db, opening=opening):
                     kept_files.enable_gateway_on_startup(root)
+                    due.unlink(missing_ok=True)
                     return
         except sqlite3.DatabaseError as error:
             code = sqlite_error_details(error)["sqlite_primary_code"]
             if code not in _DAMAGE_CODES | {sqlite3.SQLITE_ERROR}:
                 raise
-            if not _present(db) or _intact(db, full=code in _DAMAGE_CODES):
+            if not _present(db) or _intact(db):
                 raise
         _set_aside(root, db, pending)
 
@@ -121,29 +118,15 @@ def open_gateway_records(root: Path, *, clean_stop: bool | None = None) -> None:
             target.execute("DROP TABLE temp.rescue_settled")
         counts.log(aside)
     _move_together(pending, aside)
-    found.unlink(missing_ok=True)
+    due.unlink(missing_ok=True)
 
 
-def check_whole_database(root: Path, stop: threading.Event) -> None:
-    """启动时只抽查，免得大家等着读完整份库；上次没走完停机的，开门以后在这里补一次完整核对。
-
-    坏页只做记号：换库要在没有别人用的时候，由下次启动去做。
-    """
-    db = kept_files.db_path_for_root(Path(root), "gateway")
-    due = db.with_name(db.name + _CHECK_DUE)
-    if not _present(due):
-        return
-    try:
-        intact = _intact(db, full=True, stop=stop)
-    except sqlite3.OperationalError:  # keep: 停机打断了核对，欠着的记号还在，下次开门再补
-        if not stop.is_set():
-            raise
-        return
-    if intact:
-        due.unlink()
-        return
-    os.replace(due, db.with_name(db.name + _DAMAGE_FOUND))
-    _LOGGER.error("GATEWAY_DATABASE_PAGES_DAMAGED path=%s; 有些记录读不出来，重启一次网关就会自动修复", db)
+def check_at_next_start(root: Path, error: sqlite3.DatabaseError) -> None:
+    """启动途中读到坏页时调用。换库要等本进程的连接都放开，所以只留记号，由下一次启动核对并抢救。"""
+    if sqlite_error_details(error)["sqlite_primary_code"] in _DAMAGE_CODES:
+        db = kept_files.db_path_for_root(Path(root), "gateway")
+        db.with_name(db.name + _CHECK_DUE).touch()
+        _LOGGER.error("GATEWAY_DATABASE_CHECK_DUE path=%s 启动时读到坏页，再启动一次会先核对整份库，坏了就换好再开门", db)
 
 
 def _present(path: Path) -> bool:
@@ -192,44 +175,14 @@ def _ended_by_itself(root: Path) -> bool:
     return isinstance(state, dict) and state.get("status") == "stopped"
 
 
-def _probe_gateway_pages(conn):
-    """核对按键翻页的两端、行号中段及调度首项。两端行号分开定位，合写 min、max 会遍历全表。"""
-    size = kept_files._LISTING_DEFAULT_PAGE_ROWS
-    mismatch, queue, _ = conn.execute("""
-        WITH first_keys AS (
-            SELECT rowid AS id, family, key FROM kept_files INDEXED BY sqlite_autoindex_kept_files_1
-            ORDER BY family, key LIMIT ?
-        ), last_keys AS (
-            SELECT rowid AS id, family, key FROM kept_files INDEXED BY sqlite_autoindex_kept_files_1
-            ORDER BY family DESC, key DESC LIMIT ?
-        ), ends AS (SELECT * FROM first_keys UNION ALL SELECT * FROM last_keys),
-        middle AS (SELECT revision FROM kept_files NOT INDEXED
-            WHERE rowid >= (SELECT min(rowid) FROM kept_files)/2 + (SELECT max(rowid) FROM kept_files)/2 - ?
-            ORDER BY rowid LIMIT ?)
-        SELECT EXISTS(SELECT 1 FROM ends LEFT JOIN kept_files AS original NOT INDEXED ON original.rowid=ends.id
-                      WHERE original.family IS NOT ends.family OR original.key IS NOT ends.key),
-               EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='gateway_ready_queue_order'),
-               (SELECT max(revision) FROM middle)
-    """, (size, size, size // 2, size)).fetchone()
-    if queue:
-        conn.execute("""SELECT due FROM gateway_record_lookup INDEXED BY gateway_ready_queue_order
-                        WHERE family='gateway_request_pending' AND history_wait=0 ORDER BY due LIMIT 1""").fetchone()
-    return not mismatch
-
-
-def _intact(db: Path, *, full: bool = False, opening: ExitStack | None = None,
-            stop: threading.Event | None = None) -> bool:
+def _intact(db: Path, *, opening: ExitStack | None = None) -> bool:
     with ExitStack() as checking:
         conn = (opening or checking).enter_context(closing(sqlite3.connect(db, isolation_level=None)))
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)  # 只是来看：关上时不把 WAL 并进坏库
-        if stop is not None:
-            conn.set_progress_handler(stop.is_set, 1000)
         try:
             # 表内自洽仍可能有未建索引的列改了名。编译列引用即可发现，无需把正文读出来。
             conn("SELECT family, key, body, mtime_ns, revision, pending FROM kept_files")
-            if full or not _probe_gateway_pages(conn):
-                return conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
-            return True
+            return conn.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
         except UnicodeDecodeError:  # keep: SQLite 的报错里都带着坏字节，这就是目录页坏了，交给抢救
             return False
         except sqlite3.DatabaseError as error:
