@@ -1,6 +1,7 @@
 """原无尾换行JSON写者只增加显式一次replace，不改变默认重试/截止/清理。"""
 
 import json
+import os
 import stat
 
 import pytest
@@ -15,12 +16,16 @@ def test_original_json_writer_preserves_actual_replace_failure_identity(tmp_path
     original, calls, sleeps = path.read_bytes(), [], []
     error = PermissionError("synthetic original replace failure")
 
-    def fail_replace(_tmp, target):
-        assert target == path
+    def fail_replace(_tmp, target, *, src_dir_fd=None, dst_dir_fd=None):
+        if dst_dir_fd is None:
+            assert target == path
+        else:
+            assert target == path.name
+            assert os.path.samestat(os.fstat(dst_dir_fd), path.parent.stat())
         calls.append(target)
         raise error
 
-    monkeypatch.setattr(type(path), "replace", fail_replace)
+    monkeypatch.setattr(os, "replace", fail_replace)
     monkeypatch.setattr(json_io.time, "sleep", sleeps.append)
     options = {"replace_once": True} if once else {}
     with pytest.raises(PermissionError) as caught:
