@@ -1,5 +1,6 @@
 """宿主默认报告不能夺取用户/代理已发表文件的所有权。"""
 import hashlib
+import os
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -40,14 +41,16 @@ def test_normal_atomic_write_wins_closeout_publication_race(tmp_path, monkeypatc
     path.parent.mkdir(parents=True)
     workspace._write_final_report(path, task(''), 'root')
     ready, publish = Event(), Event()
-    original_replace = workspace.os.replace
     errors = []
 
-    def blocked_replace(source, target):
-        if str(source).split('/')[-1].startswith('.final-report-'):
-            ready.set()
-            assert publish.wait(3)
-        return original_replace(source, target)
+    def pause_report_publication(operation):
+        def paused(source, target, *args, **kwargs):
+            if os.path.basename(source).startswith(f'.{path.name}.tmp-') and os.path.basename(target) == path.name:
+                ready.set()
+                assert publish.wait(3)
+            return operation(source, target, *args, **kwargs)
+
+        return paused
 
     def closeout():
         try:
@@ -61,7 +64,8 @@ def test_normal_atomic_write_wins_closeout_publication_race(tmp_path, monkeypatc
         except BaseException as exc:
             errors.append(exc)
 
-    monkeypatch.setattr(workspace.os, 'replace', blocked_replace)
+    monkeypatch.setattr(os, 'rename', pause_report_publication(os.rename))
+    monkeypatch.setattr(os, 'replace', pause_report_publication(os.replace))
     worker = Thread(target=closeout)
     worker.start()
     assert ready.wait(3)
@@ -73,6 +77,7 @@ def test_normal_atomic_write_wins_closeout_publication_race(tmp_path, monkeypatc
     assert not worker.is_alive() and not writer.is_alive() and not errors
     assert path.read_bytes() == b'agent-published'
     assert not list(path.parent.glob('.final-report-*'))
+    assert not list(path.parent.glob(f'.{path.name}.tmp-*'))
 
 
 def test_normal_file_write_does_not_create_sidecar(tmp_path):
@@ -106,13 +111,23 @@ def test_real_write_file_report_remains_authoritative_after_host_closeout(tmp_pa
 @pytest.mark.parametrize('result', ['', '宿主默认结果'])
 def test_existing_report_skip_never_prepares_or_fsyncs(tmp_path, monkeypatch, result):
     path = tmp_path / 'final_report.md'
+    created, real_open = [], os.open
+
+    def count_creates(name, flags, *args, **kwargs):
+        if flags & os.O_CREAT:
+            created.append(os.fsdecode(name))
+        return real_open(name, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'open', count_creates)
     workspace._write_final_report(path, task(''), 'root')
+    assert any('.final_report.md.tmp-' in name for name in created)
+    created.clear()
     if result:
         path.write_text('已发表代理正文')
 
     def forbidden(*args, **kwargs):
         pytest.fail('unchanged report must not prepare or fsync a temporary file')
 
-    monkeypatch.setattr(workspace.tempfile, 'mkstemp', forbidden)
     monkeypatch.setattr(workspace.os, 'fsync', forbidden)
     workspace._write_final_report(path, task(result), 'root')
+    assert not created
