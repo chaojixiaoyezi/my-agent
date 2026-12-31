@@ -132,6 +132,14 @@ def cancel_monitor(agent, repository, job_id, expected_version, *, actor=None, h
     return _cancel_monitor(agent, repository, job_id, expected_version, actor=actor, delete=False, host_foreground_interactive=host_foreground_interactive)
 
 
+def _round_in_progress(agent, runs, job_id):
+    """用户在监控跑着的会话里说“删掉它”，这句话由这一轮来答。返回这一轮的编号；先停它，用户就等不到回答。"""
+    # absent: 面板和网关命令删监控时没有正在执行的回合。
+    task_id = getattr(getattr(agent, "_current_run_params", None), "task_id", "")
+    return next((run["run_id"] for run in runs if run["run_id"] == task_id and run["job_id"] == job_id
+                 and run["status"] == "running"), "")
+
+
 # LLM: 已授权原 owner/creator 的版本 CAS 是唯一写入入口；坏 run 排除不代表无执行，读取不完整必须保留取消未确认，不猜原身份。
 # 函数用途: 执行当前取消或删除，汇总所有规则的准确取消结果。
 def _cancel_monitor(agent, repository, job_id, expected_version, *, actor, delete, host_foreground_interactive=False):
@@ -139,7 +147,8 @@ def _cancel_monitor(agent, repository, job_id, expected_version, *, actor, delet
     authorize_job(repository, job, actor, home_root=getattr(getattr(agent, 'home_paths', None), 'root', None),
                   agent=agent, operation='delete' if delete else 'cancel', host_foreground_interactive=host_foreground_interactive)
     before, errors = repository._valid_runs(repository._store_snapshot())
-    deleted = (repository.delete_job(job_id, expected_version=expected_version) if delete
+    own_run_id = _round_in_progress(agent, before, job_id) if delete else ""
+    deleted = (repository.delete_job(job_id, expected_version=expected_version, own_run_id=own_run_id) if delete
         else repository.cancel_job_runs(job_id, expected_version=expected_version))
     runs, failures = repository._valid_runs(repository._store_snapshot())
     selected = {run['run_id']: run for run in before if run['job_id'] == job_id and run['status'] in {'queued', 'claimed'}}

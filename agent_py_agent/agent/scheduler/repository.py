@@ -1332,7 +1332,9 @@ class _SchedulerJobOperations:
         *,
         expected_version: int | None,
         now: float | None = None,
+        own_run_id: str = "",
     ) -> dict[str, object]:
+        """own_run_id 是正在执行这次删除的那一轮：它不收停止请求，说完自己收口；其余轮次照旧停止。"""
         current = _now(now)
         with self._mutation_scope() as (store, admission):
             job = self._require_job(store, job_id)
@@ -1355,7 +1357,8 @@ class _SchedulerJobOperations:
             cancelled = self._cancel_waiting_runs_unlocked(store, job_id, current, "job_deleted")
             for run_id, raw in list(store['runs'].items()):
                 run, _error = self._parse_run(raw)
-                if run is not None and run['job_id'] == job_id and run['status'] in {'running', 'waiting'}:
+                if (run is not None and run['job_id'] == job_id and run['status'] in {'running', 'waiting'}
+                        and run_id != own_run_id):
                     store['runs'][run_id] = {**run, 'cancel_requested_at': current, 'cancel_reason': 'job_deleted'}
             # 非对象的坏 run 条目原样保留，不阻断健康计划的删除与取消意图记录。
             deleted['cancel_pending_run_ids'] = list(dict.fromkeys([*(job.get('cancel_pending_run_ids') or []),

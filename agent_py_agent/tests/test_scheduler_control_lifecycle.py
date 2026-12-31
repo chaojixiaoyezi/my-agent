@@ -22,6 +22,7 @@ from agent_py_agent.agent.scheduler.execution import resolve_delivery, validate_
 from agent_py_agent.agent.scheduler.repository import (
     SchedulerConflictError,
     SchedulerJobCreateRequest,
+    SchedulerRunFinish,
 )
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.user_space.admin_channel_identity import (
@@ -179,6 +180,28 @@ def test_delete_cancels_exact_runs_retains_history_and_artifacts(tmp_path, state
         assert not errors and any(row['run_id'] == run['run_id'] and row['status'] == 'cancelled' for row in history)
     if state != 'queued':
         assert agent.conversation_store.tasks.load(run['run_id']).status == 'cancelled'
+
+
+def test_a_round_that_deletes_its_own_monitor_finishes_its_answer(tmp_path):
+    """用户在监控跑着的会话里说“删掉它”：以后不再跑，但正在答这句话的这一轮要说完、正常收口。"""
+    agent, source, _private, job, _actor, _scope = local_case(tmp_path)
+    repo = agent.scheduler_repository
+    run = repo.reserve_manual_run(job['job_id'])
+    agent.scheduler_service.enqueue_ready_runs(now=run['dispatch_after'])
+    signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == run['run_id'])
+    claim = agent.scheduler_service.claim_wake(signal, now=run['dispatch_after']).claim
+    repo.mark_run_running(run['run_id'], claim.claim_id)
+    agent._current_run_params = RunParams(request_id='own-round', task_id=run['run_id'],
+                                          task_attributes={'conversation_thread_id': source.thread_id})
+    result = ScheduleTool(agent).execute({'action': 'delete', 'job_id': job['job_id']})
+    assert result.ok and json.loads(result.output)['cancellation_status'] == 'stopped', result.output
+    own = repo.get_active_run(run['run_id'])
+    assert own['status'] == 'running' and not own.get('cancel_requested_at')
+    assert agent.conversation_store.tasks.load(run['run_id']).status == 'active'
+    assert repo.reserve_due_runs(now=job['next_run_at'] + 10000) == []
+    assert repo.finish_run(run['run_id'], claim.claim_id, SchedulerRunFinish(status='done', response='已删掉'))['status'] == 'done'
+    deleted = repo.get_job(job['job_id'], include_deleted=True)
+    assert deleted['status'] == 'deleted' and not deleted.get('cancel_pending_run_ids') and repo.get_active_run(run['run_id']) is None
 
 
 def test_waiting_live_claim_keeps_cancel_requested_until_original_release(tmp_path):
