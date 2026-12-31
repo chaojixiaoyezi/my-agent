@@ -29,24 +29,14 @@ def text_file_fingerprint(path: Path) -> tuple[int, ...]:
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
 
-def artifact_stats(paths: list[str]) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
-    for raw in paths:
-        path = Path(raw).expanduser()
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        row: dict[str, object] = {"path": str(raw), "size_bytes": stat.st_size}
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            rows.append(row)
-            continue
-        row["line_count"] = len(text.splitlines())
-        row["char_count"] = len(text)
-        rows.append(row)
-    return rows
+# 函数用途: 由已读出的产物内容算出给模型看的大小、行数和字数；二进制产物只报大小。
+def artifact_row(raw: str, data: bytes) -> dict[str, object]:
+    row: dict[str, object] = {"path": raw, "size_bytes": len(data)}
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:  # absent: 二进制产物没有行数和字数
+        return row
+    return {**row, "line_count": len(text.splitlines()), "char_count": len(text)}
 
 
 # LLM: BOM 和严格 UTF-8 优先；样本末尾可能截断代码点，必须使用增量解码判定。

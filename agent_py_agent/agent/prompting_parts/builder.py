@@ -29,9 +29,10 @@ from typing import TYPE_CHECKING, Any
 from ..capability.persona_repository import PersonaRepository, PersonaRepositoryError
 from ..common import agent_time, step_looks
 from ..common.config_paths import PACKAGE_ROOT
-from ..common.nofollow_fs import NoFollowPathError
+from ..common.nofollow_fs import NoFollowPathError, open_user_binary
 from ..common.step_looks import step_real_path
 from ..common.text_spans import replace_spans
+from ..path_access_policy import PathAccessPolicy
 from ..settings import AgentConfig
 from ..settings.defaults import context_window_or_default
 from ..user_space.approval_mode import is_permission_admin
@@ -62,6 +63,8 @@ _BUILTIN_PROMPT_TEXT_CACHE: dict[str, str] = {}
 _BUILTIN_PROMPT_CACHE_LOCK = threading.Lock()
 # 内置提示词文本缓存最大条目数上限
 _BUILTIN_PROMPT_CACHE_MAX_ENTRIES = 64
+_PROMPT_FILE_REFUSED = ("这个提示文件没有读取：它不在这位用户自己的目录里。"
+                        "请告诉用户，把文件放进自己的工作区再添加，或者直接把内容发过来。")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", flags=re.DOTALL)
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _SKILL_CATALOG_DEGRADED = "# Available Skills\n- catalog_state: degraded (skill_search 仍可按需检索与读取)"
@@ -265,15 +268,20 @@ class PromptBuilder:
         chunks: list[str] = []
         skip_project_files = _is_isolated_scope(scope)
         configured = [] if (not include_config or skip_project_files) else self.config.prompt_files
+        asked = extra_files or []
         seen: set[tuple[str, str]] = set()
-        for name in [*configured, *(extra_files or [])]:
+        for index, name in enumerate([*configured, *asked]):
             path, source, required = _resolve_prompt_file(self.root, str(name))
             is_builtin = source.startswith(_BUILTIN_PROMPT_PREFIX)
+            by_asker = index >= len(configured) and not is_builtin
+            if by_asker and not self._asker_may_read(path):
+                chunks.append(f"# Prompt File: {name}\n{_PROMPT_FILE_REFUSED}")
+                continue
             text: str | None = None
             raw: bytes | None = None
             try:
                 if path.is_file():
-                    raw = path.read_bytes()
+                    raw = _asked_file_bytes(path) if by_asker else path.read_bytes()
                     text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
                     if is_builtin:
                         with _BUILTIN_PROMPT_CACHE_LOCK:
@@ -300,6 +308,15 @@ class PromptBuilder:
             seen.add(identity)
             chunks.append(f"# Prompt File: {source}\n" + text)
         return chunks
+
+    # LLM: 请求里点名的提示文件，按点名的人自己的读取范围裁决，与读文件工具同一条墙；管理员本来就能读整机，配置里写的由管理员决定，都照旧。
+    # 函数用途: 发起请求的人能不能读这个提示文件。
+    def _asker_may_read(self, path: Path) -> bool:
+        home = self.home_paths
+        if home is None or is_permission_admin(home):
+            return True
+        wall = PathAccessPolicy.from_values(owner_scope_root=home.owner_home_dir, agent_home_root=home.root)
+        return wall.check(path).allowed
 
     # LLM: 原调用方仍走同一准备顺序；真正格式化只在 render_prepared_prompt，容量投影不得复制此布局。
     # 函数用途: 按原配置读取动态材料并生成完整提示，保留 Skill 选择、缓存分段及文本输出字节。
@@ -667,6 +684,12 @@ def _resolve_prompt_file(root: Path, name: str) -> tuple[Path, str, bool]:
         if resolved != builtin.resolve(strict=False):
             return workspace_path, str(resolved), False
     return builtin, f"builtin:{_LEGACY_DEFAULT_PROMPT}", True
+
+
+# 函数用途: 读点名的提示文件；从个人目录逐级打开，判过之后被换成指向别处的链接就读不到。
+def _asked_file_bytes(path: Path) -> bytes:
+    with open_user_binary(path) as stream:
+        return stream.read()
 
 
 # LLM: 仅允许随包prompts目录下的相对路径，拒绝空路径、绝对路径或父目录逃逸。

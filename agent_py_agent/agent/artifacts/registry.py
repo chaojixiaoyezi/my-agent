@@ -27,6 +27,7 @@ from ..common.nofollow_fs import (
     _snapshot_stat_fields_match,
     append_text_beneath,
     inspect_file_snapshot_beneath,
+    is_admin_home,
     open_readonly_file_beneath,
     private_file_digest,
     read_bytes_beneath,
@@ -130,7 +131,7 @@ def register_artifact(request: ArtifactRegistration) -> ArtifactRegistryRecord:
     resolved = resolve_owner_path(root / path)
     home = owner_home_by_layout(root)
     source_home = owner_home_by_layout(resolved)
-    if home and source_home and home != source_home and home.parent.resolve() / home.name != source_home:
+    if home and source_home and not is_admin_home(home) and home != source_home and home.parent.resolve() / home.name != source_home:
         raise NoFollowPathError("产物不属于当前用户，未登记，请选择本人目录中的文件。")
     digest, size = private_file_digest(resolved) if resolved.is_file() else ("", 0)
     status = str(request.status or "").strip() or ("ready" if digest else "missing")

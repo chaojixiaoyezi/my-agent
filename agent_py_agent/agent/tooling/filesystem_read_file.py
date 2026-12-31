@@ -392,7 +392,7 @@ def _file_surface_refusal(target: Path, raw_path: str) -> ToolHandlerOutcome | N
             tool_output_artifact_read_redirect(raw_path, target),
             error_code="TOOL_OUTPUT_REQUIRES_READ_ARTIFACT",
         )
-    internal_ref = _internal_agent_status_ref(target)
+    internal_ref = _internal_agent_status_ref(target, allowed=target.allowed)
     if internal_ref and not _readable_agent_final_report(target):
         return ToolHandlerOutcome(
             "read_file",

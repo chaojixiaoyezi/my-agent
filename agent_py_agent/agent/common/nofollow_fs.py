@@ -332,13 +332,21 @@ def private_file_digest(path: Path) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
+def is_admin_home(home: Path) -> bool:
+    """管理员管整台机器，完全访问档下自己目录里的链接可以指向别处的项目。"""
+    return home.parts[-3:] == ("owners", "local", "main")
+
+
 def resolve_owner_path(path: Path) -> Path:
     """用户文件允许个人目录内的别名。解析只选名字，内容仍须从受管句柄读取。"""
     home = owner_home_by_layout(path.absolute())
     target = path.resolve()
-    if home is not None and not target.is_relative_to(home) and not target.is_relative_to(home.parent.resolve() / home.name):
-        raise NoFollowPathError(f"路径或链接离开个人目录，未访问文件，请改用本人目录内的路径：{path}")
-    return target
+    if home is None or target.is_relative_to(home) or target.is_relative_to(home.parent.resolve() / home.name):
+        return target
+    # 程序的数据目录里有别人的目录、配置和密钥，管理员的链接也不能指进去。
+    if is_admin_home(home) and not target.is_relative_to(home.parents[2].resolve()):
+        return target
+    raise NoFollowPathError(f"路径或链接离开个人目录，未访问文件，请改用本人目录内的路径：{path}")
 
 
 # LLM: 个人目录里的文件夹，命令改得到：从这个人的目录起逐级不跟链接，中途换成指向别处的链接就拒绝。

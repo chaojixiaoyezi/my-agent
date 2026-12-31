@@ -10,6 +10,7 @@ from __future__ import annotations
 """
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -101,8 +102,9 @@ def test_blob_publish_failure_never_registers_wrapper(tmp_path, monkeypatch):
 
     # LLM: Only fail binary sidecar replacement; the real temporary writer and cleanup still execute.
     # 函数用途: 在原子提交点注入写入故障而不伪造已写结果。
-    def fail_replace(source, destination):
-        assert Path(source).read_bytes() == b"x" * 600_000
+    def fail_replace(source, destination, *, src_dir_fd=None, dst_dir_fd=None):
+        with open(os.open(source, os.O_RDONLY, dir_fd=src_dir_fd), "rb") as staged:
+            assert staged.read() == b"x" * 600_000
         raise OSError("binary publish failed")
 
     monkeypatch.setattr(externalizer.os, "replace", fail_replace)

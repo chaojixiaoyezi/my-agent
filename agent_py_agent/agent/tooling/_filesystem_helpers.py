@@ -21,14 +21,16 @@ from pathlib import Path
 from typing import Any
 
 from ..common.cancellation import raise_if_cancelled
+from ..common.nofollow_fs import open_user_binary
 from ..common.step_looks import external_result
-from ..common.text_file_window import artifact_stats as _artifact_stats
+from ..common.text_file_window import artifact_row
 from ..concurrency.daemon_executor import (
     DeferredCall,
     DurableDaemonThreadPoolExecutor,
     SharedDeferredCalls,
 )
 from ..contracts.error_taxonomy import ERROR_CONTRACTS
+from ..path_access_policy import PathAccessDecision, opened_where_allowed
 from .models import ToolFailureStage, ToolHandlerOutcome
 
 # 路径最多 4096 字符：超长拒绝，防异常输入。
@@ -630,14 +632,16 @@ def _ignored_discovery_fallback_notice() -> str:
 
 
 # LLM: 仅把运行控制/状态投影转为结构化指引；runner 显式交给模型的 context bundle 必须可按普通文件读取。
+#   allowed 是读者自己的读取裁决（随 resolve_path 的结果带来）；没有它就只认路径形状，不看状态文件的内容。
 # 函数用途: 识别误当产物读取的内部状态路径，不阻止子代理阅读自己的任务上下文材料。
 def _internal_agent_status_ref(
     path: Path,
     *,
     include_agent_directory: bool = False,
+    allowed: Callable[[Path], PathAccessDecision] | None = None,
 ) -> dict[str, object] | None:
     run_id = _internal_agent_status_run_id(path, include_agent_directory=include_agent_directory)
-    return _internal_agent_status_payload(path, run_id) if run_id is not None else None
+    return _internal_agent_status_payload(path, run_id, allowed) if run_id is not None else None
 
 
 def _internal_agent_status_run_id(path: Path, *, include_agent_directory: bool = False) -> str | None:
@@ -741,7 +745,7 @@ def _agent_final_report_location(path: Path) -> tuple[Path, str] | None:
 # LLM: 内部 agent 文件不是模型状态 API；拒绝结果只给事件等待和真实产物读取顺序，
 # 不能建议已从模型 surface 删除的 inspect 工具。
 # 函数用途: 把误读子代理内部状态文件转换成安全的结构化指引。
-def _internal_agent_status_payload(path: Path, run_id: str) -> dict[str, object]:
+def _internal_agent_status_payload(path: Path, run_id: str, allowed: Callable | None) -> dict[str, object]:
     payload: dict[str, object] = {
         "ok": False,
         "error": "internal_agent_status_ref",
@@ -751,37 +755,40 @@ def _internal_agent_status_payload(path: Path, run_id: str) -> dict[str, object]
         "next_action": "await_direct_child_lifecycle_event",
         "result_fields_to_read": ["child_result_index.read_order", "child_result_index.expected_outputs"],
     }
-    result_surface = _internal_agent_result_surface(path, run_id)
+    result_surface = {} if allowed is None else _internal_agent_result_surface(path, run_id, allowed)
     if result_surface:
         payload["child_result_index_row"] = result_surface
     return payload
 
 
-def _internal_agent_result_surface(path: Path, run_id: str) -> dict[str, object]:
+# LLM: 状态文件放在用户命令写得到的地方，可以伪造；里面列的产物只当线索，读者自己读不到的一律当作没有，
+#   否则伪造一份状态就能打听别人文件的大小和行数。
+# 函数用途: 从子代理状态文件取出状态和读者读得到的产物。
+def _internal_agent_result_surface(path: Path, run_id: str, allowed: Callable) -> dict[str, object]:
     run_dir = _internal_agent_run_dir(path, run_id)
     if run_dir is None:
         return {}
-    state = _read_json_object(run_dir / "canonical_state.json")
-    if not state:
-        state = _read_json_object(run_dir / "state.json")
+    state = _state_for_reader(run_dir / "canonical_state.json", allowed) or _state_for_reader(run_dir / "state.json", allowed)
     if not state:
         return {}
     attrs = state.get("attributes") if isinstance(state.get("attributes"), dict) else {}
     artifact_registry_refs = _artifact_registry_refs(attrs)
     artifact_refs = _string_list(state.get("artifact_refs"))
     declared_output_refs = _declared_output_refs(state, attrs)
-    primary_refs = _existing_ref_paths([
+    refs = _unique_strings([
         *[str(item.get("path") or "") for item in artifact_registry_refs],
         *artifact_refs,
         *declared_output_refs,
     ])
+    rows = [artifact_row(ref, data) for ref in refs if (data := _bytes_for_reader(Path(ref).expanduser(), allowed)) is not None]
+    primary_refs = [row["path"] for row in rows]
     return {
         "run_id": run_id,
         "status": _text(state.get("status")),
         "verification_status": _text(state.get("verification_status")),
         "read_order": primary_refs,
         "primary_artifact_refs": primary_refs,
-        "primary_artifact_stats": _artifact_stats(primary_refs),
+        "primary_artifact_stats": rows,
         "expected_outputs": declared_output_refs,
         "artifact_registry_refs": artifact_registry_refs,
         "last_progress_summary": _text(state.get("last_progress_summary")),
@@ -796,6 +803,25 @@ def _internal_agent_run_dir(path: Path, run_id: str) -> Path | None:
         if parts[index] == "work" and parts[index + 1] == "agents" and parts[index + 2] == run_id:
             return Path(*parts[: index + 3])
     return None
+
+
+# 函数用途: 读出读者读得到的一个文件；越界、缺失或不是普通文件时当作没有。
+def _bytes_for_reader(path: Path, allowed: Callable[[Path], PathAccessDecision]) -> bytes | None:
+    try:
+        if not allowed(path).allowed:
+            return None
+        with open_user_binary(path) as source:
+            return source.read() if opened_where_allowed(source.fileno(), path, allowed) else None
+    except OSError:  # absent: 产物已删除、换成了链接或目录
+        return None
+
+
+def _state_for_reader(path: Path, allowed: Callable[[Path], PathAccessDecision]) -> dict[str, object]:
+    try:
+        value = json.loads(_bytes_for_reader(path, allowed) or b"{}")
+    except ValueError:  # absent: 写到一半或不是 JSON 的状态当作还没有状态
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _read_json_object(path: Path) -> dict[str, object]:
@@ -837,24 +863,6 @@ def _declared_output_refs(state: dict[str, object], attrs: object) -> list[str]:
         for key in ("declared_output_refs", "output_files", "output_refs", "artifact_refs"):
             refs.extend(_string_list(source.get(key)))
     return _unique_strings(refs)
-
-
-def _existing_ref_paths(paths: list[str]) -> list[str]:
-    refs: list[str] = []
-    for raw in paths:
-        if text := _existing_ref_path(raw):
-            refs.append(text)
-    return _unique_strings(refs)
-
-
-def _existing_ref_path(raw: object) -> str:
-    text = _text(raw)
-    if not text:
-        return ""
-    try:
-        return text if Path(text).expanduser().is_file() else ""
-    except OSError:
-        return ""
 
 
 def _string_list(value: object) -> list[str]:

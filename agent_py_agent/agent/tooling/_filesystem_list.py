@@ -106,7 +106,7 @@ class ListFilesTool(FileSystemTool):
                     tool_name="list_files", raw_path=request.raw_path, target=target, workspace_roots=self.workspace_roots,
                     display_path=self.display_path(target), expected_kind="any", retry_tool="list_files", decide_access=self.check_path_access,
                 ))
-            if internal_ref := _internal_agent_status_ref(target, include_agent_directory=True):
+            if internal_ref := _internal_agent_status_ref(target, include_agent_directory=True, allowed=target.allowed):
                 return ToolHandlerOutcome("list_files", False, json.dumps(internal_ref, ensure_ascii=False, indent=2), error_code="WRONG_STATUS_SURFACE")
             if is_file:
                 return ToolHandlerOutcome("list_files", True, self.display_path(target))

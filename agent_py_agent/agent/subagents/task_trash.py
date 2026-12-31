@@ -6,14 +6,23 @@ from __future__ import annotations
 回收站清单落盘走 append_private_text（pw2）：0600 文件、0700 目录。
 """
 
+import errno
 import json
+import os
 import shutil
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from ..common.json_io import append_private_text
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    ensure_private_dir,
+    open_private_regular,
+    private_directory,
+    resolve_owner_path,
+)
+from ..path_access_policy import NAME_ONLY
 
 
 @dataclass(frozen=True)
@@ -37,24 +46,27 @@ class TaskTrashMoveResult:
 
 
 def ensure_task_trash(task_dir: str | Path, trash_dir: str | Path = "") -> Path:
-    task = Path(task_dir).expanduser().resolve()
+    task = resolve_owner_path(Path(task_dir).expanduser())
     trash = _resolve_trash_dir(task, trash_dir)
     # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
     ensure_private_dir(trash)
-    manifest = trash / "manifest.jsonl"
-    manifest.touch(exist_ok=True)
+    # 从个人目录逐级打开：回收站被换成指向别处的链接时在这里报错，不会在那头留下清单。
+    os.close(open_private_regular(trash / "manifest.jsonl", os.O_WRONLY | os.O_CREAT))
     return trash
 
 
 def move_to_task_trash(request: TaskTrashMoveRequest) -> TaskTrashMoveResult:
-    task = Path(request.task_dir).expanduser().resolve()
-    trash = ensure_task_trash(task, request.trash_dir)
-    source = _resolve_source(task, request.source_path)
-    blockers = _move_blockers(task, trash, source, request.allowed_roots)
-    if blockers:
-        return TaskTrashMoveResult(False, str(source), reason=blockers[0], blockers=blockers)
-    destination = _unique_destination(trash, source)
-    shutil.move(str(source), str(destination))
+    try:
+        task = resolve_owner_path(Path(request.task_dir).expanduser())
+        trash = ensure_task_trash(task, request.trash_dir)
+        source = _resolve_source(task, request.source_path)
+        blockers = _move_blockers(task, trash, source, request.allowed_roots)
+        if blockers:
+            return TaskTrashMoveResult(False, str(source), reason=blockers[0], blockers=blockers)
+        destination = _unique_destination(trash, source)
+        _move_between_open_folders(source, destination)
+    except NoFollowPathError as exc:
+        return TaskTrashMoveResult(False, str(request.source_path), reason=str(exc), blockers=["path_leaves_owner_folder"])
     result = TaskTrashMoveResult(
         moved=True,
         source=str(source),
@@ -64,6 +76,27 @@ def move_to_task_trash(request: TaskTrashMoveRequest) -> TaskTrashMoveResult:
     )
     _append_manifest(trash / "manifest.jsonl", result, request.actor_run_id)
     return result
+
+
+# LLM: 任务目录和授权目录里的文件夹，命令都能随时换成链接，按名字移动会把东西送进别人的目录，或把别人的文件搬走。
+#   两头先打开文件夹、核对它就是刚才判过的那一个，再只在这两个句柄之间改名；授权目录在另一块盘上时，沿同两个句柄复制后删除。
+# 函数用途: 把判过的文件或文件夹移进回收站。
+def _move_between_open_folders(source: Path, destination: Path) -> None:
+    with private_directory(source.parent) as here, private_directory(destination.parent) as there:
+        if here is not None and (source.parent.resolve() != source.parent
+                                 or not os.path.samestat(os.fstat(here), source.parent.stat())):
+            raise NoFollowPathError(f"要回收的文件所在文件夹刚被换掉，没有移动任何文件：{source}")
+        try:
+            os.rename(source if here is None else source.name, destination if there is None else destination.name,
+                      src_dir_fd=here, dst_dir_fd=there)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            shutil.move(_through(here, source), _through(there, destination))
+
+
+def _through(folder: int | None, path: Path) -> str:
+    return f"/proc/self/fd/{folder}/{path.name}" if NAME_ONLY else str(path)
 
 
 def _move_blockers(task: Path, trash: Path, source: Path, allowed_roots: list[str | Path]) -> list[str]:
@@ -95,9 +128,8 @@ def _resolve_trash_dir(task: Path, trash_dir: str | Path) -> Path:
 def _allowed_roots(task: Path, roots: list[str | Path]) -> list[Path]:
     resolved = []
     for raw in roots:
-        candidate = Path(raw).expanduser()
-        path = candidate.resolve() if candidate.is_absolute() else (task / candidate).resolve()
-        resolved.append(path)
+        # 授权写的是个人目录里的文件夹，就不能被换成指向别处的链接；授权的外部目录照旧。
+        resolved.append(resolve_owner_path(task / Path(raw).expanduser()))
     return resolved or [task]
 
 

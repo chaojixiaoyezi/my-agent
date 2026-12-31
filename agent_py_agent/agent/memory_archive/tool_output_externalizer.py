@@ -22,7 +22,6 @@ import hashlib
 import json
 import logging
 import os
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +30,7 @@ from typing import Any
 from ..common.json_io import (
     append_private_text_unlocked,
     locked_json_path,
+    write_private_bytes_file_atomic,
     write_private_text_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
@@ -312,7 +312,7 @@ def _write_output_artifact(request: ExternalizeToolOutputRequest, output: str, d
     if effect_source_ref:
         payload["effect_source_ref"] = effect_source_ref
     if len(encoded) >= _BLOB_SIDECAR_MIN_BYTES:
-        _write_private_blob_atomic(path.with_suffix(".blob"), encoded)
+        write_private_bytes_file_atomic(path.with_suffix(".blob"), encoded, durable=False)
         del payload["content"]
         payload.update({
             "artifact_format": "blob_v1",
@@ -326,22 +326,6 @@ def _write_output_artifact(request: ExternalizeToolOutputRequest, output: str, d
     write_private_text_file_atomic(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     _append_index(path, payload)
     return path
-
-
-# LLM: Same private directory/lock convention as JSON; binary mode never translates CRLF, replace publishes only complete bytes.
-# 函数用途: 用0600临时二进制文件原子发布侧文件，失败清理临时文件且不追加索引。
-def _write_private_blob_atomic(path: Path, encoded: bytes) -> None:
-    ensure_private_dir(path.parent)
-    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    with locked_json_path(path):
-        try:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(descriptor, "wb") as handle:
-                os.chmod(temporary, 0o600)
-                handle.write(encoded)
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
 
 
 # LLM: The append-only index is the cross-process recovery source; preserve artifact identity and

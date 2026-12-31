@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..common.nofollow_fs import open_private_regular
 from ..common.tool_index_stream import tool_index_prescreen_pattern
 from ..common.tool_output_paths import tool_output_root
 from ..tooling.runtime_facts import project_process_runtime_facts
@@ -131,7 +132,7 @@ def _stream_index_rows(root: Path, wanted: tuple[str, ...]) -> Iterator[dict[str
             return
     needles = tuple(item.encode("utf-8") for item in wanted)
     try:
-        handle = path.open("rb")
+        handle = os.fdopen(open_private_regular(path), "rb")
     except FileNotFoundError:
         from ..user_space import read_packed_run_file
 

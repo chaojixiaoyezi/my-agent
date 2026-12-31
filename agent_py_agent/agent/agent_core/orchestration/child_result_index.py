@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 from ... import path_access_policy as _pap
 from ...common.nofollow_fs import read_bytes_beneath, regular_file_exists_beneath
-from ...common.text_file_window import artifact_stats as _artifact_stats
+from ...common.text_file_window import artifact_row
 from ...memory_archive import agent_run_workspace as _run_ws
 from ...model_visible_refs import current_model_ref, current_model_ref_list
 from ...runtime_errors import runtime_error_report
@@ -274,13 +274,7 @@ def _read_artifact_stat(raw: str, scope: SimpleNamespace) -> dict[str, object] |
             data = None
     if data is None:
         return scope.stats.setdefault(raw, None)
-    row: dict[str, object] = {"path": str(raw), "size_bytes": len(data)}
-    try:
-        t = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
-        row.update(line_count=len(t.splitlines()), char_count=len(t))
-    except UnicodeDecodeError:  # absent: 二进制产物仅保留字节大小不统计文本行列数
-        pass
-    scope.stats[raw] = row
+    row = scope.stats[raw] = artifact_row(raw, data)
     return dict(row)
 
 
@@ -311,4 +305,4 @@ def _current_registry_row(item: dict[str, object]) -> dict[str, object]:
     return row
 
 
-__all__ = ["_artifact_stats", "child_result_index", "child_result_index_from_nodes"]
+__all__ = ["child_result_index", "child_result_index_from_nodes"]
