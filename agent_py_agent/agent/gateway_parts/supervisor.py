@@ -504,8 +504,11 @@ def stop_gateway(supervisor, timeout: float | None = None, *, expected_identity:
         if missing_pid and raw is None:
             return True
         live, pid, identity = _standalone_state_identity_status(supervisor)
-        if live is not True or missing_pid:
+        if live is not True:
             return live is False
+        # 网关总是先登记 PID 再写状态。读完状态 PID 仍然没有，就是退到一半卡住的旧代，照常等到时限再停；有了就是刚被手动拉起的。
+        if missing_pid and get_running_pid_report(supervisor._paths.pid, cleanup_stale=False).pid is not None:
+            return False
     else:
         pid = report.pid
         record = read_pid_record_report(supervisor._paths.pid)

@@ -325,6 +325,24 @@ def test_only_a_stalled_generation_is_stopped_then_replaced(stopping, missing_pi
                           ("wait", 125, not missing_pid), ("spawn", 125)]
 
 
+@pytest.mark.parametrize("status", ["running", "stopping"])
+def test_a_gateway_that_withdrew_its_pid_but_hangs_is_stopped_then_replaced(stopping, status):
+    """退出时先删自己的 PID、进程却卡住：不能一直拒绝恢复，照常等到时限、停掉它、再拉起新的。"""
+    job = stopping
+    job.opened()
+    failures = sv._run_health_check(job.monitor, 0)
+    assert failures == 0 and not job.events
+    job.paths.pid.unlink()
+    job.paths.state.write_text(json.dumps({**json.loads(job.paths.state.read_text()), "status": status}))
+    for now in range(10, 601, 10):
+        job.clock.seconds = now
+        failures = sv._run_health_check(job.monitor, failures)
+        if len(job.births) > 1:
+            break
+    assert [event[0] for event in job.events] == ["wait", "TERM", "wait", "spawn"]
+    assert not job.paths.stop_request.exists()
+
+
 @pytest.mark.parametrize("change", ["progress", "replacement", "missing", "unverifiable"])
 def test_residual_identity_and_progress_are_rechecked_before_term(stopping, monkeypatch, change):
     job = stopping

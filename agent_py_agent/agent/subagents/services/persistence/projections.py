@@ -413,6 +413,8 @@ def _sync_successor_marker(workspace: Path, key: str, revision: int) -> bool:
 
 
 def _sync_projection_directory(workspace: Path, parts: tuple[str, ...]) -> None:
+    if os.name == "nt":  # Windows 打不开文件夹，没有这一步；登记文件自己已经落盘
+        return
     descriptor = open_directory_beneath(workspace, parts)
     try:
         os.fsync(descriptor)

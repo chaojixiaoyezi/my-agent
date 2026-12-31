@@ -175,8 +175,7 @@ def _measure_indices(monkeypatch):
     def opening_handle(name, *args, **kwargs):
         descriptor = original_os_open(name, *args, **kwargs)
         handles.pop(descriptor, None)
-        folder = kwargs.get("dir_fd")
-        path = Path(name) if folder is None else Path(os.fsdecode(directory_real_path(folder))) / name
+        path = Path(os.fsdecode(directory_real_path(descriptor) or b""))  # Linux 上会经 /proc/self/fd 再开一次，名字不可靠
         if path.name == "index.jsonl" and path.parent.name == "tool_outputs":
             handles[descriptor] = str(path)
         return descriptor

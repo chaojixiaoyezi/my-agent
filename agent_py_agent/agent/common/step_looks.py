@@ -359,9 +359,7 @@ def require_owner_directory(directory: Path) -> Path | None:
     home = owner_home_by_layout(target)
     if home is None:
         return None
-    if is_real_path(target):
-        return home
-    try:
+    try:  # 调用方查的多是家目录或还没建的目录，从家往下看到首个缺失就停，比整条打开再逐级退回少看几眼。
         for level, info in path_chain(target, root=home, fresh=True):
             if stat.S_ISLNK(info.st_mode):
                 raise NoFollowPathError(f"目录经过符号链接，未读取文件，请恢复原目录 {level}")
