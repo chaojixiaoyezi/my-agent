@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2234,
+  "count": 2235,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -17866,6 +17866,14 @@
       "unit": "个",
       "category": "其它",
       "description": "共享进度根目录最多跟踪 8 个"
+    },
+    {
+      "name": "_LISTED_PIDS_COUNT",
+      "file": "agent_py_agent/cli/storage_export.py",
+      "value": 5,
+      "unit": "个",
+      "category": "其它",
+      "description": "一句提示里最多列几个进程号，多出来的只报总数。"
     },
     {
       "name": "CLI_TASK_LIST_COUNT",

@@ -267,6 +267,9 @@ def test_builtin_signature_cache_observes_nested_change_without_rglob_on_hit(tmp
     assert skills._root_signature_part(root, {}, None, validate=True) == before
     assert rglob.call_count == 0
     path.write_text(path.read_text().replace("original", "modified"))
+    # Linux 的文件时间几毫秒才走一格，两次写落在同一格里就分不出先后，这里直接拨开一秒。
+    stamp = path.stat()
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
     assert skills._root_signature_part(root, {}, None, validate=True) != before
 
 

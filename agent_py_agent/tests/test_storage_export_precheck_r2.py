@@ -23,7 +23,7 @@ def test_old_counts_use_only_predeclared_folder_names():
     scan = FenceResult("old_runtime_alive", old=old)
     accepted, note = cli._precheck(scan, Path(layout.target.name), 36, (), layout=layout)
     assert accepted is None
-    assert note == ("仍有 5 个旧版或更新前启动的进程，实际版本未核实。"
+    assert note == ("仍有 5 个旧版或更新前启动的进程（PID 31、32、33、34、35），实际版本未核实。"
                     "按目录统计：runtime-one 1 个、v2 2 个、未知版本 2 个。请管理员核对聊天窗口或后台会话。")
 
 

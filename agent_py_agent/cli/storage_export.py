@@ -546,6 +546,16 @@ def _old_versions(old, layout):
     return "、".join(f"{version} {count} 个" for version, count in sorted(counts.items()))
 
 
+# 一句提示里最多列几个进程号，多出来的只报总数。
+_LISTED_PIDS_COUNT = 5
+
+
+def _pids(pids):
+    listed = sorted(pids)
+    more = "…" if len(listed) > _LISTED_PIDS_COUNT else ""
+    return "PID " + "、".join(map(str, listed[:_LISTED_PIDS_COUNT])) + more
+
+
 def _precheck(scan, target, own_pid, members, *, layout=None):
     """只判定是否值得停服。不改写盘点结果，不向导回围栏提供过滤后的快照。"""
     from ..agent.common.runtime_process_discovery import FenceResult, RuntimeProcess
@@ -553,7 +563,7 @@ def _precheck(scan, target, own_pid, members, *, layout=None):
     if type(scan) is not FenceResult:
         return None, _UNCONFIRMED
     if scan.status == "old_runtime_alive" and scan.old:
-        return None, (f"仍有 {len(scan.old)} 个旧版或更新前启动的进程，实际版本未核实。"
+        return None, (f"仍有 {len(scan.old)} 个旧版或更新前启动的进程（{_pids(item.pid for item in scan.old)}），实际版本未核实。"
                       f"按目录统计：{_old_versions(scan.old, layout)}。请管理员核对聊天窗口或后台会话。")
     if (scan.status != "ready" or scan.old != () or scan.unattributed != () or scan.retry_at is not None
             or type(scan.targets) is not tuple or type(scan.foreign_python) is not tuple
@@ -582,8 +592,8 @@ def _precheck(scan, target, own_pid, members, *, layout=None):
             return None, _UNCONFIRMED
         expected.add(member.pid)
     if len(targets) != len(expected):
-        return None, (f"另有 {len(targets) - len(expected)} 个当前版本的进程仍在运行。"
-                      "请管理员核对聊天窗口或后台会话。")
+        return None, (f"另有 {len(targets) - len(expected)} 个当前版本的进程仍在运行"
+                      f"（{_pids(targets.keys() - expected)}）。请管理员核对聊天窗口或后台会话。")
     return own, ""
 
 

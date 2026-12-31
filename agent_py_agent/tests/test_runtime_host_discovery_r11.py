@@ -174,3 +174,60 @@ def test_unreadable_executable_blocks_only_when_named_like_python(install, monke
         proc.stdin.close()
         proc.stdout.close()
     assert result.status == status
+
+
+# 外部程序：入口在安装目录以外，读到标准输入关闭为止。带 child 时再起一个多进程工人那样的 -c 子进程，把它的 PID 报出来。
+SERVICE = """import os, subprocess, sys
+pid = os.getpid()
+if "child" in sys.argv:
+    worker = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    pid = worker.pid
+print(pid, flush=True)
+sys.stdin.read()
+"""
+
+
+@contextmanager
+def _service(command, cwd):
+    proc = subprocess.Popen(command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        assert select.select([proc.stdout], [], [], 20)[0]
+        yield int(proc.stdout.readline())
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=20)
+        proc.stdout.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the entry of a borrower is read from /proc")
+@pytest.mark.parametrize("arguments", [["{service}"], ["service.py", "--port", "1"], ["-u", "-X", "utf8", "service.py"],
+                                       ["-um", "service"], ["service.py", "child"]])
+def test_program_that_only_borrows_our_python_does_not_block(install, tmp_path, arguments):
+    root, layout = install
+    outside = tmp_path / "service"
+    outside.mkdir()
+    (outside / "service.py").write_text(SERVICE)
+    command = [str(root / "runtime-0.3.0-a" / "bin" / "python3"),
+               *(item.format(service=outside / "service.py") for item in arguments)]
+    with _service(command, outside) as pid:
+        result = _scan(layout, pid)
+    assert (result.status, result.old, result.foreign_pids) == ("ready", (), (pid,))
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the entry of a borrower is read from /proc")
+@pytest.mark.parametrize("place", ["data", "linked data", "names our package"])
+def test_program_of_this_installation_still_blocks(install, tmp_path, place):
+    root, layout = install
+    folder = tmp_path / "elsewhere"
+    folder.mkdir()
+    if place == "data":
+        folder = root / "data"
+        folder.mkdir()
+    elif place == "linked data":
+        (root / "data").symlink_to(folder)
+    (folder / "service.py").write_text(SERVICE)
+    extra = ["agent_py_agent"] if place == "names our package" else []
+    command = [str(root / "runtime-0.3.0-a" / "bin" / "python3"), "service.py", *extra]
+    with _service(command, folder) as pid:
+        result = _scan(layout, pid)
+    assert result.status == "old_runtime_alive" and [item.pid for item in result.old] == [pid]

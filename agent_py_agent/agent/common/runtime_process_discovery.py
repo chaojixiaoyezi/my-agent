@@ -181,6 +181,23 @@ class _NotRuntime(Exception):
 _RUNTIME_PROCESS_NAME = re.compile(r"(?i)python[0-9.]*[td]?|my-agent.*")
 
 
+def _python_entry(argv: list[bytes]) -> tuple[bytes, bytes]:
+    """解释器这一行的入口，返回（脚本，模块）。命令串、交互方式和标准输入没有可核对的入口。"""
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == b"--":
+            return next(args, b""), b""
+        if not arg.startswith(b"-"):
+            return arg, b""
+        if arg == b"--check-hash-based-pycs" or re.fullmatch(rb"-[^cmWX-]*[WX]", arg):
+            next(args, None)
+        elif module := re.match(rb"-[^cmWX-]*m(.*)", arg, re.DOTALL):
+            return b"", module[1] or next(args, b"")
+        elif arg == b"-" or re.match(rb"-[^cmWX-]*c", arg):
+            break
+    return b"", b""
+
+
 class _BirthInventory:
     """盘点对象来自系统，不来自发布表。此层没有读取映像、参数和映射文件的接口。"""
 
@@ -367,6 +384,7 @@ class HostInventory(NativeInventory):
     每个 PID 先读出生、再读解析后的可执行文件；不是受管解释器即 unrelated，不再读取。
     受管解释器才读启动参数（KERN_PROCARGS2 解析到参数末尾并清零；Linux 只读 cmdline），
     从不读环境，结果、日志和异常只含 PID、出生、分类、原因和版本目录名。
+    Linux 上另看一眼入口：只借用本安装 Python 的外部程序不算我们的进程，更新也不停它。
     共享主机上的测试必须用 pids 只传自己的子进程。
     """
 
@@ -429,6 +447,35 @@ class HostInventory(NativeInventory):
         except OSError:
             return None
 
+    # LLM: 只认得准的：整行参数不提我们的包，也不指向安装目录和数据目录里的文件，入口是外面的脚本或别的模块。
+    #   没有可核对的入口（多进程工人的 -c）看上级是不是这样的外部程序。其余一律照旧算我们的，继续拦住。
+    #   与安装器 _belongs_to_installation 同一方向；参数只在这里比较，不进结果、日志和异常。
+    # 函数用途: 这个进程是不是只借用本安装自带 Python 的外部程序，例如宿主上的另一个服务。
+    def borrowed(self, pid: int, layout: RuntimeLayout) -> bool:
+        if sys.platform != "linux" or pid == os.getpid():
+            return False
+        owned = layout.local_root, (layout.local_root / "data").resolve()
+        process = pid
+        while process > 1:
+            entry = self._proc / str(process)
+            try:
+                argv = (entry / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                parent = int((entry / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()[1])
+                files = [path.resolve() if path.is_file() else None
+                         for path in (entry / "cwd" / os.fsdecode(arg) for arg in argv)]
+                if any(b"agent_py_agent" in arg for arg in argv[1:]) or any(
+                        file.is_relative_to(root) for file in files[1:] if file for root in owned):
+                    return False
+                script, module = _python_entry(argv)
+                if module or script and files[argv.index(script, 1)]:
+                    return True
+                if layout.evidence(self.executable(parent), "exec_path").kind == "unrelated":
+                    return False
+            except (OSError, ValueError, IndexError, _Gone, _NotRuntime):  # keep: 看不清就不放行，仍按我们的进程处理
+                return False
+            process = parent
+        return False
+
     def executable(self, pid: int) -> Path:
         try:
             return super().executable(pid)
@@ -458,6 +505,9 @@ class HostInventory(NativeInventory):
 def _inspect(layout, stamp_ns, source, pid, first, launch_paths, buffer):
     executable = source.executable(pid)
     arguments = Evidence()
+    if (isinstance(source, HostInventory) and layout.evidence(executable, "exec_path").kind != "unrelated"
+            and source.borrowed(pid, layout)):
+        return RuntimeProcess(pid, first, None, "foreign_python", "")
     if isinstance(source, NativeInventory) and layout.evidence(executable, "exec_path").kind != "unrelated":
         arguments = source._arguments(pid, first, layout, executable, buffer)
     item = classify_runtime_process(layout, stamp_ns, pid, first, executable, None, arguments=arguments)
