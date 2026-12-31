@@ -24,7 +24,8 @@ class _Case:
     def __init__(self, tmp_path, monkeypatch, error):
         self.agent = SimpleAgent(AgentConfig(my_agent_home=str(tmp_path / "home")), tmp_path)
         self.now = 0.0
-        monkeypatch.setattr(gateway_lane_retry.time, "monotonic", lambda: self.now)
+        # 只换这个模块看的钟：整个进程的钟一起换掉的话，别的后台线程会按假时间预约下次醒来，后面的用例就等不到它们。
+        monkeypatch.setattr(gateway_lane_retry, "time", SimpleNamespace(monotonic=lambda: self.now))
         self.supervisor = object.__new__(gateway_loops._BackgroundThreadLaneSupervisorMixin)
         self.supervisor._lane_retry = gateway_lane_retry.BackgroundLaneRetry()
 

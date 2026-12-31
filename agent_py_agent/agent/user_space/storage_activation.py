@@ -279,7 +279,8 @@ def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, 
         short = details.get(state.LOCAL_STORE_SHORT_BODY.name)
         keep_pins = (
             control.bucket(outcome) != "failed"
-            and short in {"references_pending", "more", "yielded", "RETIRE_BUDGET_EXHAUSTED"}
+            and short in {"references_pending", "MEMORY_RETENTION_PIN_SOURCE_CHANGED", "more", "yielded",
+                          "RETIRE_BUDGET_EXHAUSTED"}
         )
         return outcome
     except state.OwnerStateError as exc:
@@ -330,9 +331,9 @@ def _record(db, owner, code, details, proofs):
     failed = control.bucket(code) == "failed"
     waiting = failed or ((code in control.RETRY or code in control.RECHECK) and code not in _PROGRESS)
     due = None
+    row = db.execute("""SELECT c.delay FROM owner_rechecks c JOIN results r ON r.owner=c.owner
+                        WHERE c.owner=? AND r.outcome=?""", (owner, control.bucket(code))).fetchone()
     if waiting:
-        row = db.execute("""SELECT c.delay FROM owner_rechecks c JOIN results r ON r.owner=c.owner
-                            WHERE c.owner=? AND r.outcome=?""", (owner, control.bucket(code))).fetchone()
         if failed:
             _LOG.warning("storage_activation deferred reason=%s", code)
             delay = min(row[0] * 2, _STORAGE_ACTIVATION_REPASS_SECONDS) if row else _STORAGE_ACTIVATION_RETRY_SECONDS
@@ -344,6 +345,9 @@ def _record(db, owner, code, details, proofs):
     control.record(db, owner, code, details)
     if waiting:
         db.execute("INSERT INTO owner_rechecks VALUES(?,?,?,?)", (owner, due, delay, json.dumps(proofs)))
+    elif row and code == "references_pending":
+        # 一圈清点要分好几拍，中间几拍不算清点成功：上一圈白做以后定下的间隔留着，下次再白做就接着拉开。
+        db.execute("INSERT INTO owner_rechecks VALUES(?,NULL,?,?)", (owner, row[0], json.dumps(proofs)))
     return due is not None
 
 

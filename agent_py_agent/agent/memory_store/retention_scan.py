@@ -3670,6 +3670,13 @@ def _active_pin_projection(owner_home: Path):
     return None
 
 
+def owner_pins_keep_changing(owner_home: Path) -> bool:
+    """刚把整户引用清点完一圈，但有来源一直在变、没能算数；调用方据此停手并拉开重来的间隔。"""
+    snapshot = _active_pin_projection(owner_home)
+    value = None if snapshot is None else snapshot.value
+    return value is not None and not value[1]
+
+
 def owner_local_store_round(owner_home: Path):
     snapshot = _active_pin_projection(owner_home)
     return None if snapshot is None else snapshot.local_store_round
@@ -7402,6 +7409,7 @@ __all__ = [
     "build_retention_plan",
     "file_fingerprint",
     "paths_fingerprint",
+    "owner_pins_keep_changing",
     "release_owner_pin_builds",
     "tree_fingerprint",
 ]

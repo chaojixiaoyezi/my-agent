@@ -145,8 +145,13 @@ def test_unbound_workspace_cannot_borrow_a_siblings_ticket(tmp_path, monkeypatch
     sibling = LocalStore(env.store.db_path.parent.parent.parent / "other/local_store/local.db")
     assert local._activate(env, sibling)["state"] == "active"
     _notes(env.store, 300, 129)
-    assert _tick(env) == _PENDING
+    # 快片不切换也不补账：它没有自己的票，不能借旁边那个库的。
+    work = bodies.WorkspacePass(catchup_idle=lambda: True)
+    assert work.check(env.root) == _PENDING and work.catchup is None
     assert len(_dirty(env.store)) == 129 and _cursor(env.store) is None
+    # 普通拍先给它自己切换，这一拍不补账。
+    assert _tick(env) == "RETIRE_BUDGET_EXHAUSTED"
+    assert len(_dirty(env.store)) == 129 and _cursor(env.store)["epoch"]
 
 
 def test_complete_cursor_does_not_authorize_an_upgrade_or_stop_catchup(tmp_path, monkeypatch):

@@ -38,8 +38,10 @@ from ..local_storage.short_body_export import (
 )
 from ..memory_store.retention_scan import (
     _derived_owner_pin_ids,
+    _load_policy,
     _row_has_pinned_id,
     current_retention_pins,
+    owner_pins_keep_changing,
     release_owner_pin_builds,
 )
 from ..memory_store.retention_scan_budget import RetentionScanBudget
@@ -54,7 +56,8 @@ from .storage_migration import idle_foreground_window
 _LOG = logging.getLogger(__name__)
 _RETRY = "LOCAL_STORE_ACTIVATION_RETRY"
 _HELD = "LOCAL_STORE_ACTIVATION_HELD"
-# measured: 一户一次最多连着清点引用的秒数；75 万个文件的账号约 6000 片、每片 0.045 秒，每分钟一次要 4 到 5 小时
+_CHURNED = "MEMORY_RETENTION_PIN_SOURCE_CHANGED"
+# measured: 一户一次最多连着清点引用的秒数；真实账号（4.5 万个会话）整圈约 45 秒，一分钟一次约一小时
 _PIN_SCAN_SECONDS = 1.0
 _STORE_ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError, IndexError, OverflowError, AttributeError)
 # 只退经核验能由完整预览接管的检索副本。不是派生 TTL 白名单，也不删除权威记录。
@@ -1006,6 +1009,8 @@ class WorkspacePass:
     cycle_generation: int = 0
     multi_store: bool = False
     due_work: bool = False
+    # 本片只切换一个还没切换的库；旧正文留给后面的拍，删之前照样核对引用。
+    bind_only: bool = False
     catchup_idle: Callable[[], bool] | None = None
 
     def _reject(self, path, reason, *, readable=True):
@@ -1043,6 +1048,7 @@ class WorkspacePass:
         self.plan.retirement_stock = False
         self.projection_waits.clear()
         self.selected = self.catchup = None
+        self.bind_only = False
         # 快片不兑现兄弟库已预约的分钟访次；原暂缓日程只随普通维护前进。
         if self.catchup_idle is None:
             self.plan.visit += 1
@@ -1059,6 +1065,7 @@ class WorkspacePass:
             self.cycle_generation = 0
         now = datetime.now(timezone.utc)
         candidates = []
+        unbound = None
         due_paths = set()
         for path in self.plan.order(paths):
             if self.catchup_idle is not None and not self.catchup_idle():
@@ -1099,6 +1106,9 @@ class WorkspacePass:
                                 complete = False
                                 due_paths.add(path)
                 # 包含离开只读上下文时的代际复核；失败的库不能被选中。
+                if raw is None and self.catchup_idle is None:
+                    unbound = unbound or path
+                    continue
                 if projection is not records._ProjectionState.VERIFIABLE:
                     self.projection_waits[path] = _PENDING
                     if stamp is None:
@@ -1116,6 +1126,15 @@ class WorkspacePass:
                     health_metrics.MAINTENANCE.record_receipt("local_store_long_body",
                                                              deferred_reason="LS_BODY_STORE_NOT_PRIVATE")
                 self._reject(path, _activation_error(exc, "inspect"), readable=readable)
+        if unbound is not None:
+            # 切换只管以后新写的短正文，一个旧文件也不删，所以不等索引和引用清点；全户的降级门上面已逐库看过。
+            policy, error = _load_policy(owner_retention_view(root).owner_retention_json)
+            if error is not None:
+                return error.error_code
+            if policy.legal_hold:
+                return "legal_hold"
+            self.selected, self.bind_only = unbound, True
+            return "ready"
         # 不让已完成的兄弟库反复借用引用片；真正有工作时仍须先取得完整的整户保护。
         if not candidates or (self.projection_waits and all(
                 done and path not in self.plan.held for path, _, done, _ in candidates)):
@@ -1131,14 +1150,19 @@ class WorkspacePass:
         while True:
             pins, complete = current_retention_pins(view, (), errors, now=now,
                                                     scan_budget=RetentionScanBudget.default(), batch=batch)
+            # 刚清点完一圈、但有来源一直在变（比如每分钟跑的监控）：马上再来一圈也是白做。
+            churned = not pins.deferred_reason and owner_pins_keep_changing(root)
             # 一户的引用要分很多小片才清点完。没人在说话时连着做几片；一拍只走一片的话，大账号要好几天。
-            if complete or errors or pins.deferred_reason or idle is None or not idle() or monotonic() >= until:
+            if (complete or errors or pins.deferred_reason or churned
+                    or idle is None or not idle() or monotonic() >= until):
                 break
             check_maintenance_admission()
         if not complete or errors or not pins.complete:
             if errors:
                 return errors[0].error_code
-            return "legal_hold" if getattr(pins, "deferred_reason", "") == "legal_hold" else "references_pending"
+            if pins.deferred_reason == "legal_hold":
+                return "legal_hold"
+            return _CHURNED if churned else "references_pending"
         plan = None
         rotate = False
         for path, large, done, stamp in candidates:
@@ -1200,7 +1224,7 @@ def eligible(root, *, work=None):
             work.plan.recheck_at = work.plan.visit + work.plan.inventory_delay
             work.plan.timed_recheck = work.plan.recheck_at, None
     ready = work.reason in {"ready", "catchup"}
-    if not ready and work.reason != "references_pending":
+    if not ready and work.reason not in {"references_pending", _CHURNED}:
         release_owner_pin_builds(root)
     return ready
 
@@ -1265,6 +1289,10 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
         bound = activate_workspace(root, store, layout=work.layout, cycle_generation=work.cycle_generation)
         if bound["state"] != "active":
             return deferred(bound["reason"])
+        if work.bind_only:
+            # 同一个人可能还有别的库没切换，下一拍看过全部的库才能说“已激活”。
+            work.plan.held.pop(work.selected, None)
+            return result("RETIRE_BUDGET_EXHAUSTED")
         # 热来源要求重核时，None 表示本片进通道后领独立新令牌；跨片仍交还共享批续进。
         store._short_body_write_ticket.pin_batch = None if work.plan.fresh_pins else work.batch
         store._short_body_write_ticket.deadline_s = deadline_s

@@ -64,6 +64,7 @@ def test_incomplete_projection_never_borrows_a_pin_slice(home, monkeypatch):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(bodies, "current_retention_pins", observe)
+    activation.Activation(home).tick()  # 先切换这个库，同样不取引用片
     assert bodies.WorkspacePass().check(root) == "LOCAL_STORE_PROJECTION_PENDING"
     assert not calls
 
@@ -236,6 +237,7 @@ def test_derived_prune_reuses_batch_not_burst_or_new_deadline(home, monkeypatch,
     else:
         pytest.fail("derived projection did not publish within 100 regular maintenance visits")
     maintenance.sample_owner_short_bodies(root, store, now=now)
+    activation.Activation(home).tick()  # 先切换这个库，不取引用片
     work = bodies.WorkspacePass()
     assert work.check(root) == "ready"
     assert len(checked) == visit + 1 and work.batch is not None and checked[-1][1]

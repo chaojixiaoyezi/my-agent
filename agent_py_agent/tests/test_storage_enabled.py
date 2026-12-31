@@ -157,10 +157,15 @@ def test_incomplete_reference_view_keeps_body(home, monkeypatch):
     # 另一条线程正在清点同一户：这一拍拿不到完整清单。
     busy = SimpleNamespace(deferred_reason="pin_lock_busy")
     monkeypatch.setattr(bodies, "current_retention_pins", lambda *a, **kw: (busy, False))
-    activation.Activation(home).tick()
-    assert path.exists() and not state.domain_moved_exact(root, SHORT)
+    runner = activation.Activation(home)
+    for _ in range(4):
+        runner.tick()
+    # 切换只管以后新写的短正文，不等清点；旧正文在清点完之前一个也不删。
+    assert path.exists() and state.domain_moved_exact(root, SHORT)
     assert control.ENABLED[1].eligible(root) is False
-    assert control.status(home, owner=MAIN)["domains"][SHORT.name]["reason"] == "references_pending"
+    line = control.status(home, owner=MAIN)["domains"][SHORT.name]
+    assert (line["state"], line["reason"]) == ("activated", "references_pending")
+    assert line["message"].startswith("旧正文还在整理。")
 
 
 def test_large_store_needs_complete_projection(home):
@@ -171,8 +176,10 @@ def test_large_store_needs_complete_projection(home):
                             content="合成短文", metadata={"status": "done"})
     for _ in range(5):
         activation.Activation(home).tick()
-    assert path.exists() and not state.domain_moved_exact(root, SHORT)
-    assert control.status(home, owner=MAIN)["domains"][SHORT.name]["reason"] == "LOCAL_STORE_PROJECTION_PENDING"
+    # 索引还没建好：切换照做，旧正文留着。
+    assert path.exists() and state.domain_moved_exact(root, SHORT)
+    line = control.status(home, owner=MAIN)["domains"][SHORT.name]
+    assert (line["state"], line["reason"]) == ("activated", "LOCAL_STORE_PROJECTION_PENDING")
 
 
 def test_original_intent_resumes_after_yield_without_new_authority(home, monkeypatch):

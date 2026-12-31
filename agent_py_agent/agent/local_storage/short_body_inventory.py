@@ -73,9 +73,11 @@ def track_committed_page(conn, cursor, *, after, through):
     ).fetchone() is None:
         return
     lower, args = ("", (through,)) if after is None else (" AND r.rowid>?", (through, after))
+    # 首次切换从库内正文表找起：旧版留下的几十万条记录大多还没有库内正文，从记录表找起要占着写锁把整张表读一遍。
+    pair = "ls_body_revision v CROSS JOIN records r" if after is None else "records r CROSS JOIN ls_body_revision v"
     rows = conn.execute(
         "SELECT r.rowid,r.id,r.content_path,r.content_hash,r.created_at,r.updated_at,v.revision "
-        "FROM records r CROSS JOIN ls_body_revision v "
+        f"FROM {pair} "
         f"WHERE v.record_id=r.id AND r.rowid<=?{lower} AND v.state='committed' AND typeof(v.total_chars)='integer' "
         "AND v.total_chars<=? ORDER BY r.rowid", (*args, PREVIEW_CHARS))
     for row in rows:

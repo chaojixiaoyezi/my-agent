@@ -15769,7 +15769,7 @@
       "value": 1.0,
       "unit": "秒",
       "category": "其它",
-      "description": "measured: 一户一次最多连着清点引用的秒数；75 万个文件的账号约 6000 片、每片 0.045 秒，每分钟一次要 4 到 5 小时"
+      "description": "measured: 一户一次最多连着清点引用的秒数；真实账号（4.5 万个会话）整圈约 45 秒，一分钟一次约一小时"
     },
     {
       "name": "_RECHECK_SECONDS",

@@ -185,6 +185,14 @@ RETRY = frozenset({
 })
 
 
+# 本地短正文先切换、后整理旧文件：能走到这些代号，说明看得到的库都已经切换，只差旧文件还没整理完。
+_SWITCHED = frozenset({
+    "LOCAL_STORE_PROJECTION_PENDING", "references_pending", "MEMORY_RETENTION_PIN_SOURCE_CHANGED",
+    "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE", "MEMORY_RETENTION_CANDIDATES_UNREADABLE",
+    "more", "yielded", "foreground",
+})
+
+
 def domains():
     return tuple(domain for entry in ENABLED for domain in entry.domains)
 
@@ -427,7 +435,10 @@ def _details(names, saved, reason, messages):
     for name in names:
         code = saved.get(name, reason)
         message = "已完成本轮迁移。" if code == "ready" else messages.get(code, REASONS[code])
-        result[name] = {"state": bucket(code), "reason": code, "message": message}
+        shown = bucket(code)
+        if name == LOCAL_STORE_SHORT_BODY.name and code in _SWITCHED:
+            shown, message = "activated", "旧正文还在整理。" + message
+        result[name] = {"state": shown, "reason": code, "message": message}
     return result
 
 

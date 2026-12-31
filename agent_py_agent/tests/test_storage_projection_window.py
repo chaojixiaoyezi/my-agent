@@ -41,6 +41,20 @@ def _pad(store):
         db.commit()
 
 
+# 函数用途: 走到这几个库都切换完为止。一拍只切换一个，最后一个切换完就停，旧正文都还在。
+def _switched(home, *stores):
+    runner = activation.Activation(home)
+    for _ in range(8):
+        runner.tick()
+        cursors = []
+        for store in stores:
+            with store._connection() as db:
+                cursors.append(_read_local_state(db, records.SHORT_BODY_CURSOR))
+        if all(cursors):
+            return
+    pytest.fail("没有切换完")
+
+
 def _steps(store, cutoff=_CUTOFF, refs=(), *, remove=0, limit=256):
     for _ in range(50):
         result = store.prune_derived_records(before=cutoff, protected_refs=refs,
@@ -88,6 +102,7 @@ def test_projection_wait_does_not_hide_or_extend_a_sibling_hold(home, monkeypatc
     slow, _, _ = _store(root, "a")
     broken, original, _ = _store(root, "b")
     _pad(slow)
+    _switched(home, slow, broken)
     _broken(broken, True)
     initial = bodies.WorkspacePass()
     assert initial.check(root) == "LOCAL_STORE_ACTIVATION_HELD"
@@ -110,6 +125,7 @@ def test_second_projection_check_can_only_defer_its_own_store(home, monkeypatch)
     for store in (slow, ready):
         _pad(store)
         list(_steps(store))
+    _switched(home, slow, ready)
     original_pins = bodies.current_retention_pins
 
     def change(*args, **kwargs):
