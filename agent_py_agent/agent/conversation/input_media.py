@@ -288,6 +288,8 @@ def _history_media_available(source: dict) -> tuple[bool, str]:
         if not os.access(ref["path"], os.R_OK):
             return False, "unreadable"
     except (InputMediaError, OSError, ValueError) as exc:
+        if isinstance(exc.__cause__, PermissionError):
+            return False, "unreadable"
         return False, type(exc).__name__
     return True, ""
 

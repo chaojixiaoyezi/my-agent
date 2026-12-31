@@ -161,6 +161,21 @@ def test_unreadable_history_degrades_and_logs_a_reason(tmp_path, caplog):
         path.chmod(mode)
 
 
+def test_history_logs_read_denial_reported_by_validator(monkeypatch, caplog):
+    ref = {"sha256": "1" * 64, "size_bytes": 1, "media_type": "image/png", "name": "old.png"}
+
+    def denied(refs, *, max_bytes, max_files):
+        assert refs == [{"type": "local_file", **ref}] and (max_bytes, max_files) == (1, 1)
+        raise media.InputMediaError("历史附件无法打开") from PermissionError("fixture read denied")
+
+    monkeypatch.setattr(media, "validate_input_media", denied)
+    projected = media.project_input_media(history(ref), 1)
+    assert projected[0]["content"][1] == placeholder(ref)
+    assert media.evicted_input_media_hashes() == frozenset({ref["sha256"]})
+    assert [record.getMessage() for record in caplog.records] == [
+        f"HISTORY_MEDIA_UNAVAILABLE sha256={ref['sha256']} reason=unreadable"]
+
+
 def test_unnamed_missing_history_uses_the_full_hash(tmp_path):
     ref = imported(tmp_path)
     ref["name"] = ""
