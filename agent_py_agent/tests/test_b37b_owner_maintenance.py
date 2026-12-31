@@ -99,6 +99,8 @@ def test_quota_cooldown_arms_original_owner_timer_and_retries(owner_homes, monke
         assert seeded["complete"] is False
         assert owner_quota.owner_quota_reconcile_pending(quota_root, require_ledger=True)
 
+        # 机器快时上一轮已把各通道全部做完，新欠账要由下一次按间隔的抽查看到；没做完时下一拍就会续上。都从抽查那一拍数起。
+        wall += CONFIG.owner_maintenance_scan_interval_seconds
         with _busy_file(quota_root / owner_quota._QUOTA_LOCK_BASENAME):
             for _ in range(12):
                 wall += 1
