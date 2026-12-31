@@ -296,6 +296,32 @@ def test_explicit_filter_keeps_bound_scope_and_task_scope_is_frozen(tmp_path):
     assert not scope.allows("project", Y)
 
 
+def _interrupt_binding_write(patch, message, *, after_write=False):
+    write = project_bindings.write_private_json_file_atomic_unlocked
+
+    def interrupt(path, payload):
+        if after_write:
+            write(path, payload)
+        raise OSError(message)
+
+    patch.setattr(project_bindings, "write_private_json_file_atomic_unlocked", interrupt)
+
+
+@pytest.mark.parametrize("after_write", [False, True])
+def test_binding_writer_interrupts_before_or_after_file_publication(tmp_path, monkeypatch, after_write):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    home = tmp_path / "home"
+    with monkeypatch.context() as fault:
+        _interrupt_binding_write(fault, "synthetic write interruption", after_write=after_write)
+        with pytest.raises(OSError, match="^synthetic write interruption$"):
+            project_bindings.record(home, Y, workspace)
+    registry = home / "memory" / "project_bindings.json"
+    assert registry.is_file() is after_write
+    if after_write:
+        assert json.loads(registry.read_text())["roots"][str(workspace.resolve())]["project"] == Y
+
+
 def test_committed_promotion_replays_failed_project_binding(tmp_path, monkeypatch):
     agent = _agent_with_current_user(tmp_path / "agent", content=QUERY)
     workspace = tmp_path / "workspace"
@@ -305,11 +331,8 @@ def test_committed_promotion_replays_failed_project_binding(tmp_path, monkeypatc
     request = _project_request(Y)
     tool = RememberTool(agent)
 
-    def unavailable(*args, **kwargs):
-        raise OSError("project binding write interrupted")
-
     with monkeypatch.context() as fault:
-        fault.setattr(project_bindings, "write_json_file_atomic_unlocked", unavailable)
+        _interrupt_binding_write(fault, "project binding write interrupted")
         result = tool.execute(request)
     assert result.ok, result.output
     saved = json.loads(result.output)
@@ -338,11 +361,8 @@ def test_project_binding_replay_respects_current_registry_and_directory(tmp_path
     [draft] = _prepare_observations(agent, agent.memory, [_project_request(Y)], scope=None)
     candidate = agent.memory_candidates.observe(draft)
 
-    def unavailable(*args, **kwargs):
-        raise OSError("project binding write interrupted")
-
     with monkeypatch.context() as fault:
-        fault.setattr(project_bindings, "write_json_file_atomic_unlocked", unavailable)
+        _interrupt_binding_write(fault, "project binding write interrupted")
         [result] = agent.memory_promotion.promote_batch([candidate], reviewer="test", automatic=True)
     assert result.promoted and result.formal_memory_changed and result.project_binding_status == "pending"
     assert project_bindings.lookup(home, workspace) == (X,)
@@ -375,14 +395,9 @@ def test_project_binding_acknowledges_already_published_generation(tmp_path, mon
     home = agent.home_paths.owner_home_dir
     [draft] = _prepare_observations(agent, agent.memory, [_project_request(Y)], scope=None)
     candidate = agent.memory_candidates.observe(draft)
-    original_write = project_bindings.write_json_file_atomic_unlocked
-
-    def lose_confirmation(*args, **kwargs):
-        original_write(*args, **kwargs)
-        raise OSError("binding confirmation interrupted after publication")
 
     with monkeypatch.context() as fault:
-        fault.setattr(project_bindings, "write_json_file_atomic_unlocked", lose_confirmation)
+        _interrupt_binding_write(fault, "binding confirmation interrupted after publication", after_write=True)
         result = agent.memory_promotion.promote(candidate.candidate_id, automatic=True)
     assert result.promoted and result.project_binding_status == "pending"
     assert project_bindings.lookup(home, workspace) == (Y,)
@@ -416,10 +431,7 @@ def test_project_rebind_recovers_after_one_predecessor_read_error(tmp_path, monk
     with monkeypatch.context() as fault:
         fault.setattr(project_bindings, "generation", read)
         if intervening_rebind:
-            def unavailable(*args, **kwargs):
-                raise OSError("simulated binding publication failure")
-
-            fault.setattr(project_bindings, "write_json_file_atomic_unlocked", unavailable)
+            _interrupt_binding_write(fault, "simulated binding publication failure")
         first = json.loads(tool.execute(request).output)
     assert failures == [workspace.resolve()]
     assert first["active_memory_changed"]
