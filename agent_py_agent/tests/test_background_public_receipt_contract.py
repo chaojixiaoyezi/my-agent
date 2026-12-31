@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -261,8 +262,9 @@ def test_legacy_origin_keeps_always_and_explicit_policy_is_frozen_data():
 
 def test_contract_is_prepared_only_from_exact_frozen_run_and_disabled_does_not_fallback():
     run = {'thread_id': 'thread-1', 'delivery': {'mode': 'origin', 'reply_policy': 'explicit'}}
+    read_run = Mock(return_value=run)
     agent = SimpleNamespace(config=SimpleNamespace(background_public_receipt_contract_enabled=True),
-        scheduler_repository=SimpleNamespace(get_active_run=lambda _task: run))
+        scheduler_repository=SimpleNamespace(get_active_run=read_run))
     request = SimpleNamespace(task_id='scheduled-run-1', thread_id='thread-1')
     params = SimpleNamespace(delivery_contract=None)
     configure_background_public_receipt(agent, request, params)
@@ -275,16 +277,19 @@ def test_contract_is_prepared_only_from_exact_frozen_run_and_disabled_does_not_f
     run['delivery'] = {'mode': 'local', 'reply_policy': 'explicit'}
     configure_background_public_receipt(agent, request, params)
     assert params.delivery_contract is None
+    assert read_run.call_args_list == [call(request.task_id, include_clock=False)] * 3
 
 
 def test_frozen_owner_retry_consumes_envelope_without_recreating_private_seal():
     run = {'thread_id': 'thread-1', 'delivery': {'mode': 'origin', 'reply_policy': 'explicit'}}
-    agent = SimpleNamespace(scheduler_repository=SimpleNamespace(get_active_run=lambda _task: run))
+    read_run = Mock(return_value=run)
+    agent = SimpleNamespace(scheduler_repository=SimpleNamespace(get_active_run=read_run))
     request = SimpleNamespace(task_id='scheduled-run-1', thread_id='thread-1')
     assert public_receipt_delivery_block(agent, request, None, 'raw final', has_attachments=False, frozen_retry=None) == 'failed'
     frozen = SimpleNamespace(message_metadata={'public_receipt': {'schema': receipt.RESULT_SCHEMA,
         'notification_intent': 'publish', 'public_source': {'call_id': 'archived'}}})
     assert public_receipt_delivery_block(agent, request, None, 'frozen public', has_attachments=True, frozen_retry=frozen) == ''
+    read_run.assert_called_once_with(request.task_id, include_clock=False)
 
 
 # ---- B4-S1-P1-04: Markdown fences inside receipt string values are not outer framing ----
