@@ -25,7 +25,7 @@ from stat import S_ISDIR, S_ISREG
 from typing import Any
 
 from ..common import step_looks
-from ..common.json_io import check_io_deadline
+from ..common.json_io import LocalIOBudgetExpired, check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.settled_files import settled_answer
 from ..common.step_looks import step_real_path
@@ -365,9 +365,14 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
 
     def owner_due_projection(self, owner: dict[str, object], *, deadline: float) -> tuple[float, float] | None:
         """点查已发表到期与代次，派发租约单独保留，不作为原账覆盖证明。"""
-        key = self.path, _owner_key(owner)
         try:
-            check_io_deadline(deadline)
+            try:
+                check_io_deadline(deadline)
+            except LocalIOBudgetExpired as exc:
+                from ..io.readonly_sqlite import projection_read_failure
+
+                raise projection_read_failure(exc, self.path, "not_started") from exc
+            key = self.path, _owner_key(owner)
             prior = step_looks.known_record(SchedulerDueIndex.owner_due_projection, key)
             if prior is not None:
                 return prior[0]
