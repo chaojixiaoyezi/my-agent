@@ -953,6 +953,15 @@ class SchedulerHistoryIndex:
                     errors.append("SCHEDULER_HISTORY_INDEX_PENDING")
             return [], errors
 
+    # LLM: 零字节的历史有两种：这个人还没有过任何一轮，或者原来有、正被清空重写。后一种要等索引重新核对，不能当成没有。
+    # 函数用途: 看这个人的索引里是不是从没记过任何一轮。
+    def never_indexed(self) -> bool:
+        try:
+            with self._read_connection(None) as conn:
+                return conn.execute("SELECT 1 FROM history_effects LIMIT 1").fetchone() is None
+        except (OSError, sqlite3.Error):  # keep: 索引还没建出来就是从没记过；建过但这次读不到，按可能记过处理，调用方会再来
+            return not self.path.exists()
+
     def membership(self, run_ids: Iterable[str], *, deadline=None) -> tuple[frozenset[str], bool]:
         """在同一只读快照内按分片核对 run_id 归属；仅当索引完整且未滞后时返回权威结果。"""
         try:

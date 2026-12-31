@@ -145,9 +145,18 @@ def _day_index(raw, day, offset):
     return _day_reference(day, len(raw) + sum(sizes), offset, header["key"], counts), sizes
 
 
-def export_display_days(owner, check):
-    """停服导回按原引用逐页写回。清单最后发表，重做时保留旧版已接手的目录。"""
+def export_display_days(owner, check, *, disk_for=None):
+    """停服导回按原引用逐页写回。清单最后发表，重做时保留旧版已接手的目录。给了 disk_for 就只记要写多少，不动盘。"""
     from ..user_space.storage_lanes import owner_conversation_roots
+
+    def put(target, chunks):
+        if disk_for is None:
+            nofollow_fs.write_chunks_atomic_beneath(owner, target, chunks, before_replace=check)
+            return
+        disk = disk_for(owner)
+        disk.add_file(sum(map(len, chunks)))
+        if target[-1] == "manifest.json":
+            disk.add_file(1)  # 每份副本自己的文件夹
 
     written = 0
     for root in owner_conversation_roots(SimpleNamespace(owner_home_dir=owner, owner_workspace_dir=owner / "workspace")):
@@ -155,11 +164,11 @@ def export_display_days(owner, check):
         for name in nofollow_fs.list_names_beneath(owner, (*parts, "display_days")):
             if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.pages", name):
                 with _fdopen_owned(open_private_regular(root / "display_days" / name)) as stream:
-                    written += _export_day(owner, parts, name, stream, check)
+                    written += _export_day(owner, parts, name, stream, put)
     return written
 
 
-def _export_day(owner, parts, name, stream, check):
+def _export_day(owner, parts, name, stream, put):
     written, manifest = 0, None
     # 短写可能没留下换行，下一份完整表头仍从自己的实际偏移开始。
     while line := stream.readline(2 * (1 << 20)):
@@ -183,10 +192,10 @@ def _export_day(owner, parts, name, stream, check):
             logging.getLogger(__name__).warning("跳过损坏的展示副本 %s@%d: %s", name, stream.tell(), exc)
             manifest = None
             continue
-        nofollow_fs.write_chunks_atomic_beneath(owner, (*dest, f"{index}.json"), (b'{"rows":', line[:-1], b'}'), before_replace=check)
+        put((*dest, f"{index}.json"), (b'{"rows":', line[:-1], b'}'))
         index += 1
         if index == len(sizes):
-            nofollow_fs.write_chunks_atomic_beneath(owner, manifest, (_line(ref)[:-1],), before_replace=check)
+            put(manifest, (_line(ref)[:-1],))
             manifest = None
             written += 1
     return written

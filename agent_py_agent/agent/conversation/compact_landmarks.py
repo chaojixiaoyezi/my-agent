@@ -364,8 +364,10 @@ def _landmark_section(source: LandmarkSource, options: LandmarkOptions) -> str:
     remaining = max(0, options.landmark_budget_tokens - estimate_tokens(fixed) - _OMITTED_RESERVE_TOKENS)
     picks: dict[int, int] = {}
     remaining -= _select_recent(source.entries, remaining * _RECENT_SHARE_PERCENT // 100, picks)
-    for role in _ROLES:
-        remaining = _select_role(source.entries, role, remaining, picks)
+    user, answer = _ROLES
+    remaining = _select_role(source.entries, user, remaining, picks)
+    remaining = _complete_recent(source.entries, remaining, picks)
+    remaining = _select_role(source.entries, answer, remaining, picks)
     rendered = {index: _render_pick(source, index, clip) for index, clip in picks.items()}
     kept = {index: line for index, line in rendered.items() if line}
     omitted = [entry for index, entry in enumerate(source.entries) if index not in kept and entry.role == "user"]
@@ -390,6 +392,21 @@ def _select_recent(entries: Sequence[_Landmark], share: int, picks: dict[int, in
                 picks[index], left = left - 1, 0
             break
     return share - left
+
+
+# LLM: _select_recent 只按四成预算给刚说过的那条长答复留了头尾。用户原话排完以后还有余额，先把它补全，补不全就多留一些，
+#   再轮到更早的答复；否则明明放得下，接下来被追问的那段却正好被剪掉。用户原话被裁时余额已经用完，这里什么也不做。
+# 函数用途: 用剩余预算补全刚才只留了头尾的最近一条答复，返回剩余预算。
+def _complete_recent(entries: Sequence[_Landmark], remaining: int, picks: dict[int, int]) -> int:
+    clipped = next((index for index, clip in picks.items() if clip), None)
+    if clipped is None or not remaining:
+        return remaining
+    missing = entries[clipped].tokens - picks[clipped]
+    if missing <= remaining:
+        picks[clipped] = 0
+        return remaining - missing
+    picks[clipped] += remaining
+    return 0
 
 
 # LLM: 先从最新往旧放入能整条放下的本角色条目（值 0），短要求不会被更新的长消息挤掉；用户角色再用剩余预算把

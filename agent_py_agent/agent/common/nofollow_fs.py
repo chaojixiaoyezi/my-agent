@@ -27,6 +27,7 @@ from pathlib import Path
 
 try:
     from ..path_access_policy import (
+        HOST_MANAGED_OWNER_STORE_PARTS,
         NAME_ONLY,
         descriptor_is_at,
         directory_real_path,
@@ -35,6 +36,7 @@ try:
     )
 except ImportError:  # pragma: no cover - flat layout in my_agent_plugin_api SDK
     from .path_access_policy import (
+        HOST_MANAGED_OWNER_STORE_PARTS,
         NAME_ONLY,
         descriptor_is_at,
         directory_real_path,
@@ -337,12 +339,24 @@ def is_admin_home(home: Path) -> bool:
     return home.parts[-3:] == ("owners", "local", "main")
 
 
+def _host_kept(parts: tuple[str, ...]) -> bool:
+    folded = tuple(part.casefold() for part in parts)
+    return any(folded[:len(held)] == held for held in HOST_MANAGED_OWNER_STORE_PARTS)
+
+
 def resolve_owner_path(path: Path) -> Path:
     """用户文件允许个人目录内的别名。解析只选名字，内容仍须从受管句柄读取。"""
-    home = owner_home_by_layout(path.absolute())
+    asked = path.absolute()
+    home = owner_home_by_layout(asked)
     target = path.resolve()
-    if home is None or target.is_relative_to(home) or target.is_relative_to(home.parent.resolve() / home.name):
+    if home is None:
         return target
+    for base in (home, home.parent.resolve() / home.name):
+        if target.is_relative_to(base):
+            # 宿主按原名读自己保管的目录照常；从用户的别名拐进去，就是借宿主的手读命令碰不到的东西。
+            if _host_kept(target.relative_to(base).parts) and not _host_kept(asked.relative_to(home).parts):
+                raise NoFollowPathError(f"链接指向由系统保管的目录，未访问文件，请改用自己的文件：{path}")
+            return target
     # 程序的数据目录里有别人的目录、配置和密钥，管理员的链接也不能指进去。
     if is_admin_home(home) and not target.is_relative_to(home.parents[2].resolve()):
         return target

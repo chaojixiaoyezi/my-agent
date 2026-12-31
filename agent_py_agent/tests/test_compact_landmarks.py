@@ -671,6 +671,17 @@ def test_oversized_latest_answer_keeps_head_and_tail():
     assert result.used_tokens <= 2_000
 
 
+# 函数用途: 刚说过的长答复整段放得下就一字不剪；放不下也用足余额，更早的答复不能抢在它前面。
+def test_latest_long_answer_is_completed_before_older_answers():
+    trip = "行程说明。" * 90 + "集合地点：北门咖啡馆，九点半。" + "行程说明。" * 90
+    rows = [_user("u0", "先记住：不要红眼航班"), _final("a0", "更早的说明。" * 60), _user("u1", "把行程写完整"), _final("a1", trip)]
+    whole = summary_with_conversation_landmarks("摘要", "", rows, options=LandmarkOptions(landmark_budget_tokens=4_000))
+    assert f'- assistant_final [a1]: "{trip}"' in whole.text and "[a0]" in whole.text and whole.used_tokens <= 4_000
+    tight = summary_with_conversation_landmarks("摘要", "", rows, options=LandmarkOptions(landmark_budget_tokens=1_200))
+    assert "[a1 clipped " in tight.text and "[a0" not in tight.text and '- user [u0]: "先记住：不要红眼航班"' in tight.text
+    assert 1_200 - 400 < tight.used_tokens <= 1_200
+
+
 # 函数用途: 用户最新的长话放不进“最近”那份时，仍按整段余额整条留下，不会被裁短。
 def test_long_latest_request_is_not_clipped_by_the_recent_share():
     ask = "请按下面的规则改：" + "第二次出现就封。" * 90

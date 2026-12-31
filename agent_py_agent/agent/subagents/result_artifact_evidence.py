@@ -17,8 +17,9 @@ from pathlib import Path
 
 from ..artifacts.registry import ArtifactRegistration, register_artifact
 from ..common.bounded_walk import bounded_walk
-from ..common.nofollow_fs import NoFollowPathError, resolve_owner_path
+from ..common.nofollow_fs import NoFollowPathError, is_admin_home, resolve_owner_path
 from ..model_visible_refs import has_placeholder_path_segment
+from ..path_access_policy import owner_home_by_layout
 from ..runtime_errors import runtime_error_report
 from .evidence_packet_serializer import serialize_evidence_packet as _packet_payload
 from .models import EvidencePacket, SubAgentTask
@@ -59,8 +60,11 @@ def _normalized_artifact_item(task: SubAgentTask, item: object) -> dict[str, obj
 def _with_registry_ref(task: SubAgentTask, item: dict[str, object]) -> dict[str, object]:
     ref = artifact_ref(item)
     path = _existing_local_path(ref)
-    root = _registry_workspace_root(task, path)
+    root = _registry_workspace_root(task)
     if path is None or root is None:
+        return item
+    if not _within_reach(task, root, path):
+        logging.getLogger(__name__).warning("ARTIFACT_REGISTRATION_REFUSED 未登记该引用：文件不在本人目录，也不在派给它的目录里")
         return item
     try:
         registered = register_artifact(
@@ -95,14 +99,24 @@ def _append_task_registry_ref(task: SubAgentTask, record: dict[str, object]) -> 
     task.attributes = attrs
 
 
-def _registry_workspace_root(task: SubAgentTask, path: Path | None) -> Path | None:
+# LLM: 子代理回报的路径只是它写的字，宿主不能因此替它打开机器上别的文件；够得着的只有本人目录和派活时交给它的目录。
+# 函数用途: 判断回报的文件是不是这个子代理自己够得着的。
+def _within_reach(task: SubAgentTask, root: Path, path: Path) -> bool:
+    home = owner_home_by_layout(root.absolute())
+    if home is None or is_admin_home(home):
+        return True
+    target = path.resolve()
+    return any(target.is_relative_to(base.resolve()) for base in (home, *artifact_candidate_roots(task)))
+
+
+def _registry_workspace_root(task: SubAgentTask) -> Path | None:
     task_workspace = _existing_local_path(getattr(task, "task_workspace_dir", ""))
     if task_workspace is not None and task_workspace.is_dir():
         return task_workspace
     task_dir = _existing_local_path(getattr(task, "task_dir", ""))
     if task_dir is not None:
         return task_dir if task_dir.is_dir() else task_dir.parent
-    return path.parent if path is not None else None
+    return None
 
 
 def normalize_artifact_ref(task: SubAgentTask, value: object) -> str:

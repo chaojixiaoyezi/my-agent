@@ -2,9 +2,12 @@
 # 模块用途: 将运行快照、工作进度和未读插话整理成代理树节点。
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import asdict
+from pathlib import Path
 
+from ...common.nofollow_fs import open_user_regular
 from ...model_visible_refs import current_model_ref, current_model_ref_list, current_model_text
 from ...runtime_errors import runtime_error_report
 from ...subagents.models import TaskStatus, task_status_in, task_status_reason_code
@@ -118,7 +121,8 @@ def _findings_recorded(payload: dict[str, object]) -> int:
     if not path_text:
         return 0
     try:
-        with open(path_text, encoding="utf-8") as handle:
+        # 这个文件子代理自己改得到：不跟链接，换成管道也不会等。
+        with os.fdopen(open_user_regular(Path(path_text)), "rb") as handle:
             return sum(1 for line in handle if line.strip())
     except OSError:
         return 0

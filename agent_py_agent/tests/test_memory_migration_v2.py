@@ -477,11 +477,12 @@ def test_apply_failure_restores_every_touched_authority(tmp_path: Path, monkeypa
     assert not (home.owner_memory_dir / "migration.journal.json").exists()
 
 
-def test_source_change_after_backup_aborts_and_restores_original(
+# 2026-12-31 会诊：备份做完到开写之间，用户正好确认了一条记忆。旧做法拿备份盖回去，那条的候选和提交记录就没了。
+def test_source_change_after_backup_aborts_and_keeps_what_was_written_meanwhile(
     tmp_path: Path,
     monkeypatch,
 ):
-    home, _candidates, _long_term, _daily, _lessons, migration = _runtime(tmp_path)
+    home, candidates, _long_term, _daily, _lessons, migration = _runtime(tmp_path)
     source = home.owner_data_dir / "learning_drafts" / "draft.json"
     source.parent.mkdir(parents=True)
     source.write_text(json.dumps({"content": "原始草稿。"}), encoding="utf-8")
@@ -490,6 +491,7 @@ def test_source_change_after_backup_aborts_and_restores_original(
     def _backup_then_change(snapshot, backup_dir):
         result = original_backup(snapshot, backup_dir)
         source.write_text(json.dumps({"content": "扫描后被修改。"}), encoding="utf-8")
+        _write_jsonl(home.owner_memory_ops_jsonl, {"event": "committed", "entry_id": "mem-now"})
         return result
 
     monkeypatch.setattr(migration, "_backup", _backup_then_change)
@@ -498,8 +500,14 @@ def test_source_change_after_backup_aborts_and_restores_original(
     assert report.applied is False
     assert "MEMORY_MIGRATION_APPLY_FAILED" in _error_codes(report)
     assert "MEMORY_MIGRATION_SOURCE_CHANGED" in report.errors[0].message
-    assert json.loads(source.read_text(encoding="utf-8"))["content"] == "原始草稿。"
+    assert json.loads(source.read_text(encoding="utf-8"))["content"] == "扫描后被修改。"
+    assert "mem-now" in Path(home.owner_memory_ops_jsonl).read_text(encoding="utf-8")
     assert not (home.owner_memory_dir / "migration.json").exists()
+    assert not (home.owner_memory_dir / "migration.journal.json").exists()
+    monkeypatch.setattr(migration, "_backup", original_backup)
+    assert migration.apply().applied is True
+    assert [item.content for item in candidates.list()] == ["扫描后被修改。"]
+    assert "mem-now" in Path(home.owner_memory_ops_jsonl).read_text(encoding="utf-8")
 
 
 def test_legacy_directory_symlink_fails_closed(tmp_path: Path):

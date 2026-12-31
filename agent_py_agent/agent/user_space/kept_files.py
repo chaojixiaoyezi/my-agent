@@ -4054,8 +4054,9 @@ def _merge_reappeared_rows_in_tx(
                 continue
             modified = older.mtime_ns(path)
             previous = None
-            if row is not None and modified <= row[0]:
-                if modified < row[0] and apply_reappeared is None:
+            # 要核对先后的类不看时间早晚：旧件复制得晚，也不能顶掉库里正在用的那一行。
+            if row is not None and (apply_reappeared is not None or modified <= row[0]):
+                if apply_reappeared is None and modified < row[0]:
                     continue
                 stored, = conn.execute("SELECT body FROM kept_files WHERE family=? AND key=?", (family.name, key)).fetchone()
                 previous = family.plain(stored)

@@ -11,9 +11,10 @@ import os
 import shutil
 import sqlite3
 import stat
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -284,9 +285,9 @@ class _MigrationServiceCore:
                     counters = dict(migrated_candidates=0, migrated_daily_events=0,
                                     removed_legacy_long_term=0, archived_sources=0)
                 else:
-                    backup_map = self._backup(snapshot, backup_dir)
+                    originals = self._backup(snapshot, backup_dir)
                     self._prepare_journal(snapshot, run_id, backup_dir)
-                    counters = self._apply_snapshot(snapshot, backup_dir)
+                    counters = self._apply_snapshot(snapshot, backup_dir, partial(backup_map.update, originals))
                 write_json_file_atomic(
                     self.marker_path,
                     {
@@ -450,7 +451,7 @@ class _MigrationApplyMixin:
 
     # LLM: 所有 legacy observations 一次性写 CandidateService；之后才清旧路径和正式 long-term。
     # 函数用途: 执行迁移快照并返回计数。
-    def _apply_snapshot(self, snapshot: _MigrationSnapshot, backup_dir: Path) -> dict[str, int]:
+    def _apply_snapshot(self, snapshot: _MigrationSnapshot, backup_dir: Path, start_writing: Callable[[], None]) -> dict[str, int]:
         _assert_snapshot_unchanged(snapshot, self.owner_home, self.legacy_learning_dirs)
         observations: list[CandidateObservation] = []
         daily_events: list[DailyMemoryEvent] = []
@@ -477,6 +478,8 @@ class _MigrationApplyMixin:
         )
 
         _assert_snapshot_unchanged(snapshot, self.owner_home, self.legacy_learning_dirs)
+        # 从这里起才动原件，出错才要还原。之前就发现来源变了的，一还原反而会盖掉用户刚确认的内容。
+        start_writing()
         committed_candidates = self.candidates.observe_many(tuple(observations)) if observations else []
 
         for path in snapshot.legacy_daily_paths:

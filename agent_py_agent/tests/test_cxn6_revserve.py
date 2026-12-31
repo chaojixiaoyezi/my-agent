@@ -584,6 +584,7 @@ def test_cards_are_budgeted_on_their_device_before_handoff(tmp_path, monkeypatch
         return _space(files=1027 if small else 2000000)
 
     monkeypatch.setattr(batch, "_capacity_statvfs", statvfs)
+    monkeypatch.setattr(batch, "_count_loose", lambda *_args: None)  # 这里只看任务卡
     rc = wiring.main(["storage", "export-back", "--all", "--json"])
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     if point == "unraised":

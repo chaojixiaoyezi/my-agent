@@ -107,7 +107,8 @@ class SchedulerEventEffectOperations:
                     raise SchedulerHistoryIndexPending() from exc
                 if ({"SCHEDULER_HISTORY_INDEX_INCOMPLETE", "SCHEDULER_HISTORY_INDEX_PENDING"}.intersection(errors)
                         and "NoFollowPathError" not in errors):
-                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0:
+                    if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == 0
+                            and self._history_index.never_indexed()):
                         return None
                     raise SchedulerHistoryIndexPending()
                 raise SchedulerHistoryIndexUnreadable(errors)

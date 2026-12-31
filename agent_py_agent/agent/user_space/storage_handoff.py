@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ..common import step_looks
 from ..common.nofollow_fs import list_names_beneath
+from ..common.packed_body import size_sql
 from ..common.strict_json import load_strict_json
 from ..contracts.storage_lane_budget import (
     STORAGE_EXPORT_AUXILIARY_BYTES,
@@ -718,6 +719,37 @@ def _has_fr(target):
             return has_rows(db)
 
 
+# LLM: 展示副本按天合着放、小文件收在库里，退回时都要逐份写回原处，常比任务卡多得多；漏算就会停了服务才发现盘装不下。
+#   数的就是导出时要写的那一批：展示页走导出函数本身，小文件按库里的行，各加上它们要新建的文件夹。
+# 函数用途: 把一个人（主用户连同网关）要写回的散件记到他所在的盘上。
+def _count_loose(target, disk_for):
+    from ..conversation.display_archive import export_display_days
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from .kept_files import db_path_for_root
+
+    home = target.owner_home.resolve(strict=False)
+    export_display_days(home, None, disk_for=disk_for)
+    places = [(home, "user")]
+    if target.scope == "primary":
+        places.append((home / "workspace" / "runtime" / "services" / "gateway", "gateway"))
+    for root, scope in places:
+        source = db_path_for_root(root, scope)
+        if not source.exists():
+            continue
+        disk, folders = None, set()
+        with readonly_sqlite_connection(source, blocking=False, require_private_directory=False,
+                                        stable_wal_snapshot=True, readonly_shm=True) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kept_files'").fetchone() is None:
+                continue
+            for family, key, size in db.execute(f"SELECT family,key,{size_sql('body')} FROM kept_files"):
+                if disk is None:
+                    disk = disk_for(root)  # 一份都不用写的人不算进任何盘，提示才会说没有待写回文件
+                disk.add_file(size)
+                folders.add((family, key.rpartition("/")[0]))
+        for _ in folders:
+            disk.add_file(1)
+
+
 def any_file_domains(roots):
     # Discovery is explicit rollback work, not a startup/tick scan. A domain may first
     # publish between the running estimate and stopped discovery; do not reuse a negative hint.
@@ -739,10 +771,12 @@ def export_capacity_plan(roots, *, pending=None, defer=True, pre_stop=True):
                 for entry in control.ENABLED:
                     for project in entry.handoff:
                         project(target.owner_home.resolve(strict=False), None, disk_for=plan.disk_for)
-            if raised or (pending is not False and target.scope in ("primary", "owner")
-                          and not control._state_absent(target.owner_home / state._FILE)) or _has_fr(target):
-                _require(target.scope in ("primary", "owner"))
-                with plan.owner_estimate() if pre_stop else nullcontext(plan) as part:
+            with plan.owner_estimate() if pre_stop else nullcontext(plan) as part:
+                if target.scope in ("primary", "owner"):
+                    _count_loose(target, part.disk_for)
+                if raised or (pending is not False and target.scope in ("primary", "owner")
+                              and not control._state_absent(target.owner_home / state._FILE)) or _has_fr(target):
+                    _require(target.scope in ("primary", "owner"))
                     _owner_capacity(target.owner_home, part, domains, raised=raised, defer=defer)
         except (OSError, sqlite3.Error) as exc:
             if not pre_stop or not _transient_capacity_read(exc):

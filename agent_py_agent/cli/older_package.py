@@ -65,11 +65,17 @@ def _asked(package: Path) -> dict:
     with tempfile.TemporaryDirectory(prefix="my-agent-older-") as folder:
         with _payload(package) as stream:
             subprocess.run(["tar", "-xzf", "-", "--no-same-owner", "-C", folder, "bundle/runtime"], stdin=stream, check=True,
-                           stderr=subprocess.DEVNULL)
+                           stderr=subprocess.PIPE, text=True, errors="replace")
         answer = subprocess.run([f"{folder}/bundle/runtime/bin/python3", "-I", "-B", "-X", "utf8", "-c", _ASK], cwd=folder,
                                 env={"PATH": os.environ.get("PATH", os.defpath), "HOME": folder, "MY_AGENT_HOME": folder},
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True)
+                                capture_output=True, text=True, errors="replace", check=True)
         return json.loads(answer.stdout.splitlines()[-1])
+
+
+# 函数用途: 拆包命令自己说的第一句才是管理员能照着办的原因，例如盘满了；没说话的只报错误的种类。
+def _said(error: Exception) -> str:
+    lines = str(error.stderr if isinstance(error, subprocess.CalledProcessError) else error).strip().splitlines()
+    return f"{type(error).__name__}：{lines[0]}" if lines else type(error).__name__
 
 
 def older_than_installed(package: Path, prefix: Path) -> OlderPackage | None:
@@ -82,7 +88,7 @@ def older_than_installed(package: Path, prefix: Path) -> OlderPackage | None:
             return None
         answer = _asked(package)
     except (OSError, ValueError, KeyError, EOFError, tarfile.TarError, subprocess.SubprocessError) as error:
-        raise PackageUnusable(f"这个安装包拆不开，或它的程序跑不起来（{type(error).__name__}）。") from error
+        raise PackageUnusable(f"这个安装包拆不开，或它的程序跑不起来（{_said(error)}）。") from error
     if not answer["external_results"]:
         raise PackageUnusable(f"{version} 太早，读不懂现在的数据，装上以后网关起不来；最早能退回 20261208.1。")
     return OlderPackage(version, frozenset(answer["monitor_settings"]))
