@@ -627,10 +627,10 @@ class SchedulerTickProgress:
                     self._phase_waits.pop(name, None)
                     self._held_log_at.pop(name, None)
                     if name == "history":
-                        # 直接维护首次让片时续历史。唤醒可能刚在上一片交出，回到派发会重复交号。
-                        # 已经欠着的回填仍按原轮询让出，不能一直挡住新到期的任务。
+                        # 用尽时间的首片才续历史，避免重复交号。回填了一页但尚未补完，仍轮到派发。
                         pending = not result.get("complete", False)
-                        page.resume_phase = direct_history and pending and not self.history_pending
+                        page.resume_phase = (direct_history and pending and not self.history_pending
+                                             and (result.get("deadline_exhausted") is True or page.expired()))
                         self.history_pending = pending
                     elif name == "dispatch":
                         ready_wake_ids.extend(result)

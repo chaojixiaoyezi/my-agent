@@ -2589,7 +2589,7 @@ class _SchedulerRunOperations:
             stamp = None
             if deadline is not None:
                 if time.monotonic() >= deadline:
-                    return {"complete": False, "rows": 0, "bytes": 0}
+                    return {"complete": False, "rows": 0, "bytes": 0, "deadline_exhausted": True}
                 info = self._tick_history_info()
                 if info is None:
                     return {"complete": True, "rows": 0, "bytes": 0}
