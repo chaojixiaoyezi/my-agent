@@ -134,7 +134,7 @@ def read_plugin_package(
     limits: PackageReadLimits = _DEFAULT_LIMITS,
 ) -> PluginPackageSnapshot:
     try:
-        content = _read_source(resolve_owner_path(source.parent) / source.name, limits.archive_bytes)
+        content = _read_source(resolve_owner_path(source), limits.archive_bytes)
     except NoFollowPathError as exc:
         raise PluginPackageError("invalid_source", "插件包来源必须是本人目录内的普通文件。") from exc
     except OSError as exc:

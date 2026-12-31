@@ -37,6 +37,13 @@ from agent_py_agent.tests.test_upgrade_offline_generation_adoption import (
 from scripts.private_release import installer
 
 
+def _publishes(target: Path, dst, dst_dir_fd) -> bool:
+    """安装器按目录句柄改名：给了句柄时只有名字，要连目录一起认。"""
+    if dst_dir_fd is None:
+        return Path(dst) == target
+    return dst == target.name and os.path.samestat(os.fstat(dst_dir_fd), target.parent.stat())
+
+
 def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -123,10 +130,10 @@ def test_publication_io_error_after_adoption_blocks_incompatible_resume_and_reco
     actual_replace = os.replace
     service_events: list[dict] = []
 
-    def fail_current(src, dst):
-        if Path(dst) == prefix / "current":
+    def fail_current(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if _publishes(prefix / "current", dst, dst_dir_fd):
             raise OSError(5, "simulated I/O error at current publication")
-        return actual_replace(src, dst)
+        return actual_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     with ExitStack() as stack:
         _install_update_context(
@@ -417,10 +424,10 @@ def test_already_compatible_gen2_current_and_empty_inline_owners_allow_safe_rest
 
     actual_replace = os.replace
 
-    def fail_replace_inline(src, dst):
-        if Path(dst) == prefix_inline / "current":
+    def fail_replace_inline(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if _publishes(prefix_inline / "current", dst, dst_dir_fd):
             raise OSError(5, "simulated publication error on inline install")
-        return actual_replace(src, dst)
+        return actual_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     events_inline: list[dict] = []
     with ExitStack() as stack:
@@ -462,10 +469,10 @@ def test_already_compatible_gen2_current_and_empty_inline_owners_allow_safe_rest
     res_v2 = installer.install(_bundle(tmp_path / "g-v2", "v2"), prefix_gen2)
     assert res_v2["runtime_db_generation_adoption"]["activation"]["state"] == "completed"
 
-    def fail_replace_v3(src, dst):
-        if Path(dst) == prefix_gen2 / "current":
+    def fail_replace_v3(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if _publishes(prefix_gen2 / "current", dst, dst_dir_fd):
             raise OSError(5, "simulated publication error on v3")
-        return actual_replace(src, dst)
+        return actual_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     events_v3: list[dict] = []
     with ExitStack() as stack:
@@ -492,10 +499,10 @@ def test_already_compatible_gen2_current_and_empty_inline_owners_allow_safe_rest
     installer.install(cap_v2, prefix_cap)
     _seed_local_externalized_owner(prefix_cap / "data/owners/local/alice")
 
-    def fail_replace_cap(src, dst):
-        if Path(dst) == prefix_cap / "current":
+    def fail_replace_cap(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if _publishes(prefix_cap / "current", dst, dst_dir_fd):
             raise OSError(5, "simulated publication error on cap-v3")
-        return actual_replace(src, dst)
+        return actual_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     events_cap: list[dict] = []
     with ExitStack() as stack:
@@ -711,10 +718,10 @@ def test_publication_failure_downgrade_requires_complete_offline_rollback_conver
 
     actual_replace = os.replace
 
-    def fail_current(src, dst):
-        if Path(dst) == prefix / "current":
+    def fail_current(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
+        if _publishes(prefix / "current", dst, dst_dir_fd):
             raise OSError(5, "simulated I/O error")
-        return actual_replace(src, dst)
+        return actual_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
     with pytest.raises(OSError, match="simulated I/O error"):
         with patch.object(installer.os, "replace", side_effect=fail_current):

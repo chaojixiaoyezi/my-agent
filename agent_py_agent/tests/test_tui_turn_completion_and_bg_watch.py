@@ -816,7 +816,7 @@ def test_inspection_rejects_unsafe_log_files(tmp_path, monkeypatch, kind):
     with pytest.raises((OSError, ValueError)) as failure:
         bg.inspect_background_process(home, "bg-example")
     if kind == "hardlink":
-        assert isinstance(failure.value, NoFollowPathError) and "not a regular file" in str(failure.value)
+        assert isinstance(failure.value, NoFollowPathError) and "不是普通文件" in str(failure.value)
     detail = bg.inspect_background_process(home, "bg-example", include_log_errors=True)
     assert detail["status"] == "running" and detail["log_tail"] == []
     error = detail["log_error"]

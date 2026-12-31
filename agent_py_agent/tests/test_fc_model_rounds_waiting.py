@@ -16,6 +16,7 @@ from agent_py_agent.agent.observability import (
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.user_space import kept_files
+from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
 from agent_py_agent.cli import kept_export
 
 KEPT_VIEW = False
@@ -180,9 +181,9 @@ def test_the_way_back_carries_the_waiting_rounds(home):
 
 def test_the_daily_maintenance_takes_what_still_waits(home):
     _inspector(home).note_round("ask-1", _round("ask-1", 1))
-    request = SimpleNamespace(
-        cursor={}, home=SimpleNamespace(owner_home_dir=home, retention_policy_json=home / "retention.json"),
-        budget=SimpleNamespace(exhausted=lambda: False, max_bytes=1 << 20), legal_hold=False, now=2000.0)
+    request = StorageLaneRequest(
+        "task_call_telemetry", SimpleNamespace(owner_home_dir=home, retention_policy_json=home / "retention.json"),
+        2000.0, {}, StorageLaneBudget(None, 1 << 20, None), False, False, None, None)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(task_call_retention, "_policy", lambda *_args: (
             SimpleNamespace(maintenance_enabled=True, legal_hold=False, legal_hold_task_ids=(), audit_days=0), 0))

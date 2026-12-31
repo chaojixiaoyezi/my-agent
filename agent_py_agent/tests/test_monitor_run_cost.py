@@ -219,19 +219,23 @@ def test_second_process_heartbeat_visible_between_reads(owner):
     repo.mark_run_running(key, claim, now=1001)
     repo.record_target_start(key, claim, run['execution_target'], 'read_only', 'run')
     source = repo.store_path.read_bytes()
-    with closing(sqlite3.connect(repo._claim_clock.path)) as keeper, sqlite_owner_lane(repo.root):
+    with closing(sqlite3.connect(repo._claim_clock.path)) as keeper:
         assert keeper.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
         main_file = repo._claim_clock.path.read_bytes()
-        assert repo.get_active_run(key)['claim_expires_at'] == 1031
-        subprocess.run([
-            sys.executable, '-X', 'gil=0', '-c',
-            "import sys\n"
-            "from agent_py_agent.agent.scheduler.repository import SchedulerRepository\n"
-            "root, provider, kind, owner, key, claim = sys.argv[1:]\n"
-            "repo = SchedulerRepository(root, owner_provider=provider, owner_kind=kind, owner_id=owner)\n"
-            "assert repo.heartbeat_run(key, claim, lease_seconds=90, now=1002)\n",
-            str(repo.root), repo.owner['provider'], repo.owner['kind'], repo.owner['id'], key, claim,
-        ], check=True)
-        assert repo.store_path.read_bytes() == source and repo._claim_clock.path.read_bytes() == main_file
-        updated = repo.get_active_run(key)
-        assert (updated['claim_id'], updated['claim_expires_at'], updated['updated_at']) == (claim, 1092, 1002)
+        with sqlite_owner_lane(repo.root):
+            assert repo.get_active_run(key)['claim_expires_at'] == 1031
+            subprocess.run([
+                sys.executable, '-X', 'gil=0', '-c',
+                "import sys\n"
+                "from agent_py_agent.agent.scheduler.repository import SchedulerRepository\n"
+                "root, provider, kind, owner, key, claim = sys.argv[1:]\n"
+                "repo = SchedulerRepository(root, owner_provider=provider, owner_kind=kind, owner_id=owner)\n"
+                "assert repo.heartbeat_run(key, claim, lease_seconds=90, now=1002)\n",
+                str(repo.root), repo.owner['provider'], repo.owner['kind'], repo.owner['id'], key, claim,
+            ], check=True)
+            assert repo.store_path.read_bytes() == source and repo._claim_clock.path.read_bytes() == main_file
+            # 同一步里还是刚看过的到期时间。收回运行在写事务里重看，不会把续过租的收走。
+            assert repo.recover_interrupted_executions(now=1050) == []
+        updated = repo.get_active_run(key)  # 下一步就看得到
+        assert (updated['status'], updated['claim_id'], updated['claim_expires_at'], updated['updated_at']) == (
+            'running', claim, 1092, 1002)

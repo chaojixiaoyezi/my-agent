@@ -57,9 +57,17 @@ def test_resume_quarantines_one_bad_reference(home):
     assert compact_runtime_handoff._read_json_dict(path) == {"epoch": 1}
 
 
-def test_package_source_must_be_one_regular_file(home):
-    with pytest.raises(NoFollowPathError):
-        plugin_package._read_source(shared_name(home / "work/package.zip"), 256)
+def test_package_source_may_have_a_second_name_but_stays_in_the_home(home, tmp_path):
+    source = shared_name(home / "work/package.zip")
+    assert plugin_package._read_source(source, 256) == source.read_bytes()
+    outside = tmp_path / "elsewhere.zip"
+    outside.write_bytes(b"somebody else's")
+    # 本人目录里的别名照常读到内容（内容不是压缩包，才报归档无效）；指到外面的不读。
+    for name, target, code in (("latest.zip", source, "invalid_archive"), ("linked.zip", outside, "invalid_source")):
+        (home / "work" / name).symlink_to(target)
+        with pytest.raises(plugin_package.PluginPackageError) as refused:
+            plugin_package.read_plugin_package(home / "work" / name)
+        assert refused.value.reason == code
 
 
 def test_persona_generation_not_loaded_from_shared_file(home):

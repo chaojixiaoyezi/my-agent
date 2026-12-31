@@ -113,10 +113,9 @@ def test_saved_run_creates_home_task_workspace(tmp_path: Path, run_day):
     agent.run("做一个示例网站", request_id="req-1", run_id="run-1", task_id="示例网站 E2E")
 
     task_root = _run_root(agent, "示例网站 E2E", run_day)
-    assert (task_root / "output").is_dir()
-    assert (task_root / "work").is_dir()
-    assert (task_root / "work" / "runtime").is_dir()
-    assert (task_root / "work" / "agents").is_dir()
+    # 只回答一句话的运行不预建空文件夹：交付、协作这些到第一次用时才有（起进程前由 prepare_process_output 建交付目录）。
+    assert [entry.name for entry in task_root.iterdir()] == ["work"]
+    assert not [entry.name for entry in (task_root / "work").iterdir() if entry.is_dir()]
     assert (task_root / "work" / "task.yaml").exists()
     workspace = json.loads((task_root / "work" / "run_workspace.json").read_text(encoding="utf-8"))
     state = json.loads((task_root / "work" / "state.json").read_text(encoding="utf-8"))
@@ -182,11 +181,10 @@ def test_same_prompt_new_run_keeps_independent_identity_and_timeline(tmp_path: P
         work = _run_root(agent, run_id, run_day) / "work"
         workspace = json.loads((work / "run_workspace.json").read_text(encoding="utf-8"))
         state = json.loads((work / "state.json").read_text(encoding="utf-8"))
-        manifest = json.loads((work / "refs/artifacts/manifest.json").read_text(encoding="utf-8"))
         assert workspace["run_id"] == run_id
         assert workspace["request_id"] == f"req-{suffix}"
         assert state["task_id"] == run_id and state["primary_run_id"] == run_id
-        assert manifest["task_id"] == run_id and manifest["run_id"] == run_id
+        assert not (work / "refs").exists()  # 没有登记过产物，就没有空清单
         assert f'task_id: "{run_id}"' in (work / "task.yaml").read_text(encoding="utf-8")
         timeline = [json.loads(line) for line in (work / "timeline.jsonl").read_text().splitlines()]
         assert [(row["event_type"], row["run_id"], row.get("status", "")) for row in timeline] == [
@@ -221,9 +219,12 @@ def test_same_task_resume_keeps_canonical_run_and_refreshes_request_without_losi
         }
     )
     state_path.write_text(json.dumps(state), encoding="utf-8")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["artifacts"] = [{"path": "output/report.md"}]
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    identity = json.loads((task_root / "work" / "run_workspace.json").read_text(encoding="utf-8"))
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text(json.dumps({
+        **{key: identity[key] for key in ("task_id", "request_id", "run_id")},
+        "artifacts": [{"path": "output/report.md"}],
+    }), encoding="utf-8")
 
     agent.run(prompt, request_id="req-two", run_id="run-two", task_id="goal-one")
 
@@ -296,7 +297,6 @@ def test_long_project_prompt_labels_archive_without_selecting_its_path(tmp_path:
     agent.run(prompt, request_id="req-all-agent", run_id="run-all-agent")
 
     task_root = _run_root(agent, "run-all-agent", run_day)
-    assert (task_root / "output").is_dir()
     workspace = json.loads((task_root / "work" / "run_workspace.json").read_text(encoding="utf-8"))
     task_yaml = (task_root / "work" / "task.yaml").read_text(encoding="utf-8")
     assert workspace["task_title"] == "all-agent-架构分析"

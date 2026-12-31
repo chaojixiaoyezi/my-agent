@@ -193,7 +193,7 @@ def _upgrade_one_stub(path: Path, stub: str, template: str) -> None:
 # 函数用途: 先拒受限写者，再按原独占创建合同写缺失JSON。
 def _write_seed_json(path: Path, payload: Mapping[str, object]) -> None:
 
-    if path.exists():
+    if os.path.lexists(path):  # 名字已经占着就不新建，断开的链接也算
         return
     content = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     try:

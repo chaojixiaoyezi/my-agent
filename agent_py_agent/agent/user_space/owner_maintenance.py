@@ -3814,8 +3814,12 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                          f'max_count={len(projection_kinds)}; storage lanes not started')
     projection_check_only = set()
 
+    # 审计查询的索引在可删的账号上也要跟上新明细：清理做完一轮以后，只核对来源，变了才续这一份投影。
+    def index_follows(key):
+        return key == 'task_call_telemetry' and deletion_allowed(key)
+
     def schedule_projection_checks(pending, adapters):
-        candidates = {key for key in projection_kinds & adapters.keys() if not deletion_allowed(key)
+        candidates = {key for key in projection_kinds & adapters.keys() if (not deletion_allowed(key) or index_follows(key))
                       and (not isinstance(source_revisions.get(key), dict)
                            or source_revisions[key].get('supported') is not False)}
         checks = (candidates - pending) | (set(carried_checks) & pending & candidates)
@@ -3824,7 +3828,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             if not (isinstance(previous_source, dict) and previous_source.get('supported') is True
                     and _canonical_owner_home(home)):
                 continue
-            if key == 'task_call_telemetry' and not retention.legal_hold and isinstance(config, AgentConfig):
+            if (key == 'task_call_telemetry' and not index_follows(key) and not retention.legal_hold
+                    and isinstance(config, AgentConfig)):
                 cursor = original.get('cursors', {}).get(key, {})
                 if (cursor.get('legacy_pack_verified') is not True or
                         (cursor.get('legacy_pack_empty') is True and _legacy_task_pack_needed(home.owner_home_dir))):
@@ -3868,6 +3873,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             if kind.kind in projection_kinds and not _canonical_owner_home(home):
                 raise ValueError('CANONICAL_OWNER_SCOPE_REQUIRED')
             projection_only = not deletion_allowed(kind.kind)
+            held, following = cursor, kind.kind in projection_check_only and index_follows(kind.kind)
+            if following:
+                projection_only, cursor = True, held.get('index', {})
             projection = (resolve_storage_lane(kind.kind, projection_only=True)
                           if projection_only and kind.kind in projection_kinds else None)
             probe = getattr(projection, 'maintenance_source_revision', None)
@@ -3878,7 +3886,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 source_revisions[kind.kind] = {'supported': False}
             pack_projection = False
             legacy_pack_needed = None
-            if (kind.kind == 'task_call_telemetry' and projection_only and not retention.legal_hold
+            if (kind.kind == 'task_call_telemetry' and projection_only and not following and not retention.legal_hold
                     and isinstance(config, AgentConfig)):
                 from ..observability.telemetry_ledger import maintain_tool_call_projection_lane
 
@@ -3891,12 +3899,13 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 if not needs_first_pack and (probe is None or (isinstance(previous_source, dict)
                         and previous_source.get('supported') is True
                         and previous_source.get('revision') == before)):
-                    return {'cursor': cursor, 'complete': True, 'items': 0, 'bytes': 0}
+                    return {'cursor': held, 'complete': True, 'items': 0, 'bytes': 0}
                 if pack_projection and not needs_first_pack:
                     # 工具卷变化只重开工具投影续片，已完成的旧文件封段仍留在本轮。
                     cursor = {**cursor, 'legacy_pack_complete': True}
             # 已确认需要实际刷新才转入领域待办；预算/yield前未到达的check必须跨拍保持只检查身份。
-            projection_check_only.discard(kind.kind)
+            if not following:  # 只跟索引的续片下一拍仍只跟索引，不能当成新一轮清理
+                projection_check_only.discard(kind.kind)
             lane = (projection if projection_only and kind.kind in projection_kinds
                     else resolve_storage_lane(kind.kind, projection_only=projection_only))
             if lane is None:
@@ -3993,6 +4002,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                         receipt.setdefault('deferred_reason', 'legacy_segment_policy_unavailable')
                     else:
                         advance_legacy_pack_without_unlink(request, receipt)
+            if following:
+                receipt['cursor'] = {**held, 'index': receipt['cursor']}
+            elif index_follows(kind.kind) and receipt['complete'] and 'index' in receipt['cursor']:
+                source_revisions[kind.kind] = {'supported': True, 'revision': receipt['cursor']['index']['revision']}
             _lane_failure(first_errors, kind.kind, receipt.get('errors'))
             lane_reports[kind.kind] = {**{key: value for key, value in receipt.items() if key != 'cursor'},
                                        **pacing}

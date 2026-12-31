@@ -249,7 +249,7 @@ def test_sqlite_busy_fence_recovers_on_original_stop_lane(gateway, monkeypatch, 
     execute = RuntimeWriteFence.execute
 
     def observe_begin(conn, sql, parameters=()):
-        if sql == "BEGIN IMMEDIATE" and conn._write_key == str(repo.db_path) and not begin.is_set():
+        if sql == "BEGIN IMMEDIATE" and str(conn._db_path) == str(repo.db_path) and not begin.is_set():
             begin.set()
             assert locked.wait(5)
             try:

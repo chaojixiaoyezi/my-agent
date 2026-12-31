@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 
 import pytest
@@ -27,6 +28,7 @@ from agent_py_agent.agent.conversation.background_history_seed import (
 )
 from agent_py_agent.agent.conversation.compact_checkpoint import committed_compact_checkpoint_chain
 from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
+from agent_py_agent.agent.conversation.compact_landmarks import LANDMARK_HEADING
 from agent_py_agent.agent.conversation.runtime import _run_params
 from agent_py_agent.tests.test_background_compact_recovery import _background
 from agent_py_agent.tests.test_subagent_compact_recovery import _http
@@ -207,7 +209,10 @@ def test_preflight_mixed_recovery_reaches_healthy_target_with_retired_runtime_fa
     assert preflights and all(tokens < policy.trigger_tokens and not pressure for tokens, pressure in preflights)
     assert seen and seen[-1].projected_tokens <= policy.recovery_target_tokens
     assert store.threads.require(thread.thread_id).compact_generation == 1
-    assert not any("a" * 100 in text for text in _strings(business[0]))
+    # 最后说的那段答复在原话备份里留一截，整篇不再带上。工具结果一点都不留。
+    kept = [text for text in _strings(business[0]) if "a" * 100 in text]
+    assert len(kept) == 1 and LANDMARK_HEADING in kept[0]
+    assert 100 < max(map(len, re.findall("a+", kept[0]))) < 415000 // 20
     assert not any("b" * 100 in text for text in _strings(business[0]))
     assert len(summary_sizes) == len(summary_requests) == 1
     assert len(summary_wires) == 1

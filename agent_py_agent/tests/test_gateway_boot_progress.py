@@ -42,17 +42,17 @@ def test_first_database_sees_same_process_starting(boot, monkeypatch):
     assert not any(t.name == "gateway-starting" for t in threading.enumerate())
 
 
-def test_run_checks_original_sources_through_a_moved_service_root(boot, tmp_path):
+def test_a_configured_service_root_is_used_as_written(boot, tmp_path):
+    """配置里写的服务目录原样使用。它自己是链接时，和一直以来一样说明原因、不启动，不换成链接背后的路径去启动。"""
     from agent_py_agent.cli.common import cold_gateway_paths
 
     moved = tmp_path / "moved"
     moved.mkdir()
     boot.paths.root.symlink_to(moved, target_is_directory=True)
-    boot.interrupt = "db"
-    assert boot.invoke("run") == 0
-    assert "db" in boot.phases and not boot.paths.pid.exists()
+    assert boot.invoke("run") == 2
+    assert not boot.phases and all(entry.name.endswith("lock") for entry in moved.iterdir())
     args = SimpleNamespace(config=str(tmp_path / "agent.yaml"))
-    assert cold_gateway_paths(args).root == moved
+    assert cold_gateway_paths(args).root == boot.paths.root
     for relative in ("owners/local/main", "owners/providers/feishu/users/ou_7"):
         owner = tmp_path / relative
         owner.mkdir(parents=True)

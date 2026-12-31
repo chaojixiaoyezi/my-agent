@@ -161,7 +161,8 @@ def test_background_start_writes_nothing_into_the_writable_workspace(tmp_path):
     elsewhere.mkdir()
     (workspace / ".background_jobs").symlink_to(elsewhere, target_is_directory=True)
 
-    res = _owned_shell(workspace).execute({"command": "echo started; sleep 1", "run_in_background": True})
+    shell = ShellTool(workspace, options=ShellToolOptions(owner_scope_root=str(tmp_path)))
+    res = shell.execute({"command": "echo started; sleep 1", "run_in_background": True})
 
     assert res.ok
     assert Path(json.loads(res.output)["output_file"]).is_file()

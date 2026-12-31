@@ -96,7 +96,7 @@ def _run(tmp, monkeypatch, *, stock, end=120.0, notices=(), on_wait=None, on_pag
     if hinted:
         stop = SimpleNamespace(is_set=lambda: notice.stopped)
         ctrl._wake_hints = SimpleNamespace(_closed_event=stop, _scheduler_changes=0, backstop=60.0,
-                                           note_maintenance_tick=lambda *args: None)
+                                           _continuation_share=0.0, note_maintenance_tick=lambda *args: None)
         ctrl._hint_kind = "maintenance"
         ctrl._wake_event = notice
         ctrl._refresh_base_deadline = False

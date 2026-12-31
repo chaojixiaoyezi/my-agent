@@ -174,10 +174,11 @@ def test_sliced_recovery_checks_original_claim_within_deadline(tmp_path, monkeyp
     with repository_module.scheduler_tick_deadline(page.deadline):
         recovered = repo.recover_interrupted_executions(now=1_006.0, page=page)
 
-    point_reads = [sql for sql in queries if sql.startswith("SELECT expires_at, updated_at FROM claim_clock")
-                   and "renewed=1" in sql]
+    # 按编号点查，领取编号在取回后核对（换过领取编号的一例见下面的结果断言）。
+    point_reads = [sql for sql in queries if sql.startswith("SELECT ") and "claim_clock" in sql and "renewed=1" in sql]
     assert len(point_reads) == (1 if interference == "expired_budget" else 2)
-    assert all(f"run_id='{run_id}'" in sql and f"claim_id='{claim_id}'" in sql for sql in point_reads)
+    assert all(f'json_each(\'["{run_id}"]\') AS ids CROSS JOIN claim_clock AS c WHERE c.run_id=ids.value' in sql
+               for sql in point_reads)
     assert not any("FROM claim_clock WHERE renewed = 1" in sql for sql in queries)
 
     if interference == "renewed":

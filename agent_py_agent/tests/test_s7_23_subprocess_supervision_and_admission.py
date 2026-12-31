@@ -356,6 +356,7 @@ def test_process_registry_signal_snapshot_uses_pidfd_on_linux_and_never_falls_ba
     sent_pidfd: list[tuple[int, int]] = []
     sent_kill: list[tuple[int, int]] = []
     closed_fds: list[int] = []
+    real_close = os.close
 
     monkeypatch.setattr(subprocess_supervision.sys, "platform", "linux")
     monkeypatch.setattr(registry_module, "_same_process", lambda _pid, _tok: True)
@@ -382,7 +383,7 @@ def test_process_registry_signal_snapshot_uses_pidfd_on_linux_and_never_falls_ba
     monkeypatch.setattr(
         subprocess_supervision.os,
         "close",
-        lambda fd: closed_fds.append(fd),
+        lambda fd: closed_fds.append(fd) if fd >= 900 else real_close(fd),  # 找网关身份时打开的目录照常关闭
     )
 
     # 匹配场景：经 pidfd 发信号，不调用 os.kill。

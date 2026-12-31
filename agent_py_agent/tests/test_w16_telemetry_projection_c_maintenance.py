@@ -24,6 +24,17 @@ def _owner_tick(home, previous, retention, *, now, include_global_indexes, confi
             include_global_indexes=include_global_indexes, state_locked=True, config=config)
 
 
+# 有任务被保全时只许跑投影；没有保全、只是引用没扫完时，清理照做，索引由清理通道和来源核对一起跟上。
+_BOTH_WAYS = pytest.mark.parametrize('held', [True, False], ids=['held', 'retiring'])
+
+
+def _hold_one_task(home):
+    from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+
+    home.owner_retention_json.parent.mkdir(parents=True, exist_ok=True)
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(legal_hold_task_ids=('kept-task',)).to_dict()))
+
+
 def test_owner_maintenance_indexes_healthy_calls_past_bad_row_while_retention_partial(tmp_path):
     from dataclasses import replace
     from types import SimpleNamespace
@@ -146,13 +157,16 @@ def test_invalid_rows_consume_budget_and_diagnostics_survive_restart(tmp_path):
     assert unchanged._last_advance_work == {'items': 0, 'bytes': 0}
 
 
-def test_partial_retention_pending_resumes_completed_projection_on_next_real_tick(tmp_path):
+@_BOTH_WAYS
+def test_partial_retention_pending_resumes_completed_projection_on_next_real_tick(tmp_path, held):
     from dataclasses import replace
     from types import SimpleNamespace
 
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.home_retention import maintenance_fence
     home = replace(ensure_my_agent_home(tmp_path / 'home'), owner_id='local/main')
+    if held:
+        _hold_one_task(home)
     source = home.owner_home_dir.joinpath(*PARTS, 'tool_calls.jsonl')
     source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text(json.dumps(ToolCallRecord(call_id='new', tool_name='read_file').to_dict()) + '\n')
@@ -170,7 +184,7 @@ def test_partial_retention_pending_resumes_completed_projection_on_next_real_tic
     assert state['deletion_enabled'] is False
 
 
-def _projection_maintenance(tmp_path, monkeypatch, *, intercept=None):
+def _projection_maintenance(tmp_path, monkeypatch, *, intercept=None, held=True):
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -178,6 +192,8 @@ def _projection_maintenance(tmp_path, monkeypatch, *, intercept=None):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
     home = replace(ensure_my_agent_home(tmp_path / 'home'), owner_id='local/main')
+    if held:
+        _hold_one_task(home)
     original = storage_lanes.resolve_storage_lane
     def resolve(kind, *, projection_only=False):
         if kind == 'global_indexes':
@@ -250,8 +266,9 @@ def _retained_call_ids(ledger):
     raise AssertionError('规范遥测卷分页未结束')
 
 
-def test_projection_generation_only_resumes_changed_active_or_sealed_sources(tmp_path, monkeypatch):
-    home, tick = _projection_maintenance(tmp_path, monkeypatch)
+@_BOTH_WAYS
+def test_projection_generation_only_resumes_changed_active_or_sealed_sources(tmp_path, monkeypatch, held):
+    home, tick = _projection_maintenance(tmp_path, monkeypatch, held=held)
     ledger = ToolTelemetryLedger(home.owner_home_dir)
     ledger.record_tool_call(ToolCallRecord(call_id='first', tool_name='read_file'))
     state = _finish_projection(tick)
@@ -275,7 +292,8 @@ def test_projection_generation_only_resumes_changed_active_or_sealed_sources(tmp
     assert 'task_call_telemetry' not in tick(state)['preservation_lanes']['ran']
 
 
-def test_projection_completion_does_not_save_a_generation_changed_inside_lane(tmp_path, monkeypatch):
+@_BOTH_WAYS
+def test_projection_completion_does_not_save_a_generation_changed_inside_lane(tmp_path, monkeypatch, held):
     appended = []
     def intercept(lane):
         def advance(request):
@@ -285,17 +303,28 @@ def test_projection_completion_does_not_save_a_generation_changed_inside_lane(tm
                     ToolCallRecord(call_id='racing-append', tool_name='read_file')))
                 appended.append(True)
             return receipt
-        advance.maintenance_source_revision = lane.maintenance_source_revision
+        if hasattr(lane, 'maintenance_source_revision'):
+            advance.maintenance_source_revision = lane.maintenance_source_revision
         return advance
-    home, tick = _projection_maintenance(tmp_path, monkeypatch, intercept=intercept)
+    home, tick = _projection_maintenance(tmp_path, monkeypatch, intercept=intercept, held=held)
     ToolTelemetryLedger(home.owner_home_dir).record_tool_call(ToolCallRecord(call_id='original', tool_name='read_file'))
     state = None
     for _ in range(32):
         state = tick(state)
         if appended:
             break
-    assert appended and 'task_call_telemetry' in state['pending_kinds']
-    assert 'task_call_telemetry' not in state['projection_source_revisions']
+    assert appended
+    if held:
+        assert 'task_call_telemetry' in state['pending_kinds']
+        assert 'task_call_telemetry' not in state['projection_source_revisions']
+    else:  # 清理通道记下的是读之前的代次，读完以后才写进来的下一拍就对不上
+        from agent_py_agent.agent.observability.telemetry_ledger import (
+            _tool_call_projection_source_revision,
+        )
+
+        assert state['projection_source_revisions']['task_call_telemetry']['revision'] != (
+            _tool_call_projection_source_revision(home))
+        state = tick(state)
     final = _finish_projection(tick, state)
     assert 'task_call_telemetry' in final['projection_source_revisions']
     assert {row['call_id'] for row in ToolTelemetryLedger(home.owner_home_dir).query_retained_tool_calls_page()['rows']} == {

@@ -257,9 +257,10 @@ def test_sandbox_exec_owner_scoped_returns_platform_sandbox_argv(tmp_path, monke
         "agent_py_agent.agent.attempt.sandbox.AttemptExecutionSandbox._READINESS_CACHE",
         {},
     )
-    target = tmp_path / "task"
+    target, owner = tmp_path / "task", tmp_path / "owner"
     target.mkdir()
-    argv = _sandbox_exec_argv("echo hi", target, tmp_path / "owner")
+    owner.mkdir()
+    argv = _sandbox_exec_argv("echo hi", target, owner)
     if IS_MACOS:
         assert Path(argv[0]).name == "sandbox-exec"
         assert "-p" in argv
@@ -523,6 +524,7 @@ def test_sandbox_exec_rejects_shared_workspace_write(tmp_path):
 
 
 def test_build_argv_requires_ready(tmp_path):
+    (tmp_path / "owner").mkdir()
     spec = AttemptSandboxSpec(
         attempt_view=tmp_path / "view",
         staging_root=tmp_path / "staging",

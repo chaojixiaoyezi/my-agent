@@ -1,5 +1,6 @@
 """监护启动前复核选中的真实配置与 Gateway 目录，错误时不创建子进程。"""
 import json
+import os
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,7 +24,7 @@ def startup(tmp_path, monkeypatch):
     agent = SimpleNamespace(config=selected._gateway_frozen_config, home_paths=home_paths(home))
     supervisor = sv.GatewaySupervisor(str(path), agent=agent)
     supervisor._paths = common.cold_gateway_paths(selected)
-    spawn = Mock(return_value=object())
+    spawn = Mock(return_value=SimpleNamespace(pid=os.getpid()))
     monkeypatch.setattr(sv, "get_running_pid_report", lambda *a, **kw: RunningPidReport(None))
     monkeypatch.setattr(sv, "_spawn_gateway_process", spawn)
     monkeypatch.setattr(sv, "_wait_for_gateway_start", lambda *a: None)

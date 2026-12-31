@@ -410,8 +410,10 @@ def _stages(monkeypatch):
 
 
 # 函数用途: 数据库连接开合会在主文件夹里生成又删掉两个旁边的文件；这不算有变化，真多出一个文件才算。
+#   多出任务目录要重判有没有待办；额度只管维护期限，重新登记本人即可。
+@pytest.mark.parametrize(("name", "facts"), (("quota.json", 0), ("runs", 1)))
 @pytest.mark.parametrize("count", (200, 2_000))
-def test_opening_a_database_does_not_wake_its_owner(tmp_path, monkeypatch, count):
+def test_opening_a_database_does_not_wake_its_owner(tmp_path, monkeypatch, count, name, facts):
     with _gateway(tmp_path, count) as (hints, owners, _):
         clock, probe = _clock(monkeypatch), hints.discovery
         for _ in range(3):
@@ -432,6 +434,9 @@ def test_opening_a_database_does_not_wake_its_owner(tmp_path, monkeypatch, count
             assert home.stat().st_mtime_ns != before
         clock.now += 5
         assert lap() == [len(owners), 0, 0]
-        (homes[0] / "quota.json").write_text("{}")
+        noted, note = [], probe.note_owner
+        monkeypatch.setattr(probe, "note_owner", lambda owner, home: noted.append(home) or note(owner, home))
+        changed = homes[0] / name
+        changed.mkdir() if name == "runs" else changed.write_text("{}")
         clock.now += 5
-        assert lap() == [len(owners), 1, 1]
+        assert lap() == [len(owners), 1, facts] and noted == [homes[0]]

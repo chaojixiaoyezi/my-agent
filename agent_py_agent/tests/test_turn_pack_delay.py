@@ -731,7 +731,8 @@ def test_packed_turns_and_archived_messages_read_back_identically(synthesized_da
 
 def test_settled_tool_turns_pack_on_next_maintenance_and_archive_index_merges(synthesized_day):
     day = synthesized_day
-    assert day.loose_before["total"] == 3244, day.loose_before
+    # 原来 3244：100 个用过工具的回合，每个少预建 10 个没有内容的协作、清单文件和锁。
+    assert day.loose_before["total"] == 2244, day.loose_before
     assert day.loose_after["total"] == 0, (
         f"settled loose files remained after maintenance (ticks={day.ticks}): "
         f"before={day.loose_before}, after={day.loose_after}"

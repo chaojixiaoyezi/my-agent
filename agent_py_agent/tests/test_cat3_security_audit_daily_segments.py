@@ -404,7 +404,7 @@ def test_segments_expire_by_name_without_opening_content(tmp_path, monkeypatch):
     assert actions[0].operation == "delete_file" and actions[0].category == "security_audit"
     result = retention_apply._apply_action(home=home, action=actions[0], now=NOW, allowed_external_roots=())
     assert result.status == "deleted" and not old.exists()
-    assert boundary.exists() and recent.exists() and not opened
+    assert boundary.exists() and recent.exists() and set(opened) <= {path.parent}  # 删除按所在文件夹的句柄做，段文件本身没有打开
     assert not retention_scan._security_audit_actions(home, 0, NOW, [])
 
 

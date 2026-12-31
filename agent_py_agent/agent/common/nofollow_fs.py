@@ -356,7 +356,8 @@ def open_private_directory(directory: str | Path) -> int:
     target = Path(os.path.abspath(directory))
     home = private_root_for(target)
     if home is None:
-        return os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+        # absent: Windows 没有这个标志，那边打不开文件夹时如实报系统错误
+        return os.open(target, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     return open_directory_beneath(home.parent, target.relative_to(home.parent).parts, require_dir_fd=True)
 
 

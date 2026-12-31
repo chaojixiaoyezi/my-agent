@@ -371,7 +371,7 @@ def test_due_hints_do_not_expand_a_full_priority_fifo(tmp_path, monkeypatch, mai
     keys = [('feishu', 'user', f'z-hint-{i:03d}') for i in range(64)]
     hints = SimpleNamespace(
         _closed_event=threading.Event(), _scheduler_changes=0, _hint_failures=0, backstop=60,
-        index=SimpleNamespace(priority_owners=lambda **kwargs: keys,
+        _continuation_share=0.0, index=SimpleNamespace(priority_owners=lambda **kwargs: keys,
                               row=lambda key: {'next_maintenance_at': 0}),
         note_maintenance=lambda *args, **kwargs: None,
     )

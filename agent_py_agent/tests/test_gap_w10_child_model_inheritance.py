@@ -36,6 +36,7 @@ from agent_py_agent.tests.test_thread_model_selection import host_with_store
 def family(tmp_path, monkeypatch):
     monkeypatch.setattr("agent_py_agent.agent.backends.get_backend", lambda kind, cfg: SimpleNamespace(model_name=cfg.model_name))
     host = host_with_store(tmp_path)
+    host.home_paths.owner_home_dir = tmp_path / "owners/local/alice"
     explicit, default, later = [add(host, model_name=name)[0] for name in ("parent", "default", "later")]
     from agent_py_agent.agent.conversation.model_execution_scope import (
         execute_local_model_operation,

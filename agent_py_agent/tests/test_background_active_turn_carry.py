@@ -248,10 +248,10 @@ def test_overflow_carry_keeps_runtime_only_records() -> None:
 
 # ---- 读错分支：一处读不到不能跳过另一处，也不能把半份携带当成完整 ----
 
-_UNREADABLE_OWNER = [{"source": "owner_index", "error_type": "IsADirectoryError"}]
+_UNREADABLE_OWNER = [{"source": "owner_index", "error_type": "NoFollowPathError"}]
 
 
-# 函数用途: 把一个根的工具索引换成同名目录，读取时产生真实的 OSError（IsADirectoryError），不替身文件系统。
+# 函数用途: 把一个根的工具索引换成同名目录，读取时产生真实的 OSError，不替身文件系统。本人目录里的由私有读口拒绝。
 def _break_index(root: Path) -> None:
     index = root / "blobs" / "tool_outputs" / "index.jsonl"
     if index.exists():

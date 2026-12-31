@@ -1886,14 +1886,16 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
         from ..settings.defaults import default_config_int
         from .runtime_reconciliation import link_from_run
 
+        def proven(existing_end):
+            return link_from_run(store, None, task_id, default_config_int("retention_scan_slice_bytes"), {"bytes": 0},
+                                 existing_end=existing_end, attempt_id=request.get("attempt_id"))
+
         def finish(data):
             nonlocal updated, already_satisfied
             status = requested_status.lower()
             equivalent = {"done", "completed"} if status in {"done", "completed"} else {status}
             already_satisfied = str(data.get("status") or "").lower() in equivalent
-            proof = link_from_run(store, None, task_id, default_config_int("retention_scan_slice_bytes"), {"bytes": 0},
-                                  existing_end=already_satisfied and status != "blocked",
-                                  attempt_id=request.get("attempt_id"))
+            proof = proven(already_satisfied and status != "blocked")
             if (proof is None or proof.status not in equivalent
                     or (request.get("thread_id") and request["thread_id"] != proof.record["thread_id"])):
                 raise _UnconfirmedTaskEnd
@@ -1911,6 +1913,8 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
             return {**proof.record, "status": status}
 
         try:
+            if proven(True) is None:  # 本来就没有会话关联的子代理：先看账，不为它留下一个空锁文件
+                raise _UnconfirmedTaskEnd
             payload = update_json_file_atomic(path, finish, durable=True)
         except _UnconfirmedTaskEnd:  # keep: 运行未结算或链接另有原件时退出写入，不能发表空对象
             _STORE_LOGGER.info("TASK_END_UNCONFIRMED task=%s status=%s", task_id, requested_status)

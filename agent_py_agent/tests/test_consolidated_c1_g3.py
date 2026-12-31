@@ -25,6 +25,7 @@ from agent_py_agent.agent.agent_core.finalization_compact_auto import compact_au
 from agent_py_agent.agent.agent_core.tool_loop.completion import _delegated_work_facts
 from agent_py_agent.agent.capability.skill_learning_protection import learning_protection_for_agent
 from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.common.nofollow_fs import directory_real_path
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.agent_activity import conversation_agent_activity
 from agent_py_agent.agent.conversation.authority import CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR
@@ -167,7 +168,26 @@ class _MeasuredFile:
 @contextmanager
 def _measure_indices(monkeypatch):
     original_open, original_glob = Path.open, Path.glob
+    original_os_open, original_fdopen = os.open, os.fdopen
     counts = {"opens": Counter(), "bytes": Counter(), "glob": 0}
+    handles = {}
+
+    def opening_handle(name, *args, **kwargs):
+        descriptor = original_os_open(name, *args, **kwargs)
+        handles.pop(descriptor, None)
+        folder = kwargs.get("dir_fd")
+        path = Path(name) if folder is None else Path(os.fsdecode(directory_real_path(folder))) / name
+        if path.name == "index.jsonl" and path.parent.name == "tool_outputs":
+            handles[descriptor] = str(path)
+        return descriptor
+
+    def reading_handle(descriptor, *args, **kwargs):
+        handle = original_fdopen(descriptor, *args, **kwargs)
+        name = handles.pop(descriptor, None)
+        if name is None:
+            return handle
+        counts["opens"][name] += 1
+        return _MeasuredFile(handle, name, counts)
 
     def opening(path, *args, **kwargs):
         handle = original_open(path, *args, **kwargs)
@@ -183,6 +203,8 @@ def _measure_indices(monkeypatch):
     with monkeypatch.context() as measured:
         measured.setattr(Path, "open", opening)
         measured.setattr(Path, "glob", glob)
+        measured.setattr(os, "open", opening_handle)
+        measured.setattr(os, "fdopen", reading_handle)
         yield counts
 
 

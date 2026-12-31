@@ -187,7 +187,7 @@ def _pause_at_retirement_publication(workspace, store_root, boundary, reached):
 
         agent_activity.persist_creation_root_retirement_intent = persist_and_pause
     else:
-        def pause_after_commit(*_args):
+        def pause_after_commit(*_args, **_kwargs):
             reached.set()
             Event().wait(60)
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -191,7 +192,8 @@ def test_t2_3_non_provider_user_stopped_and_closed_parent_runs_are_not_revived(t
     def decisions(actual_agent, tasks, **kwargs):
         result = original(actual_agent, tasks, **kwargs)
         if closed_parent.id in result:
-            result[closed_parent.id] = SimpleNamespace(allowed=False, reason="parent_superseded")
+            result[closed_parent.id] = replace(
+                result[closed_parent.id], action="hold", reason="parent_superseded")
         return result
 
     monkeypatch.setattr(capability_auto_sweep, "conversation_lifecycle_decisions", decisions)

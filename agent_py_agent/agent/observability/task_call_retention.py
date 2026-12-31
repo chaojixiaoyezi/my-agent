@@ -19,6 +19,7 @@ from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from functools import partial
 from itertools import count, islice
 from pathlib import Path
@@ -53,7 +54,7 @@ from ..runtime_db.schema import one_read_snapshot
 from ..user_space import kept_files
 from ..user_space.directory_paging import directory_page
 from ..user_space.kept_file_families import KeptFileFamily, extract_user_owner_root
-from ..user_space.storage_lanes import StorageLaneRequest
+from ..user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
 from .segment_io import append_chunks, encode_json_frame, segment_name, sha256_hex, sync_directory
 from .telemetry_ledger import (
     PARTS,
@@ -70,9 +71,11 @@ from .telemetry_ledger import (
     _snapshot,
     _sum_usage,
     _task_summary_line,
+    _tool_call_projection_source_revision,
     _usage,
     _validate_frame,
     add_timeline_round,
+    maintain_tool_call_projection_lane,
     validate_task_metadata,
 )
 
@@ -146,7 +149,44 @@ def _advance(request, owner, domain, parts, *, validator=None, remaining_bytes):
     return request.run_write(operation)
 
 
+def _advance_query_index(request, previous):
+    """审计查询的索引先接上新明细，和保全时走同一条通道。来源没变就不开库，变了最多用本拍一半。"""
+    revision = _tool_call_projection_source_revision(request.home)
+    if previous.get('complete') is True and previous.get('revision') == revision:
+        return previous, dict(items=0, bytes=0, errors=[])
+    whole = request.budget
+    receipt = maintain_tool_call_projection_lane(replace(request, cursor=previous, budget=whole.capped(
+        items=max(1, (whole.max_items or 128) // 2), size=max(1, (whole.max_bytes or 8388608) // 2),
+        ms=min(whole.remaining_ms(), 1500) / 2)))
+    return {**receipt['cursor'], 'revision': revision}, receipt
+
+
+# LLM: 同名投影通道（telemetry_ledger.maintain_tool_call_projection_lane）与本通道共用 task_call_telemetry 游标；
+#   可删与不可删在拍间切换时，留下的是对方的续点（live 克隆实测过 'sealed'）。那份续点就是索引的，清理从头扫描（幂等）。
+#   以前索引只在清理走到 tools 阶段时接一行，目录项多的账号几天轮不到一次，审计查询越落越远。
 def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
+    """先让审计查询的索引跟上，再退休旧账。两个续点都在原 maintenance.json 的这一份游标里。"""
+    whole = request.budget
+    if whole.exhausted():
+        return dict(cursor=dict(request.cursor), complete=False, items=0, bytes=0, deferred_reason='budget')
+    cursor = dict(request.cursor)
+    index = cursor.pop('index', {})
+    if cursor.get('phase') in {'active', 'sealed'}:
+        index, cursor = cursor, {'phase': 'tasks'}
+    index, used = _advance_query_index(request, index)
+    rest = StorageLaneBudget(None if whole.max_items is None else whole.max_items - used['items'],
+                             None if whole.max_bytes is None else whole.max_bytes - used['bytes'], whole.deadline)
+    result = _retire_task_calls(replace(request, cursor=cursor, budget=rest))
+    result['cursor']['index'] = index
+    result['items'] += used['items']
+    result['bytes'] += used['bytes']
+    if used['errors']:
+        result['errors'] = [*used['errors'], *result.get('errors', [])]
+    result['complete'] = result['complete'] and index.get('complete') is True
+    return result
+
+
+def _retire_task_calls(request: StorageLaneRequest) -> dict:
     """每个目录项一拍，游标由原 maintenance.json 发布；未知只保护相应任务。"""
     cursor = dict(request.cursor)
     result = dict(cursor=cursor, complete=False, items=0, bytes=0, protected=0, deleted_items=0)
@@ -174,12 +214,6 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
                                   request.now, False, policy.legal_hold_task_ids)
         result.update(complete=True, deferred_reason='legal_hold')
         return result
-    if phase in {'active', 'sealed'}:
-        # LLM: 同名投影通道（telemetry_ledger.maintain_tool_call_projection_lane）与本通道共用
-        #   task_call_telemetry 游标；retention 可删与不可删在拍间切换时，留下的是对方的续点。live 克隆实测
-        #   对方的 'sealed' 让本通道每拍都抛错、永不完成。对方续点不属于本通道：从头扫描（幂等），其余未知值照旧报错。
-        cursor.clear()
-        phase = 'tasks'
     if phase == 'packed':
         if 'after_task' not in cursor:
             from .waiting_rounds import take_before_reading
@@ -210,7 +244,6 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
         return result
     name = names[0]
     if phase == 'tools':
-        from .telemetry_ledger import _SEALED
         summary = re.fullmatch(r'task_calls_index\.(\d{19})\.jsonl', name)
         if summary:
             if (policy.audit_days > 0 and not policy.legal_hold_task_ids
@@ -231,12 +264,8 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
                     request.run_write(retire_summary)
                 except (OSError, ValueError):
                     result['deferred_reason'] = 'summary_retention_unavailable' 
-            return result
-        if name != 'tool_calls.jsonl' and _SEALED.fullmatch(name) is None:
-            return result
-        source = (*PARTS, name)
-        domain, validator = 'telemetry', None
-    elif name.endswith('.rounds.jsonl') or re.fullmatch(r'.+\.rounds\.[0-9a-f]{64}\.jsonl', name):
+        return result
+    if name.endswith('.rounds.jsonl') or re.fullmatch(r'.+\.rounds\.[0-9a-f]{64}\.jsonl', name):
         source, domain, validator = (*parts, name), 'task_rounds', _validate_frame
     elif name.endswith('.json'):
         source, domain, validator = (*parts, name), None, None
@@ -2440,8 +2469,8 @@ def _advance_legacy(owner, db, now, grace, period, max_bytes, unlink, remaining,
                 db.execute('RELEASE candidate')
         if state.get('directory_done') and 'file' not in state:
             state = {'phase': 'unlink'}
-            # 已到目录末尾且本笔未处理新条目时，复用本笔确认到期回执或正常结清。
-            advance_unlink = not names and not result['scanned'] and unlink is not None
+            # 已到目录末尾且本笔未处理新条目时，复用本笔确认到期回执或正常结清；后台线程直接交还，不留空转的一拍。
+            advance_unlink = not names and not result['scanned']
     if advance_unlink:
         # 后台线程只封段。删原件必须交还仍在执行的当次调用及其写门。
         if unlink is None:

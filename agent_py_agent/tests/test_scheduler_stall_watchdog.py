@@ -700,6 +700,7 @@ def test_notice_stored_before_upgrade_is_eligible_on_first_three_am_dispatch(tmp
 
 def test_unchanged_history_skips_maintenance_but_new_append_and_replaced_index_are_rechecked(tmp_path, monkeypatch):
     from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
+    from agent_py_agent.tests.test_scheduler_round_cost import _other_writer
     agent, repo, job = _case(tmp_path, OWNERS[0])
     now = time.time()
     run = _park_manual(agent, job, now)
@@ -713,11 +714,19 @@ def test_unchanged_history_skips_maintenance_but_new_append_and_replaced_index_a
     for _ in range(3):
         assert repo._advance_history_index_slice(deadline=time.monotonic()+1)['complete']
     assert len(calls) == 1
-    new = _park_manual(agent, job, now+40)
-    repo.finish_waiting_run(new['run_id'], SchedulerRunFinish(status='done', now=now+60), expected_waiting=new)
+    # 自己写的一行随写入接进索引，原证明继续有效；别的进程写进来的仍要重新核实。
+    own = _park_manual(agent, job, now+40)
+    repo.finish_waiting_run(own['run_id'], SchedulerRunFinish(status='done', now=now+60), expected_waiting=own)
+    before = len(calls)
+    assert repo._advance_history_index_slice(deadline=time.monotonic()+1)['complete']
+    assert len(calls) == before
+    new = _park_manual(agent, job, now+80)
+    _other_writer(repo).finish_waiting_run(new['run_id'], SchedulerRunFinish(status='done', now=now+100), expected_waiting=new)
     before = len(calls)
     assert repo._advance_history_index_slice(deadline=time.monotonic()+1)['complete']
     assert len(calls) == before + 1
+    ended = frozenset(row['run_id'] for row in (run, own, new))
+    assert repo._history_index.membership(ended) == (ended, True)
     from shutil import copyfile
     index = repo._history_index.path
     temporary = index.with_suffix('.replacement')

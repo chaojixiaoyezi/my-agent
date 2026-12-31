@@ -735,6 +735,8 @@ def segment_cursor(cursor: object, segment: Path, info: os.stat_result, identity
     line = _cursor_line(cursor, offset, info.st_size, allow_live=True)
     if line is not None:
         resumed["line"] = line
+    if isinstance(cursor.get("tail"), str):
+        resumed["tail"] = cursor["tail"]
     return resumed
 
 
@@ -771,14 +773,16 @@ def _verify_segment_window(conn, segment: Path, manifest: dict, identity: str, c
         position = segment_cursor(cursor, segment, info, identity)
         line = position.pop("line", None)
         offset = position["offset"]
-        # 清单只是提示。预算内从同一描述符核实末行，长行留给原有的逐窗验证。
+        # 清单只是提示。预算内从同一描述符核实末行，长行留给原有的逐窗验证。同一份文件核过一次就记在游标里，不每拍重读。
         tail_bytes = 0
         if not offset and line is None and _first_live_row(conn, [manifest["last_event_id"]]) is not None:
+            if position.get("tail") == manifest["last_event_id"]:
+                return "live", position, 0
             tail_bytes = min(info.st_size, max_bytes // 2)
             handle.seek(info.st_size - tail_bytes)
             tail = handle.read(tail_bytes)
             if tail.endswith(b"\n") and (tail_bytes == info.st_size or b"\n" in tail[:-1]):
-                last = _line_facts(tail[:-1].rsplit(b"\n", 1)[-1])[0]
+                last = position["tail"] = _line_facts(tail[:-1].rsplit(b"\n", 1)[-1])[0]
                 return ("live" if last == manifest["last_event_id"] else "mismatch"), position, tail_bytes
         rows = []
         if line is not None and "event_id" in line:

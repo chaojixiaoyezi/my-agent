@@ -366,8 +366,12 @@ def _back_to_1208(agent, tree, *args):
     return result
 
 
-# 升上来以后：维护收掉不再需要的，这个人在别的对话里再说一句话时，旧账本、旧小库都接回他自己的库。
+# 升上来以后：网关启动先把旧用量账、旧去重小库接回他自己的库；维护收掉不再需要的，他在别的对话里再说一句。
 def _up_again(agent, channel, thread_id, now, other):
+    from agent_py_agent.agent.gateway_parts.older_data_pass import _the_rest
+
+    for _ in _the_rest(Path(agent.home_paths.owner_home_dir)):
+        pass
     _sweep(agent, now)
     _chat(agent, channel, other)
     return _thread_files(agent, thread_id)

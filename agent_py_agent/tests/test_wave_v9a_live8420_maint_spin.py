@@ -205,7 +205,7 @@ def test_legacy_pack_does_not_commit_identical_progress(home, monkeypatch):
         saved = json.loads(reader.execute("SELECT value FROM telemetry_progress WHERE key='legacy'").fetchone()[0])
         assert not saved["directory_done"]
 
-        def replay(_owner, parts, cursor, _limit):
+        def replay(_owner, parts, cursor, _limit, **_page):
             assert parts == pack._LEGACY and cursor == saved["scan"]
             return [], dict(cursor), False
 

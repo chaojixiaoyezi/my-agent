@@ -312,7 +312,7 @@ class SchedulerTickProgress:
             if not isinstance(repo, SchedulerRepository):
                 return None
             info = repo._tick_history_info()
-            if info is None:
+            if info is None or not info.st_size:  # 还没有一轮结束过，没有可回填的行
                 return ("new",)
             stamp = repo._history_index.planning_stamp(info)
         except (OSError, SchedulerStateError):
