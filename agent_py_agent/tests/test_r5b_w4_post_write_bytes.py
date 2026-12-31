@@ -5,6 +5,7 @@ import builtins
 import io
 import os
 from collections import Counter
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -57,13 +58,17 @@ class _CountedRaw(io.RawIOBase):
 
 
 def _measure_reads(monkeypatch, *paths):
-    measured = {path.resolve() for path in paths}
+    measured = {path.resolve(): path.stat() for path in paths}
     meter = Counter()
     original = io.open
 
     def counted_open(file, mode="r", buffering=-1, encoding=None, errors=None,
                      newline=None, closefd=True, opener=None):
-        path = Path(file).resolve() if isinstance(file, (str, os.PathLike)) else None
+        if isinstance(file, int) and mode.startswith("r") and "+" not in mode:
+            opened = os.fstat(file)
+            path = next((p for p, s in measured.items() if os.path.samestat(s, opened)), None)
+        else:
+            path = Path(file).resolve() if isinstance(file, (str, os.PathLike)) else None
         if path not in measured or not mode.startswith("r") or "+" in mode:
             return original(file, mode, buffering, encoding, errors, newline, closefd, opener)
         raw = _CountedRaw(original(file, "rb", buffering=0, closefd=closefd, opener=opener), meter, path)
@@ -192,19 +197,22 @@ def test_small_text_growth_after_stat_still_bounds_actual_reads_and_reports_part
     script = tmp_path / "change.js"
     script.write_text("console.log(1);")
     meter = _measure_reads(monkeypatch, script)
-    original = Path.open
+    open_checked = static_site_check.open_user_binary
     grew = []
 
-    def grow_before_read(path, mode="r", *args, **kwargs):
-        if path == script and mode == "rb" and not grew:
-            grew.append(True)
-            with original(script, "ab") as stream:
-                stream.write(b" " * SMALL_TEXT_LIMIT)
-        return original(path, mode, *args, **kwargs)
+    @contextmanager
+    def grow_before_read(path, *, buffering, max_bytes):
+        with open_checked(path, buffering=buffering, max_bytes=max_bytes) as source:
+            if path == script and not grew:
+                grew.append(True)
+                with script.open("ab") as writer:
+                    writer.write(b" " * SMALL_TEXT_LIMIT)
+            yield source
 
-    monkeypatch.setattr(Path, "open", grow_before_read)
+    monkeypatch.setattr(static_site_check, "open_user_binary", grow_before_read)
     result = static_site_check.StaticSiteCheckResult(str(tmp_path))
     assert static_site_check.small_text(script, scan_result=result) is None
+    assert grew == [True]
     assert result.scan_incomplete is True
     assert result.warnings == ["STATIC_SITE_SCAN_INCOMPLETE"]
     assert meter[script] == SMALL_TEXT_LIMIT + 1
