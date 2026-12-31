@@ -100,10 +100,10 @@ def test_snapshot_cache_hits_and_returns_isolated_copies(
     read_calls = 0
     orig_read = thread_persona_mod._read_snapshot
 
-    def counting_read(path: Path, *, log_invalid: bool = True):
+    def counting_read(path: Path, *, log_invalid: bool = True, observed=None):
         nonlocal read_calls
         read_calls += 1
-        return orig_read(path, log_invalid=log_invalid)
+        return orig_read(path, log_invalid=log_invalid, observed=observed)
 
     monkeypatch.setattr(thread_persona_mod, "_read_snapshot", counting_read)
     monkeypatch.setattr(thread_persona_mod, "cache_entry_trustworthy", lambda _ns: True)
