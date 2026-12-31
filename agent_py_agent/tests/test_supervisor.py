@@ -627,12 +627,15 @@ def test_incident_start_wait_suppresses_transient_unconfirmed(incident_gateway, 
 
 
 # LLM: 心跳和身份走真实读口，只替换时间；升级后第一次启动要先转旧数据，几分钟内只有“还在启动”的心跳。
-# 函数用途: 还在转就一直等、也不计入不健康；心跳旧了或者写心跳的进程没了，照旧处理。
-@pytest.mark.parametrize("age,alive,counted", [(5, True, 0), (121, True, 1), (5, False, 1)])
-def test_a_gateway_still_converting_older_data_is_waited_for_and_not_restarted(incident_gateway, monkeypatch, age, alive, counted):
-    case, checks = incident_gateway, []
+# 函数用途: 还在干活（用过的 CPU 在涨）就一直等、也不计入不健康；120 秒没有进展、心跳旧了或者写心跳的进程没了，都不再等。
+@pytest.mark.parametrize("age,alive,moving,counted", [(5, True, True, 0), (5, True, False, 0), (121, True, True, 1), (5, False, True, 1)])
+def test_a_gateway_still_converting_older_data_is_waited_for_and_not_restarted(
+        incident_gateway, monkeypatch, age, alive, moving, counted):
+    case, checks, now = incident_gateway, [], [0.0]
     identity = case.identity if alive else {**case.identity, "start_time": "gone"}
     monkeypatch.setattr(sv.time, "time", lambda: 2000.0)
+    module_clock(monkeypatch, sv, monotonic=lambda: now[0], time=lambda: 2000.0,
+                 sleep=lambda _: now.__setitem__(0, now[0] + 50))
     case.paths.heartbeat.write_text(json.dumps(
         {"status": "starting", "pid": 12345, "process_identity": identity, "updated_at": 2000.0 - age}), encoding="utf-8")
     monkeypatch.setattr(case.supervisor, "_check_adapter_health", lambda: True)
@@ -642,14 +645,14 @@ def test_a_gateway_still_converting_older_data_is_waited_for_and_not_restarted(i
 
     def healthy(**_kwargs):
         checks.append(1)
+        if moving and case.supervisor._starting:
+            case.supervisor._starting = {**case.supervisor._starting, "cpu_seconds": float(len(checks))}
         return len(checks) == 6
 
-    clock = iter([0, *range(100, 900, 50)])
     monkeypatch.setattr(case.supervisor, "_is_gateway_healthy", healthy)
     monkeypatch.setattr(sv, "complete_gateway_start", lambda *a: 12345)
-    module_clock(monkeypatch, sv, monotonic=lambda: next(clock), sleep=lambda _: None, time=lambda: 2000.0)
     ready = sv._wait_for_gateway_start(case.supervisor, SimpleNamespace(pid=12345, poll=lambda: None))
-    assert ready == (12345 if counted == 0 else None)
+    assert (ready, now[0]) == ((12345, 250.0) if counted == 0 and moving else (None, 150.0))
 
 
 # LLM: 超时最终做一次非静音原健康核验，不抹掉结构化拒绝原因。
