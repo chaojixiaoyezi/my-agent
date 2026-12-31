@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -129,10 +130,22 @@ def test_the_records_of_one_turn_are_written_and_read_back_together(tmp_path, mo
               replace(_demo_raw_event(), event_id="next-day", created_at="2026-05-01T00:00:01+00:00")]
     opened, real_open = [], Path.open
     monkeypatch.setattr(Path, "open", lambda self, *a, **k: (opened.append(self.name), real_open(self, *a, **k))[1])
+    read_fds, real_fdopen = [], os.fdopen
+
+    def count_fdopen(fd, mode="r", *args, **kwargs):
+        if mode == "rb":
+            read_fds.append(os.fstat(fd))
+        return real_fdopen(fd, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", count_fdopen)
 
     paths = archive_storage.append_raw_events(tmp_path, events)
 
     assert [path.name for path in paths] == ["2026-04-30.jsonl", "2026-05-01.jsonl"]
+    # 追加后的回读复用写入句柄；两天都只读一次，随后断言的读也照旧计入。
+    for path in paths:
+        opened.extend(path.name for info in read_fds if os.path.samestat(info, path.stat()))
+        assert opened.count(path.name) == 1
     assert [json.loads(line)["event_id"] for path in paths for line in path.read_text(encoding="utf-8").splitlines()] == [
         "turn-user", "turn-agent", "next-day"]
     assert [name for name in opened if name == "2026-04-30.jsonl"].count("2026-04-30.jsonl") == 2, "回读一次，断言自己读一次"

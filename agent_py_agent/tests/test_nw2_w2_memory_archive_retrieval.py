@@ -52,6 +52,7 @@ from agent_py_agent.agent.owner_wake_discovery import (
     _memory_read_index_pending,
     curator_work_is_due,
 )
+from agent_py_agent.agent.retrieval import text_vector_cache, vector_store
 from agent_py_agent.agent.retrieval.text_vector_cache import TextVectorCache
 from agent_py_agent.agent.retrieval.vector_store import VectorIdentityError, VectorStore
 
@@ -386,21 +387,24 @@ def test_nw09_tail_read_failure_raises_without_full_read_fallback(
     # 尾窗打开遇 OSError 时直接失败，绝不回落全量读取。
     sample = {"event_id": "evt-io"}
     target.write_text(json.dumps(sample, sort_keys=True) + "\n", encoding="utf-8")
-    real_open = Path.open
+    real_open = archive_storage.open_private_regular
+    failures = []
 
-    def _failing_rb(self: Path, mode: str = "r", *args, **kwargs):
-        if self == target and "b" in mode:
+    def _failing_rb(path: Path, flags: int = os.O_RDONLY):
+        if path == target and flags == os.O_RDONLY:
+            failures.append(path)
             raise OSError("simulated readback open error")
-        return real_open(self, mode, *args, **kwargs)
+        return real_open(path, flags)
 
-    monkeypatch.setattr(Path, "open", _failing_rb)
+    monkeypatch.setattr(archive_storage, "open_private_regular", _failing_rb)
     assert _read_tail_jsonl_text(target, min_bytes=4096) is None
     with pytest.raises(MemoryArchiveError, match="readback failed"):
         _verify_records_exist(target, [sample], key="event_id")
+    assert failures == [target, target]
 
     # 与同锁交互验证：locked_json_path 内连续写+回读期间，真实锁串行保护。
     with locked_json_path(target):
-        monkeypatch.setattr(Path, "open", real_open)
+        monkeypatch.setattr(archive_storage, "open_private_regular", real_open)
         _verify_records_exist(target, [sample], key="event_id")
 
 
@@ -456,16 +460,16 @@ def test_nw10_text_vector_cache_caches_corrupt_stamp_and_retries_only_on_oserror
     cache_path.write_text(healthy_doc + "\n", encoding="utf-8")
     fail_io = True
     failed_reads = 0
-    orig_read_text = Path.read_text
+    orig_read_text = text_vector_cache.read_private_text
 
-    def _flaky_read_text(self: Path, *args, **kwargs):
+    def _flaky_read_text(path: Path):
         nonlocal failed_reads
-        if self == cache_path and fail_io:
+        if path == cache_path and fail_io:
             failed_reads += 1
             raise OSError("simulated transient cache read error")
-        return orig_read_text(self, *args, **kwargs)
+        return orig_read_text(path)
 
-    monkeypatch.setattr(Path, "read_text", _flaky_read_text)
+    monkeypatch.setattr(text_vector_cache, "read_private_text", _flaky_read_text)
     assert cache.get(["k1"]) == {}
     assert failed_reads == 1 and isinstance(cache.last_read_error, OSError)
     assert cache._read_stamp is None
@@ -517,20 +521,23 @@ def test_nw10_vector_store_corrupt_snapshot_caches_stamp_and_recovers(
     # 瞬态 OSError 将 _stamp 置空；再次调用时必须重试并在恢复后读出最新内容。
     reload_calls = 0
     fail_io = True
-    orig_open = Path.open
+    orig_open = vector_store.open_private_regular
+    failed_opens = []
 
-    def _flaky_open(self: Path, mode: str = "r", *args, **kwargs):
-        if self == store_path and "b" in mode and fail_io:
+    def _flaky_open(path: Path, flags: int = os.O_RDONLY):
+        if path == store_path and flags == os.O_RDONLY and fail_io:
+            failed_opens.append(path)
             raise OSError("simulated transient store open error")
-        return orig_open(self, mode, *args, **kwargs)
+        return orig_open(path, flags)
 
-    monkeypatch.setattr(Path, "open", _flaky_open)
+    monkeypatch.setattr(vector_store, "open_private_regular", _flaky_open)
     store._stamp = None
     assert store.summary()["vector_count"] is None
     assert store._stamp is None
     assert reload_calls == 1
     assert store.identity_status() == (False, "VECTOR_STORE_UNREADABLE")
     assert reload_calls == 2
+    assert failed_opens == [store_path, store_path]
 
     fail_io = False
     assert store.summary()["vector_count"] == 1
