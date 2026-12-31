@@ -314,9 +314,11 @@ def _load_scoped_history(agent, store, thread, decision, scope, scoped_thread) -
         thread_id=thread.thread_id, scope=decision, thread=projected_thread,
         token_budget=int(getattr(source.policy, "trigger_tokens", 0) or 0), compact_context=application,
     )
+    seed = project_background_history_seed(agent, prepared, source.messages, scope_applied=True)
+    # 压缩只收种子选中的行：系统提示、没送达的审计留在来源里就和主前缀对不上，压缩被拒，整个会话的后台跟着停住。
     return BackgroundHistorySeedResult(
-        "ready", seed=project_background_history_seed(agent, prepared, source.messages, scope_applied=True),
-        projection=prepared, compact_context=application, compact_source=source,
+        "ready", seed=seed, projection=prepared, compact_context=application,
+        compact_source=replace(source, messages=seed.source.rows),
     )
 
 

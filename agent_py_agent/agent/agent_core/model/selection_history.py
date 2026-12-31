@@ -56,7 +56,7 @@ def _restore_portable_context(agent: object, params: object, thread: object):
     context = source.compact_context
     if previous.scope.kind != "turn":
         seed = replace(seed, compact_summary=context.view.summary, compact_generation=context.view.generation,
-                       source=replace(seed.source, rows=source.messages))
+                       source=seed.source.with_rows(source.messages))
     params = replace(params, compact_context=context, conversation_history_seed=seed)
     params = replace(params, tool_ir_history=_restore_tool_history(agent, params))
     from ..runtime.loop_support import _native_provider_history_messages

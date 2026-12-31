@@ -95,14 +95,15 @@ class BackgroundLaneRetry:
 
     # LLM: 分类顺序固定：先判等模型配置（ModelNotConfiguredError 也命中环境级判定，必须先走这条），再判环境级故障或额度用完，
     #   其余从 delay 起连续翻倍冷却并封顶；远端 400/413 这类请求问题、临时断线都不是环境故障。环境暂停打一行日志。
+    #   may_wait_for_user=False：会话里没有人能说话，或者布置着定时任务，等用户说话等于让它们停掉，改按普通冷却再试。
     # 函数用途: 失败后记住这条车道要等配置、等环境恢复，还是等一段冷却时间。
     def failed(self, owner: str, thread_id: str, exc: Exception, *, delay: float,
                wait_for_inbound_marker: str | None = None, headless: bool = False,
-               compact_fingerprint: str | None = None) -> None:
+               compact_fingerprint: str | None = None, may_wait_for_user: bool = True) -> None:
         key = (owner, thread_id)
         with self._lock:
             previous = self._failures.get(key)
-            row = _next_failure(previous, exc, delay, headless=headless)
+            row = _next_failure(previous, exc, delay, headless=headless, may_wait_for_user=may_wait_for_user)
             if isinstance(exc, BackgroundCompactPreflightDeferred):
                 same = previous is not None and previous.compact_fingerprint == compact_fingerprint
                 failures = previous.compact_capacity_failures if same else 0
@@ -135,10 +136,13 @@ class BackgroundLaneRetry:
                 )
             else:
                 logging.getLogger(__name__).warning(
-                    "BACKGROUND_LANE_WAITING_FOR_USER_INPUT owner=%s thread_id=%s error_type=%s",
-                    owner, thread_id, type(exc).__name__,
+                    "BACKGROUND_LANE_WAITING_FOR_USER_INPUT owner=%s thread_id=%s error_type=%s error_code=%s",
+                    owner, thread_id, type(exc).__name__, exc.error_code,
                     extra={"failure_class": "waiting_for_user_input"},
                 )
+        if _waits_for_user(exc) and not may_wait_for_user:
+            _log_lane_event("schedule_lane_retry", key, {"error_type": type(exc).__name__, "error_code": exc.error_code,
+                "wait_count": row.wait_count, "next_check_at": row.retry_at})
         if row.scheduler_store_exhausted and previous is not None and not previous.scheduler_store_exhausted:
             _log_lane_event("scheduler_store_backoff_exhausted", key, {
                 "error_type": type(exc).__name__, "short_attempts": previous.wait_count,
@@ -354,6 +358,17 @@ def _store_retry(previous: _LaneFailure | None, now: float, delay: float) -> _La
     return _LaneFailure(now + interval, False, wait_count=count, scheduler_store_since=since)
 
 
+# 压缩包装的额度错误仍由原环境探测/模型指纹恢复，不能强制等待新消息。
+# 函数用途: 判断这次失败照常要停下来等用户说话。
+def _waits_for_user(exc: Exception) -> bool:
+    return (
+        isinstance(exc, (RuntimeRecoveryRequiredError, ConversationCompactError))
+        and not isinstance(exc, BackgroundCompactPreflightDeferred)
+        and not is_provider_quota_failure(exc)
+        and not is_compact_transient_provider_failure(exc)
+    )
+
+
 # LLM: 调用方持锁；只按异常类型和结构化状态码分类，顺序见 BackgroundLaneRetry.failed。额度用完（3a 2026-09-29 裁定）在这里
 #   显式并入环境暂停：重试同一额度不会恢复，换模型或额度重置后由指纹或探测放行；is_provider_environment_fault 本身不含额度
 #   （毒丸也用它，额度在毒丸那边按瞬时类不计数）。额度用完只读会话层唯一判定 compact_guard.is_provider_quota_failure，
@@ -367,6 +382,7 @@ def _next_failure(
     delay: float,
     *,
     headless: bool = False,
+    may_wait_for_user: bool = True,
 ) -> _LaneFailure:
     now = time.monotonic()
     # 档案停用只等配置恢复，自动后台车道也不消耗连续失败次数。
@@ -399,13 +415,7 @@ def _next_failure(
             interval = min(previous.probe_interval * 2, LANE_ENVIRONMENT_PROBE_MAX_SECONDS)
         return _LaneFailure(now + interval, False, waiting_for_environment=True, probe_interval=interval, wait_count=attempt)
 
-    # 压缩包装的额度错误仍由原环境探测/模型指纹恢复，不能强制等待新消息。
-    if (
-        isinstance(exc, (RuntimeRecoveryRequiredError, ConversationCompactError))
-        and not isinstance(exc, BackgroundCompactPreflightDeferred)
-        and not is_provider_quota_failure(exc)
-        and not is_compact_transient_provider_failure(exc)
-    ):
+    if may_wait_for_user and _waits_for_user(exc):
         return _LaneFailure(0.0, False, waiting_for_user_input=True)
     if isinstance(exc, OwnerQuotaUnavailable):
         count = previous.wait_count + 1 if previous is not None and previous.waiting_for_storage else 1

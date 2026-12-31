@@ -5791,6 +5791,25 @@ def _thread_inbound_marker(scheduler, thread_id: str) -> str | None:
         return None
 
 
+# LLM: 只在压缩失败或结果待核实时问一次，不进热路径。执行线程（execution_threads 建的 work_ 会话）没有人能在里面说话；别的会话看有没有
+#   还开着的定时任务布置在里面。清单读不出来时按有处理：多试一次没有坏处，停住却没人知道。
+# 函数用途: 判断这个会话出错后能不能停下来等用户说话。
+def _lane_may_wait_for_user(scheduler, thread_id: str) -> bool:
+    from ..agent.scheduler.repository import SchedulerRepositoryError, scheduler_job_thread_ids
+
+    if thread_id.startswith("work_"):
+        return False
+    service = getattr(scheduler, "scheduler_service", None)  # absent: 没有接定时服务的宿主没有定时任务
+    if service is None:
+        return True
+    try:
+        jobs, unreadable = service.repository.list_jobs()
+    except (SchedulerRepositoryError, OSError):  # keep: 清单一时读不出不是没有任务，照有任务处理
+        return False
+    return not unreadable and not any(
+        job["status"] == "active" and thread_id in scheduler_job_thread_ids(job) for job in jobs)
+
+
 def _background_thread_deleted(scheduler, thread_id: str) -> bool:
     """只把规范线程记录确实缺失视为删除，损坏、权限错误和未发布继任线程仍走原诊断。记录在这个人的库里时问库，磁盘上本来就没有它。"""
     from ..agent.user_space import kept_files
@@ -6302,7 +6321,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
     # 函数用途: 记录精确失败车道和恢复条件，环境级故障按车道暂停，普通错误从 BACKGROUND_MAIN_ERROR_BACKOFF_SECONDS 起连续翻倍冷却并封顶。
     def _record_thread_failure(self, label: str, thread_id: str, exc: Exception, *,
                                wait_for_inbound_marker: str | None = None,
-                               compact_retry_fingerprint: str | None = None) -> None:
+                               compact_retry_fingerprint: str | None = None, scheduler=None) -> None:
         import inspect
 
         from ..agent.conversation.compact_guard import ConversationCompactError
@@ -6316,6 +6335,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             kwargs["headless"] = is_headless
         if "compact_fingerprint" in sig.parameters:
             kwargs["compact_fingerprint"] = compact_retry_fingerprint
+        if (scheduler is not None and isinstance(exc, (RuntimeRecoveryRequiredError, ConversationCompactError))
+                and not _lane_may_wait_for_user(scheduler, thread_id)):
+            kwargs["may_wait_for_user"] = False
         self._lane_retry.failed(label, thread_id, exc, **kwargs)
 
         if isinstance(exc, (
@@ -6621,7 +6643,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             compact_key = (_thread_compact_retry_fingerprint(scheduler, thread_id)
                 if isinstance(exc, BackgroundCompactPreflightDeferred) else None)
             self._record_thread_failure(label, thread_id, exc, wait_for_inbound_marker=inbound_marker,
-                compact_retry_fingerprint=compact_key)
+                compact_retry_fingerprint=compact_key, scheduler=scheduler)
             return []
 
 

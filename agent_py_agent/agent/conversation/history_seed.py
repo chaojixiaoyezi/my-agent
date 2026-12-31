@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .message_replay import (
@@ -71,11 +71,18 @@ class ConversationHistorySource:
     projected_at: float = 0.0
     # LLM: 宿主原 messages 规则是否保留正文为空的行（后台原实现保留，Gateway/child 过滤）；只影响文本解析。
     keep_empty_text: bool = False
+    # 宿主原来的选行规则；rows 已按它选过，只在换了一批原始行时再用。
+    select: Callable[[Any], bool] | None = field(default=None, compare=False, repr=False)
 
     # LLM: 每次调用都返回新的只读投影视图，不缓存。
     # 函数用途: 取得按原规则、按冻结时刻投影后的历史行序列。
     def projected_rows(self) -> ProjectedHistoryRows:
         return ProjectedHistoryRows(self.rows, self.project_row, self.projected_at)
+
+    # LLM: 重取的原始行仍按宿主同一条规则选，否则模型不该看到的行会混进来，也和压缩来源对不上。
+    # 函数用途: 换上重新读出的原始行，投影规则和冻结时刻不变。
+    def with_rows(self, rows: Sequence[Any]) -> ConversationHistorySource:
+        return replace(self, rows=rows if self.select is None else filtered_message_rows(rows, self.select))
 
 
 # LLM: select 只能是宿主原有的单行选择规则；地址视图去掉准备期的取消回调，重放取消由运行时自己的边界负责。
@@ -95,7 +102,7 @@ def freeze_history_source(
         selected = replace(selected, interrupt_check=None)
     elif not isinstance(selected, tuple):
         selected = tuple(selected)
-    return ConversationHistorySource(selected, project_row, time.time(), keep_empty_text)
+    return ConversationHistorySource(selected, project_row, time.time(), keep_empty_text, select)
 
 
 # LLM: 与原具体种子的 messages 字段同规则：只保留 user/assistant 投影行，按宿主原规则决定是否保留空正文，保持原顺序。
