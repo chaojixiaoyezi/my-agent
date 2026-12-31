@@ -1065,7 +1065,7 @@ class WorkspacePass:
             self.cycle_generation = 0
         now = datetime.now(timezone.utc)
         candidates = []
-        unbound = None
+        unbound = []
         due_paths = set()
         for path in self.plan.order(paths):
             if self.catchup_idle is not None and not self.catchup_idle():
@@ -1107,7 +1107,7 @@ class WorkspacePass:
                                 due_paths.add(path)
                 # 包含离开只读上下文时的代际复核；失败的库不能被选中。
                 if raw is None and self.catchup_idle is None:
-                    unbound = unbound or path
+                    unbound.append(path)
                     continue
                 if projection is not records._ProjectionState.VERIFIABLE:
                     self.projection_waits[path] = _PENDING
@@ -1126,14 +1126,14 @@ class WorkspacePass:
                     health_metrics.MAINTENANCE.record_receipt("local_store_long_body",
                                                              deferred_reason="LS_BODY_STORE_NOT_PRIVATE")
                 self._reject(path, _activation_error(exc, "inspect"), readable=readable)
-        if unbound is not None:
+        if unbound:
             # 切换只管以后新写的短正文，一个旧文件也不删，所以不等索引和引用清点；全户的降级门上面已逐库看过。
             policy, error = _load_policy(owner_retention_view(root).owner_retention_json)
             if error is not None:
                 return error.error_code
             if policy.legal_hold:
                 return "legal_hold"
-            self.selected, self.bind_only = unbound, True
+            self.selected, self.bind_only, self.more = unbound[0], True, len(unbound) > 1
             return "ready"
         # 不让已完成的兄弟库反复借用引用片；真正有工作时仍须先取得完整的整户保护。
         if not candidates or (self.projection_waits and all(
@@ -1290,9 +1290,9 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
         if bound["state"] != "active":
             return deferred(bound["reason"])
         if work.bind_only:
-            # 同一个人可能还有别的库没切换，下一拍看过全部的库才能说“已激活”。
+            # 同一个人还有别的库没切换时，不能说“已激活”。
             work.plan.held.pop(work.selected, None)
-            return result("RETIRE_BUDGET_EXHAUSTED")
+            return result("RETIRE_BUDGET_EXHAUSTED" if work.more else "more")
         # 热来源要求重核时，None 表示本片进通道后领独立新令牌；跨片仍交还共享批续进。
         store._short_body_write_ticket.pin_batch = None if work.plan.fresh_pins else work.batch
         store._short_body_write_ticket.deadline_s = deadline_s

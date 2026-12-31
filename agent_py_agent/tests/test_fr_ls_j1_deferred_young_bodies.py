@@ -74,7 +74,8 @@ def _tick(env, *, generation=0):
         return work.reason, None
     result = bodies.activate_stores(env.root, ready=True, proof_for=None, deadline_s=float("inf"), work=work)
     code = result[bodies.state.LOCAL_STORE_SHORT_BODY.name][0].state
-    assert code in {"imported", "more", "references_pending", "yielded"}, code
+    # 还有别的库没切换时，“只切换”的那一拍说本拍到此为止。
+    assert code in {"imported", "more", "references_pending", "yielded", "RETIRE_BUDGET_EXHAUSTED"}, code
     return code, work.selected
 
 

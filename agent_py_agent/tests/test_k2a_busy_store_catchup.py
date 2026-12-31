@@ -150,7 +150,7 @@ def test_unbound_workspace_cannot_borrow_a_siblings_ticket(tmp_path, monkeypatch
     assert work.check(env.root) == _PENDING and work.catchup is None
     assert len(_dirty(env.store)) == 129 and _cursor(env.store) is None
     # 普通拍先给它自己切换，这一拍不补账。
-    assert _tick(env) == "RETIRE_BUDGET_EXHAUSTED"
+    assert _tick(env) == "more"
     assert len(_dirty(env.store)) == 129 and _cursor(env.store)["epoch"]
 
 
