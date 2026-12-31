@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2235,
+  "count": 2236,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15762,6 +15762,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "外置短正文的最短保留期始终是七天，独立于任务复查频率。"
+    },
+    {
+      "name": "_PIN_SCAN_SECONDS",
+      "file": "agent_py_agent/agent/user_space/local_store_short_body.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 一户一次最多连着清点引用的秒数；75 万个文件的账号约 6000 片、每片 0.045 秒，每分钟一次要 4 到 5 小时"
     },
     {
       "name": "_RECHECK_SECONDS",

@@ -208,10 +208,10 @@ def test_header_retry_preserves_completed_round_and_paces_discovery(ctx, monkeyp
         def spend_slice(*args, **kwargs):
             nonlocal spent
             if ctx.now == start + 185 and not spent:
-                # 第二次读头已成功。只令甲刚领到的引用片到期，仍由实际核验和调度决定是否续办。
+                # 第二次读头已成功。只令甲刚领到的引用片到期，这一户本次可连着清点的时间也同时用完，仍由实际核验和调度决定是否续办。
                 budget = kwargs["scan_budget"]
                 assert not budget.exhausted()
-                spent = retention_scan_budget.RETENTION_SCAN_SLICE_MS / 1000
+                spent = cycle.bodies._PIN_SCAN_SECONDS
                 assert budget.exhausted()
             return pins(*args, **kwargs)
 
@@ -303,7 +303,7 @@ def test_header_retry_preserves_completed_round_and_paces_discovery(ctx, monkeyp
             assert ledger[183] == ledger[186] == cleared, trace
             assert ledger["notify"] == ledger[184] == notified, trace
             if case == "slice_due":
-                assert spent and ledger[185] == ((1,), "references_pending", "references_pending", None, 1), trace
+                assert spent and ledger[185] == ((1,), "references_pending", "references_pending", None, None), trace
                 expected_visits.append(186)
             else:
                 assert ledger[185] == cleared, trace

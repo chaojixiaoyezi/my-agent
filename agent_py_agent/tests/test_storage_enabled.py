@@ -5,6 +5,7 @@ import os
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -153,7 +154,9 @@ def test_downgrade_gates_owner_and_recovers(home):
 def test_incomplete_reference_view_keeps_body(home, monkeypatch):
     root = home / "owners" / MAIN
     _, path, _ = _store(root, "one")
-    monkeypatch.setattr(bodies, "current_retention_pins", lambda *a, **kw: (None, False))
+    # 另一条线程正在清点同一户：这一拍拿不到完整清单。
+    busy = SimpleNamespace(deferred_reason="pin_lock_busy")
+    monkeypatch.setattr(bodies, "current_retention_pins", lambda *a, **kw: (busy, False))
     activation.Activation(home).tick()
     assert path.exists() and not state.domain_moved_exact(root, SHORT)
     assert control.ENABLED[1].eligible(root) is False
@@ -194,8 +197,6 @@ def test_original_intent_resumes_after_yield_without_new_authority(home, monkeyp
 
 
 def test_status_owner_scope_and_gateway_maintenance(home):
-    from types import SimpleNamespace
-
     from agent_py_agent.agent.conversation.control_commands import (
         ConversationTaskStatus,
         render_conversation_task_status,

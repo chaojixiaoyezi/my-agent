@@ -54,6 +54,8 @@ from .storage_migration import idle_foreground_window
 _LOG = logging.getLogger(__name__)
 _RETRY = "LOCAL_STORE_ACTIVATION_RETRY"
 _HELD = "LOCAL_STORE_ACTIVATION_HELD"
+# measured: 一户一次最多连着清点引用的秒数；75 万个文件的账号约 6000 片、每片 0.045 秒，每分钟一次要 4 到 5 小时
+_PIN_SCAN_SECONDS = 1.0
 _STORE_ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError, IndexError, OverflowError, AttributeError)
 # 只退经核验能由完整预览接管的检索副本。不是派生 TTL 白名单，也不删除权威记录。
 _PREVIEW_SOURCES = frozenset({"conversation_message", "daily_event", "memory"})
@@ -1030,6 +1032,7 @@ class WorkspacePass:
         return "imported"
 
     def check(self, root):
+        from ..conversation.background_shutdown import check_maintenance_admission
         from ..io.readonly_sqlite import (
             ProjectionPermissionRepairRequired,
             readonly_sqlite_connection,
@@ -1123,9 +1126,15 @@ class WorkspacePass:
         view, errors = owner_retention_view(root), []
         # 退避到期时只在该拍独立复核一次，避免热批快扫反复推迟绑定；未完下拍共享续验。
         due = self.plan.held and self.plan.visit == self.plan.recheck_at
-        pins, complete = current_retention_pins(view, (), errors, now=now,
-                                                scan_budget=RetentionScanBudget.default(),
-                                                batch=object() if due else self.batch)
+        batch, idle = object() if due else self.batch, self.catchup_idle or idle_foreground_window()
+        until = monotonic() + _PIN_SCAN_SECONDS
+        while True:
+            pins, complete = current_retention_pins(view, (), errors, now=now,
+                                                    scan_budget=RetentionScanBudget.default(), batch=batch)
+            # 一户的引用要分很多小片才清点完。没人在说话时连着做几片；一拍只走一片的话，大账号要好几天。
+            if complete or errors or pins.deferred_reason or idle is None or not idle() or monotonic() >= until:
+                break
+            check_maintenance_admission()
         if not complete or errors or not pins.complete:
             if errors:
                 return errors[0].error_code

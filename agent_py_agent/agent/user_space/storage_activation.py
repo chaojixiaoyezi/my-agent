@@ -33,7 +33,8 @@ _STORAGE_ACTIVATION_RETRY_SECONDS = 3600
 # 已结束的用户发现轮次之间的间隔，重启不从头计时。
 _STORAGE_ACTIVATION_REPASS_SECONDS = 24 * 3600
 # 续片有独立进度合同；其余瞬态码共享一户的短重试预算，不能靠轮换原因重新取满。
-_PROGRESS = frozenset({"more", "yielded", "RETIRE_BUDGET_EXHAUSTED"})
+# 引用清点每拍都往前走，也算续片：按失败翻倍等待的话，几千片永远做不完。
+_PROGRESS = frozenset({"more", "yielded", "RETIRE_BUDGET_EXHAUSTED", "references_pending"})
 # 同户无进展时，最多连续安排几次立即重试。
 _IMMEDIATE_RETRY_COUNT = 3
 # 用尽立即重试后首次等待的秒数；此后翻倍，以上述失败用户的首次等待时间封顶。
@@ -788,6 +789,7 @@ class Activation:
     # 函数用途: 只登记已返回的结果，不能因控制库坏页重新执行用户域维护。
     def _record_page(self, db, progress, first, results):
         main = self.home / "owners" / _MAIN
+        again = []
         for item in results:
             if not item:
                 continue
@@ -796,14 +798,17 @@ class Activation:
                 db.execute("DELETE FROM queue WHERE owner=? AND rowid=?", (owner, rowid))
             waiting = code is not None and _record(db, owner, code, details, proofs)
             if code is None or not waiting and (code in control.RETRY or code in control.RECHECK):
-                db.execute("""INSERT INTO queue VALUES(?,?) ON CONFLICT(owner)
-                              DO UPDATE SET proofs=excluded.proofs""", (owner, json.dumps(proofs)))
+                again.append((code is not None, owner, json.dumps(proofs)))
             if code is None:
                 progress["reason"] = "RETIRE_BUDGET_EXHAUSTED"
                 continue
             if code != "ready":
                 progress["reason"] = code
             progress["visited"] = progress.get("visited", 0) + 1
+        # 这一拍没轮到的户排在前面，做过一片的排到它们后面；否则大账号每拍都占着队首，别人一直等。
+        for _, owner, proofs in sorted(again, key=lambda row: row[0]):
+            db.execute("""INSERT INTO queue VALUES(?,?) ON CONFLICT(owner)
+                          DO UPDATE SET proofs=excluded.proofs""", (owner, proofs))
         if first:
             item = results[0] if results else None
             if item and item[1] is not None:

@@ -13,6 +13,7 @@ import pytest
 
 from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.common import runtime_process_discovery as fence
+from agent_py_agent.agent.conversation import background_shutdown
 from agent_py_agent.agent.io import readonly_sqlite, sqlite_scope
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.memory_store import candidate_pin_index, generation_manifest
@@ -31,7 +32,9 @@ from agent_py_agent.agent.user_space.home_layout_v2 import owner_retention_view
 from agent_py_agent.agent.user_space.owner_policy_seed_payloads import default_retention_payload
 from agent_py_agent.tests.test_memory_candidates import candidate as build_candidate
 
-_PRELOADED = (readonly_sqlite, sqlite_scope, candidate_pin_index, generation_manifest, health_metrics)
+_PRELOADED = (
+    background_shutdown, readonly_sqlite, sqlite_scope, candidate_pin_index, generation_manifest, health_metrics,
+)
 MAIN = "local/main"
 SHORT = state.LOCAL_STORE_SHORT_BODY
 THREAD_COUNT = 1200

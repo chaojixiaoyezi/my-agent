@@ -1516,8 +1516,9 @@ def gateway_conversation_context(
             parked_task_id=active_user_input_yield_parked_task_id(store, thread, load_task=load_task),
             observer=previous_turn,
         )
-        if inputs.defer_compact and compact_source is not None:
+        if inputs.defer_compact and not force_compact and compact_source is not None:
             # 压缩只收本轮历史选中的行：为这句话让路的定时任务，半截记录要留给它续跑，算进来还会和主前缀对不上，这句话就失败。
+            # 强制压缩另有来源：它要带上本轮已经做完的几行。
             compact_source = replace(compact_source, messages=history_source.rows)
     with _measure_context_prep_step(steps, "artifacts"):
         recent_artifacts = request_history.gateway_recent_artifacts(agent, thread.thread_id, inputs.request_id, load_errors)
