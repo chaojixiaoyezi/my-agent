@@ -41,8 +41,8 @@ def test_pin_readers_keep_only_current_candidate_alive(tmp_path, monkeypatch, co
     home, path = _ledger(tmp_path, 256)
     alive, peak, parsed = [], [], []
     original = candidates._parse_candidate_line
-    def parse(raw):
-        row = original(raw)
+    def parse(raw, *, preserve_raw=True):
+        row = original(raw, preserve_raw=preserve_raw)
         alive.append(weakref.ref(row))
         parsed.append(1)
         count = sum(reference() is not None for reference in alive)
@@ -56,7 +56,7 @@ def test_pin_readers_keep_only_current_candidate_alive(tmp_path, monkeypatch, co
         from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
         projection.budget = RetentionScanBudget(128, 8 * 1024 * 1024, float("inf"))
         try:
-            selected = [row['candidate_id'] for row in projection._candidate_rows(path) if row is not None]
+            selected = [row.candidate_id for row in projection._candidate_rows(path) if row is not None]
             assert len(set(selected)) == 256
         finally:
             projection.close()
