@@ -38,20 +38,21 @@ def test_registry_refuses_unbound_alias_and_accepts_moved_file(home, tmp_path):
     assert (result.size_bytes, result.sha256) == (8, hashlib.sha256(b"verified").hexdigest())
 
 
-def test_registry_checks_the_opened_source(home):
+def test_registry_accepts_a_file_with_a_second_name(home):
     path = home / "project/output"
     path.write_bytes(b"test")
     os.link(path, home / "second")
-    with pytest.raises(NoFollowPathError):
-        register_artifact(ArtifactRegistration(workspace_root=path.parent, path=path))
-    assert not registry_path(path.parent).exists()
+    done = register_artifact(ArtifactRegistration(workspace_root=path.parent, path=path))
+    assert (done.size_bytes, done.sha256, done.status) == (4, hashlib.sha256(b"test").hexdigest(), "ready")
 
 
-def test_optional_copy_and_verifier_share_regular_file_rule(home):
+def test_optional_copy_and_verifier_share_regular_file_rule(home, tmp_path):
     path = home / "project/source"
     content = b'{"id": 1}'
-    path.write_bytes(content)
-    os.link(path, home / "second")
+    foreign = tmp_path / "owners/providers/feishu/users/other"
+    foreign.mkdir(parents=True)
+    (foreign / "source").write_bytes(content)
+    path.symlink_to(foreign / "source")
     destination = home / "task/data/pack_verification"
     digest = hashlib.sha256(content).hexdigest()
     assert not originals._store_copy(path, destination, digest)
@@ -61,8 +62,11 @@ def test_optional_copy_and_verifier_share_regular_file_rule(home):
     assert matching._json_document(path) is None
     with pytest.raises(NoFollowPathError):
         pack_verifier_runner._file_sha256(path)
-    (home / "second").unlink()
+    path.unlink()
+    path.write_bytes(content)
+    os.link(path, home / "second")  # 第二个名字不影响验收
     assert originals._store_copy(path, destination, digest)
+    assert matching.file_readable(path, None)
     assert matching.file_state(path).sha256 == digest
     assert matching._json_document(path) == {"id": 1}
     assert pack_verifier_runner._file_sha256(path) == digest

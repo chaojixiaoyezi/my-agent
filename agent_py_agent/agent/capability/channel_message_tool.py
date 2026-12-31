@@ -22,7 +22,7 @@ from ..common.credential_artifact_paths import (
     relative_artifact_path_parts,
     user_artifact_subpath_parts,
 )
-from ..common.nofollow_fs import ManagedFileReadLimitExceeded, NoFollowPathError
+from ..common.nofollow_fs import ManagedFileReadLimitExceeded, NoFollowPathError, open_user_binary
 from ..contracts.owner_access import is_permission_admin
 from ..conversation.channels import (
     URGENT_KINDS,
@@ -1285,11 +1285,7 @@ def _sanitize_or_block_credential_send_attachments(
         ):
             return (), "CREDENTIAL_ECHO_IN_ATTACHMENT"
         try:
-            p = Path(item.path)
-            st = p.stat()
-            if st.st_size > max_verify_bytes:
-                return (), "CREDENTIAL_ATTACHMENT_SIZE_UNVERIFIABLE"
-            with p.open("rb") as fh:
+            with open_user_binary(Path(item.path)) as fh:
                 data = fh.read(max_verify_bytes + 1)
             if len(data) > max_verify_bytes:
                 return (), "CREDENTIAL_ATTACHMENT_SIZE_UNVERIFIABLE"

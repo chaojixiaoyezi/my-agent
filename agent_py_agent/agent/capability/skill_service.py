@@ -22,7 +22,12 @@ from weakref import WeakValueDictionary
 
 from ..common import step_looks
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
-from ..common.nofollow_fs import NoFollowPathError, read_bytes_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    private_directory,
+    read_bytes_beneath,
+    resolve_owner_path,
+)
 from ..contracts.gates.skill_guard import SkillGuardRequest, evaluate_skill_guard_gate
 from ..settings.defaults import owner_agent_slot_count
 from ..user_space.owner_policy import EffectiveOwnerPolicy
@@ -943,16 +948,22 @@ def _discover_root(
         errors.extend(_error(root, Path(note["path"]), note["code"], note["message"]) for note in notes)
         unreadable = next((error for error in errors if error.code == "SKILL_READ_FAILED"), None)
         files = sorted(directory / "SKILL.md" for directory in directories)
+        resolved_root = root.path.resolve(strict=False)
     else:
         if not root.path.is_dir():
             return [], []
-        files = [path for path in sorted(root.path.rglob("SKILL.md")) if _visible_skill_path(root.path, path)
+        try:
+            resolved_root = resolve_owner_path(root.path)
+            found = _private_skill_files(root.path, resolved_root)
+        except OSError as exc:
+            code = "SKILL_PATH_ESCAPE" if isinstance(exc, NoFollowPathError) else "SKILL_READ_FAILED"
+            return [], [_error(root, root.path, code, str(exc))]
+        files = [path for path in found if _visible_skill_path(root.path, path)
                  and not (root.source == "owner" and root.path.name == "skills"
                           and path.relative_to(root.path).parts[0] == "learned")]
         if len(files) > _MAX_SKILLS_PER_ROOT_COUNT:
             errors.append(_error(root, root.path, "SKILL_ROOT_LIMIT", f"skill count exceeds {_MAX_SKILLS_PER_ROOT_COUNT}"))
             files = files[:_MAX_SKILLS_PER_ROOT_COUNT]
-    resolved_root = root.path.resolve(strict=False)
     items: list[SkillManifestItem] = []
     for path in files:
         item, error = _manifest_item(root, resolved_root, path, previous=previous, keyed=keyed, tree_cache=tree_cache)
@@ -963,6 +974,16 @@ def _discover_root(
     if unreadable is not None:
         raise _RootScanIncomplete(unreadable, partial=(tuple(items), tuple(errors)))
     return items, errors
+
+
+# LLM: 私有技能根是命令写得到的：resolved 已核对在本人目录内（目录内的链接照旧可用），从本人目录逐级打开它，只列这个句柄里的
+#   名字，中途被换成别处的链接也列不到别人的目录。没有目录句柄的平台照旧按路径列。
+# 函数用途: 列出一个私有技能根里全部 SKILL.md，不进入链接目录。
+def _private_skill_files(root: Path, resolved: Path) -> list[Path]:
+    with private_directory(resolved) as folder:
+        if folder is None:
+            return sorted(root.rglob("SKILL.md"))
+        return sorted(root / base / "SKILL.md" for base, _dirs, names, _fd in os.fwalk(".", dir_fd=folder) if "SKILL.md" in names)
 
 
 # LLM: 先核路径围栏；仅builtin/shared按全资源stat及来源/分类缓存不可变结果，发布前再核目录避免错键。
@@ -979,8 +1000,8 @@ def _manifest_item(
     try:
         resolved = path.resolve(strict=True)
         resolved.relative_to(resolved_root)
-    except (OSError, ValueError) as exc:
-        return None, _error(root, path, "SKILL_PATH_ESCAPE", str(exc))
+    except (OSError, ValueError):
+        return None, _error(root, path, "SKILL_PATH_ESCAPE", "技能文件不存在，或其中的链接离开了技能目录，未读取")
     if root.source not in {"builtin", "shared"}:
         if keyed is None:
             return _read_manifest_item(root, resolved)
@@ -1285,9 +1306,15 @@ def _dedupe_roots(roots: list[SkillRoot], missing: set[Path] | None = None) -> t
             mode = step_looks.kind(root.path)
         except OSError:  # keep: 看不清的根仍交发现器复核，不能据此跳过或把受管链接当目录。
             mode = stat.S_IFLNK
-        # 末级已经看过，父目录沿用同一步的核对。遇到链接仍完整解析后去重。
-        resolved = (root.path if mode != stat.S_IFLNK and root.path.name not in ("", "..")
-                    and step_looks.step_is_real(root.path.parent, directory=True) else root.path.resolve(strict=False))
+        # 末级已经看过，父目录沿用同一步的核对。遇到链接仍完整解析后去重；链接离开本人目录的保留原路径，由发现器拒绝并说明。
+        if (mode != stat.S_IFLNK and root.path.name not in ("", "..")
+                and step_looks.step_is_real(root.path.parent, directory=True)):
+            resolved = root.path
+        else:
+            try:
+                resolved = resolve_owner_path(root.path)
+            except NoFollowPathError:
+                resolved = Path(os.path.abspath(root.path))
         key = (root.source, str(resolved))
         if key in seen:
             continue

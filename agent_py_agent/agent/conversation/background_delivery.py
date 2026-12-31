@@ -6,7 +6,7 @@ import inspect
 import time
 import weakref
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -20,6 +20,7 @@ from ..common.credential_artifact_paths import (
     relative_artifact_path_parts,
     user_artifact_subpath_parts,
 )
+from ..common.nofollow_fs import open_user_binary
 from ..scheduler.execution import scheduled_local_delivery
 from .background_publication_gate import (
     WITHHELD_TEXT,
@@ -1250,14 +1251,9 @@ def _filter_background_credential_artifacts(
         echo_hit = False
         if raw_path:
             try:
-                p = Path(raw_path)
-                if p.is_file():
-                    size = p.stat().st_size
-                    if size > max_verify_bytes:
-                        withheld.append({"artifact_id": safe_art_id, "reason": "CREDENTIAL_ATTACHMENT_SIZE_UNVERIFIABLE"})
-                        continue
-                    with p.open("rb") as fh:
-                        data = fh.read(max_verify_bytes + 1)
+                # absent: 文件已经不在，没有内容可核对；发送时按缺失处理
+                with suppress(FileNotFoundError), open_user_binary(Path(raw_path)) as fh:
+                    data = fh.read(max_verify_bytes + 1)
                     if len(data) > max_verify_bytes:
                         withheld.append({"artifact_id": safe_art_id, "reason": "CREDENTIAL_ATTACHMENT_SIZE_UNVERIFIABLE"})
                         continue

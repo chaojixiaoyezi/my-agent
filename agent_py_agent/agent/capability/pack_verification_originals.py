@@ -18,6 +18,7 @@ from pathlib import Path
 
 from ..common.nofollow_fs import (
     ensure_private_dir,
+    open_user_binary,
     private_file_parts,
     read_bytes_beneath,
     resolve_owner_path,
@@ -119,10 +120,20 @@ def _copy_bytes(path: Path) -> bytes | None:
         return None
 
 
+# 函数用途: 有界读取用户自己的原件；读不到或太大返回 None。
+def _source_bytes(path: Path) -> bytes | None:
+    try:
+        with open_user_binary(path, max_bytes=MAX_ORIGINAL_COPY_BYTES) as handle:
+            return handle.read(MAX_ORIGINAL_COPY_BYTES + 1)
+    except OSError as exc:  # keep: 读不到原件时只记摘要，校验程序据此报告缺少输入。
+        logging.getLogger(__name__).warning("ORIGINAL_SOURCE_UNREADABLE 已跳过 %s：%s", path, exc)
+        return None
+
+
 # 函数用途: 按内容摘要存一份副本（同内容只存一次）；读写失败或内容和摘要对不上返回 False。
 def _store_copy(source: Path, pack_root: Path, sha256: str) -> bool:
     target = Path(pack_root) / ORIGINAL_COPIES_DIRECTORY / sha256
-    data = _copy_bytes(source)
+    data = _source_bytes(source)
     if data is None or hashlib.sha256(data).hexdigest() != sha256:
         return False
     return _copy_bytes(target) == data or _write_private(target, data)

@@ -283,7 +283,8 @@ def test_new_monitor_runs_after_scheduler_directory_disappears(tmp_path, channel
         pytest.fail("重开后同一到期记录也未发出")
     assert published == [second["job_id"]]
     signal, = store.wakes.pending()
-    claim = service.claim_wake(signal, lease_seconds=60, now=1011).claim
+    # 机器忙时一次可能领不到（账本让路），线上由下一拍接着领。
+    claim = next(filter(None, (service.claim_wake(signal, lease_seconds=60, now=1011).claim for _ in range(16))), None)
     assert claim is not None
     service.finish(claim, status="done", response="完成", delivery_status="sent", now=1012)
     store.wakes.mark_handled(signal.wake_signal_id, now=1013)

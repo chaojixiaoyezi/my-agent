@@ -43,14 +43,14 @@ def test_case_enumeration_uses_the_managed_directory(project):
     assert store._all_cases() == []
 
 
-def test_usage_digest_requires_a_single_regular_file(project):
+def test_usage_digest_accepts_a_second_name_but_no_link(project):
     path = project / "script"
     path.write_bytes(b"content")
     os.link(path, project / "other")
+    (project / "alias").symlink_to(path)
     digest = file_hasher()
-    assert digest(str(path)) == ""
-    (project / "other").unlink()
-    assert digest(str(path)) == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert digest(str(path)) == digest(str(project / "other")) == hashlib.sha256(b"content").hexdigest()
+    assert digest(str(project / "alias")) == digest(str(project)) == ""
 
 
 def test_private_append_requires_a_single_regular_file(project):

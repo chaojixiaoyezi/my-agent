@@ -27,7 +27,12 @@ from ..common.json_io import (
     locked_json_path,
     write_private_text_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    private_file_parts,
+    read_bytes_beneath,
+    unlink_file_beneath,
+)
 from ..common.step_looks import step_real_path
 from ..user_space.directory_paging import directory_page
 from ..user_space.owner_quota import OwnerQuotaAdmission, OwnerQuotaChange, OwnerQuotaLockContention
@@ -487,7 +492,7 @@ class CuratorBatchCommitter:
             if bool(item["existed"]):
                 write_private_text_file_atomic_unlocked(path, before)
             else:
-                path.unlink(missing_ok=True)
+                unlink_file_beneath(*private_file_parts(path), durable=False)
 
     # LLM: 所有恢复写入也先取 owner quota admission，再按规范路径取目标锁，不能倒置。
     # 函数用途: 获取去重后的 owner quota 临界区，接管入口可在竞争时立即退出。

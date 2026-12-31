@@ -344,14 +344,14 @@ def test_failed_snapshot_move_keeps_its_manifest(tmp_path: Path, monkeypatch, co
     sha = '2' * 64
     snapshot, _ = _write_snapshot(home, ('2026-01-01', 'move-fails'), OLD, (sha, '/old-ref'))
     manifest = _write_manifest(home, sha, OLD)
-    original = retention_apply.shutil.move
+    original = retention_apply._move_retention_payload
 
-    def move(source, destination, *args, **kwargs):
+    def move(source, destination):
         if Path(source) == snapshot:
             raise OSError('synthetic snapshot move failure')
-        return original(source, destination, *args, **kwargs)
+        return original(source, destination)
 
-    monkeypatch.setattr(retention_apply.shutil, 'move', move)
+    monkeypatch.setattr(retention_apply, '_move_retention_payload', move)
     applied = service.apply(now=NOW)
 
     assert not applied.scan_partial

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .capability_package_manifest import MAX_CAPABILITY_FILES
-from .common.nofollow_fs import open_private_regular, resolve_owner_path
+from .common.nofollow_fs import open_user_regular, resolve_owner_path
 from .common.strict_json import load_strict_json
 from .plugin_manifest import PluginManifest, PluginPackageError
 
@@ -143,8 +143,7 @@ def read_plugin_package(
 # LLM: 用非阻塞打开再按描述符确认普通文件，避免 FIFO 卡死；读取次数和字节预算不受自报大小影响。
 # 函数用途: 从已经授权的来源取得一份有界字节快照，底层 I/O 异常由公开入口脱敏。
 def _read_source(source: Path, limit: int) -> bytes:
-    descriptor = open_private_regular(source, os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0))
-    with os.fdopen(descriptor, "rb") as stream:
+    with os.fdopen(open_user_regular(source), "rb") as stream:
         metadata = os.fstat(stream.fileno())
         if not stat.S_ISREG(metadata.st_mode):
             raise PluginPackageError("invalid_source", "插件包来源必须是普通文件。")

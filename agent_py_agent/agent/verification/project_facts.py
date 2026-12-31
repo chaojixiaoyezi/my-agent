@@ -247,6 +247,8 @@ def _verify_commands(root: Path) -> list[str]:
 
 
 def _read_small(path: Path) -> str:
+    if not path.is_file():  # 多数项目没有这些可选文件，看一眼就够
+        return ""
     try:
         with open_user_binary(path, max_bytes=_MAX_FACT_FILE_BYTES) as source:
             data = source.read(_MAX_FACT_FILE_BYTES + 1)

@@ -21,37 +21,56 @@ def project(tmp_path, request):
     return folder
 
 
-def test_artifact_payload_has_no_unverified_facts(project):
+@pytest.fixture
+def outside(tmp_path):
+    folder = tmp_path / "owners/providers/feishu/users/other"
+    folder.mkdir(parents=True)
+    return folder
+
+
+def test_artifact_payload_has_no_unverified_facts(project, outside):
     path = project / "sample.json"
-    path.write_text("{}", encoding="utf-8")
-    os.link(path, project / "copy")
+    (outside / "sample.json").write_text("{}", encoding="utf-8")
+    path.symlink_to(outside / "sample.json")
     payload = artifact_ref_payload(path)
     assert not payload.hash and payload.size_bytes == 0
     report = validate_artifact(ArtifactAcceptanceRequest(path, project))
     assert not report.ok and "链接" in report.findings[0].message
-
-
-def test_document_is_read_from_checked_stream(project):
-    path = project / "sample.docx"
-    with ZipFile(path, "w") as doc:
-        doc.writestr("word/document.xml", "<doc/>")
+    # git、uv、pnpm、cp -l 会给普通文件留下第二个名字：照旧能验收。
+    path.unlink()
+    path.write_text("{}", encoding="utf-8")
     os.link(path, project / "copy")
-    assert artifact_openers.open_docx(path).finding is not None
-    (project / "copy").unlink()
+    assert artifact_ref_payload(path).size_bytes == 2
+    assert validate_artifact(ArtifactAcceptanceRequest(path, project)).ok
+
+
+def test_document_is_read_from_checked_stream(project, outside):
+    path, foreign = project / "sample.docx", outside / "sample.docx"
+    for target in (path, foreign):
+        with ZipFile(target, "w") as doc:
+            doc.writestr("word/document.xml", "<doc/>")
+    os.link(path, project / "copy.docx")
     (project / "alias.docx").symlink_to(path)
-    assert artifact_openers.open_docx(project / "alias.docx").finding is None
+    for name in ("sample.docx", "copy.docx", "alias.docx"):
+        assert artifact_openers.open_docx(project / name).finding is None
+    (project / "foreign.docx").symlink_to(foreign)
+    assert artifact_openers.open_docx(project / "foreign.docx").finding is not None
 
 
-def test_site_and_project_metadata_ignore_untrusted_inputs(project):
+def test_site_and_project_metadata_ignore_untrusted_inputs(project, outside):
     page = project / "index.html"
-    page.write_text("{{ item }}", encoding="utf-8")
-    os.link(page, project / "copy")
+    (outside / "index.html").write_text("{{ item }}", encoding="utf-8")
+    page.symlink_to(outside / "index.html")
     assert not static_site_check.small_text(page)
     assert not _is_server_side_template_project(page, project)
     assert not _read_small(page)
-    (project / "copy").unlink()
+    page.unlink()
+    page.write_text("{{ item }}", encoding="utf-8")
+    os.link(page, project / "copy.html")
     (project / "linked.html").symlink_to(page)
-    assert static_site_check.small_text(project / "linked.html") == "{{ item }}"
+    for name in ("index.html", "copy.html", "linked.html"):
+        assert static_site_check.small_text(project / name) == _read_small(project / name) == "{{ item }}"
+    assert _is_server_side_template_project(page, project)
 
 
 def test_refused_report_does_not_reopen_a_reference(project):
@@ -66,20 +85,28 @@ def test_refused_report_does_not_reopen_a_reference(project):
     assert artifact_ref_payload(path).size_bytes == 2
 
 
-def test_unread_local_script_prevents_a_complete_site_check(project):
+def test_unread_local_script_prevents_a_complete_site_check(project, monkeypatch):
     (project / "index.html").write_text('<html><body><script src="app.js"></script></body></html>')
     script = project / "app.js"
     script.write_text("document.getElementById('notfound').value = 'a';")
     check = static_site_check.check_static_site
     options = {"strict_dom_bindings": True}
     assert "getElementById:notfound" in check(options, project).result.missing_dom_id_hits
-    retained = project / "retained.js"
-    os.link(script, retained)
+    os.link(script, project / "retained.js")
+    assert "getElementById:notfound" in check(options, project).result.missing_dom_id_hits
+    opened = static_site_check.open_user_binary
+
+    def refuse_script(path, **kwargs):
+        if path == script:
+            raise PermissionError(path)
+        return opened(path, **kwargs)
+
+    monkeypatch.setattr(static_site_check, "open_user_binary", refuse_script)
     for post_write in (False, True):
         outcome = check({**options, "post_write_check": post_write}, project)
         assert outcome.executed and not outcome.passed and outcome.result.scan_incomplete
         assert outcome.result.scan_coverage["unread_files"] == [str(script)]
-    retained.unlink()
+    monkeypatch.setattr(static_site_check, "open_user_binary", opened)
     assert "getElementById:notfound" in check(options, project).result.missing_dom_id_hits
 
 

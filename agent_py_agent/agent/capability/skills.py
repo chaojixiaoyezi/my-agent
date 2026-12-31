@@ -94,9 +94,9 @@ def parse_skill_file(
 # LLM: 原skill_meta.json是唯一侧元数据权威；不创建目录/锁，严格bool，缺失保留头部值；可只复核当前侧开关。
 # 函数用途: 为Card、快照和运行门读取技能启停状态，避免另建.delivery_meta影子状态。
 def skill_enabled(path: str | Path, meta: dict | None = None) -> bool:
-    from ..common.nofollow_fs import read_bytes_beneath
+    from ..common.nofollow_fs import private_file_parts, read_bytes_beneath
 
-    raw = read_bytes_beneath(Path(path).parent, ('skill_meta.json',), max_bytes=MAX_SKILL_BYTES)
+    raw = read_bytes_beneath(*private_file_parts(Path(path).parent / 'skill_meta.json'), max_bytes=MAX_SKILL_BYTES)
     side = json.loads(raw) if raw is not None else {}
     if not isinstance(side, dict):
         raise ValueError('skill_meta.json必须是对象')
@@ -113,10 +113,12 @@ def _has_frontmatter(text: str) -> bool:
     return any(line.strip() == "---" for line in lines[1:])
 
 
-# LLM: 发现和卡片读取共用字节预算，不创建或执行路径。
+# LLM: 发现和卡片读取共用字节预算，不创建或执行路径。技能目录是命令写得到的：正文取自已核对的句柄，链接离开本人目录即拒绝。
 # 函数用途: 有界读取一个明确技能文件。
 def read_skill_text(path: str | Path) -> str:
-    with Path(path).open("rb") as stream:
+    from ..common.nofollow_fs import open_user_binary
+
+    with open_user_binary(Path(path)) as stream:
         raw = read_at_most(stream, MAX_SKILL_BYTES + 1)
     if len(raw) > MAX_SKILL_BYTES:
         raise ValueError("Skill正文超过安全字节预算")

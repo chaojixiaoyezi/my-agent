@@ -35,6 +35,7 @@ from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
     open_directory_beneath,
+    private_directory,
     read_bytes_beneath,
 )
 from ..common.owner_write_errors import ToolWriteContextUnavailable
@@ -640,22 +641,32 @@ def _clear_scratch(home, action, now, *, allowed_external_roots=(), pin_snapshot
         return replace(action, status="state_changed")
 
 
-# LLM: 只有计划和当前摘要均合法且相等才允许unlink；mtime仍须早于cutoff。
+# LLM: 只有计划和当前摘要均合法且相等才允许unlink；mtime仍须早于cutoff。临时目录是命令写得到的：摘要按路径读，只用来比对；
+#   删除落在先打开的文件夹里，删前再核对名字还是同一个文件、文件夹还在原处。
 # 函数用途: 删除一个通过指纹安全门的过期文件。
 def _delete_file(action: MemoryRetentionAction) -> MemoryRetentionAction:
-    if not action.path.exists():
-        return replace(action, status="missing")
-    segment_day = audit_segment_day(action.path) if action.category == "security_audit" else None
+    from .retention_scan import _file_identity
+
+    path, cutoff = action.path, action.cutoff_timestamp
+    segment_day = audit_segment_day(path) if action.category == "security_audit" else None
     fingerprint = security_audit_segment_fingerprint if segment_day is not None else file_fingerprint
-    if (
-        action.path.is_symlink()
-        or not _fingerprint_matches(action.source_fingerprint, fingerprint(action.path))
-        or action.cutoff_timestamp is None
-        or (segment_day >= datetime.fromtimestamp(action.cutoff_timestamp, tz=timezone.utc).date().isoformat()
-            if segment_day is not None else action.path.stat().st_mtime >= action.cutoff_timestamp)
-    ):
-        return replace(action, status="state_changed")
-    action.path.unlink()
+    try:
+        with private_directory(path.parent) as folder:
+            name = path if folder is None else path.name
+            before = os.stat(name, dir_fd=folder, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or not _fingerprint_matches(action.source_fingerprint, fingerprint(path))
+                or cutoff is None
+                or (segment_day >= datetime.fromtimestamp(cutoff, tz=timezone.utc).date().isoformat()
+                    if segment_day is not None else before.st_mtime >= cutoff)
+                or _file_identity(os.stat(name, dir_fd=folder, follow_symlinks=False)) != _file_identity(before)
+                or folder is not None and not os.path.samestat(os.fstat(folder), os.stat(path.parent))
+            ):
+                return replace(action, status="state_changed")
+            os.unlink(name, dir_fd=folder)
+    except FileNotFoundError:
+        return replace(action, status="missing")
     return replace(action, status="deleted")
 
 
@@ -692,20 +703,14 @@ def _commit_trash(destination, *, action, payload, now, confirm=None, members=No
     (destination / _TRASH_COMMIT_PENDING).unlink()
 
 
-# LLM: shutil.move只在原rename抛OSError后调用此回调；重新抛原异常，不进入复制或删除源文件。
-# 函数用途: 禁止单文件搬移隐式退化成跨卷复制，并保留EXDEV/权限错误的原始分类。
-def _refuse_retention_copy(source, destination):
-    raise
-
-
-# LLM: 目录一律原子replace；普通文件沿既有move入口但关闭copy回退，两者EXDEV均保持源不变。
-# 函数用途: 搬移回收payload或补偿原件，不启用跨卷复制模式。
 def _retention_path_exists(path: Path) -> bool:
     from ..user_space import kept_files
 
     return kept_files.exists(path) if kept_files.active_ref(path) is not None else path.exists()
 
 
+# LLM: 两头的文件夹各自从个人目录逐级打开，改名只在这两个句柄之间；命令中途把上级换成链接就不动。跨卷（EXDEV）报错，源不变。
+# 函数用途: 搬移回收payload或补偿原件，不启用跨卷复制模式。
 def _move_retention_payload(source, target):
     from ..common.json_io import write_private_bytes_file_atomic
     from ..user_space import kept_files
@@ -727,10 +732,9 @@ def _move_retention_payload(source, target):
         kept_files.write(dst_path, raw, mtime_ns=int(st.st_mtime_ns))
         src_path.unlink()
         return
-    if src_path.is_dir():
-        os.replace(src_path, dst_path)
-    else:
-        shutil.move(str(src_path), str(dst_path), copy_function=_refuse_retention_copy)
+    with private_directory(src_path.parent) as here, private_directory(dst_path.parent, ensure_private_dir) as there:
+        os.rename(src_path if here is None else src_path.name, dst_path if there is None else dst_path.name,
+                  src_dir_fd=here, dst_dir_fd=there)
 
 
 def _workspace_pin_move(owner: Path, revision: bytes | None, source: Path, target: Path, *, confirm=None) -> bool:
@@ -747,8 +751,6 @@ def _workspace_pin_move(owner: Path, revision: bytes | None, source: Path, targe
 # LLM: 补偿不能覆盖重新出现的源路径；逐件尽力恢复，任何失败都保留目标副本和未完成状态。
 # 函数用途: 逆序还原本次确已原子移走的文件，返回是否全部补偿成功。
 def _rollback_retention_moves(moved):
-    from ..user_space import kept_files
-
     restored = True
     for source, target in reversed(moved):
         try:
@@ -759,8 +761,6 @@ def _rollback_retention_moves(moved):
             if _retention_path_exists(src_path):
                 restored = False
                 continue
-            if kept_files.active_ref(src_path) is None:
-                ensure_private_dir(src_path.parent)
             _move_retention_payload(dst_path, src_path)
         except (OSError, ValueError, sqlite3.Error):  # keep: retention_rollback_failed preserves partial trash payload and marks restored=False
             restored = False
@@ -1032,7 +1032,8 @@ def _trash_file(
 # 函数用途: 文件回收后尝试移除空日期目录，失败不改变已完成的回收结果。
 def _prune_empty_directory(directory: Path) -> None:
     try:
-        directory.rmdir()
+        with private_directory(directory.parent) as folder:
+            os.rmdir(directory if folder is None else directory.name, dir_fd=folder)
     except OSError:
         pass
 

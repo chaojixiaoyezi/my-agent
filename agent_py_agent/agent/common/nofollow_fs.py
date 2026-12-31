@@ -294,12 +294,26 @@ def private_file_parts(path: Path) -> tuple[Path, tuple[str, ...]]:
     return root, target.relative_to(root).parts
 
 
+# LLM: 用户文件可以有第二个名字（git、uv、pnpm、cp -l 都会留硬链接），所以不数名字，只认“从本人目录逐级打开的文件夹里的
+#   普通文件”；宿主自己的状态文件仍走 open_private_regular，要求单链接。非阻塞打开，管道不会卡住读方。
+# 函数用途: 打开一个已解析好的用户文件来读，返回的句柄交调用方关闭。
+def open_user_regular(target: Path) -> int:
+    with private_directory(target.parent) as folder:
+        # absent: Windows 没有这些标志，路径已由 private_directory 预检
+        flags = os.O_RDONLY | sum(os.__dict__.get(name, 0) for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"))
+        descriptor = os.open(target if folder is None else target.name, flags, dir_fd=folder)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise NoFollowPathError(f"不是普通文件，未读取：{target}")
+    return descriptor
+
+
 def open_user_binary(path: Path, *, buffering: int = -1, max_bytes: int | None = None):
     """为项目文件保留个人目录内的链接，交给解析器的是已核对的流。"""
-    info = path.stat() if max_bytes is not None else None
-    if info is not None and info.st_size > max_bytes:
+    descriptor = open_user_regular(resolve_owner_path(path))
+    if max_bytes is not None and os.fstat(descriptor).st_size > max_bytes:
+        os.close(descriptor)
         raise OSError(errno.EFBIG, "文件超过读取上限", path)
-    descriptor, _ = open_private_observed(resolve_owner_path(path), os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0), info)
     return os.fdopen(descriptor, "rb", buffering=buffering)
 
 
@@ -309,10 +323,9 @@ def read_user_text(path: Path, *, encoding: str = "utf-8", errors: str = "strict
 
 
 def private_file_digest(path: Path) -> tuple[str, int]:
-    """摘要和长度来自同一份已打开的原件。"""
+    """摘要和长度来自同一份已打开的用户原件；路径已由调用方解析。"""
     digest, size = hashlib.sha256(), 0
-    descriptor = open_private_regular(path, os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0))
-    with os.fdopen(descriptor, "rb") as source:
+    with os.fdopen(open_user_regular(path), "rb") as source:
         while chunk := source.read(256 * 1024):
             digest.update(chunk)
             size += len(chunk)

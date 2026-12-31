@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
-from ..common.nofollow_fs import open_private_observed, open_private_regular, resolve_owner_path
+from ..common.nofollow_fs import open_user_binary, resolve_owner_path
 
 # 宿主认识、能做字段比对的格式名。
 FIELD_MATCH_FORMAT_JSON = "json"
@@ -112,7 +112,7 @@ def file_readable(path: Path, field_match: object) -> bool:
     if field_match is not None and field_match.format == FIELD_MATCH_FORMAT_JSON:
         return _json_document(path) is not None
     try:
-        with os.fdopen(open_private_regular(path), "rb") as handle:
+        with open_user_binary(path) as handle:
             handle.read(1)
     except OSError:
         return False
@@ -122,9 +122,9 @@ def file_readable(path: Path, field_match: object) -> bool:
 # 函数用途: 在字节上限内把文件解析成 JSON，失败返回 None。
 def _json_document(path: Path) -> object:
     try:
-        if not stat.S_ISREG((info := path.lstat()).st_mode) or info.st_size > MAX_FIELD_MATCH_FILE_BYTES:
+        if not stat.S_ISREG(path.lstat().st_mode):
             return None
-        with os.fdopen(open_private_observed(path, os.O_RDONLY, info)[0], "rb") as handle:
+        with open_user_binary(path, max_bytes=MAX_FIELD_MATCH_FILE_BYTES) as handle:
             data = handle.read(MAX_FIELD_MATCH_FILE_BYTES + 1)
         return json.loads(data) if len(data) <= MAX_FIELD_MATCH_FILE_BYTES else None
     except (OSError, ValueError, RecursionError):
@@ -145,7 +145,7 @@ def file_state(path: Path) -> FileState | None:
     try:
         if path.is_symlink() or not path.is_file():
             return None
-        with os.fdopen(open_private_regular(path), "rb") as handle:
+        with open_user_binary(path) as handle:
             size = os.fstat(handle.fileno()).st_size
             if size > MAX_SCAN_HASHED_FILE_BYTES:
                 return FileState("", size)

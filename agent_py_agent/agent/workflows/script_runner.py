@@ -58,6 +58,7 @@ from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
     open_directory_beneath,
+    private_directory,
     read_bytes_beneath,
     read_text_beneath,
     write_text_atomic_beneath,
@@ -1912,8 +1913,17 @@ class ScriptRunner:
         timings['configuration_load_ms'] += (time.monotonic() - clock) * 1000
         clock = time.monotonic()
         root = self.owner_home / 'tmp' / 'script_exec'
-        ensure_private_dir(root, canonical_root=self.owner_home)
-        staging_root = Path(tempfile.mkdtemp(prefix=f'{script_id}_', dir=root))
+        # tmp 是命令写得到的：暂存目录用随机名建在先打开的文件夹里，也只从那里删。上级中途被换成链接时，
+        # 链接那头没有这个随机名，后面按路径的读取只会找不到。没有目录句柄的平台照旧按路径。
+        scratch = ExitStack()
+        root_fd = scratch.enter_context(private_directory(root, ensure_private_dir))
+        staging_root = root / f'{script_id}_{uuid.uuid4().hex[:16]}'
+        staging_name = staging_root if root_fd is None else staging_root.name
+        try:
+            os.mkdir(staging_name, 0o700, dir_fd=root_fd)
+        except BaseException:
+            scratch.close()
+            raise
         folder = staging_root
         capture['scratch_folder'] = folder
         cred_stack = ExitStack()
@@ -2159,20 +2169,21 @@ class ScriptRunner:
                     if cred_files:
                         capture['cred_fd_closed'] = all(cf.fd_closed for cf in cred_files)
             finally:
-                if capture.get('run_out_target') is None:
-                    shutil.rmtree(staging_root, ignore_errors=True)
-                    capture['cred_scratch_cleaned'] = not staging_root.exists()
-                else:
-                    try:
-                        shutil.rmtree(staging_root)
-                        capture['cred_scratch_cleaned'] = True
-                    except OSError as exc:
-                        capture['cred_scratch_cleaned'] = False
-                        if cancelling is not None:
-                            _record_teardown_error(capture, 'scratch_cleanup', 'staging_root', exc)
-                        else:
-                            raise RunOutError('SCRIPT_RUN_OUT_HARVEST_FAILED', archive_phase='scratch_cleanup',
-                                              path_role='staging_root') from exc
+                with scratch:
+                    if capture.get('run_out_target') is None:
+                        shutil.rmtree(staging_name, ignore_errors=True, dir_fd=root_fd)
+                        capture['cred_scratch_cleaned'] = not staging_root.exists()
+                    else:
+                        try:
+                            shutil.rmtree(staging_name, dir_fd=root_fd)
+                            capture['cred_scratch_cleaned'] = True
+                        except OSError as exc:
+                            capture['cred_scratch_cleaned'] = False
+                            if cancelling is not None:
+                                _record_teardown_error(capture, 'scratch_cleanup', 'staging_root', exc)
+                            else:
+                                raise RunOutError('SCRIPT_RUN_OUT_HARVEST_FAILED', archive_phase='scratch_cleanup',
+                                                  path_role='staging_root') from exc
 
     # LLM: 原摘要/超时/沙箱链不变；run-out清理前暂存、清理后发表；归档异常硬失败并透传有界脱敏首因。
     # 函数用途: 执行脚本并返回结构化结果，单步调试可显式禁止资产摘要写入。

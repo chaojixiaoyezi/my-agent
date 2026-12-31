@@ -284,6 +284,12 @@ def test_first_tombstone_failure_only_prunes_own_empty_container(tmp_path, monke
     assert {path: path.read_bytes() for path in originals} == originals
 
 
+# 函数用途: 经文件夹句柄改名时只给名字，拼回完整路径再比对。
+def _full(source, options):
+    folder = options.get('src_dir_fd')
+    return Path(source) if folder is None else Path(os.fsdecode(nofollow_fs.directory_real_path(folder))) / source
+
+
 @pytest.mark.parametrize('kind', ['tree', 'file', 'conversation'])
 def test_exdev_is_refused_without_copying_or_removing_source(tmp_path, monkeypatch, kind):
     home, action, executor = _retention_case(tmp_path, kind)
@@ -293,7 +299,7 @@ def test_exdev_is_refused_without_copying_or_removing_source(tmp_path, monkeypat
 
     def reject(operation):
         def move(source, destination, *args, **kwargs):
-            if Path(source) == action.path:
+            if _full(source, kwargs) == action.path:
                 calls.append((source, destination))
                 raise OSError(errno.EXDEV, 'cross-device link')
             return operation(source, destination, *args, **kwargs)
@@ -354,7 +360,8 @@ def test_rollback_failure_keeps_recoverable_payload_and_nonpurgeable_tombstone(t
 
     def reject_restore(operation):
         def move(source, destination, *args, **kwargs):
-            if Path(source) == payload or payload in Path(source).parents:
+            whole = _full(source, kwargs)
+            if whole == payload or payload in whole.parents:
                 failures.append('rollback')
                 raise OSError(errno.EACCES, 'rollback unavailable')
             return operation(source, destination, *args, **kwargs)
@@ -410,7 +417,7 @@ def test_partial_conversation_exdev_restores_already_moved_members(tmp_path, mon
 
     def reject(operation):
         def move(source, destination, *args, **kwargs):
-            if Path(source) == reject_source:
+            if _full(source, kwargs) == reject_source:
                 # 此异常发生在索引删除之前；资格检查后才到达的新绑定必须保持原样。
                 latest = action.path.parent.parent / 'user_latest_threads.json'
                 apply.update_json_file_atomic(latest, lambda current: {**current, 'late-binding': action.record_id})

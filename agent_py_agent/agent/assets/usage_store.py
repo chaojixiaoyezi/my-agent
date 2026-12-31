@@ -19,7 +19,7 @@ from pathlib import Path
 
 from ..common.cache_freshness import cache_stat_signature
 from ..common.home_paths import owner_run_storage_key
-from ..common.nofollow_fs import open_private_regular
+from ..common.nofollow_fs import open_private_regular, open_user_regular
 from .usage_fingerprints import SHELL_TOOL_NAMES, classify_shell_call, command_mix_bucket
 
 _LOGGER = logging.getLogger(__name__)
@@ -583,8 +583,7 @@ def file_hasher(*, max_bytes: int = 4 * 1024 * 1024):
                     return known
             if path in cache and cache[path][0] == signature:
                 return cache[path][1]
-            # absent: 系统可能不提供禁止跟随链接或非阻塞标志，仍在打开前后核实文件身份
-            descriptor = open_private_regular(path, os.O_RDONLY | os.__dict__.get("O_NOFOLLOW", 0) | os.__dict__.get("O_NONBLOCK", 0))
+            descriptor = open_user_regular(Path(path))
             try:
                 if cache_stat_signature(os.fstat(descriptor)) != signature:
                     return ""

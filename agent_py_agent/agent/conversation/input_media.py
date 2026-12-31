@@ -21,6 +21,7 @@ from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
     open_private_regular,
+    open_user_regular,
     private_file_parts,
     regular_file_exists_beneath,
     resolve_owner_path,
@@ -138,9 +139,9 @@ def import_input_media(source: Path, root: Path, *, max_bytes: int = DEFAULT_MED
     source = resolve_owner_path(source.expanduser())
     kind = media_type_for_path(source, media_type)
     digest, size = hashlib.sha256(), 0
-    with os.fdopen(open_private_regular(source, os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0)), "rb") as reader:
+    with os.fdopen(open_user_regular(source), "rb") as reader:
         info = os.fstat(reader.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+        if info.st_size > max_bytes:
             raise InputMediaError(f"附件不是普通文件或超过 {max_bytes // 1024 // 1024} MiB 上限。")
         stage = _media_path(root / f".import-{secrets.token_hex(16)}")
         with _private_parent(stage, ensure_private_dir) as parent:
