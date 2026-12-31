@@ -215,6 +215,8 @@ def validate_input_media(value: object, *, root: Path | None = None,
         try:
             with os.fdopen(open_private_regular(path, os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0)), "rb") as handle:
                 info = os.fstat(handle.fileno())
+        except FileNotFoundError:
+            raise InputMediaError("附件原件不存在，请重新添加。") from None
         except OSError as exc:
             raise InputMediaError("附件不存在或路径不安全，请重新添加原件。") from exc
         size = item.get("size_bytes")
