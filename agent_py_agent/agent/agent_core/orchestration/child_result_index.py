@@ -58,14 +58,14 @@ def child_result_index_from_nodes(
 
 def _child_result_row(agent: object, task: object) -> dict[str, object]:
     mgr = _opt_attr(agent, "subagents")
-    owner_home = _run_ws.field_path_text(mgr, "owner_scope_root", "owner_home_dir")
+    homes = _run_ws.run_file_homes(mgr)
     grants = (str(p) for g in (_opt_attr(task, "capability_grants") or ()) for p in (_opt_attr(g, "path_scope") or ()))
-    scope = _artifact_scope(owner_home, (_task_text(task, "task_workspace_dir"), _task_text(task, "output_json")),
-                            (*(_opt_attr(task, "allowed_write_roots") or ()), *grants, _task_text(mgr, "workspace_root")))
+    scope = _artifact_scope(homes[0] if homes else "", (_task_text(task, "task_workspace_dir"), _task_text(task, "output_json")),
+                            (*homes[1:], *(_opt_attr(task, "allowed_write_roots") or ()), *grants, _task_text(mgr, "workspace_root")))
     attrs = _task_attrs(task)
     artifacts = _artifact_registry_refs(task)
     expected_outputs = declared_output_refs(task)
-    output_payload, output_error = _output_payload(task, owner_home)
+    output_payload, output_error = _output_payload(task, homes)
     primary_artifact_refs = _merge_primary_refs(artifacts, _artifact_paths_from_output(output_payload), expected_outputs, scope)
     status = _task_text(task, "status")
     row: dict[str, object] = {
@@ -119,7 +119,7 @@ def _child_node_refs(node: dict[str, object], scope: SimpleNamespace) -> ChildRe
     expected_outputs, workspace_refs, progress_layer = _node_expected_outputs(node), _dict_field(node, "workspace_refs"), _dict_field(node, "progress_layer")
     primary_refs = _merge_primary_refs(registry_refs, current_model_ref_list(artifact_refs), expected_outputs, scope)
     report = current_model_ref(workspace_refs.get("final_report"))
-    report_ready = task_status_in(node.get("status"), SUBAGENT_ENDED_STATUSES) and _looks_like_existing_path(report, str(workspace_refs.get("task_root") or ""), str(scope.home or ""))
+    report_ready = task_status_in(node.get("status"), SUBAGENT_ENDED_STATUSES) and _looks_like_existing_path(report, str(workspace_refs.get("task_root") or ""), (str(scope.home),) if scope.home else ())
     return ChildResultNodeRefs(registry_refs, expected_outputs, primary_refs, workspace_refs, progress_layer, report if report_ready else "")
 
 
@@ -203,11 +203,11 @@ def _artifact_registry_refs(task: object, *, limit: int = 12) -> list[dict[str, 
     return rows
 
 
-def _output_payload(task: object, owner_home: str = "") -> tuple[dict[str, object], BaseException | None]:
+def _output_payload(task: object, homes: tuple[str, ...]) -> tuple[dict[str, object], BaseException | None]:
     if not (raw_path := _task_text(task, "output_json")):
         return {}, None
     try:
-        if (raw := _run_ws.read_agent_run_bytes_nofollow(raw_path, task_root=_task_text(task, "task_workspace_dir"), owner_home=owner_home)) is None:
+        if (raw := _run_ws.read_agent_run_bytes_nofollow(raw_path, task_root=_task_text(task, "task_workspace_dir"), homes=homes)) is None:
             return {}, None
         value = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -225,10 +225,10 @@ def _task_text(task: object, field: str) -> str:
     return value if isinstance(value, str) else str(value or "").strip()
 
 
-def _looks_like_existing_path(value: str, task_root: str = "", owner_home: str = "") -> bool:
+def _looks_like_existing_path(value: str, task_root: str, homes: tuple[str, ...]) -> bool:
     try:
         return bool(str(value or "").strip()) and regular_file_exists_beneath(
-            *_run_ws.resolve_agent_run_subpath(Path(value).expanduser(), task_root=task_root, owner_home=owner_home))
+            *_run_ws.resolve_agent_run_subpath(Path(value).expanduser(), task_root=task_root, homes=homes))
     except (OSError, ValueError):  # absent: 越界链接或无效终态报告路径按不存在处理
         return False
 

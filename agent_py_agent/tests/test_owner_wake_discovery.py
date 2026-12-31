@@ -1480,7 +1480,7 @@ def test_e905_subagent_scan_is_bounded_and_eventually_visits_all(tmp_path, monke
     for index in range(9):
         _write_run(home, f"run-{index}", "DONE")
     monkeypatch.setattr(discovery, "_SUBAGENT_SCAN_MAX_DIRS", 2, raising=False)
-    real_read = Path.read_text
+    real_read = discovery.read_private_text
     reads = []
     # LLM: 只计数被测owner的state读取，不替代实际文件内容。
     # 函数用途: 检查一次调用没有读取超预算状态文件。
@@ -1488,7 +1488,7 @@ def test_e905_subagent_scan_is_bounded_and_eventually_visits_all(tmp_path, monke
         if path.name == "state.json" and home in path.parents:
             reads.append(path)
         return real_read(path, *args, **kwargs)
-    monkeypatch.setattr(Path, "read_text", read)
+    monkeypatch.setattr(discovery, "read_private_text", read)
     visited, outcomes = set(), []
     for _ in range(6):
         reads.clear()

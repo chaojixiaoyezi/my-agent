@@ -441,9 +441,9 @@ def test_f2_explicit_owner_home_blocks_cross_owner_and_gateway_config(
 
     for victim, orig in ((other_soul, "other-soul\n"), (admin_pwd, '{"hash":"secret"}\n')):
         with pytest.raises(NoFollowPathError):
-            read_agent_run_bytes_nofollow(victim, owner_home=person)
+            read_agent_run_bytes_nofollow(victim, homes=(str(person),))
         with pytest.raises(NoFollowPathError):
-            write_agent_run_text_nofollow(victim, "OVERWRITTEN", owner_home=person)
+            write_agent_run_text_nofollow(victim, "OVERWRITTEN", homes=(str(person),))
         assert victim.read_text(encoding="utf-8") == orig
 
         rows = child_result_index_from_nodes(
@@ -500,16 +500,16 @@ def test_f3_intra_home_link_to_home_blocks_protected_host_and_h2_files(
     to_home.symlink_to(person, target_is_directory=True)
 
     with pytest.raises(NoFollowPathError):
-        write_agent_run_text_nofollow(to_home / "permissions.json", '{"role":"admin"}', owner_home=person)
+        write_agent_run_text_nofollow(to_home / "permissions.json", '{"role":"admin"}', homes=(str(person),))
     assert perm.read_text(encoding="utf-8") == '{"role":"user"}\n'
 
     with pytest.raises(NoFollowPathError):
-        write_agent_run_text_nofollow(to_home / "logs/runner_prompt.md", "INJECTED", owner_home=person)
+        write_agent_run_text_nofollow(to_home / "logs/runner_prompt.md", "INJECTED", homes=(str(person),))
     assert not (person / "logs/runner_prompt.md").exists()
 
     with pytest.raises(NoFollowPathError):
         read_agent_run_bytes_nofollow(
-            to_home / "data/private_interactions/key.json", task_root=to_home, owner_home=person
+            to_home / "data/private_interactions/key.json", task_root=to_home, homes=(str(person),)
         )
 
 

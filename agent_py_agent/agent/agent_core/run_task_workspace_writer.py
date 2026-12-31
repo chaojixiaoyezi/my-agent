@@ -662,9 +662,11 @@ def prepare_process_output(agent, params) -> None:
     output = _delivery_output_dir(params, params.delivery_contract)
     internal = workspace.root / "output" if workspace else None
     if internal is not None:
-        if not _workspace_is_owner_scoped(agent, workspace.root):
+        # 本人目录之外，只有配置 subagent_workspace 指定的目录也是宿主给的地方。
+        inside, configured = _workspace_is_owner_scoped(agent, workspace.root), Path(os.path.abspath(agent.subagents.workspace))
+        if not inside and not Path(os.path.abspath(internal)).is_relative_to(configured):
             raise PermissionError(f"运行目录不在当前用户的真实目录内 {workspace.root}")
-        ensure_private_dir(internal, canonical_root=owner)
+        ensure_private_dir(internal, canonical_root=owner if inside else configured)
     if output is not None and output != internal and output.is_relative_to(owner):
         validate_workspace_directory(output, owner_home=owner, is_admin=False,
                                      home_root=home.root, initializing=True)

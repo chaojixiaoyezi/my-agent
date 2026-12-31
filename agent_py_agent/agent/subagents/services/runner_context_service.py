@@ -316,10 +316,10 @@ class SubAgentRunnerContextService:
         # 本运行的工具快照按 canonical 记录里的接入面冻结；恢复或重启后的运行同样从落盘记录补绑。
         note_child_run_tool_surface(task.id, task.parent_id, task.tool_surface)
         context = self.build_execution_context(run_id, max_cards=max_cards)
-        home = _run_ws.field_path_text(self.manager, "owner_scope_root", "owner_home_dir")
+        homes = _run_ws.run_file_homes(self.manager)
         for target, body in ((context.execution_context_json, json.dumps(asdict(context), ensure_ascii=False, indent=2)),
                              (context.execution_context_file, render_execution_context_markdown(context))):
-            _run_ws.run_aux_write(lambda t=target, b=body: _run_ws.write_agent_run_text_nofollow(t, b, task_root=task.task_workspace_dir, owner_home=home))
+            _run_ws.run_aux_write(lambda t=target, b=body: _run_ws.write_agent_run_text_nofollow(t, b, task_root=task.task_workspace_dir, homes=homes))
         _run_ws.run_aux_write(lambda: write_context_bundle_files(context))
         task = self.manager.load(run_id)
         _run_ws.run_aux_write(lambda: self.manager.actions._append_task_work_log(task, f"execution_context: 已生成执行上下文，cards={len(context.granted_cards)}。"))

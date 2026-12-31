@@ -23,6 +23,7 @@ from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError
 from agent_py_agent.agent.memory_archive.agent_run_workspace import (
     ensure_agent_run_workspace,
+    run_file_homes,
     write_agent_run_text_nofollow,
 )
 from agent_py_agent.agent.subagents.manager import (
@@ -124,7 +125,7 @@ def test_linked_data_root_and_intra_home_moved_project_keep_working(
         write_agent_run_text_nofollow(
             bad_link / "Note.md",
             "blocked",
-            owner_home=person,
+            homes=(str(person),),
         )
     assert "拒绝" in str(exc_info.value) or "配置" in str(exc_info.value)
 
@@ -390,9 +391,35 @@ def test_handle_open_catches_midflight_directory_swap_to_outside_link(
             write_agent_run_text_nofollow(
                 real_sub / "runner_prompt.md",
                 "MIDFLIGHT",
-                owner_home=person,
+                homes=(str(person),),
             )
 
     assert swapped is True
     assert list(other.iterdir()) == []
     assert "拒绝" in str(exc_info.value) and "链接" in str(exc_info.value)
+
+
+def test_a_subagent_folder_configured_outside_the_home_keeps_every_file(tmp_path: Path) -> None:
+    """配置项 subagent_workspace 可以指到个人目录外：结果照常写全，父级照常看得到；别人的目录仍然拒绝。"""
+    person, folder = tmp_path / "data/owners/local/main", tmp_path / "elsewhere/subs"
+    product = folder / "report.md"
+    manager = SubAgentManager(folder, params=SubAgentManagerInitParams(owner_home_dir=str(person), owner_scope_root=str(person)))
+    task = manager.create_run(goal="g", allowed_tools=["read_file"], attributes={"output_files": [str(product)]})
+    attempt = manager.lifecycle.prepare_runner_attempt(task.id).runner_active_attempt_id
+    context = manager.runner_context.write_execution_context(task.id)
+    agent = SimpleNamespace(subagents=manager)
+    _persist_runner_prompt_before_model(agent, task.id, "PROMPT")
+    product.write_text("product")
+    manager.runner_result.record_runner_result(RecordRunnerResultParams(
+        run_id=task.id, dry_run=False, ok=True, message="done", attempt_id=attempt, status="DONE"))
+    done = manager.load(task.id)
+    for path in (context.execution_context_json, context.execution_context_file, done.runner_prompt_file, done.runner_result_file):
+        assert Path(path).is_relative_to(folder) and Path(path).stat().st_size, path
+    [row] = child_result_index(agent, [done])
+    assert row["primary_artifact_refs"] == [str(product)] and len(row["primary_artifact_stats"]) == 1
+    assert "output_load_error" not in row
+    other = person.parent.parent / "providers/feishu/users/ou_2/note.md"
+    other.parent.mkdir(parents=True)
+    with pytest.raises(NoFollowPathError):
+        write_agent_run_text_nofollow(other, "FORGED", homes=run_file_homes(manager))
+    assert not other.exists()

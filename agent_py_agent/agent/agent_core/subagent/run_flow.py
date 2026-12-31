@@ -153,7 +153,7 @@ def _persist_runner_prompt_before_model(agent, run_id: str, prompt: str) -> None
         return
     try:
         _run_ws.write_agent_run_text_nofollow(
-            prompt_file, prompt, task_root=_run_ws.field_path_text(task, "task_workspace_dir"), owner_home=_run_ws.field_path_text(agent.subagents, "owner_scope_root", "owner_home_dir"))
+            prompt_file, prompt, task_root=_run_ws.field_path_text(task, "task_workspace_dir"), homes=_run_ws.run_file_homes(agent.subagents))
     except NoFollowPathError as exc:  # keep: 提示词副本属辅助文件，遇链接拒写不阻断子代理运行
         logging.getLogger(__name__).warning("%s", exc)
 

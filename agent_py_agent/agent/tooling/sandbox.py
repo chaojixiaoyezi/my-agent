@@ -376,18 +376,18 @@ def _bwrap_tmp_root(spec: SandboxSpec) -> Path:
 
 
 def _prepare_bwrap_tmp(spec: SandboxSpec) -> tuple[Path, Path]:
-    """数据根允许经链接访问，从个人目录这一段起只接受真实目录。"""
+    """个人目录由宿主安放，可以经链接到达；命令写得到的是它里面，从那里起只接受真实目录。"""
     home = Path(spec.owner_home)
     target = _bwrap_tmp_root(spec)
     try:
-        parent = home.parent.resolve(strict=True)
-        parts = target.relative_to(home.parent).parts
-        os.close(open_directory_beneath(parent, parts, create=True, require_dir_fd=True))
+        real_home = home.resolve(strict=True)
+        parts = target.relative_to(home).parts
+        os.close(open_directory_beneath(real_home, parts, create=True, require_dir_fd=True))
     except (OSError, ValueError) as exc:
         raise SandboxUnavailable(
             f"SANDBOX_TMP_UNAVAILABLE: 命令未启动，检查临时目录 {target} 各级是否为可访问的真实目录：{exc}"
         ) from exc
-    return target, parent.joinpath(*parts)
+    return target, real_home.joinpath(*parts)
 
 
 def _protect_bwrap_tmp(argv: list[str], target: Path, canonical: Path) -> None:

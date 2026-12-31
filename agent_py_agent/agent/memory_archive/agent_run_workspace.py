@@ -154,6 +154,12 @@ def field_path_text(obj: object, first: str, second: str = "") -> str:
     return next((str(v).strip() for k in (first, second) if k and isinstance(v := getattr(obj, k, ""), str | Path) and str(v).strip()), "")
 
 
+def run_file_homes(manager: Any) -> tuple[str, ...]:
+    """子代理文件归哪些目录管。本人目录在前。配置把子代理目录放到别处时，配置的目录也算。两者都由宿主给出，不取自任务记录。"""
+    homes = field_path_text(manager, "owner_scope_root", "owner_home_dir"), field_path_text(manager, "workspace")
+    return tuple(filter(None, homes)) if homes[0] else ()
+
+
 def run_aux_write(step: Any) -> None:
     try:
         step()
@@ -162,11 +168,13 @@ def run_aux_write(step: Any) -> None:
 
 
 def resolve_agent_run_subpath(
-    path: str | Path, *, task_root: object = "", owner_home: object = "", create_home: bool = False, for_write: bool = False,
+    path: str | Path, *, task_root: object = "", homes: tuple[str, ...] = (), create_home: bool = False, for_write: bool = False,
 ) -> tuple[Path, tuple[str, ...]]:
     target = Path(os.path.abspath(path))
-    tw, oh = (Path(os.path.abspath(s)) if isinstance(x, str | Path) and (s := str(x).strip()) else None for x in (task_root, owner_home))
-    cand = oh or (owner_home_by_layout(tw) if tw is not None else None)
+    tw = Path(os.path.abspath(s)) if isinstance(task_root, str | Path) and (s := str(task_root).strip()) else None
+    known = [Path(os.path.abspath(home)) for home in homes]
+    cand = next((home for home in known if target.is_relative_to(home) or target.is_relative_to(real_path(home))),
+                known[0] if known else owner_home_by_layout(tw) if tw is not None else None)
     home = cand if cand is not None else owner_home_by_layout(target)
     if home is not None and os.path.islink(home):
         raise nofollow_fs.NoFollowPathError(f"拒绝跟随个人目录根链接: {home}")
@@ -204,17 +212,17 @@ def resolve_agent_run_subpath(
 
 
 def write_agent_run_text_nofollow(
-    path: str | Path, text: str, *, task_root: object = "", owner_home: object = "", resolved: tuple[Path, tuple[str, ...]] | None = None,
+    path: str | Path, text: str, *, task_root: object = "", homes: tuple[str, ...] = (), resolved: tuple[Path, tuple[str, ...]] | None = None,
 ) -> None:
-    root, parts = resolved or resolve_agent_run_subpath(path, task_root=task_root, owner_home=owner_home, create_home=True, for_write=True)
+    root, parts = resolved or resolve_agent_run_subpath(path, task_root=task_root, homes=homes, create_home=True, for_write=True)
     try:
         nofollow_fs.write_text_atomic_beneath(root, parts, text)
     except nofollow_fs.NoFollowPathError as exc:
         raise nofollow_fs.NoFollowPathError(f"拒绝通过符号链接或非常规文件写入子代理文件: {path}") from exc
 
 
-def read_agent_run_bytes_nofollow(path: str | Path, *, task_root: object = "", owner_home: object = "") -> bytes | None:
-    root, parts = resolve_agent_run_subpath(path, task_root=task_root, owner_home=owner_home, create_home=False, for_write=False)
+def read_agent_run_bytes_nofollow(path: str | Path, *, task_root: object = "", homes: tuple[str, ...] = ()) -> bytes | None:
+    root, parts = resolve_agent_run_subpath(path, task_root=task_root, homes=homes, create_home=False, for_write=False)
     try:
         return nofollow_fs.read_bytes_beneath(root, parts)
     except nofollow_fs.NoFollowPathError as exc:
@@ -453,4 +461,4 @@ def _yaml_quote(value: str) -> str:
 
 __all__ = ["AgentRunWorkspacePaths", "EnsureAgentRunWorkspaceRequest", "agent_run_workspace_paths",
            "ensure_agent_run_workspace", "field_path_text", "read_agent_run_bytes_nofollow",
-           "resolve_agent_run_subpath", "run_aux_write", "write_agent_run_text_nofollow"]
+           "resolve_agent_run_subpath", "run_aux_write", "run_file_homes", "write_agent_run_text_nofollow"]

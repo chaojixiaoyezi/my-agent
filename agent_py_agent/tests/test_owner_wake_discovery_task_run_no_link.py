@@ -13,6 +13,7 @@ step16v 之前留下的同形历史行也一样（10-01 只读试算：生产各
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -220,19 +221,20 @@ def test_default_layout_tasks_dir_behaves_like_no_argument(home, monkeypatch):
     created = _request_run(repo, "gwreq-default")
     default_dir = _links(home)
     (default_dir / "task-live.json").write_text(json.dumps({"task_id": "task-live", "status": "active"}))
-    reads: list[Path] = []
-    original = Path.read_text
+    opened: list[str] = []
+    original = os.open
 
-    def counting_read(self, *args, **kwargs):
-        if self.suffix == ".json" and self.parent == default_dir:
-            reads.append(self)
-        return original(self, *args, **kwargs)
+    def counting_open(path, *args, **kwargs):
+        name = os.path.basename(os.fspath(path))
+        if name.startswith("task-") and name.endswith(".json"):
+            opened.append(name)
+        return original(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", counting_read)
+    monkeypatch.setattr(os, "open", counting_open)
     unfinished_task_ids(home, conversation_tasks_dir=default_dir)
     monkeypatch.undo()
 
-    assert reads == [default_dir / "task-live.json"]
+    assert opened == ["task-live.json"]
     [closed] = _closed_events(repo, created["task_run_id"])
     assert closed["reason"] == "no_conversation_task"
 

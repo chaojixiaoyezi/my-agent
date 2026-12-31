@@ -96,7 +96,7 @@ def recover_unwritten_runner_results(manager) -> set[tuple[str, str]]:
     return pending
 
 
-def _runner_append_debrief(task, parsed, owner_home: str = "") -> None:
+def _runner_append_debrief(task, parsed, homes: tuple[str, ...]) -> None:
     """Append runner debrief content without following symlinks."""
     groups = (("## Runner Artifacts", parsed.artifacts, _render_runner_item_line), ("## Runner Tests", parsed.tests, _render_runner_item_line),
               ("## Runner Patches", parsed.patches, _render_runner_item_line), ("## Runner Lessons", parsed.lessons, lambda x: f"- {x}"),
@@ -104,7 +104,7 @@ def _runner_append_debrief(task, parsed, owner_home: str = "") -> None:
     sections = [line for title, items, fn in groups if items for line in (title, *(fn(x) for x in items))]
     if not sections or not task.debrief_file:
         return
-    root, parts = _run_ws.resolve_agent_run_subpath(task.debrief_file, task_root=task.task_workspace_dir, owner_home=owner_home, create_home=True, for_write=True)
+    root, parts = _run_ws.resolve_agent_run_subpath(task.debrief_file, task_root=task.task_workspace_dir, homes=homes, create_home=True, for_write=True)
     head = "" if nofollow_fs.regular_file_exists_beneath(root, parts) else "# DEBRIEF\n\n"
     nofollow_fs.append_text_beneath(root, parts, f"{head}\n## Runner Structured Output\n\n- created_at: {time.time()}\n- run_id: {task.id}\n\n" + "\n\n".join(sections) + "\n")
 
@@ -245,7 +245,7 @@ class SubAgentRunnerResultService:
         if ctx.task.runner_result_file:
             _run_ws.run_aux_write(lambda: _run_ws.write_agent_run_text_nofollow(
                 ctx.task.runner_result_file, render_runner_result_markdown(result),
-                task_root=ctx.task.task_workspace_dir, owner_home=_run_ws.field_path_text(self.manager, "owner_scope_root", "owner_home_dir")))
+                task_root=ctx.task.task_workspace_dir, homes=_run_ws.run_file_homes(self.manager)))
 
     # LLM: 结构化输出是可选内容，工具账本是独立事实源；自然 final 同样交付产物与 lesson 账本经验，不要求模型复述 JSON。
     # 函数用途: 收集合规的结果字段、真实文件记录与 lesson 账本，修改 task 的交接投影但不代写业务文件。
@@ -335,7 +335,7 @@ class SubAgentRunnerResultService:
         output_payload = params.output_payload
         parsed = params.parsed
         if parsed.found and parsed.ok:
-            _run_ws.run_aux_write(lambda: _runner_append_debrief(task, parsed, _run_ws.field_path_text(self.manager, "owner_scope_root", "owner_home_dir")))
+            _run_ws.run_aux_write(lambda: _runner_append_debrief(task, parsed, _run_ws.run_file_homes(self.manager)))
         _run_ws.run_aux_write(lambda: self.manager.actions._append_task_work_log(
             task, f"subagent_runner: dry_run={params.dry_run} ok={result.ok} status={task.status} message={result.message}{_lesson_ledger_note(params.lesson_ledger)}"))
         self.manager.indexing.index_runner_result(result, output_payload)

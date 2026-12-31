@@ -81,8 +81,12 @@ def test_run_workspace_bookkeeping_is_private_and_tightens(tmp_path: Path) -> No
 
     assert not paths.collab_dir.exists()
     shared = sync_shared_workspace(paths.work_dir, SimpleNamespace(id="child", root_id="task-1"), now=1.0)
-    assert not shared.evidence_packets_dir.exists()
-    assert not shared.findings_jsonl.exists()
+    # 子代理一派工就有空账本可读，不会读到“文件不存在”；没有新记录时不重写。
+    assert _mode(shared.evidence_packets_dir) == 0o700
+    assert _mode(shared.findings_jsonl) == 0o600 and shared.findings_jsonl.read_bytes() == b""
+    first = shared.findings_jsonl.stat()
+    sync_shared_workspace(paths.work_dir, SimpleNamespace(id="child", root_id="task-1"), now=2.0)
+    assert (shared.findings_jsonl.stat().st_ino, shared.findings_jsonl.stat().st_mtime_ns) == (first.st_ino, first.st_mtime_ns)
     assert _mode(shared.blackboard_md) == 0o600
     assert _mode(shared.messages_jsonl) == 0o600
     assert _mode(paths.work_dir) == 0o700

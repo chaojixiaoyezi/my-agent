@@ -233,7 +233,7 @@ def test_child_run_folder_without_folder_handles(people: SimpleNamespace, monkey
     task = SimpleNamespace(id="run-1", status="RUNNING", result="", task_workspace_dir=str(task_dir), findings=[])
     paths = ensure_agent_run_workspace(task=task, root=root, task_id="t", now=0.0)
     assert paths.final_report_md.is_file() and paths.state_json.is_file() and (root / "artifacts" / "reports").is_dir()
-    assert read_agent_run_bytes_nofollow(paths.task_md, task_root=task_dir, owner_home=people.alice)
+    assert read_agent_run_bytes_nofollow(paths.task_md, task_root=task_dir, homes=(str(people.alice),))
     row = child_result_index_from_nodes(
         [{"run_id": "run-1", "status": "DONE", "expected_outputs": [str(paths.task_md)]}], owner_home=people.alice)[0]
     assert row["primary_artifact_refs"] == [str(paths.task_md)]

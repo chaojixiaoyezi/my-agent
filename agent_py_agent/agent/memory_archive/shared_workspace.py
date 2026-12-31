@@ -280,7 +280,8 @@ def _merge_jsonl_by_id(path: Path, records: list[dict[str, object]]) -> list[dic
     # LLM: findings/证据索引整文件重写，走私有原子写（0600/0700）；按 id 合并语义不变。
     #   读、合并、写在原来那把锁里一次做完：两个子代理同时交结果，后写的也看得见先写的。
     # 函数用途: 按 id 合并写回 JSONL 账本并返回合并结果（写文件、可能 chmod 目录）。
-    if not records:
+    # 没有新记录就不重写。首次保存仍留下空账本：路径会告诉子代理，它去读时应看到空文件，而不是文件不存在。
+    if not records and path.exists():
         return read_jsonl_objects(path)
     with locked_json_path(path):
         merged = read_jsonl_objects(path)

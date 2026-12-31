@@ -80,7 +80,7 @@ def _granted_run_ids(records: list) -> list[str]:
 
 def _granted_task_snippets(agent: Any, run_ids: list[str]) -> list[str]:
     snippets: list[str] = []
-    owner_home = _run_ws.field_path_text(agent.subagents, "owner_scope_root", "owner_home_dir")
+    homes = _run_ws.run_file_homes(agent.subagents)
     for run_id in run_ids[:5]:
         try:
             task = agent.subagents.load(run_id)
@@ -89,7 +89,7 @@ def _granted_task_snippets(agent: Any, run_ids: list[str]) -> list[str]:
             continue
         tools = sorted({tool for grant in getattr(task, "capability_grants", []) for tool in getattr(grant, "tools", [])})
         blockers = [str(item) for item in (getattr(task, "blockers", []) or []) if str(item).strip()]
-        next_actions = _task_next_actions(task, owner_home)
+        next_actions = _task_next_actions(task, homes)
         paths = [str(item) for item in (getattr(task, "artifact_refs", []) or []) if str(item).strip()]
         snippets.append(
             f"- run_id={run_id}; granted_tools={','.join(tools[:8]) or 'none'}; "
@@ -189,14 +189,14 @@ def _record_grant_wake_error(agent: Any, run_id: str, exc: BaseException) -> Non
         return
 
 
-def _task_next_actions(task: Any, owner_home: str = "") -> list[str]:
+def _task_next_actions(task: Any, homes: tuple[str, ...]) -> list[str]:
     import json
 
     path = str(getattr(task, "next_actions_json", "") or "").strip()
     if not path:
         return []
     try:
-        raw = _run_ws.read_agent_run_bytes_nofollow(path, task_root=_run_ws.field_path_text(task, "task_workspace_dir"), owner_home=owner_home)
+        raw = _run_ws.read_agent_run_bytes_nofollow(path, task_root=_run_ws.field_path_text(task, "task_workspace_dir"), homes=homes)
         if raw is None:
             raise FileNotFoundError(f"未找到后续动作文件: {path}")
         payload = json.loads(raw.decode("utf-8"))

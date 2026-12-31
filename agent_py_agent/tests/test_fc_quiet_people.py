@@ -16,6 +16,7 @@ from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionSca
 from agent_py_agent.agent.owner_wake_discovery import _SETTLED_RECHECK_SECONDS
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_maintenance import owner_maintenance_due
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_quiet_owner_probe import (
@@ -142,7 +143,7 @@ def test_the_audit_recomputes_only_people_that_moved(tmp_path, monkeypatch, sett
     owners = tmp_path / "owners"
     for name in names:
         (owners / "providers" / "feishu" / "users" / name).mkdir(parents=True)
-    home = SimpleNamespace(owners_dir=owners, root=tmp_path)
+    home = ensure_my_agent_home(tmp_path)
     loop = loops._GatewayOwnerMaintenanceController(SimpleNamespace(agent=SimpleNamespace(home_paths=home, config=AgentConfig())))
     asked, due, history = [], [], []
     noted = OwnerIdentity.provider_user("feishu", "noted")
@@ -151,12 +152,16 @@ def test_the_audit_recomputes_only_people_that_moved(tmp_path, monkeypatch, sett
         index=object(), _hint_failures=0, note_maintenance=lambda *args, **options: False,
         maintenance_settled=lambda key, folder, now: asked.append((key[2], folder.name)) or (settled and key[2] == "quiet"))
     monkeypatch.setattr(loops, "owner_maintenance_due", lambda folder, now: due.append(folder.name) or False)
+    entered = []
+    monkeypatch.setattr(loops, "run_owner_retention_if_due", lambda home, **options: entered.append(
+        home.owner_home_dir.name) or loops.OwnerMaintenanceResult(False, "not_due"))
     monkeypatch.setattr(loop, "_advance_scoped_scheduler_history", lambda identity, key: history.append(identity.owner_id))
     reports = []
     while not loop._discovery_seeded:
         loop._discover_maintenance_owners(100.0, reports, set(), float("inf"), 64)
     assert sorted(asked) == [("busy", "busy"), ("quiet", "quiet")]
-    assert sorted(due) == (["busy", "noted"] if settled else sorted(names))
+    assert sorted(due) == (["busy"] if settled else ["busy", "quiet"])
+    assert entered == ["noted"]  # 有提示的人不先问一遍，直接进正式入口，到没到期由入口自己判断
     assert sorted(history) == sorted(names) and [report.status for report in reports] == ["not_due"] * 3
 
 
