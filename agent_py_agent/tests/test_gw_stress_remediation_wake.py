@@ -70,14 +70,14 @@ def projection_reads(monkeypatch):
 @pytest.fixture
 def state_reads(monkeypatch):
     calls: list[Path] = []
-    real = Path.read_text
+    real = discovery.read_private_text
 
-    def read_text(path, *args, **kwargs):
+    def read_text(path):
         if path.name == "state.json" and path.parent.parent.name == "agents":
             calls.append(path)
-        return real(path, *args, **kwargs)
+        return real(path)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(discovery, "read_private_text", read_text)
     return calls
 
 
