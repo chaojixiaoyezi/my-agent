@@ -69,7 +69,7 @@ def test_cleanup_checks_both_generations_and_their_groups_before_signalling(sig,
         assert retiring.poll() is None and starting.poll() is None
 
         # 同一个 PID 配上旧出生时刻，不能让碰巧复用号码的命令逃过清理。
-        seed["start_time"] = "1:000000"
+        seed["start_time"] = "1:000000" if ":" in seed["start_time"] else "1"
         (root / "gateway.pid").write_text(json.dumps(seed))
         assert registry._signal_process_snapshot({starting.pid: snapshot[starting.pid]}, sig)
         assert starting.wait(timeout=5) == -sig

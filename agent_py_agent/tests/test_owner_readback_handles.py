@@ -111,6 +111,8 @@ def test_compact_syncs_the_descriptor_it_wrote(tmp_path, monkeypatch, scope, n):
         fd = real_open(file, *args, **kwargs)
         if str(file).endswith(ledger.name):
             opened.append(fd)
+        elif opened and file == f"/proc/self/fd/{opened[-1]}":  # Linux 先只拿名字的句柄，再经它打开同一份内容
+            opened[-1] = fd
         return fd
 
     io_open = io.open

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2233,
+  "count": 2234,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5186,6 +5186,14 @@
       "unit": "tokens",
       "category": "上限预算",
       "description": "compact 地标：为省略清单预留 320 tokens，防止裁剪挤爆。"
+    },
+    {
+      "name": "_RECENT_SHARE_PERCENT",
+      "file": "agent_py_agent/agent/conversation/compact_landmarks.py",
+      "value": 40,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "compact 地标：最近的原话（不分角色）先占整段预算的 40%，其余留给更早的用户原话。"
     },
     {
       "name": "_WINDOW_PERCENT",

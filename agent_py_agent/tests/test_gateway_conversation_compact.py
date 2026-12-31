@@ -1025,9 +1025,10 @@ def test_long_final_answers_cannot_displace_short_user_requirements_from_landmar
     options = LandmarkOptions(landmark_budget_tokens=2_000)
     first = summary_with_conversation_landmarks("粗略摘要", "", rows, options=options)
     assert first.used_tokens <= 2_000 and estimate_tokens(first.text.split("\n\n", 1)[1]) == first.used_tokens
-    # 用户原话先分预算：18 条短要求全部保留，长篇助手结论放不下；被省略的只有助手答复，不写用户省略行。
+    # 18 条短要求全部保留；长篇助手结论只留最近那条的头尾（紧跟着的短句要靠它听懂），更早的放不下，不写用户省略行。
     assert all(f"用户要求-{i}：" in first.text for i in range(18))
-    assert "旧结论-" not in first.text and "omitted_user_messages" not in first.text
+    assert "旧结论-17：" in first.text and all(f"旧结论-{i}：" not in first.text for i in range(17))
+    assert "omitted_user_messages" not in first.text
     second = summary_with_conversation_landmarks("新摘要", first.text, [], options=options)
     assert all(f"用户要求-{i}：" in second.text for i in range(18))
     assert second.text.count("## Exact Conversation Landmarks") == 1

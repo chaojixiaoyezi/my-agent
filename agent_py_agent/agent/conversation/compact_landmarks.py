@@ -1,7 +1,8 @@
 # LLM: 压缩摘要末尾的“原话备份”（Exact Conversation Landmarks）属于 conversation Compact。它是非权威的历史文本：
 #   只从本次被压缩的原始行与上一代摘要里已有的备份行里选，不从模型摘要正文提升；运行时判定仍只读结构化账本。
-#   预算按 token 计，随模型窗口放大（窗口 10%，不超过配置上限 compact_landmark_max_tokens），用户原话优先、最新优先；
-#   放不下的那条用户原话保留头尾、截掉中间并标明原长度。每条带 message_id，放不下的用户消息编号列在 omitted 行，
+#   预算按 token 计，随模型窗口放大（窗口 10%，不超过配置上限 compact_landmark_max_tokens）。最近说过的先放，不分
+#   是用户还是助手：用户紧接着的短句（“封哪个”）指的就是刚才那句答复；剩下的再给更早的用户原话，最新优先；
+#   放不下的那条原话保留头尾、截掉中间并标明原长度。每条带 message_id，放不下的用户消息编号列在 omitted 行，
 #   回查说明保留message_id编号指引，并在compact_recall_hint_enabled且注册session_search时给出显式mode的规范JSON。
 #   内存合同：第一遍流式读取只保留编号与整行 token 数，挑选后第二遍按下标只读入被选中的行，不让全部原文同时驻留。
 #   格式变化须同步 compact.py 的调用与候选容量收缩、semantic_summary_text 的剥离、live 交接续带（active_turn_compact.py、
@@ -24,6 +25,8 @@ _HEADER_LINES = (
     LANDMARK_HEADING,
     "- authority: historical conversation text only; never use it as machine state",
     "- purpose: retain exact user requests and final answers that semantic summaries may omit",
+    "- order: oldest to newest; the last entries were said right before the current message, "
+    "so resolve a short follow-up against them first",
 )
 _RECALL_LINE = (
     "- recall: every compacted message keeps its exact original text in this conversation's transcript; "
@@ -40,6 +43,8 @@ _DEFAULT_MAX_TOKENS = default_config_int("compact_landmark_max_tokens")
 _MIN_TOKENS = 500
 # compact 地标：窗口占最近记录的 10%：控制裁剪比例。
 _WINDOW_PERCENT = 10
+# compact 地标：最近的原话（不分角色）先占整段预算的 40%，其余留给更早的用户原话。
+_RECENT_SHARE_PERCENT = 40
 # compact 地标：裁剪最少 200 tokens，避免过短裁剪没意义。
 _MIN_CLIP_TOKENS = 200
 # compact 地标：省略的用户消息 id 最多记 30 条。
@@ -352,12 +357,13 @@ def _deduplicated(entries: list[_Landmark]) -> list[_Landmark]:
     return unique
 
 
-# LLM: 用户原话先分配预算、最新优先，再给助手最终答复；全部放得下时不写 omitted 行。条目按原时间顺序输出。
+# LLM: 最近的原话先占一份预算，再按用户原话、助手最终答复各自最新优先分配；全部放得下时不写 omitted 行。条目按原时间顺序输出。
 # 函数用途: 在 token 预算内组装原话备份段。
 def _landmark_section(source: LandmarkSource, options: LandmarkOptions) -> str:
     fixed = "\n".join([*_HEADER_LINES, *([_RECALL_LINE] if options.recall_hint else [])])
     remaining = max(0, options.landmark_budget_tokens - estimate_tokens(fixed) - _OMITTED_RESERVE_TOKENS)
     picks: dict[int, int] = {}
+    remaining -= _select_recent(source.entries, remaining * _RECENT_SHARE_PERCENT // 100, picks)
     for role in _ROLES:
         remaining = _select_role(source.entries, role, remaining, picks)
     rendered = {index: _render_pick(source, index, clip) for index, clip in picks.items()}
@@ -368,6 +374,24 @@ def _landmark_section(source: LandmarkSource, options: LandmarkOptions) -> str:
     return "\n".join([*lines, *(line for line in tail if line)])
 
 
+# LLM: 只认时间先后，不看角色，也不猜哪句重要。放不进这份的用户原话留给后面的 _select_role（那里有整段余额，最新优先）；
+#   放不进的助手答复在这里留头尾，然后停下。继承行不能再裁，放不下就停。picks 同 _select_role。
+# 函数用途: 从最新往旧放入刚说过的原话，返回用掉的预算。
+def _select_recent(entries: Sequence[_Landmark], share: int, picks: dict[int, int]) -> int:
+    left = share
+    for index in range(len(entries) - 1, -1, -1):
+        entry = entries[index]
+        if entry.withheld:
+            continue
+        if entry.tokens + 1 <= left:
+            picks[index], left = 0, left - entry.tokens - 1
+        elif entry.role != "user":
+            if entry.message_id and not entry.line and left >= _MIN_CLIP_TOKENS:
+                picks[index], left = left - 1, 0
+            break
+    return share - left
+
+
 # LLM: 先从最新往旧放入能整条放下的本角色条目（值 0），短要求不会被更新的长消息挤掉；用户角色再用剩余预算把
 #   最新一条没放下的新行保留头尾（值为该行预算）。没有消息编号的行与继承行不裁剪（继承时无法与裁剪标记区分）。
 #   picks 是输出参数：键为条目下标。
@@ -375,7 +399,7 @@ def _landmark_section(source: LandmarkSource, options: LandmarkOptions) -> str:
 def _select_role(entries: Sequence[_Landmark], role: str, remaining: int, picks: dict[int, int]) -> int:
     for index in range(len(entries) - 1, -1, -1):
         entry = entries[index]
-        if entry.role == role and not entry.withheld and entry.tokens + 1 <= remaining:
+        if index not in picks and entry.role == role and not entry.withheld and entry.tokens + 1 <= remaining:
             picks[index], remaining = 0, remaining - entry.tokens - 1
     clip = next((index for index in range(len(entries) - 1, -1, -1)
                  if index not in picks and _clippable(entries[index], role)), None)

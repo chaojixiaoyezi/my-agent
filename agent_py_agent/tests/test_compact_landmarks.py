@@ -638,3 +638,42 @@ def test_rows_of_the_withheld_turn_and_unprovenanced_rows_degrade_to_their_ids(t
     assert _WITHHELD_TEXT not in text
     omitted = _lines(text, "- omitted_user_messages: ")
     assert len(omitted) == 1 and all(ids[index] in omitted[0] for index in (2, 4, 5))
+
+
+# 函数用途: 造一条助手最终答复。
+def _final(message_id: str, content: str) -> MessageLogEntry:
+    return MessageLogEntry(message_id=message_id, thread_id="t", role="assistant", content=content,
+                           metadata={"assistant_part_id": "final"})
+
+
+# 函数用途: 用户问得再多，刚说过的答复也要留下：紧接着的短句（“封哪个”）指的就是它；再压一代也还在。
+def test_latest_answer_survives_many_user_requests():
+    rows = []
+    for i in range(60):
+        rows += [_user(f"u{i}", f"第 {i} 条封禁规则：" + "第二次出现就封，封满两次停。" * 6), _final(f"a{i}", f"第 {i} 条规则已记下。")]
+    rows += [_user("u-ask", "接口单独发一次，我好复制"), _final("a-last", "接口如下，可直接复制：GET /demo/datasource/preview")]
+    options = LandmarkOptions(landmark_budget_tokens=2_000)
+    first = summary_with_conversation_landmarks("摘要", "", rows, options=options)
+    assert first.used_tokens <= 2_000
+    entries = [line for line in first.text.splitlines() if line.startswith(("- user [", "- assistant_final ["))]
+    assert "接口单独发一次" in entries[-2] and "GET /demo/datasource/preview" in entries[-1]
+    second = summary_with_conversation_landmarks("新摘要", first.text, [], options=options)
+    assert "GET /demo/datasource/preview" in second.text
+
+
+# 函数用途: 刚说过的答复太长时留头尾，不整条丢掉；更早的用户原话照样在。
+def test_oversized_latest_answer_keeps_head_and_tail():
+    rows = [_user("u1", "这个接口怎么封"),
+            _final("a1", "先看接口：GET /demo/preview。" + "中间的长说明。" * 900 + "最后：改完我来复测。")]
+    result = summary_with_conversation_landmarks("摘要", "", rows, options=LandmarkOptions(landmark_budget_tokens=2_000))
+    line = _lines(result.text, "- assistant_final [a1 clipped ")[0]
+    assert "GET /demo/preview" in line and "改完我来复测" in line and '- user [u1]: "这个接口怎么封"' in result.text
+    assert result.used_tokens <= 2_000
+
+
+# 函数用途: 用户最新的长话放不进“最近”那份时，仍按整段余额整条留下，不会被裁短。
+def test_long_latest_request_is_not_clipped_by_the_recent_share():
+    ask = "请按下面的规则改：" + "第二次出现就封。" * 90
+    rows = [_user("u0", "先记住：金额两位小数"), _final("a0", "记下了。"), _user("u1", ask)]
+    text = summary_with_conversation_landmarks("摘要", "", rows, options=LandmarkOptions(landmark_budget_tokens=2_000)).text
+    assert f'- user [u1]: "{ask}"' in text and '- assistant_final [a0]: "记下了。"' in text
