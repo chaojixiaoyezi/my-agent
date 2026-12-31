@@ -724,6 +724,7 @@ def _apply_add_patch(
 
 def _unlink_patch_file(target: Path, tool: FileSystemTool, expected_version: str | None = None) -> None:
     parent_fd: int | None = None
+    removing = False
     try:
         parent_fd = _fw._open_anchored_dir(target, tool)
         if parent_fd is None and expected_version is not None:
@@ -734,11 +735,13 @@ def _unlink_patch_file(target: Path, tool: FileSystemTool, expected_version: str
             raise FileNotFoundError(target)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"删除目标不是文件: {tool.display_path(target)}")
+        removing = True
         os.unlink(target.name, dir_fd=parent_fd) if parent_fd is not None else target.unlink()
     except FileNotFoundError as exc:
         raise PatchTargetMissingError(f"删除文件不存在: {tool.display_path(target)}") from exc
     except OSError as exc:
-        exc.write_not_started = True
+        # 删除动作本身报错时可能已经删掉，不能说没动过，由调用方按现场核对。
+        exc.write_not_started = not removing
         raise
     finally:
         if parent_fd is not None:

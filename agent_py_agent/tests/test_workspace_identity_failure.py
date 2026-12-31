@@ -2,7 +2,6 @@
 import errno
 import json
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
@@ -24,7 +23,7 @@ def test_cannot_read_frozen_contract(tmp_path, monkeypatch, owner, broken):
     identity = saved.workspace_json
     original = identity.read_bytes()
     changed = replace(request, delivery_contract={"output_dir": "after"})
-    read = Path.read_text
+    read = workspace.read_private_text
 
     reads = 0
     refuse = isinstance(broken, int)
@@ -39,7 +38,7 @@ def test_cannot_read_frozen_contract(tmp_path, monkeypatch, owner, broken):
 
     with monkeypatch.context() as patch:
         if refuse:
-            patch.setattr(Path, "read_text", denied)
+            patch.setattr(workspace, "read_private_text", denied)
         else:
             identity.write_bytes(broken)
         before = identity.stat()

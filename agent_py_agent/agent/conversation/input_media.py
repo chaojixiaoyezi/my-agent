@@ -20,7 +20,6 @@ from ..common.json_io import _private_parent, _same_stage, write_private_bytes_f
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
-    open_private_regular,
     open_user_regular,
     private_file_parts,
     regular_file_exists_beneath,
@@ -213,7 +212,8 @@ def validate_input_media(value: object, *, root: Path | None = None,
         if path.is_symlink():
             raise InputMediaError("附件是链接，请重新添加原件。")
         try:
-            with os.fdopen(open_private_regular(path, os.O_RDONLY | os.__dict__.get("O_NONBLOCK", 0)), "rb") as handle:
+            # 命令可以给自己的附件再起一个名字。内容按摘要核对，所以只要是普通文件就能用。
+            with os.fdopen(open_user_regular(path), "rb") as handle:
                 info = os.fstat(handle.fileno())
         except FileNotFoundError:
             raise InputMediaError("附件原件不存在，请重新添加。") from None
@@ -248,7 +248,7 @@ def provider_media_block(block: dict) -> dict:
         return block
     # 总量已在 Gateway 入口按配置验证；这里仍按落盘时的长度有界读取。
     ref = validate_input_media([source], max_bytes=int(source.get("size_bytes") or 0))[0]
-    with os.fdopen(open_private_regular(ref["path"]), "rb") as reader:
+    with os.fdopen(open_user_regular(Path(ref["path"])), "rb") as reader:
         data = reader.read(ref["size_bytes"] + 1)
     if len(data) != ref["size_bytes"] or hashlib.sha256(data).hexdigest() != ref["sha256"]:
         raise InputMediaError("附件内容已变化，拒绝发送不一致的字节。")

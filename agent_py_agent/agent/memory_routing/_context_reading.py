@@ -8,7 +8,7 @@ import os
 import time
 from typing import Any
 
-from ..common.nofollow_fs import open_private_regular
+from ..common.nofollow_fs import open_user_regular
 from ._context_paths import _ReadTarget
 
 
@@ -29,7 +29,7 @@ def _read_authority_file(
             receipt["status"] = "not_file"
             receipt["error"] = f"authority path is not a file: {target.path}"
             return "", _finish_receipt(receipt, started)
-        with os.fdopen(open_private_regular(target.absolute_path), "r", encoding="utf-8") as handle:
+        with os.fdopen(open_user_regular(target.absolute_path), "r", encoding="utf-8") as handle:
             content = handle.read()
     except (OSError, UnicodeError) as exc:
         receipt["status"] = "error"

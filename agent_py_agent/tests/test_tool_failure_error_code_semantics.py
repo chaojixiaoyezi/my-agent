@@ -170,11 +170,13 @@ def test_apply_patch_delete_that_failed_after_removing_stays_unknown(tmp_path: P
     ws = _workspace(tmp_path)
     (ws / "b.txt").write_text("x", encoding="utf-8")
 
-    def unlink_then_fail(self, missing_ok=False):
-        os.unlink(self)
+    unlink = os.unlink
+
+    def unlink_then_fail(path, *, dir_fd=None):
+        unlink(path, dir_fd=dir_fd)
         raise OSError("删完之后出错")
 
-    monkeypatch.setattr(Path, "unlink", unlink_then_fail)
+    monkeypatch.setattr(os, "unlink", unlink_then_fail)
     r = ApplyPatchTool(ws).execute({"patch": "*** Begin Patch\n*** Delete File: b.txt\n*** End Patch\n"})
     assert r.ok is False and r.effect_outcome == "unknown" and not (ws / "b.txt").exists(), r
     assert r.result_envelope["failed_path_effect"] == "unknown"
