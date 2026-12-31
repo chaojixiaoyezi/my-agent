@@ -542,7 +542,7 @@ def test_handoff_one_stat_per_present_card(tmp_path, monkeypatch, n):
     def export():
         return sum(export_task_cards(owner.owner_home_dir, lambda: checks.append(1)) for owner in paths.values())
 
-    assert export() == len(checks) == 2 * n
+    assert export() == 2 * n and len(checks) == 2  # 每人每天的文件夹核一次，不随卡数增加
     walk, directory = fs._walk_snapshot_chain, fs.open_directory_beneath
     visits = []
 
@@ -558,15 +558,17 @@ def test_handoff_one_stat_per_present_card(tmp_path, monkeypatch, n):
 
     monkeypatch.setattr(fs, "_walk_snapshot_chain", snapshot)
     monkeypatch.setattr(fs, "open_directory_beneath", opened)
-    assert export() == 0 and len(checks) == 2 * n
+    assert export() == 0 and len(checks) == 2
     assert len(visits) == 2 * n
     cards[0].unlink()
-    assert export() == 1 and len(checks) == 2 * n + 1 and cards[0].is_file()
+    assert export() == 1 and len(checks) == 3 and cards[0].is_file()
+    cards[0].write_bytes(b"")  # 上次导回还没落盘就断了电
+    assert export() == 1 and len(checks) == 4 and cards[0].stat().st_size
     cards[1].unlink()
     cards[1].symlink_to(cards[0])
     with pytest.raises(fs.NoFollowPathError):
         export()
-    assert cards[1].is_symlink() and len(checks) == 2 * n + 1
+    assert cards[1].is_symlink() and len(checks) == 4
 
 
 @pytest.mark.parametrize("point", ["running", "stopped", "unraised"])

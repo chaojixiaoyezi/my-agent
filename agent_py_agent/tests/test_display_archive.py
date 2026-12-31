@@ -399,7 +399,7 @@ def test_export_back_restores_display_pages_for_older_readers(tmp_path, monkeypa
 
 @pytest.mark.parametrize("scoped", [False, True], ids=["tui", "feishu"])
 def test_interrupted_display_handoff_can_resume(tmp_path, monkeypatch, scoped):
-    from agent_py_agent.agent.common import nofollow_fs
+    from agent_py_agent.agent.user_space import kept_files
     from agent_py_agent.tests import test_storage_wiring as wiring
 
     ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
@@ -415,18 +415,18 @@ def test_interrupted_display_handoff_can_resume(tmp_path, monkeypatch, scoped):
     before = day.read_bytes()
     dest = archive.display_archive_dir(root / "display_archives", second["archive_id"])
     command = ["storage", "export-back", "--all", "--json"]
-    write = nofollow_fs.write_chunks_atomic_beneath
+    before_naming = kept_files._set_aside_different
 
     class Cut(BaseException):
         pass
 
-    def cut(base, parts, chunks, **options):
-        if base.joinpath(*parts) == dest / "manifest.json":
+    def cut(target, body):
+        if target == dest / "manifest.json":
             raise Cut
-        return write(base, parts, chunks, **options)
+        before_naming(target, body)
 
     with monkeypatch.context() as patch, pytest.raises(Cut):
-        patch.setattr(nofollow_fs, "write_chunks_atomic_beneath", cut)
+        patch.setattr(kept_files, "_set_aside_different", cut)
         wiring.main(command)
     assert (dest / "0.json").is_file() and not (dest / "manifest.json").exists()
     store = agent.conversation_store

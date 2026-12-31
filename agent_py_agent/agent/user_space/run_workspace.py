@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import time
 import uuid
 from collections.abc import Callable
@@ -550,10 +551,9 @@ def _missing_task_card(owner, card):
     if os.name == "nt":
         return fs.inspect_file_snapshot_beneath(owner, card) is None
     try:
-        fs.stat_regular_file_beneath(owner, card)
+        return not fs.stat_regular_file_beneath(owner, card).st_size  # 上一次导回写到一半断了电，会留下空卡
     except FileNotFoundError:  # absent: 只有工作区身份原件齐备才会补卡。
         return True
-    return False
 
 
 def task_card_output(scope, work, ws):
@@ -577,10 +577,12 @@ def export_task_cards(owner: Path, check: Callable[[], None] | None, *, disk_for
     from .run_workspace_locks import _valid_since
 
     written = 0
+    together = sys.platform == "linux"  # 全部写好再一起等落盘，和 kept_files.write_back 一样；别处的 sync 不等写完，逐张等
     scope = task_ref_lookup_scope(owner)
     for day in fs.list_names_beneath(owner, ("runs",)):
         if _valid_since(day) is None:
             continue
+        confirmed = False
         for key in fs.list_names_beneath(owner, ("runs", day)):
             if not re.fullmatch(r"[0-9a-f]{24}", key):
                 continue
@@ -595,8 +597,13 @@ def export_task_cards(owner: Path, check: Callable[[], None] | None, *, disk_for
             if disk_for is not None:
                 disk_for(work).add_file(len(data))
                 continue
-            fs.write_chunks_atomic_beneath(owner, card, (data,), before_replace=check)
+            if not confirmed:  # 一次核对要读配置和整张进程表。同一天的卡动手前核一次，逐张核时 4.5 万张要六分钟（12-31 实测）
+                check()
+                confirmed = True
+            fs.write_chunks_atomic_beneath(owner, card, (data,), durable=not together)
             written += 1
+    if written and together:
+        os.sync()
     return written
 
 

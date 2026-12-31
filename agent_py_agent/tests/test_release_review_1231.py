@@ -226,7 +226,9 @@ def test_the_way_back_counts_every_loose_file_it_will_write(tmp_path):
     target = SimpleNamespace(owner_home=home, scope="owner")
     storage_handoff._count_loose(target, lambda _root: SimpleNamespace(add_file=add_file))
     assert set(home.rglob("*")) - before == set()  # 只数不写
-    assert display_archive.export_display_days(home, lambda: None) == 3
+    checks = []
+    assert display_archive.export_display_days(home, lambda: checks.append(1)) == 3
+    assert checks == [1]  # 停服核对一天的文件只做一次，不随页数增加
     kept_export.export_person(home)
     kept_files.close_connections()
     new = set(home.rglob("*")) - before

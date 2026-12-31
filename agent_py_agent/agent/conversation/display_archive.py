@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from datetime import date, timedelta
 from io import BytesIO
 from pathlib import Path
-from time import time
+from time import time, time_ns
 from types import SimpleNamespace
 
 from ..common import hot_json, nofollow_fs
@@ -147,29 +147,38 @@ def _day_index(raw, day, offset):
 
 def export_display_days(owner, check, *, disk_for=None):
     """停服导回按原引用逐页写回。清单最后发表，重做时保留旧版已接手的目录。给了 disk_for 就只记要写多少，不动盘。"""
+    from ..user_space.kept_files import write_back
     from ..user_space.storage_lanes import owner_conversation_roots
 
-    def put(target, chunks):
+    def put(files):
         if disk_for is None:
-            nofollow_fs.write_chunks_atomic_beneath(owner, target, chunks, before_replace=check)
+            write_back((owner.joinpath(*target), body, time_ns()) for target, body in files)
             return
         disk = disk_for(owner)
-        disk.add_file(sum(map(len, chunks)))
-        if target[-1] == "manifest.json":
-            disk.add_file(1)  # 每份副本自己的文件夹
+        for target, body in files:
+            disk.add_file(len(body))
+            if target[-1] == "manifest.json":
+                disk.add_file(1)  # 每份副本自己的文件夹
 
     written = 0
     for root in owner_conversation_roots(SimpleNamespace(owner_home_dir=owner, owner_workspace_dir=owner / "workspace")):
         parts = root.relative_to(owner).parts
         for name in nofollow_fs.list_names_beneath(owner, (*parts, "display_days")):
             if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.pages", name):
+                if disk_for is None:  # 一次核对要读整张进程表和配置，一天的页一起核一次；逐页核时几万页要拖上几个钟头
+                    check()
+                manifests = []
                 with _fdopen_owned(open_private_regular(root / "display_days" / name)) as stream:
-                    written += _export_day(owner, parts, name, stream, put)
+                    put(_day_files(owner, parts, name, stream, manifests))
+                put(manifests)
+                written += len(manifests)
     return written
 
 
-def _export_day(owner, parts, name, stream, put):
-    written, manifest = 0, None
+# LLM: 只交出还没有清单的那些副本的页；一份副本的页全部写完，它的清单才进 manifests，由调用方在各页落盘以后发表。
+# 函数用途: 把一天合着放的展示副本拆回旧版的逐页文件，一份一份交给调用方去写。
+def _day_files(owner, parts, name, stream, manifests):
+    manifest = None
     # 短写可能没留下换行，下一份完整表头仍从自己的实际偏移开始。
     while line := stream.readline(2 * (1 << 20)):
         start = line.rfind(b'{"schema":"display_day.v1",')
@@ -192,13 +201,11 @@ def _export_day(owner, parts, name, stream, put):
             logging.getLogger(__name__).warning("跳过损坏的展示副本 %s@%d: %s", name, stream.tell(), exc)
             manifest = None
             continue
-        put((*dest, f"{index}.json"), (b'{"rows":', line[:-1], b'}'))
+        yield (*dest, f"{index}.json"), b'{"rows":' + line[:-1] + b'}'
         index += 1
         if index == len(sizes):
-            put(manifest, (_line(ref)[:-1],))
+            manifests.append((manifest, _line(ref)[:-1]))
             manifest = None
-            written += 1
-    return written
 
 
 def _read_day(root, archive_id, thread_id, index):
