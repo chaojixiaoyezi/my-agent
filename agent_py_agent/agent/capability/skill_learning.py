@@ -247,6 +247,11 @@ class SkillLearningRunResult:
     effect_outcome: str = field(default="", kw_only=True)
     reason: str = field(default="", kw_only=True)
 
+    @classmethod
+    def from_completion(cls, receipt: dict) -> SkillLearningRunResult:
+        return cls(str(receipt["event"]), str(receipt.get("code") or ""), str(receipt.get("skill_name") or ""),
+                   str(receipt["request_key"]), effect_outcome=str(receipt.get("effect_outcome") or ""))
+
 
 # 同时记着的“用户要求总结”标记、以及按会话记着的“最近完成的那次活”各自的上限：超出丢最早的。
 _USER_REQUESTED_LIMIT_COUNT = 64
@@ -795,8 +800,12 @@ class SkillLearningService:
         for name, retry_at in list(self._request_read_retry_at.items()):
             if retry_at <= now:
                 self._request_read_retry_at.pop(name, None)
-        pending = self.store.pending_requests(refill=True, include_overflow=True)
+        pending, recovered = self.store.pending_request_batch(refill=True, include_overflow=True)
         if not pending:
+            # 仍有待办就照常消费；刚清完旧请求时才报告对应回执，不能报成空转。
+            name = expected_request_path.name if expected_request_path is not None else min(recovered, default="")
+            if (receipt := recovered.get(name)) is not None:
+                return SkillLearningRunResult.from_completion(receipt)
             return SkillLearningRunResult(STATUS_IDLE)
         deferred = None
         for path in pending:
@@ -853,11 +862,7 @@ class SkillLearningService:
         completed = self.store.reconcile_lesson_completion(request)
         if completed is not None:
             self.store.discard_request(path)
-            return SkillLearningRunResult(
-                str(completed["event"]), str(completed.get("code") or ""),
-                str(completed.get("skill_name") or ""), str(request["request_key"]),
-                effect_outcome=str(completed.get("effect_outcome") or ""),
-            )
+            return SkillLearningRunResult.from_completion(completed)
         try:
             self._validate_lesson_source(request)
         except SkillLearningGateError as exc:

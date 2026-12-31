@@ -640,16 +640,23 @@ class SkillLearningStore:
     def pending_requests(
         self, *, refill: bool = False, hot_only: bool = False, include_overflow: bool = False,
     ) -> list[Path]:
+        paths, _ = self.pending_request_batch(refill=refill, hot_only=hot_only, include_overflow=include_overflow)
+        return paths
+
+    def pending_request_batch(
+        self, *, refill: bool = False, hot_only: bool = False, include_overflow: bool = False,
+    ) -> tuple[list[Path], dict[str, dict]]:
+        """返回待消费路径，以及本次回填实际摘除的已结请求回执。"""
         hot = self._request_paths("requests")
         paths = [*hot, *self.overflow_requests()]
         surviving, superseded, retired = self._classify_requests(paths, completed=refill)
         if refill and (superseded or [p for p in hot if p not in retired] != surviving[:MAX_PENDING_REQUESTS]):
             with self.state_lock():
-                self._recover_requests_locked(completed=True)
-            return self.pending_requests(hot_only=hot_only, include_overflow=include_overflow)
+                _, recovered = self._recover_requests_locked(completed=True)
+            return self.pending_requests(hot_only=hot_only, include_overflow=include_overflow), recovered
         if hot_only:
-            return [path for path in surviving if path.parent == self.requests_dir][:MAX_PENDING_REQUESTS]
-        return surviving[:MAX_PENDING_REQUESTS] if hot and not include_overflow else surviving
+            return [path for path in surviving if path.parent == self.requests_dir][:MAX_PENDING_REQUESTS], {}
+        return (surviving[:MAX_PENDING_REQUESTS] if hot and not include_overflow else surviving), {}
 
     # LLM: 只列本owner固定目录中的宿主请求名，不跟随目录链接；不执行回填或修改队列。
     # 函数用途: 返回溢出缓冲的FIFO路径，供去重、报告与恢复使用。
@@ -664,14 +671,14 @@ class SkillLearningStore:
 
     # LLM: 只读同文件/同键及可替代上下文；复用入队的同一比较器核轨迹与合并关系，不把相异任务误去重。
     # 函数用途: 识别最新材料及崩溃遗留旧副本，不为发现写盘或建立另一索引。
-    def _classify_requests(self, paths: list[Path], *, completed=False, deadline: float | None = None) -> tuple[list[Path], list[Path], set[Path]]:
+    def _classify_requests(self, paths: list[Path], *, completed=False, deadline: float | None = None) -> tuple[list[Path], list[tuple[Path, dict | None]], set[Path]]:
         retired: set[Path] = set()
         ordered = sorted(paths, key=lambda item: (item.name, 0 if item.parent.name == "requests" else 1))
         seen_names: set[str] = set()
         seen_keys: set[str] = set()
         kept_payloads: list[dict] = []
         surviving: list[tuple[Path, bool]] = []
-        superseded: list[Path] = []
+        superseded: list[tuple[Path, dict | None]] = []
         deferred = self._deferred_request_reads.get()
         for path in reversed(ordered):
             check_io_deadline(deadline)
@@ -690,8 +697,8 @@ class SkillLearningStore:
                 continue
             if completed and payload.get("source") == "subagent_lesson":
                 try:
-                    if self.lesson_completion(payload) is not None:
-                        superseded.append(path)
+                    if (receipt := self.lesson_completion(payload)) is not None:
+                        superseded.append((path, receipt))
                         continue
                 except SkillLearningStoreError:
                     # keep: 回执损坏或绑定不符仍交给原消费端报错，不能据此摘队。
@@ -701,7 +708,7 @@ class SkillLearningStore:
             if path.name in seen_names or req_key in seen_keys or any(
                 _mergeable_requests(payload, kept) for kept in kept_payloads
             ):
-                superseded.append(path)
+                superseded.append((path, None))
                 continue
             seen_names.add(path.name)
             seen_keys.add(req_key)
@@ -726,7 +733,7 @@ class SkillLearningStore:
         if lesson_ref and self._reconcile_lesson_completion_locked(request) is not None:
             return "consumed", None
         options = {} if deadline is None else {"deadline": deadline}
-        retired = self._recover_requests_locked(**options)
+        retired, _ = self._recover_requests_locked(**options)
         check_io_deadline(deadline)
         pending = [path for path in self._request_paths("requests") if path not in retired]
         overflow = [path for path in self.overflow_requests() if path not in retired]
@@ -803,12 +810,13 @@ class SkillLearningStore:
 
     # LLM: 在持state锁内清理中断遗留的被替代旧文件，并将全局FIFO最老20条维持在requests/、其余维持在requests_overflow/。
     # 函数用途: 收敛跨区合并中断状态并按全局FIFO补齐热队列，杜绝溢出饿死。
-    def _recover_requests_locked(self, *, completed=False, deadline: float | None = None) -> set[Path]:
+    def _recover_requests_locked(self, *, completed=False, deadline: float | None = None) -> tuple[set[Path], dict[str, dict]]:
         all_paths = [*self._request_paths("requests"), *self.overflow_requests()]
         if not all_paths:
-            return set()
+            return set(), {}
         surviving, superseded, retired = self._classify_requests(all_paths, completed=completed, deadline=deadline)
-        for old_path in superseded:
+        recovered = {}
+        for old_path, receipt in superseded:
             check_io_deadline(deadline)
             if old_path.parent.name in ("requests", "requests_overflow"):
                 other = "requests_overflow" if old_path.parent.name == "requests" else "requests"
@@ -819,7 +827,9 @@ class SkillLearningStore:
                     continue
                 if other_text is not None and own_text is not None and other_text != own_text:
                     raise SkillLearningStoreError(CODE_REQUEST_CORRUPT, "conflicting buffered request")
-            unlink_file_beneath(self.directory, (old_path.parent.name, old_path.name))
+            removed = unlink_file_beneath(self.directory, (old_path.parent.name, old_path.name))
+            if removed and receipt is not None:
+                recovered[old_path.name] = receipt
         remaining_copies = Counter(path.name for path in surviving)
         deferred = self._deferred_request_reads.get()
         for folder, paths in (("requests_overflow", surviving[MAX_PENDING_REQUESTS:]),
@@ -832,7 +842,7 @@ class SkillLearningStore:
                     except (OSError, UnicodeError):
                         # 单条暂不可移动时，后续记录仍可由两区队列投影消费。
                         continue
-        return retired
+        return retired, recovered
 
     # LLM: 请求路径必须是本owner两个固定目录的单个宿主文件名，拒绝外部路径、遍历段及任意目录。
     # 函数用途: 将可信队列路径转换为nofollow读写使用的相对分量。

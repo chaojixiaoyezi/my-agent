@@ -13,7 +13,11 @@ import pytest
 
 from agent_py_agent.agent.capability import skill_proposals as proposals
 from agent_py_agent.agent.capability.pack_verifier_runner import PackVerificationResult
-from agent_py_agent.agent.capability.skill_learning import SkillLearningSettings
+from agent_py_agent.agent.capability.skill_learning import (
+    SkillLearningRuntime,
+    SkillLearningService,
+    SkillLearningSettings,
+)
 from agent_py_agent.agent.capability.skill_learning_host_feedback import observe_pack_verification
 from agent_py_agent.agent.capability.skill_learning_maintenance import (
     maintain_learning,
@@ -223,6 +227,26 @@ def test_consumed_candidate_version_recovers_after_fifo_discard_crash(tmp_path, 
     assert len(ctx.backend.prompts) == 1 and not ctx.store.has_requests()
     new_version = replace(candidate, content_hash="f" * 64)
     assert ctx.store.enqueue(lesson_candidate_request(new_version)) == "queued"
+
+
+@pytest.mark.parametrize("count,event,code", [(1, "skipped", ""), (10, "rejected", "SKILL_LEARNING_OUTPUT_INVALID")])
+def test_refilled_queue_reports_durable_result_without_model(tmp_path, monkeypatch, count, event, code):
+    store = SkillLearningStore(tmp_path / "learning", tmp_path / "skills")
+    requests = [lesson_candidate_request(SimpleNamespace(candidate_id=f"candidate-{i}", content_hash="1" * 64))
+                for i in range(count)]
+    for request in requests:
+        assert store.enqueue(request) == "queued"
+        store.record_lesson_completion(request, SkillLearningEvent(
+            event, code, request_key=request["request_key"], effect_outcome="committed"))
+    runtime = SkillLearningRuntime(backend=None, snapshot_provider=lambda: pytest.fail("不应重做模型材料"))
+    service = SkillLearningService(store, SkillLearningSettings(maintenance_mode="observe"), runtime)
+    result = service.run_pending()
+    assert (result.status, result.code, result.request_key, result.effect_outcome) == (
+        event, code, requests[0]["request_key"], "committed")
+    assert not store.has_requests() and all(store.lesson_completion(req)["event"] == event for req in requests)
+    monkeypatch.setattr(store, "inspect_request", lambda *a, **kw: pytest.fail("不应重读已结记录"))
+    assert store.pending_requests(refill=True) == []
+    assert service.run_pending().status == "idle"
 
 
 def test_pre_model_source_rejection_can_replay_same_version(tmp_path, monkeypatch):
