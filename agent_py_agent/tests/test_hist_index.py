@@ -98,10 +98,11 @@ def _append_history(repo, job, old):
 # 函数用途: 依次执行原车道预算内的工作，等监督页交回后再推进。
 def _settle(service):
     for _ in range(160):
-        assert not service.prepare_tick_slice(now=1010, deadline=time.monotonic() + 1, limit=16, direct_history=True)
+        # 只数读了多少，不测限时：慢机器上一拍被切成两半，后半拍要重读一次账本。
+        assert not service.prepare_tick_slice(now=1010, deadline=time.monotonic() + 60, limit=16, direct_history=True)
         future = service.round_supervision.future
         if future is not None:
-            future.result(timeout=10)
+            future.result(timeout=60)
         elif not service.tick_slice_pending():
             return
     pytest.fail("调度续片未结束")
@@ -140,9 +141,12 @@ def test_schedule_after_history_catches_up(tmp_path, kind, running, monkeypatch)
         # 完成字节回填之后还要退役旧索引，下一次恢复页才有齐全的终态检查依据。
         for _ in range(8):
             _settle(service)
-            if repo._history_maintenance_complete and (not running or repo._recovery_history_absent):
+            done, absent = repo._history_maintenance_complete, repo._recovery_history_absent
+            # 历史还是空文件时就留过一份证明，要等到补齐以后重新核过的那一份。
+            if done and (not running or absent and absent[0][2] == done):
                 break
-        assert repo._history_maintenance_complete and (not running or repo._recovery_history_absent)
+        else:
+            pytest.fail("历史补齐后没有重新核对")
         costs.append(_visits(root, service, 4))
         service._tick_progress._attention_scan_after = 0
         periodic.append(_visits(root, service, 1))

@@ -519,6 +519,9 @@ def run_s11_effort_verbose_model_permissions(
             },
         )
         mod_sel = h.models(operation="select", conv_id="conv-s11", profile_id=second_profile_id)
+        if mod_sel[1].get("error_code") == "MODEL_METADATA_BUSY":  # 上一句的收尾还占着，照提示重读列表再选
+            h.models(operation="list", conv_id="conv-s11")
+            mod_sel = h.models(operation="select", conv_id="conv-s11", profile_id=second_profile_id)
         mod_cmd = h.control("/model", conv_id="conv-s11")
 
         perm_g1 = h.permissions(operation="get", conv_id="conv-s11")

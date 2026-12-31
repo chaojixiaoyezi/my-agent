@@ -537,6 +537,13 @@ def test_expired_slice_resumes_without_rewalking_unchanged_shards(tmp_path, monk
         return result
 
     monkeypatch.setattr(tool_result_blobs, "_discover", observe)
+    page = tool_result_blobs.directory_page
+
+    def unlisted(home, parts, *args, **kwargs):
+        # 根目录一页列得完就只走在场的分片，看不到“走到一半到点”；这里只测逐片走，当作没列完。
+        return ([], {}, False) if parts == tool_result_blobs.ROOT else page(home, parts, *args, **kwargs)
+
+    monkeypatch.setattr(tool_result_blobs, "directory_page", unlisted)
     lanes.run(_NEXT_LOOK_SECONDS)
     assert visits == list(range(134))
     assert lanes.domains == {owner: len(migration.DOMAIN_ORDER)}

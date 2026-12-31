@@ -5,6 +5,7 @@ import builtins
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -318,7 +319,9 @@ def test_per_message_python_file_call_budget_under_20(tmp_path, monkeypatch):
                     r_claimed, owner="reply", epoch=r_claimed.claim_epoch, disposition="sent"
                 )
 
-            assert len(calls) <= 20, f"expected <= 20 Python file calls per question, got {len(calls)}: {calls}"
+            # 旧 SQLite 说不出已提交到哪一帧，两笔不等磁盘的提交各多看一眼日志大小；安装包带的版本不用看。
+            most = 20 if sqlite3.sqlite_version_info >= (3, 53, 1) else 22
+            assert len(calls) <= most, f"expected <= {most} Python file calls per question, got {len(calls)}: {calls}"
     finally:
         kept_files.close_connections()
 

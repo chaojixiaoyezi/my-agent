@@ -194,7 +194,7 @@ def test_earlier_sync_returning_last_cannot_rewind_confirmed_frames(tmp_path, co
         assert syncs == [1000, 2000]
 
 
-@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 51), reason="旧 SQLite 说不出已提交到哪一帧，撤销以后每笔都多等一次磁盘")
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53, 1), reason="旧 SQLite 说不出已提交到哪一帧，撤销以后每笔都多等一次磁盘")
 @pytest.mark.parametrize("count", (4500, 45000))
 def test_rolled_back_spill_does_not_move_the_confirmed_end(tmp_path, count, monkeypatch):
     with _history(tmp_path, count, monkeypatch) as (path, writer, change, fill, syncs, _, _, _):

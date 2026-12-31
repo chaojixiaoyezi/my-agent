@@ -522,7 +522,9 @@ def test_file_call_budget_durability_and_samples_zero_sidecars(tmp_path, monkeyp
                         "entries": {"tok-key": {"raw_estimated_tokens": 12_000, "provider_input_tokens": 9_000, "observed_at": 3.0}},
                     }).encode("utf-8"), durable=False)
                     write_calls = list(calls)
-                    assert write_calls == [], " ".join(write_calls)
+                    # 旧 SQLite 说不出已提交到哪一帧，每笔提交多看一眼日志大小；安装包带的版本不用看。
+                    look = [] if sqlite3.sqlite_version_info >= (3, 53, 1) else ["stat"]
+                    assert write_calls == look, " ".join(write_calls)
 
                     # 走 json_io 完整锁与原子写入口的同回合后续写同样不再看
                     calls.clear()
@@ -531,7 +533,7 @@ def test_file_call_budget_durability_and_samples_zero_sidecars(tmp_path, monkeyp
                         "entries": {"tok-key": {"raw_estimated_tokens": 14_000, "provider_input_tokens": 10_500, "observed_at": 4.0}},
                     }, durable=False)
                     json_io_write_calls = list(calls)
-                    assert json_io_write_calls == [], " ".join(json_io_write_calls)
+                    assert json_io_write_calls == look, " ".join(json_io_write_calls)
 
             # 新一轮（新 sqlite_connection_scope，回合本来已持有着 runtime.db 连接）：首次读 <= 2 次，第二次读 0 次
             turn_repo = RuntimeRepository(owner / "runtime.db")

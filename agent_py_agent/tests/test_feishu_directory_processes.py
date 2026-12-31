@@ -98,8 +98,9 @@ def test_a_killed_process_leaves_the_old_directory_and_the_next_one_reads_it_aga
     release.set()
     assert _files(tmp_path) == ['.building', '.lock', '.sqlite3'] and file.read_bytes() == before
     company.script.clear()
-    calls = len(company.calls)
-    assert _answers(_ask(company, tmp_path, '员工7号'))[0]['status'] == 'found' and len(company.calls) == calls
+    # 被杀的进程可能还有请求排在后面才到，总次数说明不了问题；真去重读，新进程得先登录一次。
+    logins = len(company.of('auth'))
+    assert _answers(_ask(company, tmp_path, '员工7号'))[0]['status'] == 'found' and len(company.of('auth')) == logins
 
     # 真要重读时，留下的半份不碍事，读完也不再留着。
     file.unlink()
