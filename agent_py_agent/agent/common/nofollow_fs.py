@@ -339,9 +339,25 @@ def is_admin_home(home: Path) -> bool:
     return home.parts[-3:] == ("owners", "local", "main")
 
 
+# LLM: 宿主替一个人登记产物、算脚本指纹时，路径只是他写的字。数据目录里有别人的目录、程序的配置和密钥（owners 可能另是一个
+#   链接），除了本人目录都不能替他打开；管理员管整台机器，不在此列。
+# 函数用途: 判断一个已走到真实位置的路径，是不是在程序的数据目录里、却不属于这个人。
+def belongs_to_others(target: Path, home: Path) -> bool:
+    if is_admin_home(home) or any(target.is_relative_to(base) for base in (home, home.parent.resolve() / home.name)):
+        return False
+    owners = next(folder for folder in home.parents if folder.name.casefold() == "owners")
+    return owner_home_by_layout(target) is not None or any(
+        target.is_relative_to(base.resolve()) for base in (owners.parent, owners))
+
+
 def _host_kept(parts: tuple[str, ...]) -> bool:
     folded = tuple(part.casefold() for part in parts)
     return any(folded[:len(held)] == held for held in HOST_MANAGED_OWNER_STORE_PARTS)
+
+
+def resolve_folder(path: Path) -> Path:
+    """只把文件夹走到真实位置，最后一个名字不跟链接：删除时动的是链接自己，不是它指向的文件。"""
+    return path.resolve() if path.name in {"", ".."} else path.parent.resolve() / path.name
 
 
 def resolve_owner_path(path: Path) -> Path:
@@ -1873,6 +1889,8 @@ __all__ = [
     "private_file_digest",
     "open_user_binary",
     "read_user_text",
+    "belongs_to_others",
+    "resolve_folder",
     "resolve_owner_path",
     "open_private_regular",
     "open_readonly_file_beneath",

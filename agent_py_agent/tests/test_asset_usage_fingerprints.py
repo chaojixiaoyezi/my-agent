@@ -77,12 +77,12 @@ def test_script_deleted_after_run_keeps_path_with_empty_sha(tmp_path):
     script = tmp_path / "monitor" / "judge.py"
     script.parent.mkdir()
     script.write_text("print('judge')\n", encoding="utf-8")
-    hasher = file_hasher()
+    hasher = file_hasher(tmp_path)
     present = classify_shell_call("python3 monitor/judge.py", cwd=str(tmp_path), workspace_root=str(tmp_path),
                                   hash_file=hasher)[0]
     script.unlink()
     missing = classify_shell_call("python3 monitor/judge.py", cwd=str(tmp_path), workspace_root=str(tmp_path),
-                                  hash_file=file_hasher())[0]
+                                  hash_file=file_hasher(tmp_path))[0]
     assert len(present["content_sha256"]) == 64
     assert missing["content_sha256"] == "" and missing["path"] == present["path"] == "monitor/judge.py"
     assert missing["fingerprint"] != present["fingerprint"]
@@ -94,11 +94,11 @@ def test_secrets_like_heredoc_keeps_only_hashes(tmp_path):
     secret_file.write_text('{"password": "Pa55-word-Real"}', encoding="utf-8")
     command = ("python3 - <<'EOF'\nimport json\nc = json.load(open('secrets/tss.json'))\n"
                "print('export TSS_PASSWORD=' + c['password'])\nEOF")
-    records = classify_shell_call(command, cwd=str(tmp_path), workspace_root=str(tmp_path), hash_file=file_hasher())
+    records = classify_shell_call(command, cwd=str(tmp_path), workspace_root=str(tmp_path), hash_file=file_hasher(tmp_path))
     text = json.dumps(records)
     assert records[0]["kind"] == "heredoc"
     assert "Pa55" not in text and "password" not in text and "TSS_PASSWORD" not in text
     doc = classify_shell_call("cat secrets/tss.json", cwd=str(tmp_path), workspace_root=str(tmp_path),
-                              hash_file=file_hasher())[0]
+                              hash_file=file_hasher(tmp_path))[0]
     # 凭据样路径不读取不哈希，只留路径。
     assert doc["kind"] == "doc_read" and doc["content_sha256"] == ""

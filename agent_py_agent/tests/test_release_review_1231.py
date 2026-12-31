@@ -3,6 +3,7 @@ from __future__ import annotations
 
 KEPT_VIEW = False  # 这里要的正是磁盘上的散件本身
 
+import hashlib
 import json
 import os
 import subprocess
@@ -15,12 +16,20 @@ import pytest
 
 from agent_py_agent.agent.agent_core.agent_tree import node_rendering
 from agent_py_agent.agent.artifacts.registry import ArtifactRegistration, register_artifact
+from agent_py_agent.agent.assets.usage_store import file_hasher
 from agent_py_agent.agent.common.nofollow_fs import NoFollowPathError, open_user_binary
 from agent_py_agent.agent.conversation import display_archive, runtime
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
 from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.agent.subagents import result_artifact_evidence as evidence
+from agent_py_agent.agent.subagents.controlled_exec_gateway import (
+    ControlledExecRequest,
+    plan_controlled_exec,
+)
+from agent_py_agent.agent.subagents.models import CapabilityGrant
+from agent_py_agent.agent.subagents.task_trash import TaskTrashMoveRequest, move_to_task_trash
+from agent_py_agent.agent.tooling import web_project_integrity
 from agent_py_agent.agent.user_space import kept_files, storage_handoff
 from agent_py_agent.cli import kept_export, older_package
 
@@ -224,3 +233,84 @@ def test_the_way_back_counts_every_loose_file_it_will_write(tmp_path):
     files = [path for path in new if path.is_file()]
     assert len(files) > 12 and counted.files >= len(files)
     assert counted.bytes >= sum(path.stat().st_size for path in files)
+
+
+def _filled(home, *names):
+    for name in names:
+        path = home / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("内容")
+
+
+def _trash(home, task, raw):
+    return move_to_task_trash(TaskTrashMoveRequest(task_dir=task, source_path=home / raw, allowed_roots=[home]))
+
+
+def test_the_host_deletes_nothing_the_subagent_could_not_delete_itself(tmp_path):
+    home = tmp_path / "data" / _PEOPLE[1]
+    task = home / "tasks/2026-12-31/one"
+    kept = ("permissions.json", "data/private_interactions/card.json", "config/capability.yaml", "memory/SOUL_ADMIN_BASE.md",
+            "workspace/runtime/state.json", "tasks/2026-12-31/one/data/pack_verification/ledger.json", "tasks/2026-12-30/two/a.md")
+    own = ("workspace/notes.md", "workspace/project/a.md", "tasks/2026-12-31/one/draft.md", "tasks/2026-12-31/one/data/b.md",
+           "tasks/2026-12-30/old/c.md")
+    _filled(home, *kept, *own)
+    above = ("workspace", "memory", "data", "tasks/2026-12-31/one/data", "tasks/2026-12-30", "tasks")
+    for raw in (*kept[:-1], *above):
+        result = _trash(home, task, raw)
+        assert (result.moved, result.blockers) == (False, ["kept_by_host"]), raw
+        assert "由系统保管" in result.reason
+    assert all((home / name).is_file() for name in (*kept, *own))
+    for raw in ("workspace/notes.md", "workspace/project", own[2], own[3], "tasks/2026-12-30/old"):
+        assert _trash(home, task, raw).moved, raw
+        assert not (home / raw).exists()
+
+
+def test_deleting_an_alias_moves_the_alias_and_not_its_target(tmp_path):
+    home = tmp_path / "data" / _PEOPLE[1]
+    task = home / "tasks/2026-12-31/one"
+    _filled(home, "data/private_interactions/card.json", "tasks/2026-12-31/one/draft.md")
+    (task / "alias").symlink_to(home / "data/private_interactions/card.json")
+    (task / "lost").symlink_to(home / "gone")
+    grant = CapabilityGrant(id="g", request_id="r", grant_type="shell", grant_to_run_id="sub",
+                            command_allowlist=["rm"], path_scope=[str(task)])
+    for name in ("alias", "lost"):
+        plan = plan_controlled_exec(ControlledExecRequest(command=f"rm {name}", workspace_root=task, grant=grant, cwd=task, task_dir=task))
+        assert Path(plan.trash_hint["source_path"]) == task.resolve() / name
+        result = move_to_task_trash(TaskTrashMoveRequest(task_dir=task, source_path=plan.trash_hint["source_path"]))
+        assert result.moved and Path(result.destination).is_symlink() and not (task / name).is_symlink()
+    assert (home / "data/private_interactions/card.json").read_text() == "内容"
+
+
+def test_usage_records_say_nothing_about_other_peoples_files(tmp_path):
+    data = tmp_path / "data"
+    home, other = data / _PEOPLE[1], data / "owners/providers/feishu/users/other"
+    _filled(home, "workspace/run.py")
+    _filled(other, "workspace/run.py")
+    (home / "workspace/link").symlink_to(other / "workspace")
+    digest = file_hasher(home)
+    known = hashlib.sha256("内容".encode()).hexdigest()
+    assert digest(str(home / "workspace/run.py")) == known
+    for path in (other / "workspace/run.py", home / "../other/workspace/run.py", home / "workspace/link/run.py"):
+        assert digest(str(path)) == ""
+    assert file_hasher(data / _PEOPLE[0])(str(other / "workspace/run.py")) == known
+    # 大家的目录由运维挪走、原处留了链接：同一个文件的两种写法都认得出是谁的。
+    moved = tmp_path / "moved"
+    (data / "owners").rename(moved)
+    (data / "owners").symlink_to(moved)
+    for people in (data / "owners", moved):
+        users = people / "providers/feishu/users"
+        assert digest(str(users / "probe/workspace/run.py")) == known
+        assert digest(str(users / "other/workspace/run.py")) == ""
+
+
+def test_the_site_check_reads_no_page_behind_a_link(tmp_path):
+    other = tmp_path / "data" / _PEOPLE[1] / "workspace/page.html"
+    site = tmp_path / "project/site"
+    _filled(site, "app.js")
+    other.parent.mkdir(parents=True)
+    other.write_text("{{ name }}")
+    (site / "index.html").symlink_to(other)
+    assert not web_project_integrity._is_server_side_template_project(site / "app.js", site)
+    (site / "index.html").unlink()
+    (site / "index.html").write_text("{{ name }}")
+    assert web_project_integrity._is_server_side_template_project(site / "app.js", site)

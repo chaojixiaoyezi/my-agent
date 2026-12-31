@@ -20,9 +20,10 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     open_private_regular,
     private_directory,
+    resolve_folder,
     resolve_owner_path,
 )
-from ..path_access_policy import NAME_ONLY
+from ..path_access_policy import NAME_ONLY, holds_host_files, owner_home_by_layout
 
 
 @dataclass(frozen=True)
@@ -57,12 +58,18 @@ def ensure_task_trash(task_dir: str | Path, trash_dir: str | Path = "") -> Path:
 
 def move_to_task_trash(request: TaskTrashMoveRequest) -> TaskTrashMoveResult:
     try:
-        task = resolve_owner_path(Path(request.task_dir).expanduser())
+        asked = Path(request.task_dir).expanduser()
+        task = resolve_owner_path(asked)
         trash = ensure_task_trash(task, request.trash_dir)
-        source = _resolve_source(task, request.source_path)
+        source = resolve_folder(task / Path(request.source_path).expanduser())
         blockers = _move_blockers(task, trash, source, request.allowed_roots)
         if blockers:
             return TaskTrashMoveResult(False, str(source), reason=blockers[0], blockers=blockers)
+        # 宿主亲手搬，不经过命令沙箱：沙箱里动不了的位置，这里同样不替它动。
+        home = owner_home_by_layout(asked.absolute())
+        if home is not None and holds_host_files(source, home.resolve()):
+            return TaskTrashMoveResult(False, str(source), blockers=["kept_by_host"],
+                                       reason=f"这里有由系统保管的文件，没有移动任何东西，请只删自己的文件：{source}")
         destination = _unique_destination(trash, source)
         _move_between_open_folders(source, destination)
     except NoFollowPathError as exc:
@@ -100,7 +107,7 @@ def _through(folder: int | None, path: Path) -> str:
 
 
 def _move_blockers(task: Path, trash: Path, source: Path, allowed_roots: list[str | Path]) -> list[str]:
-    if not source.exists():
+    if not os.path.lexists(source):
         return ["source_missing"]
     if source == task:
         return ["cannot_trash_task_dir"]
@@ -110,11 +117,6 @@ def _move_blockers(task: Path, trash: Path, source: Path, allowed_roots: list[st
     if not any(_is_relative_to(source, root) for root in roots):
         return ["source_outside_allowed_roots"]
     return []
-
-
-def _resolve_source(task: Path, source_path: str | Path) -> Path:
-    source = Path(source_path).expanduser()
-    return source.resolve() if source.is_absolute() else (task / source).resolve()
 
 
 def _resolve_trash_dir(task: Path, trash_dir: str | Path) -> Path:
@@ -137,7 +139,7 @@ def _unique_destination(trash: Path, source: Path) -> Path:
     stem = f"{int(time.time() * 1000)}_{source.name}"
     destination = trash / stem
     counter = 1
-    while destination.exists():
+    while os.path.lexists(destination):
         destination = trash / f"{stem}_{counter}"
         counter += 1
     return destination

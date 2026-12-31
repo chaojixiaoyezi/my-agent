@@ -57,7 +57,8 @@ def _is_server_side_template_project(target: Path, site_root: Path) -> bool:
         return True
     try:
         with private_scandir(site_root) as entries:
-            html_files = (site_root / entry.name for entry in entries if entry.name.endswith(".html"))
+            html_files = (site_root / entry.name for entry in entries
+                          if entry.name.endswith(".html") and not entry.is_symlink())
             for html in islice(html_files, 20):
                 try:
                     with open_user_binary(html, buffering=0) as source:

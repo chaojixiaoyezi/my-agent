@@ -1203,6 +1203,24 @@ def task_root_containing(path: Path, owner_home: Path) -> Path | None:
     return None
 
 
+# LLM: 移走一个文件夹等于动它下面的一切：路径落在受保护的位置里、或者是它的上级，都算。清单与命令沙箱同源，按 owner 布局比较。
+#   一个任务目录能整个移走，前提是里面没有核验记录；装着许多任务的日期目录不逐个翻，一律算有。
+# 函数用途: 判断移走个人目录里的这个路径，会不会带走由宿主保管的东西；两个路径都要先走到真实位置。
+def holds_host_files(path: Path, owner_home: Path) -> bool:
+    parts = _relative_folded(path, owner_home)
+    if parts is None:
+        return False
+    for item in (*HOST_MANAGED_OWNER_STORE_PARTS, *HOST_CONFIG_OWNER_PARTS, *_owner_state_parts()):
+        if parts[:len(item)] == tuple(part.casefold() for part in item[:len(parts)]):
+            return True
+    task = task_root_containing(path, owner_home)
+    if task is None:
+        return parts[0] in {name for name, _ in TASK_ROOT_LAYOUT} and path.is_dir()
+    inside = _relative_folded(path, task)
+    return any(inside[:len(item)] == item or inside == item[:len(inside)] and os.path.lexists(task.joinpath(*item))
+               for item in HOST_STATE_TASK_PARTS)
+
+
 # LLM: H3：给命令沙箱列 owner 级的只读覆盖。owner_home 给出时只列这个 owner 的 config/ 和运行状态文件（数据根的配置本来就在
 #   owner 墙外）；为空时列数据根的 config/、system/config/ 和全部已存在 owner home 的。任务里的宿主托管位置不在这里：
 #   它们只按写边界的结构化 task_root 由 registry_invoke 交给沙箱（3a 定：不从工作目录或写根反推）。不按存在过滤：macOS 对
@@ -2052,6 +2070,7 @@ __all__ = [
     "host_managed_store_dirs",
     "host_managed_store_for_path",
     "host_managed_store_resolved",
+    "holds_host_files",
     "inheritable_declared_work_roots",
     "normalize_path_access_mode",
     "owner_home_by_layout",

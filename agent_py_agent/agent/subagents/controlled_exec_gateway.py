@@ -5,6 +5,7 @@ import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..common.nofollow_fs import resolve_folder
 from ..contracts.gates.command_policy import command_source_too_large
 from .models import CapabilityGrant
 from .shell_gateway import ShellGatewayDecision, ShellGatewayRequest, plan_shell_command
@@ -144,7 +145,7 @@ def _delete_source_path(request: ControlledExecRequest, argv: list[str]) -> str:
     if source.is_absolute():
         return str(source)
     base = Path(request.cwd or request.task_dir or request.workspace_root).expanduser()
-    return str((base / source).resolve())
+    return str(resolve_folder(base / source))
 
 
 def _parse_command(command: str | list[str]) -> tuple[list[str], str]:

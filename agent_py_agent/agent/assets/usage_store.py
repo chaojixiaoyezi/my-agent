@@ -19,7 +19,8 @@ from pathlib import Path
 
 from ..common.cache_freshness import cache_stat_signature
 from ..common.home_paths import owner_run_storage_key
-from ..common.nofollow_fs import open_private_regular, open_user_regular
+from ..common.nofollow_fs import belongs_to_others, open_private_regular, open_user_regular
+from ..path_access_policy import owner_home_by_layout
 from .usage_fingerprints import SHELL_TOOL_NAMES, classify_shell_call, command_mix_bucket
 
 _LOGGER = logging.getLogger(__name__)
@@ -564,13 +565,17 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
 
 
 # LLM: 只哈希常规文件且不跟随最后一级链接；超过上限、疑似凭据路径、读不到都返回空串；同一遍维护内缓存。
+#   命令里可以写任何路径，结果又存进本人读得到的库：别人的文件在不在、内容是什么都不透露。
 # 函数用途: 生成带缓存的文件内容 sha256 计算器，供指纹抽取使用。
-def file_hasher(*, max_bytes: int = 4 * 1024 * 1024):
+def file_hasher(owner_home: Path, *, max_bytes: int = 4 * 1024 * 1024):
     cache = {}
+    home = owner_home_by_layout(owner_home)
 
     # 函数用途: 返回单个路径的内容 sha256，失败为空串。
     def digest(path: str, *, registered=None) -> str:
         if not path or _SECRET_PATH.search(path):
+            return ""
+        if home and belongs_to_others(Path(path).resolve(), home):
             return ""
         try:
             info = os.stat(path, follow_symlinks=False)
@@ -662,7 +667,7 @@ class _PassScripts:
         self.owner = Path(owner_home).absolute()
         self.seen, self.files, self.observed = {}, {}, _RegistryObservations()
         self.entries = _script_hashes(self.owner, observed=self.observed)
-        self._hash_file = file_hasher()
+        self._hash_file = file_hasher(self.owner)
         self.revisions, self.recent = {}, {}
         self.checked = self.unverified = False
 

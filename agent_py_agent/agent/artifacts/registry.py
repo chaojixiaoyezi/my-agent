@@ -26,8 +26,8 @@ from ..common.nofollow_fs import (
     NoFollowPathError,
     _snapshot_stat_fields_match,
     append_text_beneath,
+    belongs_to_others,
     inspect_file_snapshot_beneath,
-    is_admin_home,
     open_readonly_file_beneath,
     private_file_digest,
     read_bytes_beneath,
@@ -130,12 +130,8 @@ def register_artifact(request: ArtifactRegistration) -> ArtifactRegistryRecord:
     path = Path(request.path).expanduser()
     resolved = resolve_owner_path(root / path)
     home = owner_home_by_layout(root)
-    if (home and not is_admin_home(home)
-            and not any(resolved.is_relative_to(base) for base in (home, home.parent.resolve() / home.name))):
-        # 别人的目录和程序自己的配置、密钥都在数据根里，连摘要和大小也不能替人去算。
-        data = next(folder.parent for folder in home.parents if folder.name.casefold() == "owners")
-        if owner_home_by_layout(resolved) or resolved.is_relative_to(data.resolve()):
-            raise NoFollowPathError("产物不属于当前用户，未登记，请选择本人目录中的文件。")
+    if home and belongs_to_others(resolved, home):
+        raise NoFollowPathError("产物不属于当前用户，未登记，请选择本人目录中的文件。")
     digest, size = private_file_digest(resolved) if resolved.is_file() else ("", 0)
     status = str(request.status or "").strip() or ("ready" if digest else "missing")
     return register_observed_artifact(

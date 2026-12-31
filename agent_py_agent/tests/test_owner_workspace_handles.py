@@ -48,7 +48,7 @@ def test_usage_digest_accepts_a_second_name_but_no_link(project):
     path.write_bytes(b"content")
     os.link(path, project / "other")
     (project / "alias").symlink_to(path)
-    digest = file_hasher()
+    digest = file_hasher(project)
     assert digest(str(path)) == digest(str(project / "other")) == hashlib.sha256(b"content").hexdigest()
     assert digest(str(project / "alias")) == digest(str(project)) == ""
 
