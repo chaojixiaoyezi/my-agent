@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import ExitStack, closing
@@ -27,6 +28,8 @@ _LOGGER = logging.getLogger(__name__)
 #: SQLite 用这两种主码说“文件坏了”和“这不是数据库”；忙、满、没权限、读盘出错都不算坏。
 _DAMAGE_CODES = frozenset((sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB))
 _SIDECARS = ("-wal", "-shm", "-journal")
+#: 上次没走完停机，整份库就欠一次核对，旁边放前一个空文件；核对出坏页改成后一个名字，下次启动先抢救。
+_CHECK_DUE, _DAMAGE_FOUND = ".check-due", ".damage-found"
 
 
 @dataclass
@@ -68,6 +71,7 @@ def open_gateway_records(root: Path, *, clean_stop: bool | None = None) -> None:
     root = Path(root)
     db = kept_files.db_path_for_root(root, "gateway")
     pending = db.with_name(db.name + ".damaged-pending")
+    due, found = (db.with_name(db.name + mark) for mark in (_CHECK_DUE, _DAMAGE_FOUND))
     if _present(pending):
         require_plain_sqlite_files(pending)
         _LOGGER.warning("GATEWAY_DATABASE_RESCUE_RESUMED kept_as=%s", pending)
@@ -79,7 +83,11 @@ def open_gateway_records(root: Path, *, clean_stop: bool | None = None) -> None:
             with ExitStack() as opening:
                 if clean_stop is None:
                     clean_stop = _ended_by_itself(root)
-                if clean_stop or not _present(db) or _intact(db, opening=opening):
+                present, damaged = _present(db), _present(found)
+                if present and not clean_stop:
+                    due.touch()
+                if not present or clean_stop and not damaged or _intact(db, full=damaged, opening=opening):
+                    found.unlink(missing_ok=True)
                     kept_files.enable_gateway_on_startup(root)
                     return
         except sqlite3.DatabaseError as error:
@@ -113,6 +121,29 @@ def open_gateway_records(root: Path, *, clean_stop: bool | None = None) -> None:
             target.execute("DROP TABLE temp.rescue_settled")
         counts.log(aside)
     _move_together(pending, aside)
+    found.unlink(missing_ok=True)
+
+
+def check_whole_database(root: Path, stop: threading.Event) -> None:
+    """启动时只抽查，免得大家等着读完整份库；上次没走完停机的，开门以后在这里补一次完整核对。
+
+    坏页只做记号：换库要在没有别人用的时候，由下次启动去做。
+    """
+    db = kept_files.db_path_for_root(Path(root), "gateway")
+    due = db.with_name(db.name + _CHECK_DUE)
+    if not _present(due):
+        return
+    try:
+        intact = _intact(db, full=True, stop=stop)
+    except sqlite3.OperationalError:  # keep: 停机打断了核对，欠着的记号还在，下次开门再补
+        if not stop.is_set():
+            raise
+        return
+    if intact:
+        due.unlink()
+        return
+    os.replace(due, db.with_name(db.name + _DAMAGE_FOUND))
+    _LOGGER.error("GATEWAY_DATABASE_PAGES_DAMAGED path=%s; 有些记录读不出来，重启一次网关就会自动修复", db)
 
 
 def _present(path: Path) -> bool:
@@ -186,10 +217,13 @@ def _probe_gateway_pages(conn):
     return not mismatch
 
 
-def _intact(db: Path, *, full: bool = False, opening: ExitStack | None = None) -> bool:
+def _intact(db: Path, *, full: bool = False, opening: ExitStack | None = None,
+            stop: threading.Event | None = None) -> bool:
     with ExitStack() as checking:
         conn = (opening or checking).enter_context(closing(sqlite3.connect(db, isolation_level=None)))
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)  # 只是来看：关上时不把 WAL 并进坏库
+        if stop is not None:
+            conn.set_progress_handler(stop.is_set, 1000)
         try:
             # 表内自洽仍可能有未建索引的列改了名。编译列引用即可发现，无需把正文读出来。
             conn("SELECT family, key, body, mtime_ns, revision, pending FROM kept_files")

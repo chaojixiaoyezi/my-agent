@@ -4605,13 +4605,15 @@ def _start_storage_migration_loop(
     return start_gateway_loop_thread("gateway-storage-migration", controller.run, (stop_event,))
 
 
-# 函数用途: 起一个线程，把开门以前没转完的旧数据接着转完；转完线程就结束。
+# 函数用途: 起一个线程，把开门以前没转完的旧数据接着转完，再补上欠着的整库核对；做完线程就结束。
 def _start_older_data_pass(context: GatewayRunContext, stop_event: threading.Event) -> threading.Thread:
     def retire():
         from ..agent.adapter.feishu_directory import forget_unused_directories
+        from ..agent.user_space.gateway_db_rescue import check_whole_database
 
         forget_unused_directories(context.agent)
         context.older_data.run(stop_event)
+        check_whole_database(context.paths.root, stop_event)
 
     return start_gateway_loop_thread("gateway-older-data", retire, ())
 

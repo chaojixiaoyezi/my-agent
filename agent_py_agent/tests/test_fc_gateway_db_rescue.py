@@ -11,6 +11,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -106,6 +107,53 @@ def test_a_healthy_database_is_left_alone_after_a_sudden_end(gateway: Path, capl
     open_gateway_records(gateway)
     assert (db.stat().st_ino, len(_done(gateway)), list(db.parent.glob("*.damaged-*"))) == (before, _MANY, [])
     assert "GATEWAY_DATABASE" not in caplog.text
+
+
+def _marks(db: Path) -> list[str]:
+    return sorted(path.name.removeprefix(db.name) for path in db.parent.glob(f"{db.name}.*")
+                  if not path.name.endswith(gateway_db_rescue._SIDECARS))
+
+
+def test_a_bad_page_the_quick_look_misses_is_repaired_at_the_next_start(gateway: Path, monkeypatch, caplog) -> None:
+    monkeypatch.setattr(kept_files, "_LISTING_DEFAULT_PAGE_ROWS", 32)  # 抽查只读两头和中间各这么多条
+    db = _sudden_end(gateway)
+    with closing(sqlite3.connect(db)) as conn:
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+    whole = db.read_bytes()
+    page = next(page for page in range(len(whole) // size * 2 // 5, len(whole) // size)
+                if whole.startswith(b"\r\0\0\0\3", page * size))  # 表的叶子页，装着三条正文
+    db.write_bytes(whole[:page * size] + b"\xff" * size + whole[(page + 1) * size:])
+    before = db.stat().st_ino
+    open_gateway_records(gateway)
+    assert (db.stat().st_ino, _marks(db)) == (before, [".check-due"])  # 不让大家等：先开门，欠着一次核对
+    gateway_db_rescue.check_whole_database(gateway, threading.Event())
+    assert "GATEWAY_DATABASE_PAGES_DAMAGED" in caplog.text and _marks(db) == [".damage-found"]
+    _sudden_end(gateway)
+    (gateway / "gateway_state.json").write_text('{"status": "stopped"}')  # 正常重启也要先抢救
+    open_gateway_records(gateway)
+    assert db.stat().st_ino != before and _marks(db) == [f".damaged-{before}"]
+    assert len(_done(gateway)) == _MANY - 3
+    gateway_db_rescue.check_whole_database(gateway, threading.Event())
+    assert _marks(db) == [f".damaged-{before}"]
+
+
+def test_a_stop_during_the_full_check_leaves_it_for_the_next_start(gateway: Path) -> None:
+    class Stopping:
+        looks = 0
+
+        def is_set(self) -> bool:
+            self.looks += 1
+            return True
+
+    db, stopping = _sudden_end(gateway), Stopping()
+    open_gateway_records(gateway)
+    gateway_db_rescue.check_whole_database(gateway, stopping)
+    assert stopping.looks and _marks(db) == [".check-due"]
+    kept_files.close_connections()
+    (gateway / "gateway_state.json").write_text('{"status": "stopped"}')
+    open_gateway_records(gateway)
+    gateway_db_rescue.check_whole_database(gateway, threading.Event())
+    assert (_marks(db), len(_done(gateway))) == ([], _MANY)
 
 
 def test_a_question_waiting_in_the_queue_is_still_there_after_the_repair(gateway: Path) -> None:
