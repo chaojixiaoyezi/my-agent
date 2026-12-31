@@ -196,30 +196,44 @@ def test_projection_fingerprint_and_file_generation_caches_are_bounded(tmp_path,
 def test_index_change_between_cache_sample_and_append_invalidates_other_entities(
     tmp_path, monkeypatch, mutation,
 ):
+    home, refs, _, register = _registrations(tmp_path, 'tasks')
+    register()
+    _check_index_change_before_append(home, refs['tasks'], monkeypatch, mutation)
+
+
+@pytest.mark.parametrize('mutation', ['replace', 'truncate'])
+def test_task_index_change_before_append_without_owner_setup(tmp_path, monkeypatch, mutation):
+    home = home_paths(tmp_path / 'home')
+    tasks = tuple(indexes.TaskIndexRef(name, 'task', tmp_path / name / 'task', 'running')
+                  for name in ('first', 'second'))
+    for task in tasks:
+        indexes.register_task_ref(home, task)
+    _check_index_change_before_append(home, tasks, monkeypatch, mutation)
+
+
+def _check_index_change_before_append(home, tasks, monkeypatch, mutation):
     from agent_py_agent.agent.common.json_io import (
         locked_json_path,
         write_private_text_file_atomic_unlocked,
     )
 
-    home, refs, path, register = _registrations(tmp_path, 'tasks')
-    register()
-    changed = replace(refs['tasks'][1], status='done')
+    path = home.global_index_active_tasks_jsonl
+    changed = replace(tasks[1], status='done')
     sampled, published = Event(), Event()
-    original_cached = indexes._index_record_cached
 
-    def cached_after_sample(cache_key, fingerprint):
-        cached = original_cached(cache_key, fingerprint)
+    def lock_after_sample(target):
+        assert target == path
         if not sampled.is_set():
             sampled.set()
             assert published.wait(5), '并发写者未发表变更'
-        return cached
+        return locked_json_path(target)
 
-    # 第一次查询缓存发生在原 sidecar 锁外，第二次在锁内复核。
-    monkeypatch.setattr(indexes, '_index_record_cached', cached_after_sample)
+    # 追加者已查过去重指纹、尚未取得锁；另一个写者仍使用同一把真锁。
+    monkeypatch.setattr(indexes, 'locked_json_path', lock_after_sample)
     with ThreadPoolExecutor(max_workers=1) as pool:
         pending = pool.submit(indexes.register_task_ref, home, changed)
         try:
-            assert sampled.wait(5), '追加者未完成锁外文件采样'
+            assert sampled.wait(5), '追加者未到达锁外去重查询之后'
             # 另一个规范写者在缓存采样后、追加取得同一sidecar锁前发表新文件。
             with locked_json_path(path):
                 if mutation == 'replace':
@@ -231,12 +245,12 @@ def test_index_change_between_cache_sample_and_append_invalidates_other_entities
             published.set()
         pending.result(timeout=5)
 
-    indexes.register_task_ref(home, refs['tasks'][0])
+    indexes.register_task_ref(home, tasks[0])
     rows = [json.loads(line) for line in path.read_text().splitlines()]
     assert [(row['owner_id'], row['status']) for row in rows] == [
-        (changed.owner_id, 'done'), (refs['tasks'][0].owner_id, 'running'),
+        (changed.owner_id, 'done'), (tasks[0].owner_id, 'running'),
     ]
     before = path.read_bytes()
     indexes.register_task_ref(home, changed)
-    indexes.register_task_ref(home, refs['tasks'][0])
+    indexes.register_task_ref(home, tasks[0])
     assert path.read_bytes() == before
