@@ -504,7 +504,9 @@ def test_first_child_completion_dispatches_distinct_work_without_a_task_index(tm
 @pytest.mark.parametrize("read_error", [False, True])
 def test_implicit_candidate_reads_close_handles_and_preserve_mid_read_errors(tmp_path, monkeypatch, read_error):
     owner, task_root = _owner_layout(tmp_path)
-    original_open = Path.open
+    original_fdopen = os.fdopen
+    owner_index = (owner / "blobs/tool_outputs/index.jsonl").stat()
+    interruptions = 0
 
     class InterruptedRead:
         def __init__(self, handle):
@@ -518,14 +520,16 @@ def test_implicit_candidate_reads_close_handles_and_preserve_mid_read_errors(tmp
             return self.handle.__exit__(*args)
 
         def __iter__(self):
+            nonlocal interruptions
             yield next(self.handle)
+            interruptions += 1
             raise FileNotFoundError("opened source disappeared during iteration")
 
-    def open_source(path, *args, **kwargs):
-        handle = original_open(path, *args, **kwargs)
-        return InterruptedRead(handle) if read_error and path == owner / "blobs/tool_outputs/index.jsonl" else handle
+    def open_source(fd, *args, **kwargs):
+        handle = original_fdopen(fd, *args, **kwargs)
+        return InterruptedRead(handle) if read_error and os.path.samestat(os.fstat(fd), owner_index) else handle
 
-    monkeypatch.setattr(Path, "open", open_source)
+    monkeypatch.setattr(os, "fdopen", open_source)
     fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
     before = len(os.listdir(fd_dir)) if os.path.isdir(fd_dir) else None
     for _ in range(32):
@@ -533,5 +537,6 @@ def test_implicit_candidate_reads_close_handles_and_preserve_mid_read_errors(tmp
         assert [row["call_id"] for row in read.records] == (["call-wake"] if read_error else ["call-create", "call-wake"])
         assert read.unreadable_sources == (({"source": "owner_index", "error_type": "FileNotFoundError"},)
                                           if read_error else ())
+    assert interruptions == (32 if read_error else 0)
     if before is not None:
         assert len(os.listdir(fd_dir)) - before == 0
