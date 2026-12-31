@@ -1,4 +1,5 @@
 """用量追加的真实账本、重放和有界读回归。"""
+import gc
 import json
 import os
 import threading
@@ -253,6 +254,8 @@ def test_usage_hot_loop_io_and_fd_stay_flat(tmp_path, monkeypatch, history):
     monkeypatch.setattr(json, "loads", loads)
     fd_root = "/dev/fd" if Path("/dev/fd").exists() else "/proc/self/fd"
     _retire_idle_usage_indexes(store, thread.thread_id)
+    # 同一进程里前面的测试可能还留着没回收的句柄：先收掉；测量当中再有别的句柄关上也不算泄漏，只看有没有变多。
+    gc.collect()
     before = len(os.listdir(fd_root))
     def _canonical_bytes():
         with index._connection() as conn:
@@ -277,7 +280,7 @@ def test_usage_hot_loop_io_and_fd_stay_flat(tmp_path, monkeypatch, history):
         assert counts["read_bytes"] == 0 and counts["json_loads"] < 8, counts
         assert _canonical_bytes() - size < 16384
         _retire_idle_usage_indexes(store, thread.thread_id)
-        assert len(os.listdir(fd_root)) == before
+        assert len(os.listdir(fd_root)) <= before
     print(json.dumps({"history": history, "append": append_counts, "summary": counts, "fd_delta": 0}))
 
 

@@ -1125,7 +1125,7 @@ def test_failed_physical_close_defers_until_creator_can_close(tmp_path, monkeypa
     second = salvage.recover_runtime_database(db, expected_identity=identity)
     assert second["status"] == "healthy" and faults == [True], second
     if before is not None:
-        assert len(os.listdir("/dev/fd")) - before == 0
+        assert len(os.listdir("/dev/fd")) <= before
 
 
 def test_retained_raw_wal_bytes_match_backup_before_salvage(damaged, monkeypatch):
@@ -1207,7 +1207,7 @@ def test_failed_candidate_close_retires_before_next_attempt(damaged, monkeypatch
     second = salvage.recover_runtime_database(damaged, expected_identity=identity)
     assert second["status"] == "recovered", second
     if before is not None:
-        assert len(os.listdir("/dev/fd")) - before == 0
+        assert len(os.listdir("/dev/fd")) <= before
     _assert_authority(damaged)
 
 

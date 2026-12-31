@@ -102,7 +102,7 @@ def test_sequential_reconnects_reuse_hint_without_leaking_descriptors(tmp_path, 
     for _ in range(8):
         _connect_and_close(db)
     assert len(fd_scans) < 8
-    assert len(os.listdir("/dev/fd")) == before
+    assert len(os.listdir("/dev/fd")) <= before
 
 
 def test_stale_or_foreign_hint_falls_back_to_full_scan(tmp_path, fd_scans):

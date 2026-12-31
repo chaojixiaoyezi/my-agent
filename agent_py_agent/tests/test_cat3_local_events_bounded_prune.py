@@ -135,7 +135,7 @@ def test_expiry_removes_only_sealed_prefix_and_keeps_active_inode(tmp_path):
     fd_root = '/dev/fd' if os.path.isdir('/dev/fd') else '/proc/self/fd'
     before = len(os.listdir(fd_root))
     result = maintenance._expire_event_segments(store, 64 * 1024)
-    assert len(os.listdir(fd_root)) - before == 0
+    assert len(os.listdir(fd_root)) <= before
     assert result['removed'] == 0 and result['removed_segments'] == 1
     assert result['removed_bytes'] > 0 and not first.exists()
     assert [(path.stat().st_ino, path.stat().st_size) for path in (second, third, store.events_path)] == original

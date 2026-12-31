@@ -787,4 +787,4 @@ def test_retiring_admitted_cancelled_and_failed_sources_closes_all_fds(tmp_path,
     cancelled.close()
     assert not scan._PIN_BUILDS
     gc.collect()
-    assert len(os.listdir("/dev/fd")) - before == 0
+    assert len(os.listdir("/dev/fd")) <= before

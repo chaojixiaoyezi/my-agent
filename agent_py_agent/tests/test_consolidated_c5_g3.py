@@ -981,7 +981,7 @@ def test_scheduled_child_params_carry_canonical_parent_execution(prepared):
     before = len(os.listdir("/dev/fd"))
     for _ in range(5):
         scheduled_child_create_params(manager, parent, spec, sibling_index=1)
-    assert len(os.listdir("/dev/fd")) == before
+    assert len(os.listdir("/dev/fd")) <= before
 
 
 # === Source: agent_py_agent/tests/test_rework_r1_event_maintenance.py ===
