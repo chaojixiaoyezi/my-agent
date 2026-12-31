@@ -21,13 +21,14 @@ from agent_py_agent.agent.conversation.store_threads import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.plugin_install_store import PluginInstallStore
-from agent_py_agent.agent.scheduler.execution import delivery_thread
+from agent_py_agent.agent.scheduler.execution import delivery_thread, execution_run
 from agent_py_agent.agent.scheduler.notification_binding import SCHEMA, bound_notification_thread
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner
+from agent_py_agent.tests.support.conversation_fixtures import single_active_run_reader
 
 
 def _write_capability_config(root: Path, *, capability_pack_enabled: bool) -> Path:
@@ -70,6 +71,13 @@ def test_w3_10_thread_successor_chain_supports_25_hops_and_keeps_bounds(tmp_path
     for bad_max in (5, 0, -1, True, False):
         with pytest.raises(ValueError, match="THREAD_SUCCESSOR_HOP_LIMIT"):
             resolve_thread_successor_chain(store, root.thread_id, max_hops=bad_max)
+
+
+def test_execution_lookup_reads_only_the_requested_run():
+    run = {"run_id": "r1", "thread_id": "t1"}
+    repository = SimpleNamespace(get_active_run=single_active_run_reader(run))
+    assert execution_run(SimpleNamespace(scheduler_repository=repository),
+                         SimpleNamespace(task_id="r1", thread_id="t1")) is run
 
 
 def test_w3_10_thread_successor_chain_traverses_beyond_4100_hops_for_scheduler_and_notification_binding(
@@ -216,7 +224,7 @@ def test_w3_10_thread_successor_chain_traverses_beyond_4100_hops_for_scheduler_a
     agent_view = SimpleNamespace(
         conversation_store=store,
         scheduler_repository=SimpleNamespace(
-            get_active_run=lambda _tid: run,
+            get_active_run=single_active_run_reader(run),
             event_run_is_current=lambda _tid: True,
         ),
     )

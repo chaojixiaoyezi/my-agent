@@ -3,6 +3,13 @@ import time
 from dataclasses import replace
 
 
+def single_active_run_reader(run):
+    def read(run_id, *, include_clock):
+        assert run_id == run["run_id"] and include_clock is False
+        return run
+    return read
+
+
 def set_thread_summary(threads, thread_id, summary, *, now=None):
     current = time.time() if now is None else now
     return threads.update_atomic(thread_id, lambda latest: replace(

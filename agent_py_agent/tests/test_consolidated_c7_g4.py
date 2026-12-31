@@ -22,7 +22,10 @@ from agent_py_agent.agent.conversation import store_threads
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.settings.config import AgentConfig
-from agent_py_agent.tests.support.conversation_fixtures import set_thread_summary
+from agent_py_agent.tests.support.conversation_fixtures import (
+    set_thread_summary,
+    single_active_run_reader,
+)
 
 # =============================================================================
 # Source: agent_py_agent/tests/test_v15_w8_monitor_refs.py
@@ -1328,7 +1331,7 @@ def test_origin_delivery_follows_new_without_moving_execution(conversations):
     run = {"run_id": "srun_test", "thread_id": "thread-execution", "owner": {"id": original.owner_id},
            "delivery": {"mode": "origin"}, "execution_context": {"origin_thread_id": original.thread_id,
                "origin_bindings": [asdict(original.channel_bindings[0])]}}
-    repository = SimpleNamespace(get_active_run=lambda _: run, event_run_is_current=lambda _: True)
+    repository = SimpleNamespace(get_active_run=single_active_run_reader(run), event_run_is_current=lambda _: True)
     agent = SimpleNamespace(conversation_store=conversations, scheduler_repository=repository)
     request = SimpleNamespace(task_id="srun_test", thread_id="thread-execution")
     new = successor(conversations, original)
