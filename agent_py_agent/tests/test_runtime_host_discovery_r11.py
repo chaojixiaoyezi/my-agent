@@ -5,6 +5,7 @@ import logging
 import os
 import secrets
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -174,6 +175,29 @@ def test_unreadable_executable_blocks_only_when_named_like_python(install, monke
         proc.stdin.close()
         proc.stdout.close()
     assert result.status == status
+
+
+# 函数用途: 系统升级换掉解释器文件后，还没重启的程序照原来的位置归属：安装目录以外的不挡，旧版目录里的仍是旧版。
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux keeps the place of a replaced program")
+@pytest.mark.parametrize(("place", "status"), [("elsewhere/bin/python3.10", "ready"),
+                                               ("install/runtime-0.3.0-c/bin/python3", "old_runtime_alive")])
+def test_program_whose_interpreter_was_replaced_is_placed_where_it_was(install, tmp_path, place, status):
+    _, layout = install
+    interpreter = tmp_path.resolve(strict=True) / place
+    interpreter.parent.mkdir(parents=True)
+    shutil.copy(Path("/bin/sh").resolve(strict=True), interpreter)
+    proc = subprocess.Popen([str(interpreter), "-c", "echo ready; read line"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        assert select.select([proc.stdout], [], [], 20)[0] and proc.stdout.readline() == b"ready\n"
+        interpreter.unlink()
+        assert os.readlink(f"/proc/{proc.pid}/exe").endswith(" (deleted)")
+        result = _scan(layout, proc.pid)
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=20)
+        proc.stdout.close()
+    assert (result.status, result.waiting_for) == (status, () if status == "ready" else (proc.pid,))
 
 
 # 外部程序：入口在安装目录以外，读到标准输入关闭为止。带 child 时再起一个多进程工人那样的 -c 子进程，把它的 PID 报出来。

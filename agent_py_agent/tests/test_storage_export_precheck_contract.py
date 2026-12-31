@@ -53,6 +53,11 @@ def test_incomplete_inventory_and_unconfirmed_service_remain_undecided():
         assert accepted is None and "核实" in notice
 
 
+def test_a_process_nobody_can_place_is_named():
+    accepted, notice = _decide(FenceResult("visibility_unknown", targets=(_SELF,), unclear=(41,)))
+    assert accepted is None and notice.endswith("没认清的进程：PID 41。")
+
+
 def test_restore_plan_is_limited_to_the_original_roles_and_channel():
     paths = SimpleNamespace(pid=Path("gateway.pid"), adapter_pid=Path("adapter.pid"),
                             supervisor_pid=Path("supervisor.pid"))

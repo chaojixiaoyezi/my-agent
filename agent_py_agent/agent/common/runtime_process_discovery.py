@@ -117,6 +117,12 @@ class FenceResult:
     targets: tuple[RuntimeProcess, ...] = ()
     foreign_python: tuple[tuple[int, int], ...] = ()
     unattributed: tuple[tuple[int, int], ...] = ()
+    # 没能认清的进程号。只告诉管理员是谁在挡，不参与放行判断。
+    unclear: tuple[int, ...] = ()
+
+    @property
+    def waiting_for(self) -> tuple[int, ...]:
+        return (*self.unclear, *(pid for pid, _ in self.unattributed), *(item.pid for item in self.old))
 
     @property
     def foreign_pids(self) -> tuple[int, ...]:
@@ -306,10 +312,8 @@ class NativeInventory(_BirthInventory):
             if not 0 < self._path(pid, buf, len(buf)) < len(buf):
                 raise OSError("visibility_unknown")
             return Path(os.fsdecode(buf.value))
-        path = os.readlink(self._proc / str(pid) / "exe")
-        if path.endswith(" (deleted)"):
-            raise ValueError("inventory_gap")
-        return Path(path)
+        # 系统升级换掉程序文件后，还没重启的进程带着这个后缀。按原来的位置归属：安装目录以外的与我们无关，旧版目录里的仍是旧版。
+        return Path(os.readlink(self._proc / str(pid) / "exe").removesuffix(" (deleted)"))
 
     def file_evidence(self, pid: int, layout: RuntimeLayout) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
         self._require_member(pid)
@@ -535,6 +539,7 @@ def discover_runtime_processes(
     targets = []
     foreign = []
     unknown = []
+    unclear = []
     buffer = bytearray()
     status = "ready"
     try:
@@ -597,10 +602,13 @@ def discover_runtime_processes(
                 continue
             except _IdentityChanged:
                 status = "identity_changed"
+                unclear.append(pid)
             except OSError:
                 status = "visibility_unknown"
+                unclear.append(pid)
             except ValueError:
                 status = "inventory_gap"
+                unclear.append(pid)
         # 全量清单连调用者都不可见时，可能处于残缺的 PID 视图。
         whole_host = pids is None and (images is not None or isinstance(source, HostInventory))
         if not seen or (whole_host and os.getpid() not in seen) or stamp != layout.stamp():
@@ -614,7 +622,7 @@ def discover_runtime_processes(
     if status == "ready":
         status = "unattributed" if unknown else "old_runtime_alive" if old else "ready"
     return FenceResult(status, tuple(old), targets=tuple(targets), foreign_python=tuple(foreign),
-                       unattributed=tuple(unknown))
+                       unattributed=tuple(unknown), unclear=tuple(unclear))
 
 
 def wait_for_storage_fence(

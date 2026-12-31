@@ -7,6 +7,20 @@ from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space import storage_control as control
 
 
+def test_the_log_names_the_process_that_keeps_the_storage_waiting(tmp_path, monkeypatch, caplog):
+    running = activation.Activation(tmp_path)
+    monkeypatch.setattr(activation, "current_layout", object)
+    seen = activation.fence.FenceResult
+    for result in (seen("inventory_gap", unclear=(41,)), seen("inventory_gap", unclear=(41,)),
+                   seen("unattributed", unattributed=((42, 7),)), seen("ready")):
+        monkeypatch.setattr(activation, "discover", lambda layout, result=result: result)
+        running._not_before = 0
+        running.tick()
+    assert [record.getMessage() for record in caplog.records if "STORAGE_ACTIVATION_WAITING" in record.msg] == [
+        "STORAGE_ACTIVATION_WAITING reason=inventory_gap pids=[41]",
+        "STORAGE_ACTIVATION_WAITING reason=unattributed pids=[42]"]
+
+
 @pytest.mark.parametrize("size", [45_000, 450_000])
 def test_progress_on_repeated_fence(tmp_path, monkeypatch, size):
     with control.ledger(tmp_path) as db, db:

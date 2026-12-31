@@ -355,6 +355,7 @@ class Activation:
         self._settled = None
         self._wake_at = self._settled_at = 0.0
         self._not_before = 0.0
+        self._waited = "ready", ()  # 上次写进日志的等待原因和进程号
         self._main_header_delay = 0
         self._plans = OrderedDict()
         # 进程内排期不是退源权限。正常队列与发现游标不因快片被消费或重排。
@@ -637,12 +638,18 @@ class Activation:
                 if waiting:
                     self._settle(db, progress, token)
                     return
+            waiting_for = ()
             try:
                 layout = current_layout()
-                status = discover(layout).status
+                seen = discover(layout)
+                status, waiting_for = seen.status, seen.waiting_for
             except (ValueError, OSError):
                 status = "visibility_unknown"
             progress["discovery"] = status if status in control.DISCOVERY else "inventory_gap"
+            if (status, waiting_for) != self._waited:
+                self._waited = status, waiting_for
+                if status != "ready":
+                    _LOG.warning("STORAGE_ACTIVATION_WAITING reason=%s pids=%s", status, list(waiting_for))
             if status != "ready":
                 progress["reason"] = progress["discovery"]
                 self._not_before = time.monotonic() + fence.STORAGE_FENCE_RECHECK_SECONDS

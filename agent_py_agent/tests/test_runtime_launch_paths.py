@@ -65,7 +65,7 @@ def _no_echo(sentinels, *items):
 @pytest.mark.parametrize("case", [
     "zero", "one", "padding", "many", "script", "option", "truncated", "no_nul", "negative",
     "short", "overflow", "failed_fill", "hidden_name", "relative", "current", "exec", "foreign",
-    "mixed", "ambiguous", "empty", "no_padding", "unrelated_suffix",
+    "mixed", "ambiguous", "doubled", "doubled_elsewhere", "empty", "no_padding", "unrelated_suffix",
 ])
 def test_darwin_bounds_and_erasure(layout, case, caplog):
     caplog.set_level(logging.DEBUG)
@@ -111,6 +111,13 @@ def test_darwin_bounds_and_erasure(layout, case, caplog):
         expect = Evidence("old_runtime", Path(old.name), "exec_path")
     elif case == "ambiguous":
         argv = [os.fsencode(layout.target / "../runtime-before/bin/python3")]
+    elif case == "doubled":
+        # 脚本拼出来的双斜杠：目录仍然认得出来。
+        argv = [os.fsencode(f"/{layout.target}//./bin/python3")]
+        expect = Evidence("target", Path(layout.target.name), "argv_path")
+    elif case == "doubled_elsewhere":
+        argv = [shared, os.fsencode(f"{layout.local_root}/data//job/../service.py")]
+        expect = Evidence()
     elif case == "unrelated_suffix":
         argv = [os.fsencode(str(layout.local_root) + "-copy/runtime-before/bin/python3")]
         expect = Evidence("foreign_python")
@@ -137,10 +144,10 @@ def test_darwin_bounds_and_erasure(layout, case, caplog):
         _no_echo((arg_secret, env_secret), error, caplog.text)
         assert str(error) in {"inventory_gap", "visibility_unknown"}
         assert error.__context__ is None
-        assert case in {"negative", "short", "empty", "truncated", "no_nul", "overflow", "failed_fill", "ambiguous"}
+        assert case in {"negative", "short", "empty", "truncated", "no_nul", "overflow", "failed_fill"}
     else:
         _no_echo((arg_secret, env_secret), evidence, caplog.text)
-        assert case not in {"negative", "short", "empty", "truncated", "no_nul", "overflow", "failed_fill", "ambiguous"}
+        assert case not in {"negative", "short", "empty", "truncated", "no_nul", "overflow", "failed_fill"}
         assert evidence == expect
     finally:
         empty = not any(buffer)

@@ -568,7 +568,7 @@ def _precheck(scan, target, own_pid, members, *, layout=None):
     if (scan.status != "ready" or scan.old != () or scan.unattributed != () or scan.retry_at is not None
             or type(scan.targets) is not tuple or type(scan.foreign_python) is not tuple
             or target.parts != (target.name,) or target.name in ("", "..")):
-        return None, _UNCONFIRMED
+        return None, _UNCONFIRMED + (f"没认清的进程：{_pids(scan.waiting_for)}。" if scan.waiting_for else "")
     targets = {}
     for item in scan.targets:
         if (type(item) is not RuntimeProcess or type(item.pid) is not int or item.pid <= 0

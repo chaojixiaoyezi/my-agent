@@ -201,7 +201,7 @@ def test_heartbeat_rebuilds_only_the_current_claim(monitor, damage, caplog):
 @pytest.fixture
 def discovery(monkeypatch):
     monkeypatch.setattr(activation, "current_layout", lambda: object())
-    monkeypatch.setattr(activation, "discover", lambda layout: SimpleNamespace(status="ready"))
+    monkeypatch.setattr(activation, "discover", lambda layout: activation.fence.FenceResult("ready"))
 
 
 # 函数用途: 从主户和飞书户的目录重新发现，控制库不能凭空授予迁移或退源权限。

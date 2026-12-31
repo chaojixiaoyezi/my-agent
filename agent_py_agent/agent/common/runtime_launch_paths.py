@@ -96,13 +96,14 @@ class RuntimeLayout:
             return Evidence("old_runtime", Path(prefix.name) if prefix in self.known else None, reason)
         return Evidence()
 
-    def argument(self, data: bytearray, start: int, end: int, position: int) -> Evidence:
-        """仅比较字节范围，不复制或解码 argv。-1 是内核记录的启动路径。"""
+    def argument(self, data: bytearray | bytes, start: int, end: int, position: int) -> Evidence:
+        """仅比较字节范围，不解码 argv；只有写得绕的路径复制这一段来归一。-1 是内核记录的启动路径。"""
         if not data.startswith(b"/", start, end):
             return Evidence()
         if (data.find(b"/../", start, end) >= 0 or data.endswith(b"/..", start, end)
                 or data.find(b"//", start, end) >= 0 or data.find(b"/./", start, end) >= 0):
-            raise ValueError("inventory_gap")
+            data = b"/" + os.path.normpath(bytes(data[start:end])).lstrip(b"/")
+            start, end = 0, len(data)
         reason = "exec_path" if position < 0 else "argv_path"
         for base, pattern in self.bases:
             root = os.fsencode(base) + b"/"
