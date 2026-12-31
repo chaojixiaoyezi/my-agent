@@ -73,6 +73,7 @@ def _finish_turn(paths, owner, claim):
     )
 
 
+@pytest.mark.timeout(300)
 @pytest.mark.parametrize("channel,user", [("chat", "local-agent"), ("feishu", "ou_load")])
 def test_stop_returns_before_child_exit_and_retires_workers(tmp_path, monkeypatch, channel, user):
     token = uuid4().hex
@@ -195,7 +196,8 @@ def test_stop_returns_before_child_exit_and_retires_workers(tmp_path, monkeypatc
         for _, owner, claim in selected:
             _finish_turn(paths, owner, claim)
         for reply, (_, _, claim) in zip(replies, selected, strict=True):
-            assert completed[claim.request_id].wait(60)
+            # 读库正忙时收尾会重做，程序自己的期限是 120 秒；只等 60 秒，机器忙时会误判。
+            assert completed[claim.request_id].wait(stop_convergence.STOP_CONVERGENCE_DEADLINE_SECONDS)
             receipt = operations.read_gateway_control_operation(paths, reply["operation_id"])
             assert receipt.state == "completed"
             assert receipt.result["details"]["convergence"]["proofs"] == dict.fromkeys(
