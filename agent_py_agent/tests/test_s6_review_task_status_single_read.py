@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from agent_py_agent.agent import owner_wake_discovery as discovery
 from agent_py_agent.agent.common.bounded_byte_cache import ShardedByteBudgetCache
@@ -37,15 +36,16 @@ def test_directory_record_touches_status_cache_once(tmp_path, monkeypatch):
 # 函数用途: 读的过程中文件被改写，返回的记录没有指纹（下一轮必须现读），也不进缓存。
 def test_status_changed_during_read_is_not_stable(tmp_path, monkeypatch):
     cache, path = _setup(tmp_path, monkeypatch, "DONE")
-    original = Path.read_text
+    original = json.load
 
     # 函数用途: 读完旧内容后立即改写文件，模拟读期间的并发更新。
-    def racing_read(self, *args, **kwargs):
-        text = original(self, *args, **kwargs)
-        self.write_text(json.dumps({"task_id": "t-1", "status": "RUNNING", "note": "rewritten"}), encoding="utf-8")
-        return text
+    def racing_read(source):
+        payload = original(source)
+        path.write_text(json.dumps({"task_id": "t-1", "status": "RUNNING", "note": "rewritten"}), encoding="utf-8")
+        return payload
 
-    monkeypatch.setattr(Path, "read_text", racing_read)
+    monkeypatch.setattr(json, "load", racing_read)
     fp, fields = discovery._directory_record(path, "ledger")
     assert fp is None and fields == ("t-1", "DONE")
     assert len(cache) == 0
+    assert json.loads(path.read_text(encoding="utf-8"))["status"] == "RUNNING"
