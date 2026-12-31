@@ -155,13 +155,15 @@ def test_only_known_places_read_stored_bodies_directly():
     own_table = {"agent/local_storage/waiting_rows.py", "agent/observability/waiting_rounds.py"}
     # 从坏掉的网关库里原样取出来，交给 kept_files.put_back_rows 还原、核对以后再放回去
     hands_over = {"agent/user_space/gateway_db_rescue.py"}
+    # 只问还原以后有多大：size_sql 看开头写着的长度，正文不取出来
+    asks_size = {"agent/user_space/storage_handoff.py"}
     query = re.compile(r"SELECT\b[^;]{0,400}?\bbody\b[^;]{0,400}?\bkept_files\b", re.S)
     found = {
         path.relative_to(_SOURCE).as_posix()
         for folder in ("agent", "cli") for path in (_SOURCE / folder).rglob("*.py")
         if query.search(path.read_text(encoding="utf-8"))
     }
-    assert found == plain_only | unpacks | own_table | hands_over
+    assert found == plain_only | asks_size | unpacks | own_table | hands_over
     assert all(".plain(" in (_SOURCE / name).read_text(encoding="utf-8") for name in unpacks)
     assert all("unpack(" in (_SOURCE / name).read_text(encoding="utf-8") for name in own_table)
 
