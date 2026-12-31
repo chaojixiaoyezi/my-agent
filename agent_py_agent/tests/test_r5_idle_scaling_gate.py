@@ -183,6 +183,12 @@ def _idle_segments(stack, fixture):
     background._owner_pool = pool
     background._managed_owner_pool = SimpleNamespace(handles=lambda owner: False, hard_agents=lambda: ())
     background._next_wake_rescan_at = time.monotonic() + background._wake_rescan_interval
+    # 一拍最多给 16 个人接上调度器：20 人两拍接完，200 人要十几拍。没接完就开始量，量到的是启动，机器一慢就误报。
+    attached = -1
+    while attached < len(background._owner_schedulers):
+        attached = len(background._owner_schedulers)
+        assert not background.tick()
+    assert attached >= len(fixture.owners) - 1, f"后台循环只给 {attached} 个人接上了调度器"
     due = loops._GatewaySchedulerDueController(context)
     due._legacy_repair_done = True
 
@@ -215,8 +221,11 @@ def _idle_segments(stack, fixture):
 
 
 def _measure(root, size):
+    from agent_py_agent.agent.io.sqlite_pool import defer_wal_checkpoints
+
     root.mkdir(mode=0o700)
-    with pytest.MonkeyPatch.context() as patch, ExitStack() as stack:
+    # 造 200 人的数据会把日志写到要收拢的大小，收拢另起线程；同一进程里前面的测试起过线程才碰巧能过。
+    with defer_wal_checkpoints(), pytest.MonkeyPatch.context() as patch, ExitStack() as stack:
         _isolate(patch, root)
         fixture = build_synthetic_home(root / "home", size)
         segments, registry = _idle_segments(stack, fixture)

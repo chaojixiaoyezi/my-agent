@@ -8,7 +8,7 @@ from dataclasses import asdict
 from ..agent.capability.config import load_capability_config
 from ..agent.subagents.models import SubAgentChannelProbeOptions, SubAgentDueCheckOptions
 from ..agent.subagents.run_budget import SubagentRunBudgetRequest
-from ._board import SUBAGENT_CLI_DEFAULT_COUNT
+from ._board import SUBAGENT_CLI_DEFAULT_COUNT, load_cli_subagent_task
 from .common import int_arg_or_default, make_agent
 from .models import SubagentContextOptions, SubagentsDueCheckOptions, SubagentsProbeOptions
 
@@ -107,6 +107,8 @@ def cmd_subagent_context(args) -> int:
 
     agent = make_agent(args)
     options = _subagent_context_options(args)
+    if load_cli_subagent_task(agent, options.run_id) is None:
+        return 2
     context = agent.subagents.runner_context.write_execution_context(options.run_id, max_cards=options.max_cards)
     print("SUBAGENT EXECUTION CONTEXT")
     print(

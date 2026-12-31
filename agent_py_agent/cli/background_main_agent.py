@@ -127,6 +127,9 @@ def cmd_background_main_agent_message(args) -> int:
 def cmd_background_main_agent_bind_task(args) -> int:
     agent = make_agent(args)
     now = _optional_float(args.now)
+    if agent.conversation_store.threads.load(str(args.thread_id)) is None:
+        print(f"没有这个会话：{args.thread_id}。任务没有绑定；可运行 `my-agent background-main-agent status` 查看会话。")
+        return 2
     link = agent.conversation_store.tasks.bind({'thread_id': str(args.thread_id), 'task_id': str(args.task_id), 'goal': str(args.goal), 'now': now})
     policy_id = ""
     interval = int(args.progress_interval_seconds or 0)
