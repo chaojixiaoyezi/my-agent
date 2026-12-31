@@ -557,8 +557,11 @@ def take_restart_marker(source, *, consume: bool = True) -> dict[str, object] | 
         marker = boot.restart_marker if boot else consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
         if consume and marker is not None:
             deferred = (marker.get("cleanup_result") or {}).get("status") in {"safe_background_handoff", "update_checkpoint"}
-            if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=marker,
-                                      now=boot.process_started_at if boot else None, consume=not deferred) is None:
+            # 延后消费且刚刚现读时，首读已核实前任退出；早先取得的启动快照仍要重验。
+            if (boot is not None or not deferred) and consume_restart_marker(
+                paths, old_pid_alive=is_pid_alive, expected_marker=marker,
+                now=boot.process_started_at if boot else None, consume=not deferred,
+            ) is None:
                 raise RuntimeError("交接标记已变更，尚未启动通用恢复。请核对原 Gateway 的交接状态。")
     if marker is None:
         mark_restart_startup_phase("epoch_transfer", "not_applicable")

@@ -114,3 +114,19 @@ def test_invalid_drain_times_never_select_checkpoint(host, stamp):
     _publish(host, "checkpoint", stamp)
     assert handover.take_restart_marker(host.paths) is None
     assert host.path.exists()
+
+
+def test_fresh_and_earlier_checkpoint_observations_remain_distinct(host):
+    marker = _publish(host, "checkpoint")
+    assert handover.take_restart_marker(host.paths) == marker
+    assert host.observations == ["generation"] and host.path.exists()
+
+    boot = SimpleNamespace(restart_marker=marker, process_started_at=host.now)
+    context = handover.GatewayRunContext(None, host.paths, host.path, startup_recovery=SimpleNamespace(launch=boot))
+    assert handover.take_restart_marker(context) == marker
+    assert host.observations == ["generation", "generation"] and host.path.exists()
+    replacement = {**marker, "request_id": "another-clock-request"}
+    write_json_file_atomic(host.path, replacement)
+    with pytest.raises(RuntimeError, match="交接标记已变更"):
+        handover.take_restart_marker(context)
+    assert host.path.exists()
