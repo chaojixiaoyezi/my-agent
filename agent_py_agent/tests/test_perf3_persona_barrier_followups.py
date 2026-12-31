@@ -64,16 +64,16 @@ def _interrupt_user_refresh_at(monkeypatch, home: Path, thread_id: str) -> None:
 # 函数用途: 只对人格代次文件注入一次性或持续的读错误（EIO），其它文件照常读。
 def _fail_epoch_reads(monkeypatch, home: Path) -> list[int]:
     epoch_path = tp._persona_epoch_path(home)
-    real_read_text = Path.read_text
+    real_read_text = tp.read_private_text
     hits: list[int] = []
 
-    def read_text(self, *args, **kwargs):
-        if self == epoch_path:
+    def read_text(path):
+        if path == epoch_path:
             hits.append(1)
             raise OSError(errno.EIO, "injected EIO on persona epoch file")
-        return real_read_text(self, *args, **kwargs)
+        return real_read_text(path)
 
-    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(tp, "read_private_text", read_text)
     return hits
 
 

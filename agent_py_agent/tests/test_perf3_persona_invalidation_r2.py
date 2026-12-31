@@ -79,10 +79,11 @@ class _EioAfterFirstEntry:
 # stage="open" 在打开目录时失败；stage="iterate" 在读出第一个条目后失败。只注入一次。
 def _fail_snapshot_dir_once(monkeypatch, directory: Path, stage: str) -> list[int]:
     real_scandir = os.scandir
+    target = directory.stat()
     hits: list[int] = []
 
     def scandir(path="."):
-        if not hits and Path(os.fspath(path)) == directory:
+        if not hits and (os.path.samestat(os.fstat(path), target) if isinstance(path, int) else Path(path) == directory):
             hits.append(1)
             if stage == "open":
                 raise OSError(errno.EIO, "injected EIO on thread prefix directory")
