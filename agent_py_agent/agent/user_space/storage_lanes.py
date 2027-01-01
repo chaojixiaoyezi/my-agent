@@ -51,6 +51,7 @@ LANE_BINDINGS: dict[str, str] = {
     "session_task_payloads": "conversation.session_task_retention:maintain_session_task_payloads_lane",
     "tool_outputs": "memory_archive.tool_output_retention:maintain_owner_tool_outputs_lane",
     "asset_auxiliary": "assets.revision_history:maintain_asset_auxiliary_lane",
+    "task_workspaces": "user_space.old_work:maintain_old_work_lane",
     "runtime_history": "runtime_db.history_retention:maintain_runtime_history_lane",
     "gateway_history": "gateway_parts.gateway_history_index:maintain_gateway_history_lane",
     "gateway_input_refs": "gateway_parts.input_turn_retention:maintain_input_turn_refs_lane",
@@ -70,7 +71,7 @@ LANE_PROJECTION_BINDINGS = {
 # 压力只调整既有合格候选的通道次序，不缩短保留期。
 LANE_EVICTION_ORDER = (
     "display_archives", "conversation_messages", "compact_checkpoints", "local_events",
-    "conversation_ledgers", "tool_outputs", "subagents", "asset_auxiliary",
+    "conversation_ledgers", "tool_outputs", "subagents", "asset_auxiliary", "task_workspaces",
     "session_task_payloads", "process_sessions", "runtime_history", "gateway_history", "gateway_input_refs", "usage_sources",
     "global_indexes", "task_call_telemetry", "thread_index", "outbox_delivery",
 )

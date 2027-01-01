@@ -1,0 +1,249 @@
+"""很久没人用的任务文件夹先进回收站、到期再删；有人在用的、没了结的、写着它路径的都不动。"""
+import json
+import os
+import time
+from datetime import date, timedelta
+
+import pytest
+
+from agent_py_agent.agent.common.home_paths import (
+    UNUSED_TASK_DAYS,
+    UNUSED_TRASH,
+    owner_run_storage_key,
+)
+from agent_py_agent.agent.conversation.host_notices import pending_host_notices
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.user_space import old_work
+from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    home_paths_with_owner,
+    resolve_owner_home,
+)
+from agent_py_agent.agent.user_space.storage_lanes import (
+    StorageLaneBudget,
+    StorageLaneRequest,
+    resolve_storage_lane,
+    validate_lane_receipt,
+)
+
+DAY = 86400
+MADE = date.today()
+OLD = MADE.isoformat()
+# 文件夹的状态时间改不了，所以东西现在建，把“现在”往后拨。
+LATER = time.time() + (UNUSED_TASK_DAYS + 2) * DAY
+
+
+@pytest.fixture(autouse=True)
+def linux_disk(monkeypatch):
+    # Mac 上读文件不留时间，这里按线上（Linux 默认挂法）来。
+    monkeypatch.setattr(old_work, "_reads_leave_traces", lambda _fd: True)
+    monkeypatch.setattr(old_work, "_open_programs", lambda: iter(()))
+
+
+def person(tmp_path, name="synthetic", **policy):
+    home = home_paths(tmp_path / "home")
+    home = home_paths_with_owner(home, resolve_owner_home(home.root, OwnerIdentity.provider_user("feishu", name)))
+    (home.owner_data_dir / "scheduler").mkdir(parents=True)
+    home.owner_scheduler_store_json.write_text(json.dumps({"jobs": {}, "runs": {}}))
+    home.owner_retention_json.write_text(json.dumps({**MemoryRetentionPolicy().to_dict(), **policy}))
+    return home
+
+
+@pytest.fixture
+def home(tmp_path):
+    return person(tmp_path)
+
+
+def write(path, text="x"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def task(home, name, text="内容"):
+    return write(home.owner_tasks_dir / OLD / name / "data" / "a.csv", text)
+
+
+def run_record(home, task_id, status, source="gateway"):
+    work = home.owner_runs_dir / OLD / owner_run_storage_key(task_id) / "work"
+    write(work / "state.json", json.dumps({"status": status, "task_id": task_id}))
+    write(work / "run_workspace.json", json.dumps({"source": source, "task_id": task_id}))
+    return work.parent
+
+
+def slice_(home, cursor, now, *, seconds=30.0, items=128):
+    deadline = time.monotonic() + seconds
+    receipt = resolve_storage_lane("task_workspaces")(StorageLaneRequest(
+        kind="task_workspaces", home=home, now=now, cursor=cursor, budget=StorageLaneBudget(items, 8 << 20, deadline),
+        legal_hold=False, include_global_indexes=False, pressure=None, commit=None))
+    assert validate_lane_receipt(receipt) == receipt
+    json.dumps(receipt["cursor"], ensure_ascii=False).encode()  # 维护状态就是这样落盘的
+    return receipt
+
+
+def clean(home, now=LATER, cursor=None, **budget):
+    receipts = [slice_(home, cursor or {}, now, **budget)]
+    while not receipts[-1]["complete"]:
+        assert len(receipts) < 200
+        receipts.append(slice_(home, receipts[-1]["cursor"], now, **budget))
+    return receipts
+
+
+def trashed(home, top="tasks", now=LATER):
+    return home.owner_home_dir / top / UNUSED_TRASH / date.fromtimestamp(now).isoformat() / OLD
+
+
+def test_unused_folders_wait_in_the_trash_and_then_go(home):
+    store = ConversationStore(home.owner_home_dir / "conversations")
+    chat = store.threads.get_or_create({
+        "canonical_user_id": "u", "channel": "feishu", "channel_conversation_id": "oc_lab", "channel_user_id": "ou_lab",
+        "owner_id": home.owner_id, "owner_home": str(home.owner_home_dir)})
+    report, run = task(home, "季度报表"), run_record(home, "gwreq-1", "DONE")
+    for name in ("gwreq-1", "stask-2"):
+        (home.owner_tasks_dir / OLD / name / "output").mkdir(parents=True)
+
+    early = clean(home, time.time() + (UNUSED_TASK_DAYS - 1) * DAY)[-1]
+    assert report.exists() and early["deleted_items"] == early["retired_task_trees"] == 0
+
+    receipts = clean(home, cursor=early["cursor"])
+    assert receipts[-1]["cursor"] == {"through": date.fromtimestamp(LATER).isoformat()}
+    assert sum(row["deleted_items"] for row in receipts) == 2, "空壳直接去掉"
+    assert (trashed(home) / "季度报表/data/a.csv").read_text() == "内容" and not report.exists()
+    assert (trashed(home, "runs") / run.name / "work/state.json").exists() and not run.exists()
+    assert not (home.owner_tasks_dir / OLD).exists()
+    [notice] = pending_host_notices(store, chat.thread_id)
+    gone = (date.fromtimestamp(LATER) + timedelta(days=30)).strftime("%m-%d")
+    assert "1 个任务文件夹" in notice.text and "季度报表" in notice.text and f"{gone} 删除" in notice.text
+
+    clean(home, LATER + 29 * DAY)
+    assert trashed(home).exists()
+    clean(home, LATER + 30 * DAY)
+    assert not trashed(home).exists() and not trashed(home, "runs").exists()
+    assert os.listdir(home.owner_trash_dir / UNUSED_TRASH) == []
+    assert clean(home, LATER + 30 * DAY, {"through": date.fromtimestamp(LATER + 30 * DAY).isoformat()})[-1]["items"] == 0
+
+
+@pytest.mark.parametrize("why", ["改过", "读过", "加过文件", "任务提到", "技能提到", "脚本提到", "记忆提到", "正在跑", "没了结", "还在跑"])
+def test_a_folder_that_is_used_or_unfinished_stays(home, monkeypatch, why):
+    name = "stask-7" if why in ("没了结", "还在跑") else "网关运维"
+    file, recent = task(home, name), LATER - DAY
+    path = f"tasks/{OLD}/{name}/data/a.csv"
+    if why == "改过":
+        os.utime(file, (time.time(), recent))
+    elif why == "读过":
+        os.utime(file, (recent, time.time()))
+    elif why == "加过文件":
+        os.utime(file.parent, (recent, recent))
+    elif why == "任务提到":
+        home.owner_scheduler_store_json.write_text(json.dumps({"jobs": {"j": {"prompt": "跑 " + path}}, "runs": {}}))
+    elif why == "技能提到":
+        write(home.owner_home_dir / "skills" / "日报" / "SKILL.md", "数据在 " + path)
+    elif why == "脚本提到":
+        write(home.owner_home_dir / "scripts" / "s1" / "main.py", f"open('{path}')")
+    elif why == "记忆提到":
+        write(home.owner_memory_long_term_jsonl, json.dumps({"text": path}) + "\n")
+    elif why == "正在跑":
+        monkeypatch.setattr(old_work, "_open_programs", lambda: iter([f"/x/{path}\0".encode()]))
+    elif why == "没了结":
+        run_record(home, name, "PAUSED")
+    else:
+        run_record(home, name, "RUNNING", "scheduler_tool")
+        home.owner_scheduler_store_json.write_text(json.dumps({"jobs": {}, "runs": {name: {"task_id": name}}}))
+    other = task(home, "没人用的")
+
+    assert clean(home)[-1]["errors"] == []
+    assert file.exists() and not other.exists()
+    assert (home.owner_runs_dir / OLD).exists() is (why in ("没了结", "还在跑"))
+
+
+def test_a_folder_that_was_moved_back_starts_over(home):
+    file = task(home, "网关运维")
+    past = time.time() - 300 * DAY
+    for path in (file, file.parent, file.parent.parent):
+        os.utime(path, (past, past))
+    clean(home)
+    (home.owner_tasks_dir / OLD).mkdir()
+    os.rename(trashed(home) / "网关运维", home.owner_tasks_dir / OLD / "网关运维")
+
+    # 挪回来的这一刻就是新的起点，里面的文件再旧也要重新等满天数。
+    clean(home, time.time() + UNUSED_TASK_DAYS * DAY - 3600, {"day": LATER_DAY, "through": ""})
+    assert file.exists()
+    clean(home)
+    assert not file.exists()
+
+
+LATER_DAY = date.fromtimestamp(LATER).isoformat()
+
+
+@pytest.mark.parametrize("used", [False, True])
+def test_a_big_tree_is_looked_at_and_deleted_in_pieces(home, used):
+    root = home.owner_tasks_dir / OLD / "大项目"
+    for folder in range(6):
+        for file in range(60):
+            write(root / f"目录{folder}" / f"{file:03}.txt")
+    if used:
+        os.utime(root / "目录5" / "059.txt", (LATER, LATER))
+
+    receipts = clean(home, seconds=-1, items=1000)
+    assert 6 <= len(receipts) <= 20
+    assert root.exists() is used
+    if not used:
+        gone = clean(home, LATER + 30 * DAY, seconds=-1, items=1000)
+        assert len(gone) >= 5 and os.listdir(home.owner_trash_dir / UNUSED_TRASH) == []
+
+
+def test_garbled_names_survive_in_the_saved_position():
+    name = os.fsdecode("报表.txt".encode("gbk"))
+    with pytest.raises(UnicodeEncodeError):
+        name.encode()
+    assert old_work._code("a") < old_work._code("a" + name) < old_work._code("b")
+    old_work._code(name).encode()
+
+
+def test_read_only_folders_and_links_are_removed_without_touching_the_target(home, tmp_path):
+    others = write(person(tmp_path, "other").owner_workspace_dir / "他的.txt", "别人的")
+    file = task(home, "只读")
+    os.symlink(others.parent, file.parent / "链接")
+    file.parent.chmod(0o555)
+    clean(home)
+    assert (trashed(home) / "只读").exists()
+    clean(home, LATER + 30 * DAY)
+    assert not trashed(home).exists() and others.read_text() == "别人的"
+
+
+def test_one_broken_record_keeps_only_its_own_folder(home):
+    broken, good = task(home, "stask-1"), task(home, "没人用的")
+    (run_record(home, "stask-1", "DONE") / "work" / "state.json").write_text("{")
+    last = clean(home)[-1]
+    assert broken.exists() and not good.exists() and {row["code"] for row in last["errors"]} == {"JSONDecodeError"}
+
+
+@pytest.mark.parametrize(("days", "after", "moved"), [(0, 4000, False), (200, 199, False), (200, 201, True)])
+def test_the_persons_own_number_of_days_counts(tmp_path, days, after, moved):
+    home = person(tmp_path, completed_task_days=days)
+    file = task(home, "a")
+    clean(home, time.time() + after * DAY)
+    assert file.exists() is not moved
+
+
+def test_without_read_times_only_empty_folders_go(home, monkeypatch):
+    monkeypatch.setattr(old_work, "_reads_leave_traces", lambda _fd: False)
+    file, empty = task(home, "a"), home.owner_tasks_dir / OLD / "gwreq-1" / "output"
+    empty.mkdir(parents=True)
+    clean(home)
+    assert file.exists() and not empty.exists()
+
+
+def test_a_kept_folder_is_looked_at_every_thirty_days():
+    def due(age, through):
+        today = MADE + timedelta(days=age)
+        last = (MADE + timedelta(days=through)).isoformat() if through is not None else ""
+        return old_work._due(OLD, {"day": today.isoformat(), "through": last}, 90)
+
+    assert [due(89, None), due(90, None), due(90, 89), due(91, 90), due(119, 118), due(120, 119), due(150, 149)] == [
+        False, True, True, False, False, True, True]
+    assert due(125, 117), "那几天网关没开，开起来要补上"
+    assert not old_work._due("2026-99-99", {"day": OLD, "through": ""}, 90)
+    assert not old_work._due(UNUSED_TRASH, {"day": OLD, "through": ""}, 90)

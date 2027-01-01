@@ -314,6 +314,12 @@ def _system_path_fields(home: Path) -> dict[str, Path]:
     }
 
 
+# measured: 01-01 主人定的 90 天。线上 80 天长到 100 多 GB，定 180 天要占满大半块盘。只管没改过保留天数（默认 365）的人，改过的照他的，0 是一直留着。
+UNUSED_TASK_DAYS = 90
+# 收走的任务文件夹先放在 tasks、runs 各自的这个目录下，里面按收走的日期分。
+UNUSED_TRASH = "unused-trash"
+
+
 # LLM: 新目录由运行归档建立，记账按编号反查；两处必须用同一条算法，所以只写在这里。
 # 函数用途: 由运行身份算出它在 runs/<日期>/ 下的目录名，不含任何可读的用户文字。
 def owner_run_storage_key(identity: str) -> str:

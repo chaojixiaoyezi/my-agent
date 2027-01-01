@@ -235,6 +235,17 @@ RD-01 的未接线 `common/rotating_log.py` 和专用测试已物理退役，历
 - 缺口 1 的一半：`completed_task_days`（365 天）扫描 `O/runs`、`O/tasks`、`O/audits` 三个根，按
   `workspace_paths.canonical_task_root` 的规范深度认任务根（`retention_scan._recovery_roots` / `_iter_task_states`）。
   结构化终态加天数后整棵移入回收站。
+- 2027-01-01 起 `O/tasks`、`O/runs` 由通道 `task_workspaces`（`user_space/old_work.py`）收，不再等全户引用扫描（大账号上永远扫不完，
+  实际一个也没清过）。规则：
+  - 天数取 `completed_task_days`：没改过（365）按 90 天，改过的照改过的，0 是一直留着。
+  - 只有目录没有文件的直接去掉（本机主账号 1.1 万个宿主建的任务夹里九成多是这种）。
+  - 有文件的先挪到同级 `unused-trash/<收走日期>/<原日期>/<名字>`，满 `trash_days` 后挪进 `O/trash/unused-trash` 分片删除；
+    挪了哪些，在本人最近用的聊天里随下一次回复提示。代理能把它挪回原处，挪回后重新计时。
+  - 证据：任何文件的改动时间、读取时间（只有 Linux 默认挂法会记；`noatime` 和 macOS 上有文件的任务夹不动），目录改动时间，
+    任务夹自己的状态时间。有一个在天数以内就不动。
+  - 也不动：定时任务、技能、固定脚本、说明、长期记忆里写着它的路径；有程序开着它（`/proc`）；它的运行记录没了结
+    （被打断、等人回答；定时任务以调度账为准）；法律保留。
+  - 每个日期夹满天数时看一次，留下的每 30 天再看一次；每拍 75 毫秒，大树记住位置下一拍接着看。
 - 错误隔离：只有策略级错误（`POLICY_INVALID`、`POLICY_UNREADABLE`、`CANDIDATES_UNREADABLE`）或法律保留才整次拒绝执行；
   `TASK_STATE_INVALID` 这类路径级错误只剔除与出错子树重叠的动作（`retention._without_errored_subtrees`），其余照常执行。
 - 缺口 3：`audit-log --cleanup` 按 owner home 解析到写入端同一个 `O/logs/audit/audit.jsonl`。

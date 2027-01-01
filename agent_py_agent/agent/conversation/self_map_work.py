@@ -1,5 +1,6 @@
 # LLM: 工作及专项目录只读原会话/调度和公开节点元信息；不执行工具，不另造代理树、凭据或调度策略账。
 # 模块用途: 登记本 owner 与当前代理的工作元信息，正文和唤醒/维护副作用不进入目录。
+from ..common.home_paths import UNUSED_TASK_DAYS, UNUSED_TRASH
 from ..tooling.self_map_registry import SectionDescriptor, SectionProjection, map_item, next_read
 from ..tooling.self_map_remote_peers import remote_peers_projection, restricted_owner_scope
 from ..tooling.self_map_tool import IndexedProjection, IndexedSection
@@ -76,7 +77,9 @@ def _work(context, page):
         }
     return projection(tuple(items), "partial" if errors else "complete", errors=tuple(sorted(set(errors))), **fields,
                              source="bound ConversationStore / SchedulerRepository / process and PTY registries", count_known=False,
-                              summary="项目工作目录：" + str(context.agent.tools.workspace_root) + "；业务任务目录：" + str(context.agent.home_paths.owner_tasks_dir) + "。")
+                              summary="项目工作目录：" + str(context.agent.tools.workspace_root) + "；业务任务目录：" + str(context.agent.home_paths.owner_tasks_dir)
+                              + f"。其中 {UNUSED_TASK_DAYS} 天没人用过的文件夹会自动挪到它下面的 {UNUSED_TRASH}，再过 30 天删除，"
+                                "挪回原处就恢复；要长期留的放工作目录。")
 
 
 # 函数用途: 已核验的可见编号只用于定位，读取当前记录后再次核对归属。
