@@ -192,7 +192,8 @@ def _response(status, **body):
     return stream
 
 
-@pytest.mark.parametrize("mode", ["standalone", "active", "consumed", "missing"])
+# requeued：本来要插进上一轮，没赶上，自己排队跑完了；收条上仍写着上一轮，答案在它自己的编号下。
+@pytest.mark.parametrize("mode", ["standalone", "requeued", "active", "consumed", "missing"])
 def test_feishu_reconcile_without_user_action(monkeypatch, mode):
     client = im._GatewayReplyPollClient(18421)
     client.credentials = SimpleNamespace(headers=lambda: {})
@@ -208,8 +209,12 @@ def test_feishu_reconcile_without_user_action(monkeypatch, mode):
                 raise HTTPError(request.full_url, 404, "", {}, io.BytesIO(b"{}"))
             return _response(200, request_id=RID, target_turn_id="" if mode == "standalone" else "parent",
                              input_state="consumed" if mode == "consumed" else "terminal_unknown")
-        assert mode == "standalone" and request.selector == f"/result/{RID}"
+        assert mode != "consumed" and request.selector == f"/result/{RID}"
         result_reads.append(1)
+        if mode in {"active", "missing"}:
+            raise HTTPError(request.full_url, 404, "", {}, io.BytesIO(b"{}"))
+        if mode == "requeued":
+            return _response(200, id=RID, ok=True, response="飞书原回答")
         if len(result_reads) == 1:
             return _response(202, status="waiting", status_message="请查询原请求")
         if len(result_reads) == 2:
@@ -230,12 +235,12 @@ def test_feishu_reconcile_without_user_action(monkeypatch, mode):
     for _ in range(6):
         worker.run_once()
     assert not store.pending()
-    if mode == "standalone":
+    if mode in {"standalone", "requeued"}:
         assert outbound == [(RID, "飞书原回答")]
     elif mode == "consumed":
         assert not outbound
     else:
-        assert len(outbound) == 1 and not result_reads
+        assert len(outbound) == 1 and "无法确认" in outbound[0][1]
         _plain(outbound[0][1])
 
 
