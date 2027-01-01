@@ -7,7 +7,9 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..runtime_context import current_conversation_task_attributes
 from .execution_threads import execution_origin_thread
+from .host_actor import requesting_actor
 from .outbound_message_index import OutboundMessageIndex
 
 
@@ -94,26 +96,32 @@ def note_attention(store, thread, context, text):
         logging.getLogger(__name__).warning("WINDOW_NOTE_FAILED channel=%s error=%s", context.channel, type(exc).__name__)
 
 
-# LLM: 在终端或话题里让它“发到我飞书”，消息落在私聊主线，主线的会话也要知道。本条线自己发的不用记，工具调用已在历史里。
-#   一个人只有一段与机器人的私聊；查到几段分不清时不记。消息已经送达，这里失败只留日志，不能报成没发出去。
-# 函数用途: 把主动发给本人的消息记进他与机器人的私聊会话；还没聊过就不记。
-def note_private_message(agent, context, text):
-    from .host_actor import requesting_actor
+# 函数用途: 没有发起人时（终端），找本人与机器人唯一的一段私聊；还没聊过，或查到几段分不清时返回 None。
+def _only_private_chat(threads, channel, person):
+    bindings, error = threads._read_bindings_report()
+    chats = {visible_line(address).partition(":thread:")[0] for row_channel, address, user in (
+        key.split("\x1f") for key in bindings) if (row_channel, user) == (channel, person)}
+    if error is not None or len(chats) != 1:
+        return None
+    return threads.resolve(channel=channel, channel_conversation_id=chats.pop(), channel_user_id=person)
 
-    threads, actor = agent.conversation_store.threads, requesting_actor(agent)
-    if actor is not None and ":thread:" not in visible_line(actor.conversation_id):
-        return
+
+# LLM: 发消息工具和固定脚本的投递共用。窗口自己那一轮发的不用记，工具调用已在历史里；监控和子代理带着窗口的发起人，
+#   却在自己的会话里跑，所以比的是正在跑的会话，不比发起人。消息已经送达，这里失败只留日志，不能报成没发出去。
+# 函数用途: 把这一轮主动发出的消息记进收到它的窗口的会话，不引用也接得上；窗口还没聊过就不记。
+def note_sent_message(agent, context, message, attachments):
+    threads, scope, actor = agent.conversation_store.threads, current_conversation_task_attributes(agent), requesting_actor(agent)
     try:
-        bindings, error = threads._read_bindings_report()
-        chats = {visible_line(address).partition(":thread:")[0] for channel, address, user in (
-            key.split("\x1f") for key in bindings) if (channel, user) == (context.channel, context.target)}
-        if error is not None or len(chats) != 1:
-            return
-        reader = threads.resolve(channel=context.channel, channel_conversation_id=chats.pop(), channel_user_id=context.target)
-        if reader is not None and _owned(reader, agent.home_paths):
+        if actor is None:
+            reader = _only_private_chat(threads, context.channel, context.target)
+        else:
+            reader = window_thread(threads, threads.require(actor.source_thread_id), context.channel, context.target)
+        running = scope.get("agent_thread_id") or scope.get("conversation_thread_id")
+        if reader is not None and reader.thread_id != running and _owned(reader, agent.home_paths):
+            text = "\n".join([message, *(f"附件：{item.name or Path(item.path).name}" for item in attachments)]).strip()
             note_in_window(agent.conversation_store, reader.thread_id, context.channel, text, key=context.idempotency_key)
     # keep: 消息已经送达，少的只是会话里的一句话，记日志即可，不重发。
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
         logging.getLogger(__name__).warning("WINDOW_NOTE_FAILED channel=%s error=%s", context.channel, type(exc).__name__)
 
 

@@ -33,6 +33,7 @@ from ..conversation.channels import (
     urgent_outcome_text,
 )
 from ..conversation.host_actor import requesting_actor
+from ..conversation.origin_notice_sync import note_sent_message
 from ..delivery import (
     ChannelAttachment,
     ChannelCapabilities,
@@ -450,10 +451,7 @@ class SendMessageTool(BaseTool):
             payload["urgent"], next_steps = urgent_report(kinds, receipt.urgent)
             if next_steps:
                 payload["next_steps"] = next_steps
-        from ..conversation.origin_notice_sync import note_private_message
-
-        note_private_message(self.agent, delivery_context, "\n".join(
-            [message, *(f"附件：{item.name or Path(item.path).name}" for item in attachments)]).strip())
+        note_sent_message(self.agent, delivery_context, message, attachments)
         # 经宿主 spool 发出时给出完整规范回执键；20 位 receipt_id 只是展示编号，不能单独作身份。
         spool = self._delivery.registry.capabilities_for(provider).component_receipts
         return _success_result(
@@ -649,7 +647,9 @@ def deliver_host_script_intent(
     if stored[0] != identity:
         return _script_delivery_conflict(operation_ref)
     result: dict[str, object] = {"operation_ref": operation_ref, "status": _script_delivery_status(receipt, stored[1])}
-    if result["status"] != "sent" and receipt.error_code:
+    if result["status"] == "sent":
+        note_sent_message(agent, context, envelope.content, envelope.attachments)
+    elif receipt.error_code:
         result["error_code"] = receipt.error_code
     if envelope.urgent:
         from ..scheduler.notice_reach import ring_facts

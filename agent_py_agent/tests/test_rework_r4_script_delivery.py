@@ -178,6 +178,19 @@ def test_registered_script_exit_zero_admits_one_original_durable_operation(case)
     assert [name for name, _blob in case.io.uploads] == ['report-1.txt']
 
 
+# 固定脚本自己发的话显示在私聊窗口里，窗口的会话要知道，用户不引用也能接着问；同一条重投只记一次。
+# 函数用途: 脚本在监控那一轮里发消息后，核对私聊会话里恰好多一句。
+def test_script_message_is_known_to_the_private_chat_once(case):
+    home = case.agent.home_paths
+    main = case.agent.conversation_store.threads.get_or_create({'channel': 'feishu', 'channel_conversation_id': 'oc_main',
+        'channel_user_id': 'ou_owner', 'canonical_user_id': 'me', 'owner_id': home.owner_id, 'owner_home': str(home.owner_home_dir)})
+    for attempt in ('attempt-1', 'attempt-2'):
+        outcome, _output = _run(case, attempt_id=attempt)
+        assert outcome.ok
+    notes = [row.content for row in case.agent.conversation_store.messages.recent(main.thread_id, limit=10)]
+    assert notes == ['[主动通知摘要]\n周报已生成\n附件：report-1.txt']
+
+
 # LLM: 新 attempt、新 request 与新工具调用都不改变稳定键，原操作已终态时不能再调用提供方。
 # 函数用途: 验证同一 (owner, run, task, request_key) 重入复用原持久操作且零重发。
 def test_same_key_from_new_attempt_and_tool_call_reuses_operation_without_resend(case):

@@ -614,10 +614,13 @@ def _private_chat_after_send(tmp_path, source, *, known=True, sends=1):
     topic = threads.get_or_create({**chat, "channel_conversation_id": "oc_main:thread:omt_topic"})
     split = threads.get_or_create({**chat, "channel_conversation_id": "oc_main:thread:om_quoted"})
     main = threads.get_or_create({**chat, "channel_conversation_id": "oc_main"}) if known else None
-    origin = {"topic": topic, "main": main, "split": split}.get(source)
+    origin = {"topic": topic, "main": main, "split": split, "monitor": main, "child": main}.get(source)
     actor = None if origin is None else HostChannelActor(home.owner_id, origin.thread_id, "gw-9", "feishu",
         origin.channel_bindings[0].channel_conversation_id, "ou_current_user")
-    agent._current_run_params = SimpleNamespace(host_channel_actor=actor, task_attributes={}, run_id="run-9", task_id="", request_id="gw-9")
+    # 监控那一轮和子代理带着主线的发起人，但在自己的会话里跑。
+    scope = {"conversation_thread_id": "thread-own-round" if origin is None or source == "monitor" else origin.thread_id,
+             **({"agent_thread_id": "thread-own-child"} if source == "child" else {})}
+    agent._current_run_params = SimpleNamespace(host_channel_actor=actor, task_attributes=scope, run_id="run-9", task_id="", request_id="gw-9")
     with patch("agent_py_agent.agent.capability.channel_message_tool._delegated_origin_send_blocked", return_value=False):
         for _ in range(sends):
             result = tool.execute({"message": "周报做好了，第二条要您定。", "attachments": []})
@@ -633,9 +636,31 @@ def test_message_sent_from_terminal_or_topic_is_known_to_the_private_chat(tmp_pa
     assert _private_chat_after_send(tmp_path / "again", "", sends=2) == [note]
 
 
+# 监控用“发消息”工具发来的急事、子代理发来的结果、升级前引用拆出的会话发来的话，都显示在私聊主线里。
+def test_message_sent_by_a_monitor_round_or_a_child_is_known_to_the_private_chat(tmp_path: Path) -> None:
+    note = "[主动通知摘要]\n周报做好了，第二条要您定。"
+    for source in ("monitor", "child", "split"):
+        assert _private_chat_after_send(tmp_path / source, source) == [note], source
+
+
+# 群里的监控用工具往群里发：建监控的人在群里的那段会话要知道，别的群和私聊不受影响。
+def test_message_a_group_monitor_sends_into_the_group_is_known_to_its_creator(tmp_path: Path) -> None:
+    (tmp_path / "owner").mkdir()
+    tool, _adapter = _tool(tmp_path / "owner")
+    agent, home = tool.agent, tool.agent.home_paths
+    home.owner_id, home.owner_kind = "providers/feishu/groups/oc_group", "group"
+    group = agent.conversation_store.threads.get_or_create({"channel": "feishu", "channel_conversation_id": "oc_group",
+        "channel_user_id": "ou_current_user", "canonical_user_id": "me", "owner_id": home.owner_id, "owner_home": str(home.owner_home_dir)})
+    agent._current_run_params = SimpleNamespace(run_id="run-9", task_id="", request_id="gw-9",
+        host_channel_actor=HostChannelActor(home.owner_id, group.thread_id, "gw-9", "feishu", "oc_group", "ou_current_user"),
+        task_attributes={"conversation_thread_id": "thread-own-round"})
+    with patch("agent_py_agent.agent.capability.channel_message_tool._delegated_origin_send_blocked", return_value=False):
+        assert tool.execute({"message": "接口又被打了。", "attachments": []}).ok
+    assert [row.content for row in agent.conversation_store.messages.recent(group.thread_id, limit=10)] == ["[主动通知摘要]\n接口又被打了。"]
+
+
 def test_message_sent_from_the_private_chat_itself_is_not_noted_twice(tmp_path: Path) -> None:
     assert _private_chat_after_send(tmp_path / "main", "main") == []
-    assert _private_chat_after_send(tmp_path / "split", "split") == []
 
 
 def test_message_is_still_sent_when_there_is_no_private_chat_or_the_note_fails(tmp_path: Path, caplog) -> None:

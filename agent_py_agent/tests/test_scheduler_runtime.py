@@ -531,6 +531,8 @@ def test_scheduled_message_tool_delivery_is_mirrored_once_without_fallback_send(
     assert first.delivery_reason == second.delivery_reason == "scheduled_message_tool_delivery"
     assert first.response == second.response == "提醒到啦：检查索引备份。"
     assert channels.adapter("feishu").sent_messages == []
-    messages = store.messages.recent(thread.thread_id)
-    assert [row.content for row in messages] == ["提醒到啦：检查索引备份。"]
-    assert messages[0].metadata["message_tool_delivery"]["receipt_id"] == "receipt-one"
+    # 这个假通道没有持久回执，会话里有两句：发出那一刻记的摘要，和收口时带回执的正式记录。飞书有持久回执，只有摘要那一句。
+    summary, canonical = store.messages.recent(thread.thread_id)
+    assert summary.content == "[主动通知摘要]\n提醒到啦：检查索引备份。"
+    assert canonical.content == "提醒到啦：检查索引备份。"
+    assert canonical.metadata["message_tool_delivery"]["receipt_id"] == "receipt-one"

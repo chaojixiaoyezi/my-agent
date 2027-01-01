@@ -2118,7 +2118,7 @@ def test_revoked_unsent_target_does_not_block_authorized_target(alert_case):
     assert any(row.get("error_code") == "SCHEDULE_DELIVERY_TARGET_UNAUTHORIZED" for row in receipts.values())
 
 
-# LLM: 已发后/new只补旧canonical，不向新线程再发，owner及绑定仍必须准确。
+# LLM: 已发后/new只补旧canonical，不再向用户发一遍；提醒仍显示在同一个聊天窗口里，所以新会话只多一句摘要，不引用也能接着问。
 # 函数用途: 验证先发送、后继任、再补档的顺序。
 def test_sent_target_repairs_original_canonical_after_new(alert_case, monkeypatch):
     from agent_py_agent.agent.conversation.background_delivery import frozen_owner_delivery
@@ -2131,8 +2131,9 @@ def test_sent_target_repairs_original_canonical_after_new(alert_case, monkeypatc
     monkeypatch.setattr(case.store.messages, "append_once", append)
     result = flow.attempt(cached["content"], frozen_retry=frozen_owner_delivery(cached))
     assert result.persisted and result.delivery_status == "sent" and len(flow.channels.attempts) == 1
-    assert len(case.store.messages.recent(case.thread.thread_id)) == 1
-    assert not case.store.messages.recent(new.thread_id)
+    (canonical,) = case.store.messages.recent(case.thread.thread_id)
+    (known,) = case.store.messages.recent(new.thread_id)
+    assert known.content.startswith("[主动通知摘要]\n" + canonical.content[:40])
 
 
 # LLM: 原输入通道的transcript标志不能替代新目标自身能力；原sender仍真实运行。
