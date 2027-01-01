@@ -15,6 +15,7 @@ from dataclasses import dataclass, is_dataclass
 from stat import S_IFMT
 from threading import Event, Lock
 
+from ...backends.tool_ir import RuntimeFactsTurn
 from ...common.fast_dataclass import fast_replace
 from ...common.step_looks import after_external_change, external_result
 from ...concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall, SharedDeferredCalls
@@ -49,7 +50,7 @@ from ..runtime.guidance import (
     review_pending_capabilities,
 )
 from ..runtime.task_identity import durable_task_id
-from ..tool_ir_history import record_user_turn_ir
+from ..tool_ir_history import native_tool_ir_history, record_user_turn_ir
 
 _LOG = logging.getLogger(__name__)
 
@@ -464,12 +465,22 @@ def _queue_resume_inputs(params, packets):
     queue.extend(dict(packet) for packet in packets if tuple(packet['input_ids']) not in known)
 
 
+# 命令正在跑时来了新消息，命令做完后附给模型的说明：真实模型不加说明时只答最后这句，做完的任务结果就不说了。
+_RESULT_AND_INPUT_NOTE = (
+    "【插话说明】用户在你发出答复之前又发来下面的消息，前面那件事照常做完。答复只发一次，之后没有机会再补："
+    "前面那件事的结果和下面这条消息的回答，缺一样用户就收不到，两样都要直接写进这次答复。"
+    "只有一种例外：下面的消息取消或改掉了前面的要求，就照它办，取消了的不要再写。"
+)
+
+
 def flush_resume_inputs(params):
-    """原工具轮全部配对后再追加UserTurn，保留媒体给下一次主模型出站。"""
+    """原工具轮全部配对后再追加UserTurn，保留媒体给下一次主模型出站；一批新消息前面只附一次说明。"""
     state = getattr(params, 'live_archive_state', None)
     if not isinstance(state, dict):
         return
     queue = state.get('_tool_wait_resume_inputs', [])
+    if queue and native_tool_use_active(params):
+        native_tool_ir_history(params).append(RuntimeFactsTurn(_RESULT_AND_INPUT_NOTE, source='conversation.unanswered_input'))
     while queue:
         packet = queue[0]
         if native_tool_use_active(params):

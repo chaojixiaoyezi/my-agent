@@ -217,6 +217,7 @@ def test_original_guidance_ack_reply_once_and_ir_unchanged(tmp_path, monkeypatch
         assert params.tool_ir_history == [marker]
         wait_input.flush_resume_inputs(params)
         assert params.tool_ir_history[-1].media
+        assert [getattr(item, 'text', '') for item in params.tool_ir_history].count(wait_input._RESULT_AND_INPUT_NOTE) == 1
         return
     if failure == 'append_after_commit':
         append = agent.conversation_store.messages.append_once
@@ -251,6 +252,26 @@ def test_original_guidance_ack_reply_once_and_ir_unchanged(tmp_path, monkeypatch
         assert '[工具等待时已向用户回复]' in params.tool_context[2]
         assert sum(entry.message in value for value in params.tool_context) == 1
 
+
+
+# LLM: 真实模型在工具结果后面只看到插的那句时，60 次里只有 15 次还会交代任务结果；带上说明后 48 次全有。
+@pytest.mark.parametrize('native', [True, False])
+def test_words_said_while_a_command_runs_do_not_replace_the_answer_to_the_task(native):
+    from dataclasses import replace
+
+    from agent_py_agent.tests.test_runtime_guidance import _tool_loop_params
+
+    result = object()
+    params = _tool_loop_params(tool_ir_history=[result])
+    if not native:
+        params = replace(params, tool_protocol_snapshot=replace(params.tool_protocol_snapshot, source_protocol='text'))
+    wait_input.flush_resume_inputs(params)
+    assert params.tool_ir_history == [result]
+    wait_input._queue_resume_inputs(params, [{'text': '哪个最急', 'input_ids': ('a',)}, {'text': '先封它', 'input_ids': ('b',)}])
+    wait_input.flush_resume_inputs(params)
+    wait_input.flush_resume_inputs(params)
+    assert params.tool_ir_history[0] is result
+    assert [item.text for item in params.tool_ir_history[1:]] == ([wait_input._RESULT_AND_INPUT_NOTE, '哪个最急', '先封它'] if native else [])
 
 
 def test_input_probe_skips_child_and_event_snapshot(monkeypatch):
