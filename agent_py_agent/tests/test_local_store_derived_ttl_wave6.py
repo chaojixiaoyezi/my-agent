@@ -1129,6 +1129,8 @@ def _reference_case(tmp_path, *, count=1, extra_refs=()):
             'cancellation_control': {'resource_cleanup_proofs': [
                 {'proof_ref': 'original-exit-proof', 'acknowledged': False}]},
         }), encoding='utf-8')
+        # 记录里写着 NOW 刚更新过，文件时间也要一致；不然就是几年没人动的旧任务，会被收进 tasks/unused-trash。
+        os.utime(state, (NOW, NOW))
         states[state] = state.read_bytes()
     return SimpleNamespace(home=home, entries=entries, states=states,
         state=home.owner_tasks_dir / '2026-11-07/active-task/work/state.json')

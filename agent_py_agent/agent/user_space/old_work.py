@@ -111,7 +111,7 @@ class _Slice:
         if len(self.errors) < 8:
             self.errors.append({"code": code, "path": "/".join(parts)})
 
-    def names(self, *parts: str) -> list[str]:
+    def names(self, parts: tuple[str, ...]) -> list[str]:
         try:
             with _opened(self.owner, parts) as fd:
                 return _sorted_names(fd)
@@ -121,7 +121,7 @@ class _Slice:
             self.failed(type(exc).__name__, parts)
             return []
 
-    def _json(self, *parts: str) -> dict:
+    def _json(self, parts: tuple[str, ...]) -> dict:
         body = self._read(parts, MENTION_FILE_MAX_BYTES)
         value = json.loads(body) if body else {}
         if not isinstance(value, dict):
@@ -144,13 +144,13 @@ class _Slice:
             scheduler_busy_run_ids,
         )
 
-        state = self._json(*parts, "work", "state.json")
+        state = self._json((*parts, "work", "state.json"))
         if not state:
             return without_record
         status = str(state.get("status") or "").strip().upper()
         if status in _FINISHED:
             return False
-        source = self._json(*parts, "work", "run_workspace.json").get("source")
+        source = self._json((*parts, "work", "run_workspace.json")).get("source")
         if status != "RUNNING" or source not in _SCHEDULED_SOURCES:
             return True
         # 后台跑的任务结束后记录里仍写着 RUNNING：定时的以调度账为准，派出去的以任务登记为准。
@@ -184,7 +184,7 @@ class _Slice:
     def _notes(self):
         files = [("AGENTS.md",), ("USER.md",), ("SOUL.md",), ("memory.md",), ("memory-hot.md",), *self._memory_files()]
         for folder in (("skills",), ("scripts",), ("workspace", ".agents", "skills")):
-            files += [(*folder, item, leaf) for item in self.names(*folder) if not item.startswith(".")
+            files += [(*folder, item, leaf) for item in self.names(folder) if not item.startswith(".")
                       for leaf in self._leaves((*folder, item))]
         for parts in files:
             try:
@@ -204,7 +204,7 @@ class _Slice:
             listed = {}
         for segment in listed.get("segments", [{"path": "memory.jsonl"}]):
             yield (*folder, *Path(segment["path"]).parts)
-        for name in self.names("memory", "lessons"):
+        for name in self.names(("memory", "lessons")):
             yield ("memory", "lessons", name)
 
     def _leaves(self, parts: tuple[str, ...]) -> list[str]:
@@ -338,11 +338,11 @@ def _due(day: date, today: date, through: date | None, days: int) -> bool:
 def _shelves(step: _Slice, today: date, through: date | None):
     """按固定顺序给出要看的目录：先是回收站里放满天数的，再是够天数的任务和运行记录。"""
     for top in _TOPS:
-        for moved in step.names(top, UNUSED_TRASH) if step.trash_days > 0 else ():
+        for moved in step.names((top, UNUSED_TRASH)) if step.trash_days > 0 else ():
             if (_day(moved) or today) <= today - timedelta(days=step.trash_days):
-                yield from ((top, UNUSED_TRASH, moved, day) for day in step.names(top, UNUSED_TRASH, moved) if _day(day))
+                yield from ((top, UNUSED_TRASH, moved, day) for day in step.names((top, UNUSED_TRASH, moved)) if _day(day))
     for top in _TOPS:
-        yield from ((top, day) for day in step.names(top) if (made := _day(day)) and _due(made, today, through, step.days))
+        yield from ((top, day) for day in step.names((top,)) if (made := _day(day)) and _due(made, today, through, step.days))
 
 
 def _order(shelf: tuple[str, ...]) -> tuple:
@@ -358,7 +358,7 @@ def _look_through(step: _Slice, cursor: dict, through: date | None) -> bool:
         if shelf != tuple(cursor.get("shelf", ())):
             cursor.update(shelf=list(shelf), after="")
             cursor.pop("at", None)
-        names = step.names(*shelf)
+        names = step.names(shelf)
         for name in names[bisect_right(names, bytes.fromhex(cursor["after"]), key=os.fsencode):]:
             try:
                 _look_at(step, shelf, name, cursor)
@@ -414,7 +414,7 @@ def _delete(step: _Slice, parent: int, name: str) -> None:
 
 
 def _delete_retired(step: _Slice) -> bool:
-    for name in step.names("trash", UNUSED_TRASH):
+    for name in step.names(("trash", UNUSED_TRASH)):
         try:
             with _opened(step.owner, ("trash", UNUSED_TRASH)) as parent:
                 _delete(step, parent, name)
