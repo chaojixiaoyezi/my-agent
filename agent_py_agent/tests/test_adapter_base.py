@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from agent_py_agent.agent.adapter.protocol import (
     IncomingMessage,
     OutgoingMessage,
@@ -84,7 +86,11 @@ class TestFeishuConversion:
         assert msg.metadata["feishu_chat_id"] == "oc_chat1"
         assert msg.metadata["feishu_msg_type"] == "text"
 
-    def test_feishu_thread_uses_stable_chat_and_root_conversation_id(self) -> None:
+    @pytest.mark.parametrize("thread_id,expected", [
+        ("", "oc_chat1"),                          # 普通引用：窗口里还是同一条主线
+        ("omt_topic", "oc_chat1:thread:omt_topic"),  # 真正的话题单独成会话
+    ])
+    def test_quoted_reply_stays_in_chat_and_only_topic_splits(self, thread_id, expected) -> None:
         payload = {
             "event": {
                 "sender": {"sender_id": {"open_id": "ou_1"}},
@@ -93,6 +99,7 @@ class TestFeishuConversion:
                     "chat_id": "oc_chat1",
                     "root_id": "om_root",
                     "parent_id": "om_parent_changes_each_reply",
+                    "thread_id": thread_id,
                     "content": '{"text":"继续"}',
                     "msg_type": "text",
                 },
@@ -100,7 +107,8 @@ class TestFeishuConversion:
         }
         msg = feishu_to_incoming(payload)
         assert msg is not None
-        assert msg.conversation_id == "oc_chat1:thread:om_root"
+        assert msg.conversation_id == expected
+        assert msg.metadata["feishu_root_id"] == "om_root"
 
     def test_feishu_image_returns_placeholder(self) -> None:
         # C 富媒体:图片消息不再丢弃,返回占位"[图片]"+media(image_key 供 fetch_media_to 下载)

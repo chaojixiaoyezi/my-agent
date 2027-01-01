@@ -64,6 +64,7 @@ def test_extracts_topic_aware_group_conversation() -> None:
                     "chat_id": "oc_group",
                     "chat_type": "group",
                     "root_id": "om_root",
+                    "thread_id": "omt_topic",
                     "content": '{"text":"继续这个话题"}',
                 },
             },
@@ -72,7 +73,7 @@ def test_extracts_topic_aware_group_conversation() -> None:
     assert message.owner_kind == "group"
     assert message.owner_id == "oc_group"
     assert message.channel_user_id == "ou_member"
-    assert message.conversation_id == "oc_group:thread:om_root"
+    assert message.conversation_id == "oc_group:thread:omt_topic"
 
 
 def test_rejects_message_without_tenant_or_reply_target() -> None:

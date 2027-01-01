@@ -400,6 +400,35 @@ def test_gateway_run_params_carries_only_this_authenticated_request_references(t
     assert next_params.host_message_references == ()
 
 
+# LLM: 引用是任务进行中补进来的时候，来源工具同样认得；别人的、模型还没看到的、别的回合的都不算。
+@pytest.mark.parametrize('case,accepted', [('same', True), ('unseen', False), ('other-person', False), ('other-turn', False)])
+def test_quote_said_during_a_running_task_can_name_the_source(tmp_path, monkeypatch, case, accepted):
+    from agent_py_agent.agent.adapter.protocol import provider_message_reference
+    from agent_py_agent.agent.conversation.host_actor import HostChannelActor
+    from agent_py_agent.agent.conversation.host_message_context import HostMessageContext
+
+    agent, _scope, _seen = _event_case(tmp_path, monkeypatch)
+    actor, guidance = agent._current_run_params.host_channel_actor, agent.conversation_store.guidance
+    reference, turn = provider_message_reference('om_one'), agent._current_run_params.request_id
+    said_by = HostChannelActor(actor.owner_id, actor.source_thread_id, 'request-two', actor.channel, actor.conversation_id,
+                               'ou_other' if case == 'other-person' else actor.actor_id)
+    expected = 'turn-other' if case == 'other-turn' else turn
+    entry = guidance.append_once({'target_type': 'request', 'target_id': expected, 'message': '以后它发的都盯着', 'metadata': {
+        'kind': 'active_turn_user_input', 'thread_id': actor.source_thread_id, 'channel_message_id': 'om_current',
+        'expected_turn_id': expected, 'host_message_context': HostMessageContext(said_by, ((reference, 'om_one'),)).to_record()}},
+        dedupe_key='quoted-source-' + case)
+    if case != 'unseen':
+        assert guidance.claim_for_turn(entry, expected_turn_id=expected, attempt_id='attempt-one')
+        guidance.submissions.mark_submitted(expected, [entry], attempt_id='attempt-one', provider_call_id='call-one')
+        guidance.acknowledgements.consume_submitted(expected, [entry], provider_call_id='call-one')
+    if accepted:
+        result = sources.schedule_from_event_input(agent, {'source_message_refs': [reference]})
+        assert result['source']['proofs'] == [{'sender_id': 'cli_other_bot', 'source_message_id': 'om_one'}]
+    else:
+        with pytest.raises(sources.EventSourceInputError, match='引用不属于当前请求'):
+            sources.schedule_from_event_input(agent, {'source_message_refs': [reference]})
+
+
 @pytest.mark.parametrize('field,value', [('app_id', 'foreign'), ('chat_id', 'foreign'),
     ('sender_id_type', 'open_id'), ('source_message_id', 'om_foreign'), ('sender_id', 'cli_receiver')])
 def test_resolved_reference_still_requires_exact_current_provider_proof(tmp_path, monkeypatch, field, value):

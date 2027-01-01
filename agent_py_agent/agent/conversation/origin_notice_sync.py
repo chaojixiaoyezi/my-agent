@@ -54,6 +54,69 @@ def _index_outbound_notice(owner_home, entry, identities):
     return entry
 
 
+# LLM: 20261231.1 及更早把普通引用也当话题，会话地址以 om_ 消息编号结尾（真正的话题是 omt_）。这些会话的消息都显示在聊天主线里。
+# 函数用途: 把会话地址换成用户看见的那条线：引用拆出的归回所在聊天，话题和普通聊天不变。
+def visible_line(address: str) -> str:
+    base, _, topic = address.partition(":thread:")
+    return base if topic.startswith("om_") else address
+
+
+# LLM: 用户只看得见窗口，不知道后面分了几段会话；发进窗口的话，窗口现在用的会话必须知道，否则不引用就接不上。
+#   私聊发给本人，都落在聊天主线；群里的地址就是窗口，群任务私下发给本人的不算群窗口。只找已有的会话，不新建、不猜最近一段。
+# 函数用途: 找出这次发到的聊天窗口现在用的会话；没有就返回 None。
+def window_thread(threads, thread, channel, target):
+    private = "/groups/" not in thread.owner_id
+    for row in thread.channel_bindings:
+        line = visible_line(row.channel_conversation_id)
+        chat = line.partition(":thread:")[0]
+        address = chat if target == chat or private and target == row.channel_user_id else line if target == line else ""
+        if row.channel == channel and address:
+            return threads.resolve(channel=channel, channel_conversation_id=address, channel_user_id=row.channel_user_id)
+    return None
+
+
+# 函数用途: 把一条已经发进窗口的话在窗口的会话里记一句；同一条重投只记一次。
+def note_in_window(store, thread_id, channel, text, *, key, tail="", notice=None):
+    store.messages.append_once({"thread_id": thread_id, "role": "assistant", "channel": channel,
+        "content": "[主动通知摘要]\n" + text[:600] + tail, "metadata": {"origin_notice": notice or {}}},
+        dedupe_key=f"origin_notice:{key}")
+
+
+# LLM: 提醒常请用户“直接在这里”回话，会话得记得问过什么。消息已经送达，这里失败只留日志，不能改成没送达，否则会再发一遍。
+# 函数用途: 把已发到聊天窗口的监控提醒记进窗口的会话。
+def note_attention(store, thread, context, text):
+    try:
+        reader = window_thread(store.threads, thread, context.channel, context.target)
+        if reader is not None:
+            note_in_window(store, reader.thread_id, context.channel, text, key=context.idempotency_key)
+    # keep: 提醒已经送达，少的只是会话里的一句话，记日志即可，不重发。
+    except (OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).warning("WINDOW_NOTE_FAILED channel=%s error=%s", context.channel, type(exc).__name__)
+
+
+# LLM: 在终端或话题里让它“发到我飞书”，消息落在私聊主线，主线的会话也要知道。本条线自己发的不用记，工具调用已在历史里。
+#   一个人只有一段与机器人的私聊；查到几段分不清时不记。消息已经送达，这里失败只留日志，不能报成没发出去。
+# 函数用途: 把主动发给本人的消息记进他与机器人的私聊会话；还没聊过就不记。
+def note_private_message(agent, context, text):
+    from .host_actor import requesting_actor
+
+    threads, actor = agent.conversation_store.threads, requesting_actor(agent)
+    if actor is not None and ":thread:" not in visible_line(actor.conversation_id):
+        return
+    try:
+        bindings, error = threads._read_bindings_report()
+        chats = {visible_line(address).partition(":thread:")[0] for channel, address, user in (
+            key.split("\x1f") for key in bindings) if (channel, user) == (context.channel, context.target)}
+        if error is not None or len(chats) != 1:
+            return
+        reader = threads.resolve(channel=context.channel, channel_conversation_id=chats.pop(), channel_user_id=context.target)
+        if reader is not None and _owned(reader, agent.home_paths):
+            note_in_window(agent.conversation_store, reader.thread_id, context.channel, text, key=context.idempotency_key)
+    # keep: 消息已经送达，少的只是会话里的一句话，记日志即可，不重发。
+    except (OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).warning("WINDOW_NOTE_FAILED channel=%s error=%s", context.channel, type(exc).__name__)
+
+
 # LLM: 供后台已发送回执补账调用；Owner和原会话仍逐次复核，索引确定性错误不阻断通知，索引或通知I/O错误沿原冻结重试且不再次外发。
 # 函数用途: 建立可用的外发查找投影并幂等同步原会话摘要，不改写已提交正文或旧索引绑定。
 def commit_outbound_notice(agent, store, request, context, message):
@@ -86,13 +149,15 @@ def commit_outbound_notice(agent, store, request, context, message):
     if not _owned(work, home):
         return
     origin = execution_origin_thread(store.threads.require, work)
-    if not _owned(origin, home) or origin.thread_id == message.thread_id:
+    if not _owned(origin, home):
         return
+    readers = [origin, *(window_thread(store.threads, row, context.channel, context.target) for row in (canonical, origin))]
     notice = {**entry, "channel_message_ids": list(ids)}
     key = hashlib.sha256(json.dumps([entry["channel"], chat_id, entry["receipt_id"] or ids],
                                     ensure_ascii=False).encode()).hexdigest()
     links = {"task_id": entry["task_id"], "workflow_run_id": entry["workflow_run_id"],
              "evidence_refs": [ref[:240] for ref in entry["evidence_refs"][:8]]}
-    store.messages.append_once({"thread_id": origin.thread_id, "role": "assistant", "channel": context.channel,
-        "content": "[主动通知摘要]\n" + message.content[:600] + "\n" + json.dumps(links, ensure_ascii=False),
-        "metadata": {"origin_notice": notice}}, dedupe_key=f"origin_notice:{key}")
+    for thread_id in dict.fromkeys(row.thread_id for row in readers if row is not None and _owned(row, home)):
+        if thread_id != message.thread_id:
+            note_in_window(store, thread_id, context.channel, message.content, key=key,
+                           tail="\n" + json.dumps(links, ensure_ascii=False), notice=notice)

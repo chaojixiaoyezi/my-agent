@@ -158,7 +158,7 @@ def test_zero_scheduler_serial_interrupt_reaches_only_owned_worker(monkeypatch):
     assert all(not thread.is_alive() for thread in threads)
 
 
-@pytest.mark.parametrize('failure', ['', 'display', 'append_after_commit', 'media', 'external', 'text_order'])
+@pytest.mark.parametrize('failure', ['', 'display', 'append_after_commit', 'media', 'external', 'text_order', 'quoted'])
 def test_original_guidance_ack_reply_once_and_ir_unchanged(tmp_path, monkeypatch, failure):
     from agent_py_agent.agent.backends import ModelResponse
     from agent_py_agent.agent.conversation.guidance_reply_obligations import pending
@@ -169,12 +169,13 @@ def test_original_guidance_ack_reply_once_and_ir_unchanged(tmp_path, monkeypatch
     agent = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'home')), tmp_path / 'work')
     thread = agent.conversation_store.threads.get_or_create({'channel': 'feishu' if failure == 'external' else 'chat',
         'channel_conversation_id': 'wait-reply', 'channel_user_id': 'local'})
-    observed = []
+    observed, asked = [], []
 
     class Backend:
         name = 'wait_reply_fake'
         def generate(self, prompt, **kwargs):
             observed.append(prompt)
+            asked.append(str(kwargs))
             return ModelResponse(backend='wait_reply_fake', text='命令仍在执行；我已收到新的要求，完成后继续处理。')
 
     agent.backend = Backend()
@@ -205,6 +206,9 @@ def test_original_guidance_ack_reply_once_and_ir_unchanged(tmp_path, monkeypatch
                 'thread_id': thread.thread_id, 'expected_turn_id': params.request_id,
                 'input_media': _media_packet()['input_media']}}, dedupe_key='wait-input-media-0001')
     req = SimpleNamespace(agent=agent, params=params)
+    if failure == 'quoted':
+        # 引用着说的一句：先答的那句和之后的主执行都要看得到被引用的原文。
+        monkeypatch.setattr('agent_py_agent.agent.conversation.quoted_context.interjected_quote_text', lambda *_args: '引用消息资料：原告警')
     if failure == 'media':
         assert wait_input.reply_to_pending_input(req) is False
         assert observed == []
@@ -238,6 +242,8 @@ def test_original_guidance_ack_reply_once_and_ir_unchanged(tmp_path, monkeypatch
     assert outstanding == ((entry.guidance_id,) if failure in {'display', 'append_after_commit', 'external'} else ())
     if failure in {'display', 'external'}:
         assert not any('[工具等待时已向用户回复]' in value for value in params.runtime_injections)
+    if failure == 'quoted':
+        assert '引用消息资料：原告警' in asked[0] and params.runtime_injections[0] == '引用消息资料：原告警'
     if failure == 'text_order':
         assert params.runtime_injections == ['ORIGINAL_RUNTIME_PREFIX']
         assert params.tool_context[0] == 'ORIGINAL_TOOL_HISTORY'

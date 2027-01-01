@@ -1935,6 +1935,10 @@ def deliver_thread_attention(store, service, thread, context, text, metadata, *,
     if supports_transcript_delivery(channel) and (
             status == 'not_applicable' or status == 'sent' and not _channel_declares_proactive(service, channel)):
         return _append_attention_to_transcript(store, thread, context, text, metadata, exact_local=exact_local)
+    if status == 'sent':
+        from .origin_notice_sync import note_attention
+
+        note_attention(store, thread, context, text)
     return status
 
 

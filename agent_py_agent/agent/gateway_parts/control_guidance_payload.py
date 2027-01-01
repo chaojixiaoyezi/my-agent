@@ -38,27 +38,31 @@ def control_guidance_payload(target_type, request_id, command, scope, thread_id,
         encoded = asdict(scope.resolved_owner)
         frozen_request_owner({REQUEST_OWNER_KEY: encoded})
         payload["metadata"][REQUEST_OWNER_KEY] = encoded
-    if scope.input_media:
-        payload["metadata"].update(_media_payload(scope, thread_id))
+    payload["metadata"].update(_input_context(scope, thread_id))
     return payload
 
 
-# LLM: 只有 HTTP 顶层或原 prepared 的专有字段能成为媒体事实；metadata 同名输入不授文件读取权。
-# 函数用途: 为原 guidance 摘要保存原宿主输入上下文及媒体小引用，不复制二进制。
-def _media_payload(scope, thread_id):
+# LLM: 只有 HTTP 顶层或原 prepared 的专有字段能成为媒体事实；metadata 同名输入不授文件读取权。引用沿用新提问的同一套核验。
+# 函数用途: 为原 guidance 摘要保存这句话带的图片和引用了哪一条，不复制二进制；都没有时不加字段。
+def _input_context(scope, thread_id):
     from dataclasses import asdict
 
     from ..conversation.host_actor import HostChannelActor
     from ..conversation.host_message_context import HostInputMediaRef, HostMessageContext
+    from ..conversation.quoted_context import message_references
     from ..user_space.owner_resolver import _owner_id
 
+    references = message_references(scope, scope.metadata)
+    if not (scope.input_media or references):
+        return {}
     if scope.resolved_owner is None:
-        raise ValueError("带图输入缺少冻结 owner")
+        raise ValueError("带图或带引用的输入缺少冻结 owner")
     actor = HostChannelActor(_owner_id(scope.resolved_owner), thread_id,
         str(scope.metadata.get("gateway_input_request_id") or scope.metadata.get("message_id") or ""),
         scope.channel, scope.conversation_id, scope.user_id)
-    context = HostMessageContext(actor, (), tuple(HostInputMediaRef(**ref) for ref in scope.input_media))
-    return {"input_media": [asdict(ref) for ref in context.input_media], "host_message_context": context.to_record()}
+    context = HostMessageContext(actor, references, tuple(HostInputMediaRef(**ref) for ref in scope.input_media))
+    media = {"input_media": [asdict(ref) for ref in context.input_media]} if context.input_media else {}
+    return {**media, "host_message_context": context.to_record()}
 
 
 # LLM: 当前 owner 已由原路由验证；先复用 typed context/总量规则，再有界读摘要；校验失败不能降为文字追加。
@@ -73,7 +77,7 @@ def validate_guidance_media(agent, scope, thread_id):
     from ..conversation.input_media import InputMediaError
 
     try:
-        context = HostMessageContext.from_record(_media_payload(scope, thread_id)["host_message_context"])
+        context = HostMessageContext.from_record(_input_context(scope, thread_id)["host_message_context"])
         context_for_input(agent, context.actor, input_media=scope.input_media)
     except (ValueError, TypeError) as error:
         raise InputMediaError("媒体引用无效，拒绝把图片降为纯文字。") from error

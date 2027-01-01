@@ -454,6 +454,7 @@ def _carry_reserved_input(original, params, packets):
         elif isinstance(value, dict):
             original.live_archive_state.setdefault(key, {}).update(value)
     original.tool_context.extend(params.tool_context)
+    original.runtime_injections.extend(params.runtime_injections)
     _queue_resume_inputs(original, packets)
 
 
@@ -523,7 +524,8 @@ def reply_to_pending_input(request):
             system_instruction=('回答当前用户的新输入。原工具尚未返回最终结果，本轮仅答复和确认新要求，不执行工具。'
                 '进度只依据所给事实；不能声称原命令或新任务已经完成。后续主执行会收到原始新要求。'
                 '\n运行事实：'+json.dumps({'state': 'waiting_for_tool', 'task_id': original.task_id,
-                    'run_id': original.run_id, 'command_completed': False}, ensure_ascii=False)),
+                    'run_id': original.run_id, 'command_completed': False}, ensure_ascii=False)
+                + ''.join('\n' + note for note in params.runtime_injections)),
             request_id=original.request_id, run_id=original.run_id, task_id=original.task_id,
             attempt_id=str(getattr(original, 'attempt_id', '') or ''), thread_id=thread_id,
             purpose='active_turn_input_reply', on_submitted=submitted))

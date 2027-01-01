@@ -24,6 +24,7 @@ def _fake_lark_event(
     open_id: str = "ou_abc",
     chat_type: str = "p2p",
     root_id: str = "",
+    thread_id: str = "",
 ) -> SimpleNamespace:
     return SimpleNamespace(event=SimpleNamespace(
         message=SimpleNamespace(
@@ -33,6 +34,7 @@ def _fake_lark_event(
             chat_id="oc_1",
             chat_type=chat_type,
             root_id=root_id,
+            thread_id=thread_id,
         ),
         sender=SimpleNamespace(sender_id=SimpleNamespace(open_id=open_id)),
     ))
@@ -51,9 +53,11 @@ def test_lark_event_normalizes_into_webhook_downstream() -> None:
 
 
 def test_lark_thread_identity_survives_normalization() -> None:
-    payload = lark_event_to_webhook_payload(_fake_lark_event(root_id="om_root"))
-    msg = feishu_to_incoming(payload)
-    assert msg is not None and msg.conversation_id == "oc_1:thread:om_root"
+    topic = feishu_to_incoming(lark_event_to_webhook_payload(_fake_lark_event(root_id="om_root", thread_id="omt_topic")))
+    quoted = feishu_to_incoming(lark_event_to_webhook_payload(_fake_lark_event(root_id="om_root")))
+    assert topic is not None and topic.conversation_id == "oc_1:thread:omt_topic"
+    # 普通引用也带 root_id，但没有 thread_id：还在原来的聊天里。
+    assert quoted is not None and quoted.conversation_id == "oc_1"
 
 
 def test_lark_event_invalid_returns_none() -> None:

@@ -157,10 +157,12 @@ def feishu_to_incoming(payload: dict[str, Any], *, bot_open_id: str = "") -> Inc
         return None
 
 
+# LLM: 普通引用也带 root_id/parent_id，飞书只给真正的话题消息填 thread_id。引用只说明“在说哪一条”，窗口里仍是同一条主线；
+#   拿 root_id 另开会话，下一句不引用就接不上。被引用的原文由 feishu_quoted_media 附在本句后面。
+# 函数用途: 返回飞书稳定会话键：普通消息和引用回复都归这个聊天，话题消息按 chat + thread 单独成会话。
 def feishu_conversation_id(message: dict[str, Any]) -> str:
-    """返回飞书稳定会话键：普通消息按 chat，话题消息按 chat + root/thread 隔离。"""
     chat_id = str(message.get("chat_id") or "").strip()
-    topic_id = str(message.get("thread_id") or message.get("root_id") or "").strip()
+    topic_id = str(message.get("thread_id") or "").strip()
     if chat_id and topic_id:
         return f"{chat_id}:thread:{topic_id}"
     return chat_id or topic_id

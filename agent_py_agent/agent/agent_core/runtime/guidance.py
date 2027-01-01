@@ -749,7 +749,10 @@ def inject_pending_guidance(agent: object, params: object, *, now: float | None 
     warning = _render_guidance_lookup_error(thread_lookup_error)
     turn_id = request_id or task_id
     tool_context = getattr(params, "tool_context", None)
+    quotes: list[str] = []
     if entries and turn_id:
+        from ...conversation.quoted_context import interjected_quote_text
+
         attempt_id = (
             str(getattr(params, "attempt_id", "") or "").strip()
             or str(getattr(params, "run_id", "") or "").strip()
@@ -769,14 +772,16 @@ def inject_pending_guidance(agent: object, params: object, *, now: float | None 
                     owner_id=str(getattr(getattr(agent, 'home_paths', None), 'owner_id', '') or ''),
                 )
                 _inject_claimed_guidance(params, claimed, tool_context)
+                quotes.extend(interjected_quote_text(agent, entry) for entry in claimed)
                 return claimed
 
         entries = list(_run_active_turn_transition(params, "reserve", reserve_and_inject))
     if warning and isinstance(tool_context, list):
         tool_context.append(warning)
     runtime_injections = getattr(params, "runtime_injections", None)
-    if warning and isinstance(runtime_injections, list):
-        runtime_injections.append(warning)
+    if isinstance(runtime_injections, list):
+        # 同一句插话在续跑和压缩后必须逐字相同，被引用的原文不拼进那句话，和开头的引用一样作为本轮资料。
+        runtime_injections.extend(note for note in (*quotes, warning) if note)
     return bool(entries or warning)
 
 

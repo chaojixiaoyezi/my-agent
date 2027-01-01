@@ -3,15 +3,14 @@ from .request_client import GatewayAskExecutionOptions
 from .workspace_scope import GATEWAY_WORKSPACE_RECEIPT_KEY
 
 
-# 图片随消息投递，文件、注入和引用需要独立执行；工作区身份由目标回合复核。
+# 图片和引用随消息投递，文件和注入需要独立执行；工作区身份由目标回合复核。
 def active_text_options_match(prepared):
     if 'workspace' in prepared and (type(prepared['workspace']) is not dict
                                     or GATEWAY_WORKSPACE_RECEIPT_KEY not in prepared):
         return False
     options = GatewayAskExecutionOptions.from_payload(prepared)
     if (prepared.get('kind') != 'ask' or prepared.get('system_task')
-            or not options.cli_chat_style_projection_valid or options.prompt_files or options.inject
-            or (prepared.get('metadata') or {}).get('quoted_message_references') is not None):
+            or not options.cli_chat_style_projection_valid or options.prompt_files or options.inject):
         return False
     return True
 

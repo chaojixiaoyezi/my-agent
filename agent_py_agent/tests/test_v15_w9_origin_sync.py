@@ -10,12 +10,14 @@ import pytest
 from agent_py_agent.agent.conversation.background_delivery import (
     BackgroundDeliveryDependencies,
     FrozenOwnerDelivery,
+    deliver_thread_attention,
     frozen_owner_delivery,
     record_background_response,
 )
 from agent_py_agent.agent.conversation.channels import DeliveryContext
 from agent_py_agent.agent.conversation.execution_threads import ensure_execution_thread
 from agent_py_agent.agent.conversation.models import ChannelBinding, ConversationThread
+from agent_py_agent.agent.conversation.origin_notice_sync import visible_line, window_thread
 from agent_py_agent.agent.conversation.outbound_message_index import OutboundMessageIndex
 from agent_py_agent.agent.conversation.store import ConversationStore
 
@@ -272,3 +274,81 @@ def test_deterministic_projection_error_keeps_other_component_ids(tmp_path, monk
     assert indexed is not None and indexed["conversation_message_id"] == commit.message_id
     assert len(deps.store.messages.recent(origin.thread_id, limit=10)) == 1
     assert any("canonical" in entry.getMessage() for entry in caplog.records)
+
+
+# LLM: 早先引用回复会另开会话（地址以 om_ 结尾），话题（omt_）本来就是单独一段；两种地方布置的监控都发到私聊主线，主线会话必须看得到。
+# 函数用途: 造出主线会话和从它拆出去的会话，返回拆出去的那个。
+def _split_from_main(deps, tmp_path, topic):
+    split = ConversationThread(thread_id="thread-split", canonical_user_id="owner-a", owner_id="owner-a", owner_home=str(tmp_path),
+        channel_bindings=(ChannelBinding(channel="feishu", channel_conversation_id=f"oc_main:thread:{topic}",
+                                         channel_user_id="ou_main", canonical_user_id="owner-a", thread_id="thread-split"),))
+    deps.store.threads.write(split)
+    return split
+
+
+@pytest.mark.parametrize("topic", ["om_quoted", "omt_topic"])
+def test_alert_from_side_conversation_is_known_to_the_chat_it_appears_in(tmp_path, topic):
+    deps, request, context, main = _setup(tmp_path)
+    deps.store.threads.bind_channel({"thread_id": main.thread_id, "channel": "feishu", "channel_conversation_id": "oc_main",
+                                     "channel_user_id": "ou_main", "canonical_user_id": "owner-a"})
+    split = _split_from_main(deps, tmp_path, topic)
+    run = ensure_execution_thread(SimpleNamespace(conversation_store=deps.store, home_paths=deps.agent.home_paths),
+                                  split.thread_id, "operation-b", kind="scheduled")
+    request = SimpleNamespace(**{**vars(request), "thread_id": run.thread_id})
+    context = replace(context, conversation_id=f"oc_main:thread:{topic}", thread_id=split.thread_id)
+    for _ in range(2):  # 同一条重投不会记第二遍
+        commit = _send(deps, request, context)
+    assert [row.message_id for row in deps.store.messages.recent(split.thread_id, limit=10)] == [commit.message_id]
+    seen = deps.store.messages.recent(main.thread_id, limit=10)
+    assert len(seen) == 1 and "第 2 条已完成" in seen[0].content
+
+
+def test_alert_of_side_conversation_sent_elsewhere_is_not_put_into_the_chat(tmp_path):
+    deps, request, context, main = _setup(tmp_path)
+    split = _split_from_main(deps, tmp_path, "om_quoted")
+    run = ensure_execution_thread(SimpleNamespace(conversation_store=deps.store, home_paths=deps.agent.home_paths),
+                                  split.thread_id, "operation-b", kind="scheduled")
+    request = SimpleNamespace(**{**vars(request), "thread_id": run.thread_id})
+    _send(deps, request, replace(context, target="ou_other", conversation_id="oc_other"))
+    assert deps.store.messages.recent(main.thread_id, limit=10) == []
+    assert len(deps.store.messages.recent(split.thread_id, limit=10)) == 1
+
+
+# LLM: 监控的失败、暂停提醒常请用户“直接在这里”回话；会话不记得问过什么，用户一回就对不上。
+@pytest.mark.parametrize("address", ["oc_main", "oc_main:thread:om_quoted", "oc_main:thread:omt_topic"])
+def test_monitor_question_shown_in_the_chat_is_remembered_once(tmp_path, address):
+    deps, _request, _context, main = _setup(tmp_path)
+    thread = main
+    if address != "oc_main":
+        deps.store.threads.bind_channel({"thread_id": main.thread_id, "channel": "feishu", "channel_conversation_id": "oc_main",
+                                         "channel_user_id": "ou_main", "canonical_user_id": "owner-a"})
+        thread = _split_from_main(deps, tmp_path, address.rpartition(":")[2])
+    else:
+        deps.store.threads.bind_channel({"thread_id": main.thread_id, "channel": "feishu", "channel_conversation_id": "oc_main",
+                                         "channel_user_id": "ou_main", "canonical_user_id": "owner-a"})
+    context = DeliveryContext(channel="feishu", target="ou_main", thread_id=thread.thread_id, mode="proactive",
+                              idempotency_key="monitor-attention:job-a:notice-a")
+    for _ in range(2):  # 结果不明时会拿同一个键再确认一次
+        assert deliver_thread_attention(deps.store, deps.channels, thread, context, "监控“接口巡检”连续失败 3 次，要停掉吗？", {}) == "sent"
+    assert [row.content for row in deps.store.messages.recent(main.thread_id, limit=10)] == [
+        "[主动通知摘要]\n监控“接口巡检”连续失败 3 次，要停掉吗？"]
+
+
+def test_monitor_question_not_sent_or_not_noted_keeps_its_own_result(tmp_path, monkeypatch, caplog):
+    deps, _request, context, main = _setup(tmp_path, status="failed")
+    assert deliver_thread_attention(deps.store, deps.channels, main, context, "要停掉吗？", {}) == "failed"
+    assert deps.store.messages.recent(main.thread_id, limit=10) == []
+    deps, _request, context, main = _setup(tmp_path / "other")
+    monkeypatch.setattr(deps.store.threads, "resolve", lambda **_kwargs: (_ for _ in ()).throw(OSError("disk")))
+    assert deliver_thread_attention(deps.store, deps.channels, main, context, "要停掉吗？", {}) == "sent"  # 已送达，不能再发一遍
+    assert any("WINDOW_NOTE_FAILED" in entry.getMessage() for entry in caplog.records)
+
+
+def test_private_notice_of_a_group_monitor_is_not_written_into_the_group(tmp_path):
+    store = ConversationStore(tmp_path / "conversations")
+    group = store.threads.get_or_create({"channel": "feishu", "channel_conversation_id": "oc_group", "channel_user_id": "ou_main",
+        "canonical_user_id": "owner-a", "owner_id": "providers/feishu/groups/oc_group", "owner_home": str(tmp_path)})
+    assert window_thread(store.threads, group, "feishu", "oc_group").thread_id == group.thread_id
+    assert window_thread(store.threads, group, "feishu", "ou_main") is None
+    assert window_thread(store.threads, group, "feishu", "oc_other") is None
+    assert [visible_line(address) for address in ("oc_a", "oc_a:thread:om_1", "oc_a:thread:omt_1")] == ["oc_a", "oc_a", "oc_a:thread:omt_1"]

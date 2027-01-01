@@ -175,6 +175,7 @@ def test_exit_closes_mouse_modes_and_drains_inflight_tty_bytes():
 
 def test_real_home_schema_marks_admin_and_routes_send_message(tmp_path):
     from agent_py_agent.agent.capability.channel_message_tool import SendMessageTool
+    from agent_py_agent.agent.conversation.store import ConversationStore
     from agent_py_agent.agent.delivery import (
         ChannelAdapterRegistry,
         ChannelCapabilities,
@@ -195,7 +196,8 @@ def test_real_home_schema_marks_admin_and_routes_send_message(tmp_path):
     adapter=SimpleNamespace(send_message=lambda target,msg: messages.append((target,msg.content)) or True)
     registry.register_adapter('feishu',adapter,capabilities=ChannelCapabilities(proactive=True))
     agent=SimpleNamespace(home_paths=home,root=home.owner_home_dir,
-        config=SimpleNamespace(admin_channel_identity_enabled=True),delivery_service=DeliveryService(registry))
+        config=SimpleNamespace(admin_channel_identity_enabled=True),delivery_service=DeliveryService(registry),
+        conversation_store=ConversationStore(home.owner_home_dir/'conversations'))
     assert status_display_facts(agent)['user_role']=='管理员'
     bind_admin_channel_identity(tmp_path,'feishu','ou_test_bound')
     tool=SendMessageTool(agent)

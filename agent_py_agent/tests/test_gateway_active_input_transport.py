@@ -254,7 +254,8 @@ def test_interjection_client_capabilities_do_not_upgrade_original_turn(tmp_path,
         assert len(agent.conversation_store.guidance.pending("request", claim.request_id)) == 1
 
 
-def test_native_quote_references_stay_in_complete_queue_instead_of_text_only_packet(
+# 引用身份对不上的消息不能插进正在做的事，留在完整的新提问里，由那里给出明确拒绝。
+def test_quote_that_does_not_belong_to_this_message_is_not_put_into_the_active_turn(
     tmp_path, monkeypatch
 ):
     with foreground(tmp_path, monkeypatch) as (_agent, _backend, paths, server, _claim, _thread, _lane):

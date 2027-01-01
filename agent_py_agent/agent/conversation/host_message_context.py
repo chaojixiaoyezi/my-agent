@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from ..adapter.protocol import provider_message_reference
@@ -261,7 +261,21 @@ def _context_for_run(agent, actor):
 # 函数用途: 为原来源工具取得消息引用，保持旧无媒体请求合同。
 def references_for_run(agent, actor):
     context = _context_for_run(agent, actor)
-    return context.references if context is not None else ()
+    own = context.references if context is not None else ()
+    return tuple(dict((*own, *_interjected_references(agent, actor))).items())
+
+
+# LLM: 任务进行中补进来的引用和开头的引用一样有效；编号在入站时已核验并冻结，只认同一个人、同一会话、模型已经看过的那几句。
+# 函数用途: 列出这一轮里中途补进来的引用。
+def _interjected_references(agent, actor):
+    current = agent._current_run_params
+    rows = []
+    for entry in agent.conversation_store.guidance.recovery.consumed_in_turn(current.request_id or current.task_id):
+        record = entry.metadata.get('host_message_context')
+        context = HostMessageContext.from_record(record) if record is not None else None
+        if context is not None and replace(context.actor, entry_request_id=actor.entry_request_id) == actor:
+            rows.extend(context.references)
+    return rows
 
 
 # LLM: 主根读取唯一快照，孩子只读canonical子档已授权子集；同root不等于授权原根全部媒体，模型attrs不得补充。

@@ -450,6 +450,10 @@ class SendMessageTool(BaseTool):
             payload["urgent"], next_steps = urgent_report(kinds, receipt.urgent)
             if next_steps:
                 payload["next_steps"] = next_steps
+        from ..conversation.origin_notice_sync import note_private_message
+
+        note_private_message(self.agent, delivery_context, "\n".join(
+            [message, *(f"附件：{item.name or Path(item.path).name}" for item in attachments)]).strip())
         # 经宿主 spool 发出时给出完整规范回执键；20 位 receipt_id 只是展示编号，不能单独作身份。
         spool = self._delivery.registry.capabilities_for(provider).component_receipts
         return _success_result(

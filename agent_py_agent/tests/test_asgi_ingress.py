@@ -88,12 +88,12 @@ def test_topic_message_uses_topic_aware_serial_lane() -> None:
     body = {
         "token": _VTOKEN,
         "header": {"event_id": "evt-topic"},
-        "event": {"message": {"chat_id": "c1", "root_id": "root-1"}},
+        "event": {"message": {"chat_id": "c1", "root_id": "root-1", "thread_id": "topic-1"}},
     }
     assert client.post("/api/im/feishu/events", json=body).status_code == 200
     claimed = queue.claim()
     assert claimed is not None
-    assert claimed.lane == "c1:thread:root-1"
+    assert claimed.lane == "c1:thread:topic-1"
 
 
 def test_card_action_without_handler_fails_honestly_and_is_not_enqueued() -> None:

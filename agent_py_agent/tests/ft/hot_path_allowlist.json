@@ -244,10 +244,6 @@
       "count": 1,
       "reason": "baseline-d9caa95af pending M14"
     },
-    "agent/gateway_parts/request_execution.py::_gateway_run_params::json_dumps_default": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M14"
-    },
     "agent/gateway_parts/request_execution.py::_recover_gateway_active_turn_authority::json_dumps_default": {
       "count": 2,
       "reason": "baseline-d9caa95af pending M14"

@@ -104,7 +104,7 @@ def test_quoted_root_file_uses_parent_resource_current_group_and_current_actor(t
     assert str(paths[0]) in payload['prompt']
     assert payload['metadata']['user_id'] == 'ou_user'
     assert payload['metadata']['channel_chat_id'] == 'oc_team'
-    assert payload['conversation_id'] == 'oc_team:thread:om_file'
+    assert payload['conversation_id'] == 'oc_team'
     assert not (host.home_paths.root / 'owners' / 'local' / 'main' / 'media').exists()
 
 

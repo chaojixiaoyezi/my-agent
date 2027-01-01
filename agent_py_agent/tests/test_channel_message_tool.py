@@ -10,6 +10,8 @@ from agent_py_agent.agent.agent_core._finalization_service import _message_tool_
 from agent_py_agent.agent.agent_core.tool_call_archive_record import _compact_result_envelope
 from agent_py_agent.agent.artifacts.registry import ArtifactRegistration, register_artifact
 from agent_py_agent.agent.capability.channel_message_tool import SendMessageTool
+from agent_py_agent.agent.conversation.host_actor import HostChannelActor
+from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.delivery import (
     ChannelAdapterRegistry,
@@ -73,6 +75,7 @@ def _tool(owner_root: Path) -> tuple[SendMessageTool, _RecordingAdapter]:
             owner_home_dir=owner_root,
         ),
         delivery_service=DeliveryService(channel_registry),
+        conversation_store=ConversationStore(owner_root / "conversations"),
     )
     tool = SendMessageTool(agent)
     adapter = _RecordingAdapter()
@@ -428,6 +431,7 @@ def test_provider_send_then_operation_store_crash_recovers_without_duplicate_mes
             owner_home_dir=owner_root,
         ),
         delivery_service=DeliveryService(channel_registry),
+        conversation_store=ConversationStore(owner_root / "conversations"),
     )
     tool = SendMessageTool(agent)
     real_store = LocalStore(owner_root / "data" / "local.db", enable_fts=False)
@@ -595,3 +599,47 @@ def test_send_message_is_visible_when_owner_has_a_proactive_route(tmp_path: Path
     assert "send_message" in {
         spec.name for spec in registry.specs(include_orchestration=True, runtime_snapshot=snapshot)
     }
+
+
+# LLM: 终端或话题里发到飞书的话落在私聊主线，主线的会话要知道；主线自己发的已在历史里，不重复记。
+# 函数用途: 从指定来源发一条消息，返回私聊会话里多出来的话。
+def _private_chat_after_send(tmp_path, source, *, known=True, sends=1):
+    owner_root = tmp_path / "owner"
+    owner_root.mkdir(parents=True)
+    tool, adapter = _tool(owner_root)
+    agent, home = tool.agent, tool.agent.home_paths
+    threads = agent.conversation_store.threads
+    chat = {"channel": "feishu", "channel_user_id": "ou_current_user", "canonical_user_id": "me",
+            "owner_id": home.owner_id, "owner_home": str(owner_root)}
+    topic = threads.get_or_create({**chat, "channel_conversation_id": "oc_main:thread:omt_topic"})
+    split = threads.get_or_create({**chat, "channel_conversation_id": "oc_main:thread:om_quoted"})
+    main = threads.get_or_create({**chat, "channel_conversation_id": "oc_main"}) if known else None
+    origin = {"topic": topic, "main": main, "split": split}.get(source)
+    actor = None if origin is None else HostChannelActor(home.owner_id, origin.thread_id, "gw-9", "feishu",
+        origin.channel_bindings[0].channel_conversation_id, "ou_current_user")
+    agent._current_run_params = SimpleNamespace(host_channel_actor=actor, task_attributes={}, run_id="run-9", task_id="", request_id="gw-9")
+    with patch("agent_py_agent.agent.capability.channel_message_tool._delegated_origin_send_blocked", return_value=False):
+        for _ in range(sends):
+            result = tool.execute({"message": "周报做好了，第二条要您定。", "attachments": []})
+            assert result.ok, result.output
+    assert len(adapter.messages) == sends
+    return [] if main is None else [row.content for row in agent.conversation_store.messages.recent(main.thread_id, limit=10)]
+
+
+def test_message_sent_from_terminal_or_topic_is_known_to_the_private_chat(tmp_path: Path) -> None:
+    note = "[主动通知摘要]\n周报做好了，第二条要您定。"
+    assert _private_chat_after_send(tmp_path / "terminal", "") == [note]
+    assert _private_chat_after_send(tmp_path / "topic", "topic") == [note]
+    assert _private_chat_after_send(tmp_path / "again", "", sends=2) == [note]
+
+
+def test_message_sent_from_the_private_chat_itself_is_not_noted_twice(tmp_path: Path) -> None:
+    assert _private_chat_after_send(tmp_path / "main", "main") == []
+    assert _private_chat_after_send(tmp_path / "split", "split") == []
+
+
+def test_message_is_still_sent_when_there_is_no_private_chat_or_the_note_fails(tmp_path: Path, caplog) -> None:
+    assert _private_chat_after_send(tmp_path / "unknown", "", known=False) == []
+    with patch("agent_py_agent.agent.conversation.origin_notice_sync.note_in_window", side_effect=OSError("disk")):
+        assert _private_chat_after_send(tmp_path / "failed", "") == []
+    assert any("WINDOW_NOTE_FAILED" in entry.getMessage() for entry in caplog.records)
