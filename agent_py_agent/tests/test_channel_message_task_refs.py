@@ -278,3 +278,24 @@ def test_verified_root_cannot_be_redirected_to_sibling_run_between_proof_and_rea
     assert swapped and not result.ok
     assert result.error_code == ('PATH_OUTSIDE_WORKSPACE' if stage == 'after_proof' else 'ARTIFACT_VALIDATION_FAILED')
     assert not adapter.files and not adapter.messages
+
+
+def test_a_plain_file_elsewhere_is_refused_with_the_folder_that_works(tmp_path):
+    owner, task, _path, _record, registry, adapter, _store = prepared(tmp_path)
+    plain = owner / 'workspace' / '明细.csv'
+    plain.parent.mkdir(parents=True)
+    plain.write_text('a,b\n1,2\n', encoding='utf-8')
+    scope = {'run_scope': {'task_id': 'run-1', 'owner_type': 'user', 'owner_id': 'providers/feishu/users/ou_current_user'}}
+
+    def send(path):
+        return execute_registry_test_call(registry, 'send_message', {'attachments': [str(path)]}, call_id=path.parent.name,
+                                          write_boundary={'task_root': str(task)}, trusted_run_context=scope)
+
+    refused = send(plain)
+    assert not refused.ok and refused.error_code == 'ARTIFACT_NOT_REGISTERED' and not adapter.files
+    assert f"复制到 {task / 'output'}" in refused.output
+    copied = task / 'output' / plain.name
+    copied.write_bytes(plain.read_bytes())
+    sent = send(copied)
+    assert sent.ok, (sent.error_code, sent.output)
+    assert adapter.files[0][1] == copied

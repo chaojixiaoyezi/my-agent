@@ -374,7 +374,9 @@ class SendMessageTool(BaseTool):
                     return _error("历史产物的部分原始回执不可核验，消息未发送", "ARTIFACT_VALIDATION_FAILED",
                         coverage={"scope": "current_and_recent_verified", "complete": False,
                             "reason": "source_unconfirmed", "source_errors": source_errors})
-                return _error("当前及近期可信登记未能定位该产物；请使用原登记完整路径或已绑定的产物引用",
+                where = (f"请先把文件复制到 {existing_source[0] / 'output'}，再用那里的完整路径发送" if existing_source
+                         else "请使用原登记完整路径或已绑定的产物引用")
+                return _error(f"这个文件没有登记过，消息未发送。{where}。",
                     "ARTIFACT_NOT_REGISTERED", coverage={"scope": "current_and_recent_verified", "complete": False,
                     "reason": "recent_registry_unresolved" if qualified else "structured_ref_required"})
         if isinstance(attachments, ToolHandlerOutcome):
