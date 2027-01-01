@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2249,
+  "count": 2250,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15860,12 +15860,20 @@
       "description": "measured: 本机主账号 58 天攒了 5.3 万个运行记录，天天全部重看太费；还在用的隔 30 天再看一次。"
     },
     {
+      "name": "MENTION_FILES_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 5000,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "measured: 本机这 1144 个文件读一遍 55 毫秒。多过 5000 个就看不过来了，那时有内容的文件夹一律不动。"
+    },
+    {
       "name": "MENTION_FILE_MAX_BYTES",
       "file": "agent_py_agent/agent/user_space/old_work.py",
       "value": 2097152,
       "unit": "字节",
       "category": "上限预算",
-      "description": "measured: 本机 906 个技能和脚本文件最大 31 KB；超过 2 MB 的是数据，不是写着任务路径的说明。"
+      "description": "measured: 本机 1144 个技能、脚本和工作流文件最大 35 KB；超过 2 MB 的是数据，不是写着任务路径的说明。"
     },
     {
       "name": "NAMES_IN_NOTICE_COUNT",

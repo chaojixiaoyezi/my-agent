@@ -35,8 +35,10 @@ POSITION_LIMIT_BYTES = 9000
 NAMES_IN_NOTICE_COUNT = 8
 # measured: 一千个名字 0.09 MB，0.8 毫秒读完；目录里有几十万个文件时也不一下子全读进来。
 NAMES_PER_BATCH_COUNT = 1000
-# measured: 本机 906 个技能和脚本文件最大 31 KB；超过 2 MB 的是数据，不是写着任务路径的说明。
+# measured: 本机 1144 个技能、脚本和工作流文件最大 35 KB；超过 2 MB 的是数据，不是写着任务路径的说明。
 MENTION_FILE_MAX_BYTES = 2 * 1024 * 1024
+# measured: 本机这 1144 个文件读一遍 55 毫秒。多过 5000 个就看不过来了，那时有内容的文件夹一律不动。
+MENTION_FILES_LIMIT_COUNT = 5000
 # measured: 本机的调度账本 1.2 MB，留出 20 多倍；再大就读不了，那时有内容的文件夹一律不动。
 SCHEDULER_STORE_MAX_BYTES = 32 * 1024 * 1024
 
@@ -169,7 +171,7 @@ class _Slice:
         return False
 
     def mentioned(self, day: str, name: str) -> bool:
-        """定时任务、技能、固定脚本、说明和长期记忆里写着它的路径，或者有程序正开着它。"""
+        """定时任务、技能、固定脚本、工作流、说明和长期记忆里写着它的路径，或者有程序正开着它。"""
         if self._texts is None:
             self._texts = [self._read(("data", "scheduler", "store.json"), SCHEDULER_STORE_MAX_BYTES), *self._notes()]
             self._programs = list(_open_programs())
@@ -179,9 +181,11 @@ class _Slice:
 
     def _notes(self):
         files = [("AGENTS.md",), ("USER.md",), ("SOUL.md",), ("memory.md",), ("memory-hot.md",), *self._memory_files()]
-        for folder in (("skills",), ("scripts",), ("workspace", ".agents", "skills")):
-            files += [(*folder, item, leaf) for item in self.names(folder) if not item.startswith(".")
-                      for leaf in self._leaves((*folder, item))]
+        for folder in (("skills",), ("scripts",), ("workflows",), ("workspace", ".agents", "skills")):
+            files += self._files_below(folder)
+        if len(files) > MENTION_FILES_LIMIT_COUNT:
+            self.failed("TOO_MANY_NOTES", ("skills",))
+            raise _InUse
         for parts in files:
             try:
                 yield self._read(parts, MENTION_FILE_MAX_BYTES)
@@ -203,12 +207,21 @@ class _Slice:
         for name in self.names(("memory", "lessons")):
             yield ("memory", "lessons", name)
 
-    def _leaves(self, parts: tuple[str, ...]) -> list[str]:
+    def _files_below(self, folder: tuple[str, ...]) -> list[tuple[str, ...]]:
+        """这里每一层的文件：技能可以分组放，也会带自己的说明和小脚本。点开头的目录是草稿、存档和 .git，不看。"""
+        found = []
         try:
-            with _opened(self.owner, parts) as fd:
-                return _sorted_names(fd)
-        except OSError:  # keep: 技能和脚本目录里夹着的普通文件或链接，没有下一层可看。
+            with _opened(self.owner, folder) as top:
+                for base, inner, leaves, _fd in os.fwalk(".", dir_fd=top):
+                    inner[:] = [name for name in inner if not name.startswith(".")]
+                    found += [(*folder, *base.split("/")[1:], leaf) for leaf in leaves]
+                    if len(found) > MENTION_FILES_LIMIT_COUNT:
+                        break
+        except FileNotFoundError:  # absent: 还没有技能、脚本或工作流。
             return []
+        except OSError as exc:  # keep: 读不了的地方（链接、没权限）记错跳过，别的照看。
+            self.failed(type(exc).__name__, folder)
+        return found
 
 
 def _open_programs():

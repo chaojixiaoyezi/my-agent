@@ -139,7 +139,13 @@ def test_unused_folders_wait_in_the_trash_and_then_go(home):
     assert clean(home, LATER + 30 * DAY, {"through": date.fromtimestamp(LATER + 30 * DAY).isoformat()})[-1]["items"] == 0
 
 
-@pytest.mark.parametrize("why", ["改过", "读过", "加过文件", "任务提到", "技能提到", "脚本提到", "老记忆提到", "记忆提到", "经验提到",
+# 技能可以分组放，也会带自己的小脚本；工作流存成 JSON，中文可能写成转义。
+NOTES = {"技能提到": "skills/日报/SKILL.md", "分组的技能提到": "skills/写作/日报/SKILL.md", "技能自带的脚本提到": "skills/日报/scripts/run.py",
+         "脚本提到": "scripts/s1/main.py", "散放的脚本提到": "scripts/说明.md", "工作流提到": "workflows/w1/workflow.json",
+         "通用技能提到": "workspace/.agents/skills/日报/references/数据.md", "经验提到": "memory/lessons/a.md"}
+
+
+@pytest.mark.parametrize("why", ["改过", "读过", "加过文件", "任务提到", *NOTES, "老记忆提到", "记忆提到",
                                  "正在跑", "没了结", "差一天", "还在跑", "派出去的没完"])
 def test_a_folder_that_is_used_or_unfinished_stays(home, monkeypatch, why):
     host_made = {"没了结": "stask-7", "差一天": "stask-7", "还在跑": "srun_7", "派出去的没完": "stask-7"}
@@ -154,10 +160,8 @@ def test_a_folder_that_is_used_or_unfinished_stays(home, monkeypatch, why):
         os.utime(file.parent, (recent, recent))
     elif why == "任务提到":
         home.owner_scheduler_store_json.write_text(json.dumps({"jobs": {"j": {"prompt": "跑 " + path}}, "runs": {}}))
-    elif why == "技能提到":
-        write(home.owner_home_dir / "skills" / "日报" / "SKILL.md", "数据在 " + path)
-    elif why == "脚本提到":
-        write(home.owner_home_dir / "scripts" / "s1" / "main.py", f"open('{path}')")
+    elif why in NOTES:
+        write(home.owner_home_dir / NOTES[why], json.dumps({"input": path}) if why == "工作流提到" else "数据在 " + path)
     elif why == "老记忆提到":
         write(home.owner_memory_long_term_jsonl, json.dumps({"text": path}) + "\n")
     elif why == "记忆提到":
@@ -165,8 +169,6 @@ def test_a_folder_that_is_used_or_unfinished_stays(home, monkeypatch, why):
         memory.add("user", "模板在 " + path, kind="fact")
         memory.migrate_tiers()
         assert OLD.encode() not in home.owner_memory_long_term_jsonl.read_bytes(), "正文在分片里，不在这个文件里"
-    elif why == "经验提到":
-        write(home.owner_home_dir / "memory" / "lessons" / "a.md", "模板在 " + path)
     elif why == "正在跑":
         monkeypatch.setattr(old_work, "_open_programs", lambda: iter([f"/x/{path}\0".encode()]))
     elif why == "没了结":
@@ -308,6 +310,19 @@ def test_an_empty_folder_a_script_writes_into_stays(home):
     write(home.owner_home_dir / "scripts" / "s1" / "main.py", f"out = 'tasks/{OLD}/告警输出'")
     clean(home)
     assert output.exists()
+
+
+def test_with_too_many_scripts_to_read_only_empty_shells_go(home, monkeypatch):
+    monkeypatch.setattr(old_work, "MENTION_FILES_LIMIT_COUNT", 20)
+    for number in range(21):
+        write(home.owner_home_dir / "skills" / "大包" / f"{number}.md", "说明")
+    file, shell = task(home, "没人用的"), home.owner_tasks_dir / OLD / "stask-9"
+    shell.mkdir()
+    last = clean(home)[-1]
+    assert file.exists() and not shell.exists() and last["errors"][0]["code"] == "TOO_MANY_NOTES"
+    monkeypatch.setattr(old_work, "MENTION_FILES_LIMIT_COUNT", 40)
+    clean(home, LATER + 30 * DAY, {"through": date.fromtimestamp(LATER).isoformat()})
+    assert not file.exists()
 
 
 def test_odd_things_in_the_folders_do_not_stop_the_cleaning(home, tmp_path):
