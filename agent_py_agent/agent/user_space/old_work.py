@@ -17,6 +17,7 @@ from datetime import date, timedelta
 from itertools import islice
 from pathlib import Path
 
+from ..common.cleanup_calendar import DAY_SECONDS
 from ..common.home_paths import UNUSED_TRASH, owner_run_storage_key
 from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
 
@@ -43,7 +44,6 @@ _TOPS = ("tasks", "runs")
 # 底座自己给任务建文件夹用的名字，别的都是代理起的，可能写进了脚本。
 _HOST_MADE = ("gwreq-", "stask-")
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
-_SECONDS_PER_DAY = 86400  # measured: 一天的秒数，只用来把天数换成时间
 
 
 class _InUse(Exception):
@@ -269,7 +269,7 @@ def _remove_empty(parent: int, name: str) -> None:
 def _look_at(step: _Slice, shelf: tuple[str, ...], name: str, cursor: dict) -> None:
     """看一个文件夹：空的去掉，没人用的挪走，其余不动。在回收站里的，挪进宿主自己的 trash 就是要删了。"""
     top, day, in_trash = shelf[0], shelf[-1], len(shelf) > 2
-    limit = step.now - (step.trash_days if in_trash else step.days) * _SECONDS_PER_DAY
+    limit = step.now - (step.trash_days if in_trash else step.days) * DAY_SECONDS
     with _opened(step.owner, shelf) as parent:
         info = os.lstat(name, dir_fd=parent)
         if not stat.S_ISDIR(info.st_mode) or max(info.st_mtime, info.st_ctime) >= limit:

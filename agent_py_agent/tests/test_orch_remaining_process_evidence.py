@@ -92,6 +92,7 @@ def _worker(payload):
             payload["job"],
             payload["run"],
             payload["claim"],
+            run_thread=agent.conversation_store.threads.require(payload["run_thread"]),
         )
         agent._current_run_params = _scheduled_params(item, agent)
         with _bound(item):
@@ -166,6 +167,7 @@ def test_authorized_parent_management_survives_independent_process(case):  # noq
         "home": case.config.my_agent_home,
         "workspace": str(case.workspace),
         "thread": case.thread.thread_id,
+        "run_thread": case.run_thread.thread_id,
         "parent": case.parent_task_id,
         "child": case.child_id,
         "job": case.job,

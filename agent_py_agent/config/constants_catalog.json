@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2250,
+  "count": 2249,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15906,14 +15906,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "measured: 本机抽看 10 个任务文件夹共 10 万项，最深 26 层；超过 60 层的留着不动，免得递归过深。"
-    },
-    {
-      "name": "_SECONDS_PER_DAY",
-      "file": "agent_py_agent/agent/user_space/old_work.py",
-      "value": 86400,
-      "unit": "",
-      "category": "其它",
-      "description": ""
     },
     {
       "name": "_RECEIPT_MAX_FILE_BYTES",

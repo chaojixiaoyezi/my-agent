@@ -71,6 +71,7 @@ class TestCmdGatewayStart:
         mock_paths.state = tmp_path / "state.json"
         mock_paths.pid = tmp_path / "gateway.pid"
         mock_paths.stop_request = tmp_path / "stop.json"
+        mock_paths.supervisor_pid = tmp_path / "supervisor.pid"
         mock_paths.log = tmp_path / "gateway.log"
 
         mock_process = MagicMock()
