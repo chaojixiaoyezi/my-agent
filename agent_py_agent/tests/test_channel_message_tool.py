@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -665,6 +666,9 @@ def test_message_sent_from_the_private_chat_itself_is_not_noted_twice(tmp_path: 
 
 def test_message_is_still_sent_when_there_is_no_private_chat_or_the_note_fails(tmp_path: Path, caplog) -> None:
     assert _private_chat_after_send(tmp_path / "unknown", "", known=False) == []
-    with patch("agent_py_agent.agent.conversation.origin_notice_sync.note_in_window", side_effect=OSError("disk")):
-        assert _private_chat_after_send(tmp_path / "failed", "") == []
-    assert any("WINDOW_NOTE_FAILED" in entry.getMessage() for entry in caplog.records)
+    # 会话记录在 SQLite 里：磁盘满、库正忙时抛的是 sqlite3 的错误。消息已经送达，工具仍要报成功，否则模型会再发一遍。
+    for name, error in (("disk", OSError("disk")), ("busy", sqlite3.OperationalError("database is locked"))):
+        caplog.clear()
+        with patch("agent_py_agent.agent.conversation.origin_notice_sync.note_in_window", side_effect=error):
+            assert _private_chat_after_send(tmp_path / name, "") == []
+        assert any("WINDOW_NOTE_FAILED" in entry.getMessage() for entry in caplog.records), name

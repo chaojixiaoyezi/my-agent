@@ -1,6 +1,7 @@
 """从真实后台提交入口核对外发索引、原会话同步与重投。"""
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -338,10 +339,12 @@ def test_monitor_question_not_sent_or_not_noted_keeps_its_own_result(tmp_path, m
     deps, _request, context, main = _setup(tmp_path, status="failed")
     assert deliver_thread_attention(deps.store, deps.channels, main, context, "要停掉吗？", {}) == "failed"
     assert deps.store.messages.recent(main.thread_id, limit=10) == []
-    deps, _request, context, main = _setup(tmp_path / "other")
-    monkeypatch.setattr(deps.store.threads, "resolve", lambda **_kwargs: (_ for _ in ()).throw(OSError("disk")))
-    assert deliver_thread_attention(deps.store, deps.channels, main, context, "要停掉吗？", {}) == "sent"  # 已送达，不能再发一遍
-    assert any("WINDOW_NOTE_FAILED" in entry.getMessage() for entry in caplog.records)
+    for name, error in (("disk", OSError("disk")), ("busy", sqlite3.OperationalError("database is locked"))):
+        caplog.clear()
+        deps, _request, context, main = _setup(tmp_path / name)
+        monkeypatch.setattr(deps.store.threads, "resolve", lambda _error=error, **_kwargs: (_ for _ in ()).throw(_error))
+        assert deliver_thread_attention(deps.store, deps.channels, main, context, "要停掉吗？", {}) == "sent"  # 已送达，不能再发一遍
+        assert any("WINDOW_NOTE_FAILED" in entry.getMessage() for entry in caplog.records), name
 
 
 def test_private_notice_of_a_group_monitor_is_not_written_into_the_group(tmp_path):

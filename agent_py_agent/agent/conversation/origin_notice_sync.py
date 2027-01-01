@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -92,7 +93,7 @@ def note_attention(store, thread, context, text):
         if reader is not None:
             note_in_window(store, reader.thread_id, context.channel, text, key=context.idempotency_key)
     # keep: 提醒已经送达，少的只是会话里的一句话，记日志即可，不重发。
-    except (OSError, RuntimeError, ValueError) as exc:
+    except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         logging.getLogger(__name__).warning("WINDOW_NOTE_FAILED channel=%s error=%s", context.channel, type(exc).__name__)
 
 
@@ -121,7 +122,7 @@ def note_sent_message(agent, context, message, attachments):
             text = "\n".join([message, *(f"附件：{item.name or Path(item.path).name}" for item in attachments)]).strip()
             note_in_window(agent.conversation_store, reader.thread_id, context.channel, text, key=context.idempotency_key)
     # keep: 消息已经送达，少的只是会话里的一句话，记日志即可，不重发。
-    except (KeyError, OSError, RuntimeError, ValueError) as exc:
+    except (KeyError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         logging.getLogger(__name__).warning("WINDOW_NOTE_FAILED channel=%s error=%s", context.channel, type(exc).__name__)
 
 
