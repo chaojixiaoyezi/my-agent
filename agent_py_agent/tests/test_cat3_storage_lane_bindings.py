@@ -17,7 +17,7 @@ from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 _HISTORY_LANES = ("runtime_history", "gateway_history", "gateway_input_refs")
 _ORIGINAL_EVICTION_ORDER = (
     "display_archives", "conversation_messages", "compact_checkpoints", "local_events",
-    "conversation_ledgers", "tool_outputs", "subagents", "asset_auxiliary",
+    "conversation_ledgers", "tool_outputs", "subagents", "asset_auxiliary", "task_workspaces",
     "session_task_payloads", "process_sessions",
 )
 _RUNTIME_COUNTERS = ("slimmed", "deleted_events", "deleted_llm_records")
