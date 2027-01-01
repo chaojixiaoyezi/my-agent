@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2236,
+  "count": 2237,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6066,6 +6066,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "只保留短的未决批；长批每次仍按原分片预算核验。"
+    },
+    {
+      "name": "NOTICE_TEXT_CHARS",
+      "file": "agent_py_agent/agent/conversation/origin_notice_sync.py",
+      "value": 4000,
+      "unit": "字符",
+      "category": "其它",
+      "description": "measured: 927 字的日报以前只记 600 字，不引用问最后一条，真模型 20 遍都答不上；记全以后 18 遍答对。"
     },
     {
       "name": "_PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS",

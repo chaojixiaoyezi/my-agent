@@ -1,6 +1,6 @@
 """同一写事务里，结算增量和算总数用同一份累计，续读用第一行核对游标。"""
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -22,9 +22,21 @@ def _history(space, thread, n):
         offset += len(raw)
 
 
+# 函数用途: 把借出的每条只读连接都接上计数，不管借到的是哪一条。
+def _counting(statements):
+    borrow = kept_files._borrow_read_connection
+
+    @contextmanager
+    def borrowed(*args, **options):
+        with borrow(*args, **options) as db:
+            db.set_trace_callback(statements.append)
+            yield db
+    return borrowed
+
+
 @pytest.mark.parametrize("provider", ["local", "feishu"])
 @pytest.mark.parametrize("n", [4500, 45000])
-def test_snapshot_and_resume(tmp_path, provider, n):
+def test_snapshot_and_resume(tmp_path, monkeypatch, provider, n):
     root = _home(tmp_path / "home", provider).owner_home_dir
     with kept_files.writable_process_scope(), sqlite_connection_scope(True):
         store = ConversationStore(root / "conversations")
@@ -52,7 +64,10 @@ def test_snapshot_and_resume(tmp_path, provider, n):
             totals = [sql for sql in statements if sql.startswith("SELECT") and
                       ("model_usage_totals" in sql or "ORDER BY byte_offset DESC" in sql)]
             statements.clear()
-            assert ledger.events_report(tid, after=end) == ([second], [])
+            # 机器慢时，只读可能借到另一条连接；借到哪条就在哪条上数。
+            with monkeypatch.context() as patched:
+                patched.setattr(kept_files, "_borrow_read_connection", _counting(statements))
+                assert ledger.events_report(tid, after=end) == ([second], [])
             reads = [sql for sql in statements if sql.startswith("SELECT") and "FROM model_usage_events" in sql]
         finally:
             with kept_files.read_leaf(root, "user") as db:

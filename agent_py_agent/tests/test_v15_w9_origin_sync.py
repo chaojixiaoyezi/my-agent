@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.conversation import origin_notice_sync
 from agent_py_agent.agent.conversation.background_delivery import (
     BackgroundDeliveryDependencies,
     FrozenOwnerDelivery,
@@ -18,7 +19,11 @@ from agent_py_agent.agent.conversation.background_delivery import (
 from agent_py_agent.agent.conversation.channels import DeliveryContext
 from agent_py_agent.agent.conversation.execution_threads import ensure_execution_thread
 from agent_py_agent.agent.conversation.models import ChannelBinding, ConversationThread
-from agent_py_agent.agent.conversation.origin_notice_sync import visible_line, window_thread
+from agent_py_agent.agent.conversation.origin_notice_sync import (
+    NOTICE_TEXT_CHARS,
+    visible_line,
+    window_thread,
+)
 from agent_py_agent.agent.conversation.outbound_message_index import OutboundMessageIndex
 from agent_py_agent.agent.conversation.store import ConversationStore
 
@@ -62,8 +67,8 @@ def _setup(tmp_path, *, status="sent", components=()):
     return deps, request, context, source
 
 
-def _send(deps, request, context, **options):
-    return record_background_response(deps, request, context, "主动报告：第 2 条已完成。", deliver=True,
+def _send(deps, request, context, text="主动报告：第 2 条已完成。", **options):
+    return record_background_response(deps, request, context, text, deliver=True,
                                       delivery_reason="non_subagent_completion", **options)
 
 
@@ -86,6 +91,39 @@ def test_success_binds_canonical_message_and_syncs_origin_once(tmp_path):
         external_sent=True, receipt_id="transport-receipt"))
     assert len(deps.channels.calls) == 1
     assert len(deps.store.messages.recent(origin.thread_id, limit=10)) == 1
+
+
+# 日报这类长消息，用户看得到全文，不引用也会问到最后一条；特别长的才截，并写明后面没有记。
+def test_long_notice_is_known_to_the_end_and_a_huge_one_says_what_is_missing(tmp_path):
+    report = "日报。" + "".join(f"{i}. 这台机器一切正常。" for i in range(1, 200)) + "最后一条：证书这周续期。"
+    assert 600 < len(report) < NOTICE_TEXT_CHARS
+    deps, request, context, origin = _setup(tmp_path / "long")
+    _send(deps, request, context, report)
+    assert deps.store.messages.recent(origin.thread_id, limit=10)[0].content.startswith("[主动通知摘要]\n" + report + "\n{")
+    huge = report * 3
+    deps, request, context, origin = _setup(tmp_path / "huge")
+    _send(deps, request, context, huge)
+    kept = deps.store.messages.recent(origin.thread_id, limit=10)[0].content
+    assert kept.startswith(f"[主动通知摘要]\n{huge[:NOTICE_TEXT_CHARS]}\n（原消息共 {len(huge)} 字，这里只有开头 {NOTICE_TEXT_CHARS} 字")
+
+
+# 旧版记完 600 字、还没办完就被升级打断：新版接着办时正文更长，不能当成记录损坏一直重试。
+def test_notice_half_done_by_an_older_version_is_finished_after_the_update(tmp_path, monkeypatch):
+    deps, request, context, origin = _setup(tmp_path)
+    report = "日报。" + "一切正常。" * 300
+
+    def older(store, thread_id, channel, text, *, key, tail="", notice=None):
+        store.messages.append_once({"thread_id": thread_id, "role": "assistant", "channel": channel,
+            "content": "[主动通知摘要]\n" + text[:600] + tail, "metadata": {"origin_notice": notice or {}}}, dedupe_key=f"origin_notice:{key}")
+        raise OSError("killed")
+    with monkeypatch.context() as patched:
+        patched.setattr(origin_notice_sync, "note_in_window", older)
+        with pytest.raises(OSError):
+            _send(deps, request, context, report)
+    pending = deps.store.wakes.pending_one(request.wake_signal["wake_signal_id"])
+    assert _send(deps, request, context, report, frozen_retry=frozen_owner_delivery(pending.metadata["owner_delivery"])).persisted
+    assert len(deps.channels.calls) == 1
+    assert report in deps.store.messages.recent(origin.thread_id, limit=10)[-1].content
 
 
 def test_component_provider_ids_not_internal_receipt_hash_are_indexed(tmp_path):

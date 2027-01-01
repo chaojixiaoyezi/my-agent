@@ -13,6 +13,10 @@ from .execution_threads import execution_origin_thread
 from .host_actor import requesting_actor
 from .outbound_message_index import OutboundMessageIndex
 
+# 发进窗口的一条话，在会话里最多记这么多字；常见的日报、告警都装得下，监控再多也有个头。
+# measured: 927 字的日报以前只记 600 字，不引用问最后一条，真模型 20 遍都答不上；记全以后 18 遍答对。
+NOTICE_TEXT_CHARS = 4000
+
 
 def outbound_message_ids(receipt, *, frozen_metadata=None) -> tuple[str, ...]:
     """优先真实提供方组件编号，恢复只取外发前冻结的相同集合。"""
@@ -78,11 +82,16 @@ def window_thread(threads, thread, channel, target):
     return None
 
 
+# LLM: 用户看得到全文，不引用也会问到后半段，所以记全；太长的只留开头，并写明后面没记，否则模型会当成没有。
+#   去重键和旧版不同：旧版只记 600 字，升级时正好补记同一条，同一个键配不同正文会被当成记录损坏、一直重试。
 # 函数用途: 把一条已经发进窗口的话在窗口的会话里记一句；同一条重投只记一次。
 def note_in_window(store, thread_id, channel, text, *, key, tail="", notice=None):
+    if len(text) > NOTICE_TEXT_CHARS:
+        text = (f"{text[:NOTICE_TEXT_CHARS]}\n（原消息共 {len(text)} 字，这里只有开头 {NOTICE_TEXT_CHARS} 字，后面的没有记下来。"
+                "问到后面的内容时，先用工具查这条消息的原文；查不到就请用户引用那条消息再问，不要猜。）")
     store.messages.append_once({"thread_id": thread_id, "role": "assistant", "channel": channel,
-        "content": "[主动通知摘要]\n" + text[:600] + tail, "metadata": {"origin_notice": notice or {}}},
-        dedupe_key=f"origin_notice:{key}")
+        "content": "[主动通知摘要]\n" + text + tail, "metadata": {"origin_notice": notice or {}}},
+        dedupe_key=f"window_notice:{key}")
 
 
 # LLM: 提醒常请用户“直接在这里”回话，会话得记得问过什么。消息已经送达，这里失败只留日志，不能改成没送达，否则会再发一遍。
