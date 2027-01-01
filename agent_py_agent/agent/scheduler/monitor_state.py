@@ -555,6 +555,13 @@ def next_alias(store):
     return f"job{max(numbers, default=0) + 1:02d}"
 
 
+def has_own_grace(job):
+    """用户自己定过宽限。没定过的是按时间表算出来的，有几条规则的老监控只记了第一条规则的。"""
+    schedules = [rule['schedule'] for rule in job.get('rules') or ()] or [job['schedule']]
+    return job['misfire_grace_seconds'] not in {
+        default_misfire_grace_seconds(row) for row in schedules if row['kind'] != 'event_source'}
+
+
 def uses_interval_window(job):
     schedule = job.get('schedule') or {}
     return (not job.get('rule_id') and not job.get('rules') and schedule.get('kind') == 'every'
@@ -566,6 +573,21 @@ def covers_queued_intervals(job, run, started):
     return (run.get('trigger') == 'due' and run.get('misfire_policy') == 'skip'
             and uses_interval_window(job)
             and started >= run['scheduled_for'] + job['schedule']['every_seconds'])
+
+
+def _made_up_by_this_round(job, run, back_at, now):
+    """停机前排着、开起来才开工的这一轮，就是停机那段的补跑：错过的几次不再另跑一遍，照样告诉布置的人。"""
+    from .monitor_attention import record_missed
+
+    due = run['scheduled_for']
+    if not due < back_at <= now or run.get('missed_until'):
+        return job
+    later = compute_next_run(job['schedule'], after=due)
+    if back_at - due > job['misfire_grace_seconds'] or later is not None and later < back_at:
+        job = record_missed(job, due, back_at, now, later=later, made_up=True)
+    if 0 < (job.get('next_run_at') or 0) < back_at:
+        job = {**job, 'next_run_at': compute_next_run(job['schedule'], after=back_at) or 0.0}
+    return job
 
 
 def record_run_start(repository, store, run, now):
@@ -590,6 +612,7 @@ def record_run_start(repository, store, run, now):
                 through = repository._pickup_cutoff(now) if run.get('misfire_policy') == 'skip' else now
                 if pending <= through:
                     job['next_run_at'] = compute_next_run(job['schedule'], after=through)
+            job = _made_up_by_this_round(job, run, repository.gateway_back_at(), now)
             update_attention_due(store, job, now)
         store['jobs'][identifier] = job
     return late

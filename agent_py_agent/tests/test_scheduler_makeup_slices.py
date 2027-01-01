@@ -26,7 +26,7 @@ from agent_py_agent.tests.test_scheduler_stall_watchdog import (
 def test_active_makeup_slice_keeps_its_text_without_publishing(tmp_path, owner, retry):
     agent, repo, anchor = _case(tmp_path, owner)
     now = time.time()
-    job, _ = repo.create_job(SchedulerJobCreateRequest(name='多片补跑', prompt='检查', thread_id=anchor['source_thread_id'],
+    job, _ = repo.create_job(SchedulerJobCreateRequest(name='多片补跑', prompt='检查', thread_id=anchor['thread_id'],
         creator=anchor['creator'], execution={'mode':'isolated'}, delivery={'mode':'origin'},
         schedule={'kind':'every','every_seconds':86400,'anchor_at':now+3*86400,'timezone':'UTC'}, now=now))
     old = _park_manual(agent, job, now)

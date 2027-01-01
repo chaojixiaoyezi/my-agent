@@ -322,16 +322,11 @@ class ReopenedOrigin:
             store['jobs'][job_id] = {**self.job, 'thread_id': self.plan_id, 'source_thread_id': source_id,
                                      'version': self.job['version'] + 1}
             prepared = {**run, 'source_thread_id': source_id, 'origin_thread_id': source_id, 'execution_context': context}
-            if source_id == run['origin_thread_id']:
-                prepared['left_chat'] = True
             if run['execution']['mode'] != 'isolated':
                 prepared['thread_id'] = self.plan_id
             store['runs'][run['run_id']] = prepared
             repo._write_store_unlocked(store, admission, source_changed_job_ids=(job_id,))
-        if prepared.get('left_chat'):
-            logger.info('SCHEDULER_JOB_OWN_THREAD job=%s old=%s new=%s', job_id, run['thread_id'], self.plan_id)
-        else:
-            logger.warning('SCHEDULER_CHAT_REOPENED job=%s old=%s new=%s', job_id, run['origin_thread_id'], source_id)
+        logger.warning('SCHEDULER_CHAT_REOPENED job=%s old=%s new=%s', job_id, run['origin_thread_id'], source_id)
         return prepared
 
 
@@ -342,24 +337,34 @@ def _never_published(run):
 
 
 def own_thread_draft(service, run, draft, admitted_job):
-    """以前布置的任务有的就在聊天里跑，长任务会挡住同一聊天里的其他任务。从下一轮起换到自己的会话，结果仍发回原聊天。"""
+    """登记在聊天上的任务，每一轮在它自己的会话里跑，长任务不挡同一聊天里的其他任务；结果仍发回原聊天。
+
+    只改这一轮，不改任务记录：退回旧版时任务和以前一样在聊天里跑。
+    """
     origin, rows = draft.origin, draft.context['origin_bindings']
-    # 原聊天有几个地址时，换会话会只剩一个能收到结果，这种照旧在原聊天里跑。
+    # 原聊天有几个地址时，换会话会只剩一个能收到结果，这种照旧在原聊天里跑；已经冻结过来源的一轮不再挪。
     if (service.own_thread_provider is None or len(rows) != 1 or run['execution']['mode'] == 'isolated'
-            or run['thread_id'] != origin.thread_id or not _never_published(run)):
-        return draft
-    job = service.repository.get_job(run['job_id']) if admitted_job is None else admitted_job
-    if job['thread_id'] != run['thread_id']:
+            or run['thread_id'] != origin.thread_id or run.get('execution_context') is not None
+            or not _never_published(run)):
         return draft
     binding = {'channel': rows[0]['channel'], 'conversation_id': rows[0]['channel_conversation_id'],
                'actor_id': rows[0]['channel_user_id']}
     try:
-        plan_id = service.own_thread_provider(origin.thread_id, job['job_id'], binding=binding)
+        thread_id, first = service.own_thread_provider(origin, run['job_id'], binding=binding)
     except DataCorruptionError as exc:
         # keep: 换不成不能让任务停下，这一轮照旧在原聊天里跑，下一轮再换。
-        logger.warning('SCHEDULER_JOB_OWN_THREAD_DEFERRED job=%s reason=%s', job['job_id'], exc)
+        logger.warning('SCHEDULER_JOB_OWN_THREAD_DEFERRED job=%s reason=%s', run['job_id'], exc)
         return draft
-    return draft if plan_id == origin.thread_id else replace(draft, reopened=ReopenedOrigin(job, plan_id))
+    if thread_id == origin.thread_id:
+        return draft
+    own = {'thread_id': thread_id}
+    if first:
+        logger.info('SCHEDULER_JOB_OWN_THREAD job=%s old=%s new=%s', run['job_id'], origin.thread_id, thread_id)
+    # 先跑脚本的任务很少轮到模型，轮到时它的会话里多半还什么都没有，每次都提醒去哪查前几轮。
+    if first or run.get('pre_script') or run.get('precheck'):
+        job = service.repository.get_job(run['job_id']) if admitted_job is None else admitted_job
+        own['left_chat'] = bool(job.get('last_run_at'))
+    return replace(draft, own_thread=own)
 
 
 # 函数用途: 只接管本人的未开工轮次，沿原入口冻结新会话，发送前仍核全部归属。

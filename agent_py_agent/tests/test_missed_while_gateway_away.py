@@ -30,7 +30,7 @@ def case(request, tmp_path, monkeypatch):
 
     def make(name, schedule, **options):
         return repo.create_job(SchedulerJobCreateRequest(
-            name=name, prompt="照常做", thread_id=job["thread_id"], source_task_id="t", schedule=schedule, skill_refs=[],
+            name=name, prompt="照常做", thread_id=job["source_thread_id"], source_task_id="t", schedule=schedule, skill_refs=[],
             source_request_id="r:" + name, now=at(1), **options))[0]["job_id"]
 
     monkeypatch.setattr(due_index, "time", _Clock)
@@ -117,3 +117,45 @@ def test_a_long_list_is_cut_short():
     names = [f"「任务{i}」" for i in range(MISSED_NAMES_MAX_COUNT + 5)]
     text = missed_text([{"missed": name, "made_up": True, "back_at": BACK} for name in names])
     assert names[MISSED_NAMES_MAX_COUNT - 1] in text and names[MISSED_NAMES_MAX_COUNT] not in text and "等共 15 个任务" in text
+
+
+def _hourly(name, rule_id):
+    return {"id": rule_id, "name": name, "use_llm": True, "prompt": "照常做", "schedule": CRON if name == "日报" else {
+        "kind": "every", "every_seconds": 300, "anchor_at": at(2), "timezone": "UTC"}}
+
+
+def test_an_old_monitor_with_several_rules_is_made_up_too_and_named_once(case):
+    """规则各有各的时间，宽限却只记了第一条的，不能把第二条当成用户自己定过宽限。"""
+    agent, repo, make = case
+    job = make("老监控", {}, rules=[_hourly("五分钟看一次", "rule1"), _hourly("日报", "rule2")])
+    runs = repo.reserve_due_runs(now=BACK + 5, limit=32)
+    assert {run["rule_id"]: run["scheduled_for"] for run in runs} == {"rule1": at(2), "rule2": at(3)}
+    assert [rule["next_run_at"] for rule in repo.get_job(job)["rules"]] == [at(8, 15), NEXT_THREE]
+    agent.scheduler_service.round_supervision._flush(BACK + MISSED_NOTICE_DELAY_SECONDS)
+    (message,) = _messages(agent)
+    assert message.count("「老监控」") == 1
+
+
+@pytest.mark.parametrize(("schedule", "due", "after", "says"), [
+    ({"kind": "cron", "expression": "0 * * * *"}, at(2), at(9), "起一直没跑"),
+    (CRON, at(3), NEXT_THREE, "原定"),
+    ({"kind": "every", "every_seconds": 600, "anchor_at": at(2, 5)}, at(2, 5), at(8, 15), "起一直没跑")])
+def test_a_round_that_was_already_waiting_counts_as_the_make_up(case, schedule, due, after, says):
+    """停机前那一轮已经排上、还没开工：开起来跑的就是它，停机时错过的几次不再另跑一遍。"""
+    agent, repo, make = case
+    service = agent.scheduler_service
+    job = make("整点报时", schedule)
+    (queued,) = repo.reserve_due_runs(now=due + 5, limit=32)
+    assert queued["scheduled_for"] == due
+
+    service.enqueue_ready_runs(now=BACK + 5)
+    signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == queued["run_id"])
+    claim = service.claim_wake(signal, now=BACK + 6).claim
+    repo.mark_run_running(claim.run_id, claim.claim_id, now=BACK + 6)
+    service.finish(claim, status="done", delivery_status="suppressed", delivery_reason="tool_suppressed", now=BACK + 20)
+
+    assert repo.get_job(job)["next_run_at"] == after
+    assert repo.reserve_due_runs(now=BACK + 30, limit=32) == []
+    service.round_supervision._flush(BACK + MISSED_NOTICE_DELAY_SECONDS)
+    (message,) = _messages(agent)
+    assert "恢复后已各补跑一次：「整点报时」" in message and clock_text(due) in message and says in message

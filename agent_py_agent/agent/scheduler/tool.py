@@ -1397,6 +1397,7 @@ def _job_projection(
     metadata_only: bool = False,
 ) -> dict[str, object]:
     from ..runtime_context import is_main_agent_run
+    from .execution_policy import rounds_run_apart
     from .policy import normalize_policy
 
     rules = job.get("rules") or []
@@ -1407,7 +1408,8 @@ def _job_projection(
         def_gen = monitor_logic_version(job)
     payload: dict[str, object] = {
         "job_id": job["job_id"],
-        "execution_mode": "background" if normalize_execution(job.get("execution"))["mode"] == "isolated" or job.get("source_thread_id", job["thread_id"]) != job["thread_id"] else "current",
+        "execution_mode": "background" if (rounds_run_apart(agent) or normalize_execution(job.get("execution"))["mode"] == "isolated"
+                                           or job.get("source_thread_id", job["thread_id"]) != job["thread_id"]) else "current",
         "status": job["status"],
         "alias": job.get("alias", job["job_id"]),
         "run_count": job.get("run_count"),

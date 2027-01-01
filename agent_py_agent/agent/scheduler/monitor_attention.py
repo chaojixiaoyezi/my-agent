@@ -400,14 +400,15 @@ MISSED_NAMES_MAX_COUNT = 10
 
 def record_missed(job, scheduled_for, back_at, now, *, later, made_up):
     """网关没开时错过的时点要让布置的人知道。同一个聊天里的多个任务在发送时合成一条。"""
-    if not _effective_policy(job)['notify_on_failure']:
+    attention, cause = dict(job.get('attention') or {}), f'{back_at:.0f}'
+    told = any((row['event'], row['cause_key']) == ('gateway_away', cause) for row in attention.get('notices', ()))
+    if told or not _effective_policy(job)['notify_on_failure']:
         return job
     when = (f"{clock_text(scheduled_for)} 起一直没跑" if later is not None and later <= back_at
             else f"原定 {clock_text(scheduled_for)}")
     row = {'missed': f"「{monitor_name(job)}」（{when}）", 'made_up': made_up, 'back_at': back_at}
-    notice = _notice('gateway_away', f'{back_at:.0f}', missed_text([row]), now)
+    notice = _notice('gateway_away', cause, missed_text([row]), now)
     notice.update(row, retry_at=back_at + MISSED_NOTICE_DELAY_SECONDS)
-    attention = dict(job.get('attention') or {})
     attention['notices'] = _bounded_notices(job, [*attention.get('notices', ()), notice], now)
     return {**job, 'attention': attention}
 

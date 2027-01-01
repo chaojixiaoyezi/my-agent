@@ -213,6 +213,7 @@ def test_waiting_live_claim_keeps_cancel_requested_until_original_release(tmp_pa
     claim = agent.scheduler_service.claim_wake(signal, now=run['dispatch_after']).claim
     repo.mark_run_running(run['run_id'], claim.claim_id)
     agent.scheduler_service.park_waiting(claim)
+    run = repo.get_active_run(run['run_id'])
     from agent_py_agent.agent.conversation.run_claim import detached_task_claim_scope_id
     link = agent.conversation_store.tasks.load(run['run_id'])
     lane = detached_task_claim_scope_id(run['thread_id'], run['run_id']) if link.cancellation_scope == 'detached' else run['thread_id']

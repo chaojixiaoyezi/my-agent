@@ -249,10 +249,10 @@ def test_released_due_covers_wait_and_execution_once(tmp_path, owner, misfire, s
         job = repo.update_job(job["job_id"], expected_version=job["version"], now=901,
                               patch={"policy": {"misfire": misfire}})
     service, scheduler = agent.scheduler_service, _background_scheduler(agent)
-    thread = job["thread_id"]
+    service.enqueue_ready_runs(now=1000)
+    (run,) = _job_runs(repo, job["job_id"])
+    thread = run["thread_id"]  # 每个任务在自己的会话里跑；占住的就是它。
     with _foreground(agent.conversation_store, thread) as holder:
-        service.enqueue_ready_runs(now=1000)
-        (run,) = _job_runs(repo, job["job_id"])
         assert scheduler.tick_thread(thread, now=start - 1) == []
     assert agent.conversation_store.claims.finish({
         "thread_id": thread, "claim_id": holder["claim_id"], "status": "finished", "now": start})

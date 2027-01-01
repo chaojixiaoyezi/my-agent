@@ -1,4 +1,4 @@
-"""很久没人用的任务文件夹先进回收站、到期再删；有人在用的、没了结的、写着它路径的都不动。"""
+"""很久没人用的任务文件夹先进回收站，在那里又没人动过才删；有人在用的、没了结的、写着它路径的都不动。"""
 import json
 import os
 import time
@@ -13,6 +13,7 @@ from agent_py_agent.agent.common.home_paths import (
 )
 from agent_py_agent.agent.conversation.host_notices import pending_host_notices
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.user_space import old_work
 from agent_py_agent.agent.user_space.home_layout import home_paths
@@ -33,6 +34,7 @@ MADE = date.today()
 OLD = MADE.isoformat()
 # 文件夹的状态时间改不了，所以东西现在建，把“现在”往后拨。
 LATER = time.time() + (UNUSED_TASK_DAYS + 2) * DAY
+LATER_DAY = date.fromtimestamp(LATER).isoformat()
 
 
 @pytest.fixture(autouse=True)
@@ -91,15 +93,19 @@ def clean(home, now=LATER, cursor=None, **budget):
     return receipts
 
 
+def chat_of(home):
+    store = ConversationStore(home.owner_home_dir / "conversations")
+    return store, store.threads.get_or_create({
+        "canonical_user_id": "u", "channel": "feishu", "channel_conversation_id": "oc_lab", "channel_user_id": "ou_lab",
+        "owner_id": home.owner_id, "owner_home": str(home.owner_home_dir)})
+
+
 def trashed(home, top="tasks", now=LATER):
     return home.owner_home_dir / top / UNUSED_TRASH / date.fromtimestamp(now).isoformat() / OLD
 
 
 def test_unused_folders_wait_in_the_trash_and_then_go(home):
-    store = ConversationStore(home.owner_home_dir / "conversations")
-    chat = store.threads.get_or_create({
-        "canonical_user_id": "u", "channel": "feishu", "channel_conversation_id": "oc_lab", "channel_user_id": "ou_lab",
-        "owner_id": home.owner_id, "owner_home": str(home.owner_home_dir)})
+    store, chat = chat_of(home)
     report, run = task(home, "季度报表"), run_record(home, "gwreq-1", "DONE")
     for name in ("gwreq-1", "stask-2"):
         (home.owner_tasks_dir / OLD / name / "output").mkdir(parents=True)
@@ -114,8 +120,7 @@ def test_unused_folders_wait_in_the_trash_and_then_go(home):
     assert (trashed(home, "runs") / run.name / "work/state.json").exists() and not run.exists()
     assert not (home.owner_tasks_dir / OLD).exists()
     [notice] = pending_host_notices(store, chat.thread_id)
-    gone = (date.fromtimestamp(LATER) + timedelta(days=30)).strftime("%m-%d")
-    assert "1 个任务文件夹" in notice.text and "季度报表" in notice.text and f"{gone} 删除" in notice.text
+    assert "1 个任务文件夹" in notice.text and "季度报表" in notice.text and "再过 30 天还没人用就删除" in notice.text
 
     clean(home, LATER + 29 * DAY)
     assert trashed(home).exists()
@@ -125,9 +130,11 @@ def test_unused_folders_wait_in_the_trash_and_then_go(home):
     assert clean(home, LATER + 30 * DAY, {"through": date.fromtimestamp(LATER + 30 * DAY).isoformat()})[-1]["items"] == 0
 
 
-@pytest.mark.parametrize("why", ["改过", "读过", "加过文件", "任务提到", "技能提到", "脚本提到", "记忆提到", "正在跑", "没了结", "还在跑"])
+@pytest.mark.parametrize("why", ["改过", "读过", "加过文件", "任务提到", "技能提到", "脚本提到", "老记忆提到", "记忆提到", "经验提到",
+                                 "正在跑", "没了结", "差一天", "还在跑", "派出去的没完"])
 def test_a_folder_that_is_used_or_unfinished_stays(home, monkeypatch, why):
-    name = "stask-7" if why in ("没了结", "还在跑") else "网关运维"
+    host_made = {"没了结": "stask-7", "差一天": "stask-7", "还在跑": "srun_7", "派出去的没完": "stask-7"}
+    name = host_made.get(why, "网关运维")
     file, recent = task(home, name), LATER - DAY
     path = f"tasks/{OLD}/{name}/data/a.csv"
     if why == "改过":
@@ -142,12 +149,30 @@ def test_a_folder_that_is_used_or_unfinished_stays(home, monkeypatch, why):
         write(home.owner_home_dir / "skills" / "日报" / "SKILL.md", "数据在 " + path)
     elif why == "脚本提到":
         write(home.owner_home_dir / "scripts" / "s1" / "main.py", f"open('{path}')")
-    elif why == "记忆提到":
+    elif why == "老记忆提到":
         write(home.owner_memory_long_term_jsonl, json.dumps({"text": path}) + "\n")
+    elif why == "记忆提到":
+        memory = JsonlMemory(home.owner_memory_long_term_jsonl)
+        memory.add("user", "模板在 " + path, kind="fact")
+        memory.migrate_tiers()
+        assert OLD.encode() not in home.owner_memory_long_term_jsonl.read_bytes(), "正文在分片里，不在这个文件里"
+    elif why == "经验提到":
+        write(home.owner_home_dir / "memory" / "lessons" / "a.md", "模板在 " + path)
     elif why == "正在跑":
         monkeypatch.setattr(old_work, "_open_programs", lambda: iter([f"/x/{path}\0".encode()]))
     elif why == "没了结":
         run_record(home, name, "PAUSED")
+    elif why == "差一天":
+        # 任务文件夹按世界时分日期，运行记录按本地时间分。
+        (home.owner_runs_dir / OLD).mkdir(parents=True)
+        os.rename(run_record(home, name, "BLOCKED"), home.owner_runs_dir / OLD / "x")
+        next_day = home.owner_runs_dir / (MADE + timedelta(days=1)).isoformat()
+        next_day.mkdir()
+        os.rename(home.owner_runs_dir / OLD / "x", next_day / owner_run_storage_key(name))
+    elif why == "派出去的没完":
+        run_record(home, name, "RUNNING", "background_main_agent")
+        store, chat = chat_of(home)
+        store.tasks.bind({"thread_id": chat.thread_id, "task_id": name, "goal": "写报告"})
     else:
         run_record(home, name, "RUNNING", "scheduler_tool")
         home.owner_scheduler_store_json.write_text(json.dumps({"jobs": {}, "runs": {name: {"task_id": name}}}))
@@ -155,7 +180,7 @@ def test_a_folder_that_is_used_or_unfinished_stays(home, monkeypatch, why):
 
     assert clean(home)[-1]["errors"] == []
     assert file.exists() and not other.exists()
-    assert (home.owner_runs_dir / OLD).exists() is (why in ("没了结", "还在跑"))
+    assert any(home.owner_runs_dir.glob("2*")) is (why in host_made)
 
 
 def test_a_folder_that_was_moved_back_starts_over(home):
@@ -172,9 +197,6 @@ def test_a_folder_that_was_moved_back_starts_over(home):
     assert file.exists()
     clean(home)
     assert not file.exists()
-
-
-LATER_DAY = date.fromtimestamp(LATER).isoformat()
 
 
 @pytest.mark.parametrize("used", [False, True])
@@ -236,14 +258,105 @@ def test_without_read_times_only_empty_folders_go(home, monkeypatch):
     assert file.exists() and not empty.exists()
 
 
+def test_a_task_handed_out_and_finished_goes_even_if_its_record_says_running(home):
+    store, chat = chat_of(home)
+    file = task(home, "stask-7")
+    run_record(home, "stask-7", "RUNNING", "background_main_agent")
+    store.tasks.bind({"thread_id": chat.thread_id, "task_id": "stask-7", "goal": "写报告"})
+    store.tasks.update_status({"task_id": "stask-7", "status": "completed"})
+    clean(home)
+    assert not file.exists() and not any(home.owner_runs_dir.glob("2*"))
+
+
+def test_what_is_used_or_put_into_the_trash_later_is_not_deleted(home):
+    for name in ("没人动", "从回收站里用"):
+        task(home, name)
+    clean(home)
+    kept = trashed(home) / "从回收站里用/data/a.csv"
+    os.utime(kept, (LATER + 10 * DAY, time.time()))
+    # 有人自己往很早的一天里放东西：那一天早就满了，也要从放进去的时候算起。
+    own = write(home.owner_tasks_dir / UNUSED_TRASH / "2025-01-01" / "2025-01-01" / "我放的" / "a.txt")
+    os.utime(own, (LATER + 10 * DAY, LATER + 10 * DAY))
+
+    clean(home, LATER + 30 * DAY)
+    assert kept.exists() and own.exists() and not (trashed(home) / "没人动").exists()
+    clean(home, LATER + 41 * DAY)
+    assert not kept.exists() and not own.exists()
+
+
+def test_an_empty_folder_a_script_writes_into_stays(home):
+    output = home.owner_tasks_dir / OLD / "告警输出"
+    output.mkdir(parents=True)
+    write(home.owner_home_dir / "scripts" / "s1" / "main.py", f"out = 'tasks/{OLD}/告警输出'")
+    clean(home)
+    assert output.exists()
+
+
+def test_odd_things_in_the_folders_do_not_stop_the_cleaning(home, tmp_path):
+    before = [(MADE - timedelta(days=days)).isoformat() for days in (1, 2, 3)]
+    write(home.owner_tasks_dir / before[0], "名字像日期的文件")
+    (tmp_path / "elsewhere").mkdir()
+    os.symlink(tmp_path / "elsewhere", home.owner_tasks_dir / before[1])
+    (home.owner_tasks_dir / before[2] / "a").mkdir(parents=True)
+    (home.owner_tasks_dir / before[2]).chmod(0)
+    (home.owner_workspace_dir / ".agents").mkdir(parents=True)
+    os.symlink(tmp_path / "elsewhere", home.owner_workspace_dir / ".agents" / "skills")
+    odd, good = task(home, "stask-1"), task(home, "没人用的")
+    (run_record(home, "stask-1", "DONE") / "work" / "state.json").write_text("[1]")
+
+    last = clean(home)[-1]
+    (home.owner_tasks_dir / before[2]).chmod(0o700)
+    assert odd.exists() and not good.exists() and len(last["errors"]) >= 4
+    assert (home.owner_tasks_dir / before[1]).is_symlink() and (home.owner_tasks_dir / before[0]).is_file()
+
+
+@pytest.mark.parametrize("cursor", [
+    {"day": "x"}, {"day": 5}, {"through": 7}, {"day": LATER_DAY, "shelf": ["别处", "y"], "after": ""},
+    {"day": LATER_DAY, "shelf": "tasks", "after": ""}, {"day": LATER_DAY, "shelf": ["tasks", OLD], "after": "zz"}])
+def test_an_unreadable_position_costs_one_day(home, cursor):
+    file = task(home, "没人用的")
+    last = clean(home, cursor=cursor)[-1]
+    assert last["cursor"] == {"through": "", "failed": LATER_DAY} and last["errors"]
+    assert clean(home, cursor=last["cursor"])[-1]["items"] == 0, "今天不再试"
+    clean(home, LATER + DAY, last["cursor"])
+    assert not file.exists()
+
+
+def test_a_clock_that_ran_ahead_does_not_switch_the_cleaning_off(home):
+    file = task(home, "没人用的")
+    clean(home, cursor={"through": "2099-01-01"})
+    assert not file.exists()
+
+
+def test_the_person_is_told_as_soon_as_there_is_a_chat(home):
+    task(home, "季度报表")
+    last = clean(home)[-1]
+    assert last["retired_task_trees"] == 1 and last["cursor"]["told"] == 1
+    store, chat = chat_of(home)
+    later = clean(home, LATER + DAY, last["cursor"])[-1]
+    [notice] = pending_host_notices(store, chat.thread_id)
+    assert "季度报表" in notice.text and "told" not in later["cursor"]
+
+
+def test_a_folder_swapped_at_the_last_moment_is_not_moved(home, monkeypatch):
+    file = task(home, "网关运维")
+    folder = home.owner_tasks_dir / OLD / "网关运维"
+
+    def swap(*_args):
+        os.rename(folder, folder.with_name("挪走的"))
+        write(folder / "刚写的.txt")
+        return False
+
+    monkeypatch.setattr(old_work, "_still_wanted", swap)
+    clean(home)
+    assert (folder / "刚写的.txt").exists() and not file.exists()
+
+
 def test_a_kept_folder_is_looked_at_every_thirty_days():
     def due(age, through):
-        today = MADE + timedelta(days=age)
-        last = (MADE + timedelta(days=through)).isoformat() if through is not None else ""
-        return old_work._due(OLD, {"day": today.isoformat(), "through": last}, 90)
+        return old_work._due(MADE, MADE + timedelta(days=age), MADE + timedelta(days=through) if through is not None else None, 90)
 
     assert [due(89, None), due(90, None), due(90, 89), due(91, 90), due(119, 118), due(120, 119), due(150, 149)] == [
         False, True, True, False, False, True, True]
     assert due(125, 117), "那几天网关没开，开起来要补上"
-    assert not old_work._due("2026-99-99", {"day": OLD, "through": ""}, 90)
-    assert not old_work._due(UNUSED_TRASH, {"day": OLD, "through": ""}, 90)
+    assert old_work._day("2026-99-99") is old_work._day(UNUSED_TRASH) is None

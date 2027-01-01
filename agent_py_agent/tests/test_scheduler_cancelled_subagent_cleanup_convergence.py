@@ -344,7 +344,7 @@ def test_saturated_logging_keeps_warning_for_live_runner_and_resets_on_signature
 # 函数用途: 经原唤醒领取建出带 TaskLink 的定时运行并结束为 cancelled（任务链接仍为 active，模拟收尾前）。
 def _finished_srun(agent, repo, template):
     job = repo.create_job(SchedulerJobCreateRequest(
-        name="已结束监控", prompt="合成检查", thread_id=template["source_thread_id"], schedule=template["schedule"],
+        name="已结束监控", prompt="合成检查", thread_id=template["thread_id"], schedule=template["schedule"],
         creator=template.get("creator")))[0]
     run = repo.reserve_manual_run(job["job_id"])
     agent.scheduler_service.enqueue_ready_runs(now=run["dispatch_after"])
@@ -359,7 +359,7 @@ def _finished_srun(agent, repo, template):
 def _gone_srun(agent, repo, template, count):
     # 先在真实活动根下登记，再模拟该临时账本的旧父行已经消失，不能在失效父级下新建。
     job, _ = repo.create_job(SchedulerJobCreateRequest(
-        name=f"历史监控{count}", prompt="合成检查", thread_id=template["source_thread_id"],
+        name=f"历史监控{count}", prompt="合成检查", thread_id=template["thread_id"],
         schedule=template["schedule"], creator=template.get("creator")))
     parent = repo.reserve_manual_run(job["job_id"])["run_id"]
     children = [_make_blocked_run(agent, parent_id=parent, root_id=parent, depth=1)[0] for _ in range(count)]

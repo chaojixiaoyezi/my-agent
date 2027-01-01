@@ -273,7 +273,7 @@ def test_transient_effect_read_after_stop_keeps_the_shared_window(tmp_path, owne
     # 固定另一个 600 秒监控跨期后立即占队，而不依赖本机时钟恰好落在宽限前半段。
     at = anchor["next_run_at"] + 600
     jobs = [repo.create_job(SchedulerJobCreateRequest(
-        name=f"手动合成巡检{i}", prompt="检查", thread_id=anchor["source_thread_id"], creator=anchor["creator"],
+        name=f"手动合成巡检{i}", prompt="检查", thread_id=anchor["thread_id"], creator=anchor["creator"],
         schedule=_every(at + 86400, 3600), now=at - 60))[0] for i in range(3)]
     runs = [_park_manual(agent, job, at) for job in jobs]
     queued, = _job_runs(repo, anchor["job_id"])

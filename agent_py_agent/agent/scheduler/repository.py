@@ -1638,6 +1638,10 @@ class _SchedulerReservationOperations:
                 self._publish_pickup_lag(ended)
                 return
 
+    def gateway_back_at(self) -> float:
+        """这次网关是几点起来的。没有网关在跑（一次性命令）时是 0。"""
+        return (self.due_index.gateway_started_at() if self.due_index is not None else None) or 0.0
+
     def _pickup_cutoff(self, current, scan_started_at=None):
         # 注册覆盖同库所有 owner。独立调度器只能证明正在续扫的这一轮，不能倒推此前在线。
         since = self.due_index.gateway_started_at() if self.due_index is not None else None
@@ -1646,12 +1650,12 @@ class _SchedulerReservationOperations:
         return min(since, current) if since is not None else current
 
     def _reserve_due_views(self, store, views, active_runs, current, limit, *, scan_started_at=None):
-        from .monitor_state import condition_matches, merge_rule_view
+        from .monitor_state import condition_matches, has_own_grace, merge_rule_view
 
         reserved, skipped = [], []
         cutoff = self._pickup_cutoff(current, scan_started_at)
         clock_moved_at = (self.due_index.gateway_clock_moved_at() if self.due_index is not None else None) or 0
-        back_at = (self.due_index.gateway_started_at() if self.due_index is not None else None) or 0
+        back_at = self.gateway_back_at()
         active_jobs = {str(run["job_id"]) for run in active_runs}
         active_rules = {(str(run["job_id"]), str(run.get("rule_id") or "")) for run in active_runs}
         max_selected = max(1, int(limit or 1))
@@ -1675,7 +1679,7 @@ class _SchedulerReservationOperations:
             # 到点时网关没开，又等过了宽限：开起来后补跑一次并告诉布置的人。用户自己定过宽限的照他的来。
             # 因为连续失败还在退避的不算，那段时间开着也不会跑。
             missed = slot != scheduled_for and pickup == back_at
-            make_up = missed and job["misfire_grace_seconds"] == default_misfire_grace_seconds(job["schedule"])
+            make_up = missed and not has_own_grace(job)
             # 墙钟跳过的那段时间没有发生过。拨动之前到期的时点合成一轮，不逐个补跑，随后按新时间继续。
             if normalize_policy(job.get("policy"))["misfire"] == "coalesce" or scheduled_for < clock_moved_at or make_up:
                 slot, pickup = scheduled_for, current
@@ -1690,6 +1694,7 @@ class _SchedulerReservationOperations:
                     skipped_run = _terminal_misfire_run(job, scheduled_for=scheduled_for, now=current)
                     skipped_run.update(error_code="SCHEDULER_CONDITION_UNMET", error_message="结构化依赖未完成、过期或条件未满足")
                     skipped.append(skipped_run)
+                    missed = False  # 条件不满足，网关开着也不会跑。
                 else:
                     run = _reserved_run(job, trigger="due", scheduled_for=scheduled_for, dispatch_after=current, now=current)
                     if missed:
@@ -1705,12 +1710,13 @@ class _SchedulerReservationOperations:
             if slot != job["next_run_at"] and not rule_id:
                 view = record_pickup(view, job["next_run_at"], current, skipped=True, replacement=slot)
                 update_attention_due(store, view, current)
-            if missed and not rule_id:
+            merged = merge_rule_view(store["jobs"][job_id], view)
+            if missed:
                 due = float(job["next_run_at"])
-                view = record_missed(view, due, back_at, current, made_up=slot is not None,
-                                     later=compute_next_run(job["schedule"], after=due))
-                update_attention_due(store, view, current)
-            store["jobs"][job_id] = merge_rule_view(store["jobs"][job_id], view)
+                merged = record_missed(merged, due, back_at, current, made_up=slot is not None,
+                                       later=compute_next_run(job["schedule"], after=due))
+                update_attention_due(store, merged, current)
+            store["jobs"][job_id] = merged
             if len(reserved) + len(skipped) >= max_selected:
                 break
         return reserved, skipped
@@ -5091,7 +5097,7 @@ class SchedulerRepository(
     # LLM: 已冻结 dict 且无迁移时只读深复制；忙碌或首次冻结和显式来源迁移始终委托原 mixin 的锁/CAS/证明校验。
     # 函数用途: 避免 queued 运行每拍重复准备来源时取得原 owner 变更锁，并发写繁忙时退回加锁路径。
     def prepare_run_context(
-        self, run_id: str, context: dict, *, origin_migration: dict | None = None,
+        self, run_id: str, context: dict, *, origin_migration: dict | None = None, own_thread: dict | None = None,
         expected_queued=None, expected_job=None,
     ) -> dict | None:
         if origin_migration is None and expected_queued is None:
@@ -5104,7 +5110,7 @@ class SchedulerRepository(
             if run is not None and isinstance(run.get("execution_context"), dict):
                 return deepcopy(run)
         return super().prepare_run_context(
-            run_id, context, origin_migration=origin_migration,
+            run_id, context, origin_migration=origin_migration, own_thread=own_thread,
             expected_queued=expected_queued, expected_job=expected_job,
         )
 

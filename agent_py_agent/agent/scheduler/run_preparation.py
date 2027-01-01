@@ -70,7 +70,7 @@ class SchedulerRunPreparation:
     # LLM: 旧origin双引用须属原quota owner_root，queued且claim_epoch=0/未start/未冻异源才同次迁移；不覆盖job/source_task或复活终态。
     # 函数用途: 原store一次保存来源快照及合法旧work的old/new证明，竞争领取或终态拒绝，重放沿同一已冻结结果。
     def prepare_run_context(
-        self, run_id: str, context: dict, *, origin_migration: dict | None = None,
+        self, run_id: str, context: dict, *, origin_migration: dict | None = None, own_thread: dict | None = None,
         expected_queued=None, expected_job=None,
     ) -> dict | None:
         from .repository import _SCHEDULER_TICK_DEADLINE, SchedulerConflictError
@@ -96,7 +96,8 @@ class SchedulerRunPreparation:
                 return deepcopy(run)
             if run["status"] != "queued" or run.get("started_at"):
                 raise SchedulerConflictError("定时执行已开始，不能补造来源")
-            updated = {**run, "execution_context": deepcopy(context)}
+            # 换到自己会话的一轮，会话编号和来源快照一次写进去，不会只写一半。
+            updated = {**run, "execution_context": deepcopy(context), **(own_thread or {})}
             if origin_migration is not None:
                 job = self._require_job(store, str(run['job_id']))
                 if (job.get('status') != 'active' or run.get('claim_id') or run.get('claimed_at') or run.get('claim_epoch', 0) != 0

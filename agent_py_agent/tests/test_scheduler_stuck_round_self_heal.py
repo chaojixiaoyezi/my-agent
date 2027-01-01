@@ -124,7 +124,8 @@ def _ticker(agent, monkeypatch, *, clock=None):
             agent.scheduler_service.prepare_tick_slice(now=now, deadline=clock[0] + 30, limit=16, notify=lambda: None)
             for signal in store.wakes.pending():
                 if signal.metadata.get("scheduler_attention_delivery") is True:
-                    assert signal.thread_id in scheduler.ready_thread_ids(now=now, deadline=clock[0] + 30)
+                    # 提醒在聊天里，这一轮在它自己的会话里，一次要看两个。
+                    assert signal.thread_id in scheduler.ready_thread_ids(now=now, limit=2, deadline=clock[0] + 30)
                     assert scheduler.tick_thread(signal.thread_id, now=now) == []
 
     return tick
@@ -133,8 +134,7 @@ def _ticker(agent, monkeypatch, *, clock=None):
 def _notices(agent, job):
     if agent.home_paths.owner_kind == "user":
         return [text for text in agent.delivery_service.sent if text.startswith("监控「")]
-    # 任务在自己的会话里跑，提醒发回布置它的聊天。
-    rows = agent.conversation_store.messages.recent(job.get("source_thread_id", job["thread_id"]), limit=200)
+    rows = agent.conversation_store.messages.recent(job["thread_id"], limit=200)
     return [row.content for row in rows if (getattr(row, "metadata", None) or {}).get("monitor_attention_notice")]
 
 

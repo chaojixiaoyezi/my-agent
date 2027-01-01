@@ -177,13 +177,15 @@ def test_foreground_parent_and_its_scheduled_followup_both_guide_the_child(case)
     assert entry.metadata["management_authority"]["scheduler_run_id"] == case.run_id
 
 
-def test_followup_runs_in_its_own_conversation_and_a_changed_source_grants_nothing(case):
+@pytest.mark.parametrize("registered", ["another_chat", "own_conversation"])
+def test_a_round_acts_for_the_chats_task_only_while_the_job_is_registered_there(case, registered):
+    """飞书布置的任务登记在自己的会话上，从来不代表聊天里的原任务；换了登记的聊天也不行。"""
     _start_scheduled_run(case)
     assert case.run_thread.thread_id != case.thread.thread_id
-    repo, other = case.agent.scheduler_repository, _thread(case.agent, "another-chat")
+    repo = case.agent.scheduler_repository
+    moved = case.run_thread if registered == "own_conversation" else _thread(case.agent, "another-chat")
     with repo._mutation_scope() as (store, admission):
-        store["jobs"][case.job["job_id"]]["source_thread_id"] = other.thread_id
-        store["runs"][case.run_id].update(source_thread_id=other.thread_id, origin_thread_id=other.thread_id)
+        store["jobs"][case.job["job_id"]]["thread_id"] = moved.thread_id
         repo._write_store_unlocked(store, admission, source_changed_job_ids=(case.job["job_id"],))
     with _bound(case):
         result, payload = _guide(case.agent, case.child_id, "定时检查补充")

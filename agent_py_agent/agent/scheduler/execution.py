@@ -13,6 +13,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from ..common.step_looks import external_result
+from ..conversation.execution_threads import job_thread_id
 from . import watchdog
 from .delivery_policy import TARGET_DELIVERY_MODES
 from .effect_scope import _canonical_scheduled_root
@@ -78,8 +79,12 @@ def pending_script_step(agent, service, signal, now):
             if not rule:
                 return False
             job = _view(job, rule)
-        expected_thread = f"thread-{run['run_id']}" if job['execution']['mode'] == 'isolated' else job['thread_id']
-        if (expected_thread != run['thread_id'] or not run_matches_definition(job, run)
+        if job['execution']['mode'] == 'isolated':
+            expected = (f"thread-{run['run_id']}",)
+        else:
+            # 登记在聊天上的任务，每一轮在它自己的会话里跑。
+            expected = (job['thread_id'], job_thread_id(home.owner_id, job['thread_id'], job['job_id']))
+        if (run['thread_id'] not in expected or not run_matches_definition(job, run)
                 or not _script_step_matches(job, run)):
             return False
         for thread_id in {run['thread_id'], run['origin_thread_id']}:
@@ -1158,6 +1163,7 @@ class _ExecutionDraft:
     context: dict
     marker: dict | None = None
     reopened: ReopenedOrigin | None = None
+    own_thread: dict | None = None
 
 
 # LLM: 来源按原creator冻结；缺源只沿认证目标固定同一actor，旧work仍须双引用且queued未claim，owner/topic门不放宽。
@@ -1220,7 +1226,7 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
     else:
         migration = context.get('origin_migration')
         run = service.repository.prepare_run_context(
-            str(run["run_id"]), context, origin_migration=migration, **queued_guard,
+            str(run["run_id"]), context, origin_migration=migration, own_thread=draft.own_thread, **queued_guard,
         )
     if run is None or execution["mode"] != "isolated":
         return run

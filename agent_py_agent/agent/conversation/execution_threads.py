@@ -233,6 +233,16 @@ def bind_delegated_task(store, thread_id, task_id):
     store.threads.update_atomic(thread_id, bind)
 
 
+# 函数用途: 由所属人、来源聊天和这次操作算出执行会话的编号，同一件事永远是同一个会话。
+def execution_thread_id(owner_id: str, source_thread_id: str, kind: str, operation_key: str) -> str:
+    return "work_" + hashlib.sha256(f"{owner_id}\x1f{source_thread_id}\x1f{kind}\x1f{operation_key}".encode()).hexdigest()
+
+
+# 函数用途: 登记在聊天上的定时任务，每一轮都在这个会话里跑；只由任务算出来，不用另外记，旧版也不受影响。
+def job_thread_id(owner_id: str, chat_thread_id: str, job_id: str) -> str:
+    return execution_thread_id(owner_id, chat_thread_id, "scheduled", job_id)
+
+
 # LLM: owner 与来源只读当前原 ThreadStore/home；operation_key 是宿主操作身份，不从自然语言猜，幂等写原线程库。
 # 函数用途: 创建隔离后台线程，保留来源、模型及显示档位，不注册用户聊天索引或复制正文。
 def ensure_execution_thread(agent: object, source_thread_id: str, operation_key: str, *, kind: str, source_binding: dict | None = None) -> ConversationThread:
@@ -256,24 +266,31 @@ def ensure_execution_thread(agent: object, source_thread_id: str, operation_key:
     if not _binding_matches(source, binding):
         raise DataCorruptionError("后台执行来源绑定不一致")
     identity = {"source_thread_id": source.thread_id, "kind": kind, "operation_key": operation_key, "binding": dict(binding)}
-    digest = hashlib.sha256(f"{owner_id}\x1f{source.thread_id}\x1f{kind}\x1f{operation_key}".encode()).hexdigest()
-    thread_id = f"work_{digest}"
+    thread_id = execution_thread_id(owner_id, source.thread_id, kind, operation_key)
+
+    # 函数用途: 已经建好的同一会话直接用，损坏或身份不同都拒绝。
+    def made() -> ConversationThread | None:
+        existing, error = store.load_report(thread_id)
+        if error is not None:
+            raise DataCorruptionError("后台执行会话损坏")
+        if existing is not None and (existing.channel_bindings or existing.owner_id != owner_id
+                or existing.owner_home != owner_home or existing.metadata.get(EXECUTION_ORIGIN_KEY) != identity):
+            raise DataCorruptionError("后台执行会话身份冲突")
+        return existing
+
+    # 每轮定时任务都要找一次自己的会话，已经有了就不必拿锁。
+    if (existing := made()) is not None:
+        return existing
     from ..user_space import kept_files
 
     path = store.storage.thread_path(thread_id)
     kept_transition = store.storage.threads_dir / "transitions" / f"exec-{thread_id}.transition"
     exec_lock = kept_transition if kept_files.will_use_kept(kept_transition) else path.with_name(f".{thread_id}.execution")
     with locked_file_transition(exec_lock):
-        existing, error = store.load_report(thread_id)
-        if error is not None:
-            raise DataCorruptionError("后台执行会话损坏")
-        if existing is not None:
-            if (existing.channel_bindings or existing.owner_id != owner_id or existing.owner_home != owner_home
-                    or existing.metadata.get(EXECUTION_ORIGIN_KEY) != identity):
-                raise DataCorruptionError("后台执行会话身份冲突")
+        if (existing := made()) is not None:
             return existing
         current = now()
-        cwd, roots = _execution_workspace(source, kind, owner_home)
+        cwd, roots = _execution_workspace(source, kind, binding["channel"], owner_home)
         thread = ConversationThread(
             thread_id=thread_id, canonical_user_id=source.canonical_user_id,
             owner_id=owner_id, owner_home=owner_home, model_profile_id=source.model_profile_id,
@@ -292,10 +309,10 @@ def ensure_execution_thread(agent: object, source_thread_id: str, operation_key:
 #   只复制线程既有事实，不扩展路径权限（外部目录仍由原 Tool Gateway owner/Full Access 门裁决）。
 #   终端里布置的定时任务原来就在聊天的目录里跑，换到自己的线程后目录不变；IM 定时线程与来源未设目录时保持原 owner home 形状。
 # 函数用途: 返回新执行线程的 cwd 与运行工作根。
-def _execution_workspace(source: ConversationThread, kind: str, owner_home: str) -> tuple[str, tuple[str, ...]]:
+def _execution_workspace(source: ConversationThread, kind: str, channel: str, owner_home: str) -> tuple[str, tuple[str, ...]]:
     cwd = str(source.cwd or "").strip()
-    in_terminal = any(supports_transcript_delivery(row.channel) for row in source.channel_bindings)
-    if not cwd or (kind != "delegated" and not in_terminal):
+    # 一个聊天可能终端和飞书都绑着，看的是布置这个任务的那个入口。
+    if not cwd or (kind != "delegated" and not supports_transcript_delivery(channel)):
         return owner_home, (owner_home,)
     roots = tuple(str(root) for root in (source.runtime_workspace_roots or ()) if str(root or "").strip())
     return cwd, roots or (cwd,)

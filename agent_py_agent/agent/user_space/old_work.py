@@ -1,6 +1,6 @@
 """任务文件夹（tasks）和运行记录（runs）很久没人用就收走，不然只增不减。
 
-先挪进同级的 unused-trash，放满回收站的天数再删。tasks 里的那份本人看得到，挪回原处就恢复，并重新计时。
+先挪进同级的 unused-trash；在那里又放满回收站的天数、这期间也没人动过，才真删。tasks 里的那份本人看得到，挪回原处就恢复，并重新计时。
 有没有人在用只看证据：文件和目录的改动时间、文件的读取时间、有没有地方写着它的路径、有没有程序正开着它、它的任务了结了没有。
 """
 from __future__ import annotations
@@ -44,6 +44,8 @@ MENTION_FILE_MAX_BYTES = 2 * 1024 * 1024
 SCHEDULER_STORE_MAX_BYTES = 32 * 1024 * 1024
 
 _TOPS = ("tasks", "runs")
+# 底座自己给任务建文件夹用的名字，别的都是代理起的，可能写进了脚本。
+_HOST_MADE = ("gwreq-", "stask-")
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
 _SECONDS_PER_DAY = 86400  # measured: 一天的秒数，只用来把天数换成时间
 
@@ -69,21 +71,17 @@ def _sorted_names(directory: int) -> list[str]:
     return sorted(os.listdir(directory), key=os.fsencode)
 
 
-def _names(owner: Path, parts: tuple[str, ...]) -> list[str]:
-    try:
-        with _opened(owner, parts) as fd:
-            return _sorted_names(fd)
-    except FileNotFoundError:  # absent: 新账号还没有任务、没有技能，也没有回收站。
-        return []
-
-
 # 函数用途: 文件名存进维护状态用的写法，大小顺序不变。旧压缩包解出来的乱码名字直接存会让整份状态写不进去。
 def _code(name: str) -> str:
     return os.fsencode(name).hex()
 
 
-def _rename(owner: Path, source: tuple[str, ...], target: tuple[str, ...]) -> None:
+def _rename(owner: Path, source: tuple[str, ...], target: tuple[str, ...], seen: os.stat_result) -> None:
     with _opened(owner, source[:-1]) as before, _opened(owner, target[:-1], create=True) as after:
+        now = os.lstat(source[-1], dir_fd=before)
+        # 看完以后同名的换成了别的，或者刚有人动过，就不挪。
+        if (now.st_dev, now.st_ino, now.st_ctime_ns) != (seen.st_dev, seen.st_ino, seen.st_ctime_ns):
+            raise _InUse
         os.rename(source[-1], target[-1], src_dir_fd=before, dst_dir_fd=after)
 
 
@@ -95,10 +93,11 @@ def _reads_leave_traces(directory: int) -> bool:
 class _Slice:
     """一拍里共用的东西：时限、计数，以及只在真要收的时候才读的引用。"""
 
-    def __init__(self, request, days: int) -> None:
+    def __init__(self, request, days: int, trash_days: int) -> None:
+        self.home = request.home
         self.owner = Path(request.home.owner_home_dir)
         self.budget = request.budget
-        self.limit = request.now - days * _SECONDS_PER_DAY
+        self.now, self.days, self.trash_days = request.now, days, trash_days
         self.looked = self.items = self.bytes = self.files = self.moved = self.emptied = self.freed = 0
         self.errors: list[dict[str, str]] = []
         self._busy = self._texts = self._programs = None
@@ -111,6 +110,23 @@ class _Slice:
     def failed(self, code: str, parts: tuple[str, ...]) -> None:
         if len(self.errors) < 8:
             self.errors.append({"code": code, "path": "/".join(parts)})
+
+    def names(self, *parts: str) -> list[str]:
+        try:
+            with _opened(self.owner, parts) as fd:
+                return _sorted_names(fd)
+        except FileNotFoundError:  # absent: 新账号还没有任务、没有技能，也没有回收站。
+            return []
+        except OSError as exc:  # keep: 读不了的地方（名字像日期的文件、链接、没权限）记错跳过，别的照看。
+            self.failed(type(exc).__name__, parts)
+            return []
+
+    def _json(self, *parts: str) -> dict:
+        body = self._read(parts, MENTION_FILE_MAX_BYTES)
+        value = json.loads(body) if body else {}
+        if not isinstance(value, dict):
+            raise ValueError("运行记录不是预期的格式")
+        return value
 
     def _read(self, parts: tuple[str, ...], limit: int) -> bytes:
         try:
@@ -128,20 +144,33 @@ class _Slice:
             scheduler_busy_run_ids,
         )
 
-        body = self._read((*parts, "work", "state.json"), MENTION_FILE_MAX_BYTES)
-        if not body:
+        state = self._json(*parts, "work", "state.json")
+        if not state:
             return without_record
-        state = json.loads(body)
         status = str(state.get("status") or "").strip().upper()
         if status in _FINISHED:
             return False
-        # 定时任务的记录跑完后仍写着 RUNNING，调度账里没有这一轮就是结束了。
-        identity = json.loads(self._read((*parts, "work", "run_workspace.json"), MENTION_FILE_MAX_BYTES) or b"{}")
-        if status != "RUNNING" or identity.get("source") not in _SCHEDULED_SOURCES:
+        source = self._json(*parts, "work", "run_workspace.json").get("source")
+        if status != "RUNNING" or source not in _SCHEDULED_SOURCES:
             return True
+        # 后台跑的任务结束后记录里仍写着 RUNNING：定时的以调度账为准，派出去的以任务登记为准。
+        task_id = str(state.get("task_id"))
+        if not task_id.startswith("srun_"):
+            return self._link_open(task_id)
         if self._busy is None:
             self._busy = scheduler_busy_run_ids(self.owner)
-        return state.get("task_id") in self._busy
+        return task_id in self._busy
+
+    def _link_open(self, task_id: str) -> bool:
+        from ..conversation.models import THREAD_TASK_LINK_INACTIVE_STATUSES
+        from ..conversation.store import ConversationStore
+        from .storage_lanes import owner_conversation_roots
+
+        for root in owner_conversation_roots(self.home):
+            link, error = ConversationStore(root, initialize=False).tasks.load_report(task_id)
+            if error is not None or link is not None and link.status not in THREAD_TASK_LINK_INACTIVE_STATUSES:
+                return True
+        return False
 
     def mentioned(self, day: str, name: str) -> bool:
         """定时任务、技能、固定脚本、说明和长期记忆里写着它的路径，或者有程序正开着它。"""
@@ -153,9 +182,9 @@ class _Slice:
         return any(key in text for text in (*self._texts, *self._programs) for key in wanted)
 
     def _notes(self):
-        files = [("AGENTS.md",), ("USER.md",), ("SOUL.md",), ("memory.md",), ("memory-hot.md",), ("memory", "long_term", "memory.jsonl")]
+        files = [("AGENTS.md",), ("USER.md",), ("SOUL.md",), ("memory.md",), ("memory-hot.md",), *self._memory_files()]
         for folder in (("skills",), ("scripts",), ("workspace", ".agents", "skills")):
-            files += [(*folder, item, leaf) for item in _names(self.owner, folder) if not item.startswith(".")
+            files += [(*folder, item, leaf) for item in self.names(*folder) if not item.startswith(".")
                       for leaf in self._leaves((*folder, item))]
         for parts in files:
             try:
@@ -163,9 +192,25 @@ class _Slice:
             except (OSError, ValueError):  # keep: 不是普通小文件（目录、链接、大附件）就不会是写路径的说明。
                 continue
 
+    def _memory_files(self):
+        from ..memory_store.generation_manifest import MemoryGenerationStore
+
+        folder = ("memory", "long_term")
+        try:
+            # 长期记忆分片存，总单里写着现在用哪几片；老账号还没分片，就是一个文件。
+            listed = MemoryGenerationStore(self.owner.joinpath(*folder, "memory.jsonl")).manifest() or {}
+        except (OSError, ValueError) as exc:  # keep: 总单坏了由记忆自己修，这里少看一处，文件夹还有 30 天可以挪回来。
+            self.failed(type(exc).__name__, folder)
+            listed = {}
+        for segment in listed.get("segments", [{"path": "memory.jsonl"}]):
+            yield (*folder, *Path(segment["path"]).parts)
+        for name in self.names("memory", "lessons"):
+            yield ("memory", "lessons", name)
+
     def _leaves(self, parts: tuple[str, ...]) -> list[str]:
         try:
-            return _names(self.owner, parts)
+            with _opened(self.owner, parts) as fd:
+                return _sorted_names(fd)
         except OSError:  # keep: 技能和脚本目录里夹着的普通文件或链接，没有下一层可看。
             return []
 
@@ -183,13 +228,13 @@ def _open_programs():
             continue
 
 
-def _check_tree(step: _Slice, parent: int, name: str, at: tuple[str, ...], *, reads: bool, stop_at_files: bool,
+def _check_tree(step: _Slice, parent: int, name: str, at: tuple[str, ...], *, limit: float, reads: bool, stop_at_files: bool,
                 path: tuple[str, ...] = ()) -> None:
     """从上次停下的地方接着看这棵树。看到一个够新的时间，或者换了一块盘，就不用再看了。"""
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
         here = os.fstat(fd)
-        if here.st_mtime >= step.limit or here.st_dev != os.fstat(parent).st_dev or len(path) > TREE_DEPTH_LIMIT_COUNT:
+        if here.st_mtime >= limit or here.st_dev != os.fstat(parent).st_dev or len(path) > TREE_DEPTH_LIMIT_COUNT:
             raise _InUse
         names = _sorted_names(fd)
         if at:
@@ -202,12 +247,12 @@ def _check_tree(step: _Slice, parent: int, name: str, at: tuple[str, ...], *, re
                 inner = at[1:]
             seen = os.lstat(child, dir_fd=fd)
             if stat.S_ISDIR(seen.st_mode):
-                _check_tree(step, fd, child, inner, reads=reads, stop_at_files=stop_at_files, path=(*path, child))
+                _check_tree(step, fd, child, inner, limit=limit, reads=reads, stop_at_files=stop_at_files, path=(*path, child))
             else:
                 step.files += 1
                 # work/state.json 是底座自己的记录，列任务时会读它，读过不算有人在用。
                 read_by_host = path == ("work",) and child == "state.json"
-                if stop_at_files or max(seen.st_mtime, seen.st_atime if reads and not read_by_host else 0) >= step.limit:
+                if stop_at_files or max(seen.st_mtime, seen.st_atime if reads and not read_by_host else 0) >= limit:
                     raise _InUse
             step.tick((*path, child))
     finally:
@@ -225,20 +270,22 @@ def _remove_empty(parent: int, name: str) -> None:
     os.rmdir(name, dir_fd=parent)
 
 
-def _look_at(step: _Slice, top: str, day: str, name: str, cursor: dict) -> None:
-    """看一个文件夹：空的去掉，没人用的挪走，其余不动。"""
-    with _opened(step.owner, (top, day)) as parent:
+def _look_at(step: _Slice, shelf: tuple[str, ...], name: str, cursor: dict) -> None:
+    """看一个文件夹：空的去掉，没人用的挪走，其余不动。在回收站里的，挪进宿主自己的 trash 就是要删了。"""
+    top, day, in_trash = shelf[0], shelf[-1], len(shelf) > 2
+    limit = step.now - (step.trash_days if in_trash else step.days) * _SECONDS_PER_DAY
+    with _opened(step.owner, shelf) as parent:
         info = os.lstat(name, dir_fd=parent)
-        if not stat.S_ISDIR(info.st_mode) or max(info.st_mtime, info.st_ctime) >= step.limit:
+        if not stat.S_ISDIR(info.st_mode) or max(info.st_mtime, info.st_ctime) >= limit:
             return
-        if top == "runs" and step.open_task((top, day, name), without_record=True):
+        if top == "runs" and not in_trash and step.open_task((*shelf, name), without_record=True):
             return
         resumed = cursor.pop("at", {})
         if resumed.get("name") != _code(name):
             resumed = {"path": [], "files": 0}
         step.files, reads = resumed["files"], top == "tasks"
         try:
-            _check_tree(step, parent, name, tuple(resumed["path"]), reads=reads,
+            _check_tree(step, parent, name, tuple(resumed["path"]), limit=limit, reads=reads,
                         stop_at_files=reads and not _reads_leave_traces(parent))
         except _OutOfTime as stopped:
             position = {"name": _code(name), "path": [_code(part) for part in stopped.args[0]], "files": step.files}
@@ -246,66 +293,96 @@ def _look_at(step: _Slice, top: str, day: str, name: str, cursor: dict) -> None:
                 raise _InUse from None
             cursor["at"] = position
             raise
+        # 底座建的空壳没有人会写进脚本；代理起名的空文件夹可能是某个脚本的输出目录，也要先查有没有人提到。
+        if (step.files or not name.startswith(_HOST_MADE)) and top == "tasks" and _still_wanted(step, shelf, name):
+            return
         if not step.files:
             _remove_empty(parent, name)
             step.emptied += 1
             return
-    if top == "tasks":
-        records = ((top, day, name), ("runs", day, owner_run_storage_key(name)))
-        if any(step.open_task(record, without_record=False) for record in records) or step.mentioned(day, name):
-            return
-    _rename(step.owner, (top, day, name), (top, UNUSED_TRASH, cursor["day"], day, name))
+    if in_trash:
+        _rename(step.owner, (*shelf, name), ("trash", UNUSED_TRASH, *shelf[:1], *shelf[2:], name), info)
+        return
+    today = date.fromtimestamp(step.now).isoformat()
+    _rename(step.owner, (*shelf, name), (top, UNUSED_TRASH, today, day, name), info)
     step.moved += 1
     if top == "tasks":
         cursor["told"] = cursor.get("told", 0) + 1
-        if not name.startswith(("gwreq-", "stask-")) and len(cursor.setdefault("names", [])) < NAMES_IN_NOTICE_COUNT:
+        if not name.startswith(_HOST_MADE) and len(cursor.setdefault("names", [])) < NAMES_IN_NOTICE_COUNT:
             cursor["names"].append(name.encode("utf-8", "replace").decode()[:40])
 
 
-def _due(day: str, cursor: dict, days: int) -> bool:
-    """够天数的日期看一次，以后每 30 天再看一次。中间停过机的，按上次做完的那天补上。"""
+def _still_wanted(step: _Slice, shelf: tuple[str, ...], name: str) -> bool:
+    day = date.fromisoformat(shelf[-1])
+    # 任务文件夹按世界时分日期，运行记录按本地时间分，同一个任务可能差一天。
+    key = owner_run_storage_key(os.fsencode(name).decode("utf-8", "replace"))
+    records = [(*shelf, name), *(("runs", (day + timedelta(days=shift)).isoformat(), key) for shift in (-1, 0, 1))]
+    return any(step.open_task(record, without_record=False) for record in records) or step.mentioned(shelf[-1], name)
+
+
+def _day(name: str) -> date | None:
     try:
-        made = date.fromisoformat(day) if _DAY.fullmatch(day) else None
-    except ValueError:  # keep: 日历上没有的日期不是按天建的任务目录，不动它。
-        made = None
-    if made is None:
-        return False
-    age = (date.fromisoformat(cursor["day"]) - made).days - days
-    before = (date.fromisoformat(cursor["through"]) - made).days - days if cursor["through"] else -1
+        return date.fromisoformat(name) if _DAY.fullmatch(name) else None
+    except ValueError:  # keep: 日历上没有的日期不是按天建的目录，不动它。
+        return None
+
+
+def _due(day: date, today: date, through: date | None, days: int) -> bool:
+    """够天数的日期看一次，以后每 30 天再看一次。中间停过机的，按上次做完的那天补上。"""
+    age = (today - day).days - days
+    before = (through - day).days - days if through else -1
     return age >= 0 and (before < 0 or age // LOOK_AGAIN_DAYS > before // LOOK_AGAIN_DAYS)
 
 
-def _look_through(step: _Slice, cursor: dict, days: int) -> bool:
+def _shelves(step: _Slice, today: date, through: date | None):
+    """按固定顺序给出要看的目录：先是回收站里放满天数的，再是够天数的任务和运行记录。"""
+    for top in _TOPS:
+        for moved in step.names(top, UNUSED_TRASH) if step.trash_days > 0 else ():
+            if (_day(moved) or today) <= today - timedelta(days=step.trash_days):
+                yield from ((top, UNUSED_TRASH, moved, day) for day in step.names(top, UNUSED_TRASH, moved) if _day(day))
+    for top in _TOPS:
+        yield from ((top, day) for day in step.names(top) if (made := _day(day)) and _due(made, today, through, step.days))
+
+
+def _order(shelf: tuple[str, ...]) -> tuple:
+    return (len(shelf) == 2, _TOPS.index(shelf[0]), shelf[1:])
+
+
+def _look_through(step: _Slice, cursor: dict, through: date | None) -> bool:
     """从上次停下的文件夹接着看，全部看完返回 True。"""
-    for top in _TOPS[_TOPS.index(cursor.get("top", _TOPS[0])):]:
-        for day in _names(step.owner, (top,)):
-            here = cursor.get("top") == top and cursor.get("date") == day
-            if not _due(day, cursor, days) or (cursor.get("top") == top and day < cursor["date"]):
-                continue
-            if not here:
-                cursor.update(top=top, date=day, after="")
-                cursor.pop("at", None)
-            names = _names(step.owner, (top, day))
-            for name in names[bisect_right(names, bytes.fromhex(cursor["after"]), key=os.fsencode):]:
-                try:
-                    _look_at(step, top, day, name, cursor)
-                except _OutOfTime:  # keep: 这一拍的时间用完，停在哪已经记下，下一拍接着看。
-                    return False
-                except _InUse:  # keep: 还有人用的或者不能动的，留在原处，接着看下一个。
-                    pass
-                except (OSError, ValueError) as exc:  # keep: 一个文件夹看不了或搬不动只留下它自己，记错后接着看下一个。
-                    step.failed(type(exc).__name__, (top, day))
-                cursor.pop("at", None)
-                cursor["after"] = _code(name)
-                step.items += 1
-                if step.budget.exhausted(step.items, step.bytes):
-                    return False
+    stopped = tuple(cursor.get("shelf", ()))
+    for shelf in _shelves(step, date.fromisoformat(cursor["day"]), through):
+        if stopped and _order(shelf) < _order(stopped):
+            continue
+        if shelf != tuple(cursor.get("shelf", ())):
+            cursor.update(shelf=list(shelf), after="")
+            cursor.pop("at", None)
+        names = step.names(*shelf)
+        for name in names[bisect_right(names, bytes.fromhex(cursor["after"]), key=os.fsencode):]:
             try:
-                with _opened(step.owner, (top,)) as root:
-                    os.rmdir(day, dir_fd=root)
-            except OSError:  # keep: 这一天还有留着的文件夹，正常。
-                continue
+                _look_at(step, shelf, name, cursor)
+            except _OutOfTime:  # keep: 这一拍的时间用完，停在哪已经记下，下一拍接着看。
+                return False
+            except _InUse:  # keep: 还有人用的或者不能动的，留在原处，接着看下一个。
+                pass
+            except (OSError, ValueError, sqlite3.Error) as exc:  # keep: 一个文件夹看不了或搬不动只留下它自己，记错后接着看下一个。
+                step.failed(type(exc).__name__, shelf)
+            cursor.pop("at", None)
+            cursor["after"] = _code(name)
+            step.items += 1
+            if step.budget.exhausted(step.items, step.bytes):
+                return False
+        _drop_empty_shelf(step.owner, shelf)
     return True
+
+
+def _drop_empty_shelf(owner: Path, shelf: tuple[str, ...]) -> None:
+    for depth in range(len(shelf), 1, -1):
+        try:
+            with _opened(owner, shelf[:depth - 1]) as parent:
+                os.rmdir(shelf[depth - 1], dir_fd=parent)
+        except OSError:  # keep: 这一天还有留着的文件夹，正常。
+            return
 
 
 def _some_names(directory: int) -> list[str]:
@@ -314,14 +391,13 @@ def _some_names(directory: int) -> list[str]:
 
 
 def _delete(step: _Slice, parent: int, name: str) -> None:
-    """删到时间用完为止，下一拍从剩下的接着删。只读目录先放开，跨到别的盘就停。"""
+    """删到时间用完为止，下一拍从剩下的接着删。只读的目录先放开，跨到别的盘就停。这里是宿主自己的 trash，本人够不着。"""
+    if os.lstat(name, dir_fd=parent).st_mode & 0o700 != 0o700:
+        os.chmod(name, 0o700, dir_fd=parent)
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     try:
-        here = os.fstat(fd)
-        if here.st_dev != os.fstat(parent).st_dev:
+        if os.fstat(fd).st_dev != os.fstat(parent).st_dev:
             raise OSError("任务文件夹里挂着别的盘，不删")
-        if here.st_mode & 0o300 != 0o300:
-            os.fchmod(fd, 0o700)
         while children := _some_names(fd):
             for child in children:
                 seen = os.lstat(child, dir_fd=fd)
@@ -336,19 +412,8 @@ def _delete(step: _Slice, parent: int, name: str) -> None:
     os.rmdir(name, dir_fd=parent)
 
 
-def _empty_trash(step: _Slice, today: date, trash_days: int) -> bool:
-    """放满天数的整天挪进宿主自己的 trash 再删，本人够不着，删到一半不会被搬回去用。"""
-    if trash_days <= 0:
-        return True
-    last = (today - timedelta(days=trash_days)).isoformat()
-    for top in _TOPS:
-        for day in _names(step.owner, (top, UNUSED_TRASH)):
-            if _DAY.fullmatch(day) and day <= last:
-                try:
-                    _rename(step.owner, (top, UNUSED_TRASH, day), ("trash", UNUSED_TRASH, f"{top}-{day}"))
-                except OSError as exc:  # keep: 同名的一天还没删完，删完那份以后再挪。
-                    step.failed(type(exc).__name__, (top, UNUSED_TRASH, day))
-    for name in _names(step.owner, ("trash", UNUSED_TRASH)):
+def _delete_retired(step: _Slice) -> bool:
+    for name in step.names("trash", UNUSED_TRASH):
         try:
             with _opened(step.owner, ("trash", UNUSED_TRASH)) as parent:
                 _delete(step, parent, name)
@@ -359,8 +424,8 @@ def _empty_trash(step: _Slice, today: date, trash_days: int) -> bool:
     return True
 
 
-def _tell(home, cursor: dict, trash_days: int) -> None:
-    """在本人最近用的那个聊天里，下一次回复开头告诉他。"""
+def _tell(step: _Slice, cursor: dict) -> bool:
+    """在本人最近用的那个聊天里，下一次回复开头告诉他。没有聊天或写不进去返回 False，留到明天再说。"""
     from ..conversation.host_notices import host_notice, queue_host_notice
     from ..conversation.store import ConversationStore
     from .storage_lanes import owner_conversation_roots
@@ -371,20 +436,44 @@ def _tell(home, cursor: dict, trash_days: int) -> None:
             binding.channel not in ("", "internal", "local") for binding in row.channel_bindings)
 
     found = []
-    for root in owner_conversation_roots(home):
+    for root in owner_conversation_roots(step.home):
         store = ConversationStore(root, initialize=False)
         found += [(row.updated_at, row.thread_id, store) for row in store.threads.visible_report(limit=1, include=chat)[0]]
     if not found:
-        return
+        return False
     names = cursor.get("names", [])
     others = cursor["told"] - len(names)
     what = "、".join([*names, *([f"另外 {others} 个"] if names and others else [])])
-    until = f"，{(date.fromisoformat(cursor['day']) + timedelta(days=trash_days)).strftime('%m-%d')} 删除" if trash_days > 0 else ""
+    then = f"，再过 {step.trash_days} 天还没人用就删除" if step.trash_days > 0 else ""
     _, thread_id, store = max(found, key=lambda row: row[:2])
-    queue_host_notice(store, thread_id, host_notice(
+    return queue_host_notice(store, thread_id, host_notice(
         "old_work", "OLD_WORK_MOVED",
-        f"{cursor['told']} 个任务文件夹很久没用过，已挪到 tasks/{UNUSED_TRASH}/{cursor['day']}{until}"
+        f"{cursor['told']} 个任务文件夹很久没用过，已挪到 tasks/{UNUSED_TRASH}{then}"
         f"{'：' + what if what else ''}。要留哪个，让我把它挪回原处就行。", dedupe_key="old_work:" + cursor["day"]))
+
+
+def _one_slice(step: _Slice, cursor: dict, today: date) -> bool:
+    """接着上次的位置走一拍，今天的全部做完返回 True。"""
+    through = _day(cursor.get("through", ""))
+    # 时钟一度跑到将来，后来又调回来：那一天不算数，重新看一遍。
+    through = through if through and through <= today else None
+    if "day" not in cursor:
+        if today in (through, _day(cursor.get("failed", ""))):
+            return True
+        cursor.pop("failed", None)
+        cursor["day"] = today.isoformat()
+    if not (_look_through(step, cursor, through) and _delete_retired(step)):
+        return False
+    try:
+        told = not cursor.get("told") or _tell(step, cursor)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:  # keep: 聊天库读不了时提示发不出去，清理照常收尾，明天再说。
+        step.failed(type(exc).__name__, ("conversations",))
+        told = False
+    left = {} if told else {key: cursor[key] for key in ("told", "names") if key in cursor}
+    day = cursor["day"]
+    cursor.clear()
+    cursor.update(through=day, **left)
+    return True
 
 
 def maintain_old_work_lane(request) -> dict:
@@ -404,24 +493,15 @@ def maintain_old_work_lane(request) -> dict:
         days = UNUSED_TASK_DAYS
     if days <= 0:
         return {**idle, "deferred_reason": "kept_forever"}
-    today = date.fromtimestamp(request.now)
-    cursor = dict(request.cursor)
-    if "day" not in cursor:
-        if cursor.get("through") == today.isoformat():
-            return idle
-        cursor = {"day": today.isoformat(), "through": cursor.get("through", "")}
-    step = _Slice(request, days)
-    done = cursor.get("emptied", False) or _empty_trash(step, today, policy.trash_days)
-    if done:
-        cursor["emptied"] = True
-        done = _look_through(step, cursor, days)
+    step, today, cursor = _Slice(request, days, policy.trash_days), date.fromtimestamp(request.now), dict(request.cursor)
+    try:
+        done = _one_slice(step, cursor, today)
+    except (KeyError, TypeError, ValueError, OSError) as exc:  # keep: 停下的位置读不懂（别的版本写的），今天到此为止，明天从头看，不能天天卡在同一处。
+        step.failed(type(exc).__name__, ("cursor",))
+        through = request.cursor.get("through")
+        cursor, done = {"through": through if isinstance(through, str) else "", "failed": today.isoformat()}, True
     if step.moved:
         logger.info("OLD_WORK_MOVED owner=%s moved=%s", request.home.owner_id, step.moved)
-    if done and cursor.get("told"):
-        try:
-            _tell(request.home, cursor, policy.trash_days)
-        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:  # keep: 聊天库读不了时提示发不出去，清理照常收尾。
-            step.failed(type(exc).__name__, ("conversations",))
-    return {"cursor": {"through": cursor["day"]} if done else cursor, "complete": done, "items": step.items, "bytes": step.bytes,
+    return {"cursor": cursor, "complete": done, "items": step.items, "bytes": step.bytes,
             "deleted_items": step.emptied, "retired_task_trees": step.moved, "freed_bytes": step.freed,
             "backlog": int(not done), "errors": step.errors}
