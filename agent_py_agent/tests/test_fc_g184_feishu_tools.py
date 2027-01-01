@@ -59,10 +59,7 @@ def tools_stack(tmp_path_factory: pytest.TempPathFactory):
 
 
 def _reset_session(harness: G184FeishuHarness, llm: G184MockLLMServer, feishu: G184FakeFeishuServer) -> None:
-    mid = harness.push_feishu_event(text="/new")
-    feishu.wait_for_reply_to(mid, timeout=60.0)
-    feishu.reset_events()
-    llm.reset_calls()
+    harness.start_new_session(timeout=60.0)
 
 
 def _extract_approval_card_ref(card_event: dict[str, Any]) -> str:
@@ -319,7 +316,7 @@ def test_s09_reply_with_file_artifact_upload(tools_stack) -> None:
                         }
                     ]
                 }
-            return {"content": f"S09_FILE_SENT_DONE: {tool_out[:200]}"}
+            return {"content": "S09_FILE_SENT_DONE"}
         return {
             "tool_calls": [
                 {
@@ -336,7 +333,7 @@ def test_s09_reply_with_file_artifact_upload(tools_stack) -> None:
     harness.push_feishu_event(text="请把 g184_report.txt 发给我 S09_SEND")
     wait_until(lambda: bool(feishu.uploads()), timeout=45.0, desc="feishu file upload")
     feishu.wait_for_text("S09_ATTACHMENT_CAPTION", timeout=15.0, include_edits=True)
-    time.sleep(0.3)
+    feishu.wait_for_text("S09_FILE_SENT_DONE", timeout=30.0)
 
     uploads = feishu.uploads()
     assert uploads, f"未观察到文件上传到飞书: out={[e['text'][:180] for e in feishu.outbound_messages()[-4:]]}"

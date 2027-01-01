@@ -1234,6 +1234,19 @@ class G184FeishuHarness:
         tmp.replace(target)
         return mid
 
+    # 函数用途: 另起一段对话。上一个用例的那一轮可能还在收尾，这时会被拒绝；等它结束再来，真的换了会话才往下走。
+    def start_new_session(self, *, timeout: float = 60.0) -> None:
+        deadline = time.monotonic() + timeout
+        while True:
+            mid = self.push_feishu_event(text="/new")
+            reply = self.fake_feishu.wait_for_reply_to(mid, timeout=timeout)[0]
+            if "已在当前目录启用" in str(reply.get("text")):
+                break
+            assert time.monotonic() < deadline, f"一直没能另起一段对话: {reply.get('text')}"
+            time.sleep(0.2)
+        self.fake_feishu.reset_events()
+        self.mock_llm.reset_calls()
+
     def push_card_action(
         self,
         *,

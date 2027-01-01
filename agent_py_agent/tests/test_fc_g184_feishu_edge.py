@@ -57,10 +57,7 @@ def edge_stack(tmp_path_factory: pytest.TempPathFactory):
 
 
 def _reset_session(harness: G184FeishuHarness, llm: G184MockLLMServer, feishu: G184FakeFeishuServer) -> None:
-    mid = harness.push_feishu_event(text="/new")
-    feishu.wait_for_reply_to(mid, timeout=30.0)
-    feishu.reset_events()
-    llm.reset_calls()
+    harness.start_new_session(timeout=30.0)
 
 
 def test_s17_two_users_isolation_sessions_memory_files(edge_stack) -> None:
