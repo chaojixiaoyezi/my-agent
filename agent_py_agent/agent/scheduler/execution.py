@@ -568,12 +568,13 @@ def _verify_monitor_origin(agent, service, run, scope):
             raise CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', '旧监控缺少创建人和可核验的归属记录，脚本未启动。请本人在原会话确认监控归属。',
                                        stage='monitor_authority')
         expected = local_execution_origin(service, run)
-        if scope.thread_id == run['origin_thread_id']:
-            if actor is not None:
-                raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
-            return
-    else:
-        expected = scheduled_execution_metadata(service, run)[EXECUTION_ORIGIN_KEY]
+        thread = service.conversation_store.threads.require(scope.thread_id)
+        # 本机用户没有外部身份：在原聊天里跑，或在从原聊天分出来的会话里跑，都要对得上冻结的来源。
+        if actor is not None or (thread.thread_id != run['origin_thread_id']
+                                 and thread.metadata.get(EXECUTION_ORIGIN_KEY) != expected):
+            raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
+        return
+    expected = scheduled_execution_metadata(service, run)[EXECUTION_ORIGIN_KEY]
     if (actor is None or actor.source_thread_id != expected['source_thread_id']
             or actor.binding() != expected['binding'] or actor.entry_request_id != expected['operation_key']):
         raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
@@ -1169,7 +1170,11 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
     execution = normalize_execution(run.get("execution"), allow_legacy_cwd=True)
     from ..conversation.models import ConversationThread
     from ..conversation.unbound_thread_store import ensure_unbound_thread
-    from .thread_fallback import resolve_scheduler_execution_thread
+    from .thread_fallback import (
+        own_thread_draft,
+        reopened_draft,
+        resolve_scheduler_execution_thread,
+    )
 
     if run.get('thread_fallback'):
         if admitted_job is not None:
@@ -1184,8 +1189,6 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
     draft = page.after.preparation if page is not None else None
     original = service.conversation_store.threads.load(run['origin_thread_id']) if draft is None else draft.origin
     if draft is None and original is None and reports_to_chat(run):
-        from .thread_fallback import reopened_draft
-
         draft = reopened_draft(service, run, execution, admitted_job)
     if draft is None and original is None:
         identifier, marker = resolve_scheduler_execution_thread(service.conversation_store, run,
@@ -1200,10 +1203,9 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page
         draft = _ExecutionDraft(None, context, marker)
     elif draft is None:
         try:
-            draft = _origin_draft(service, run, original, execution, admitted_job)
+            draft = own_thread_draft(service, run, _origin_draft(service, run, original, execution, admitted_job),
+                                     admitted_job)
         except KeyError:
-            from .thread_fallback import reopened_draft
-
             draft = reopened_draft(service, run, execution, admitted_job)
     if page is not None:
         page.after.preparation = draft

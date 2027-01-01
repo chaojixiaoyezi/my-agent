@@ -46,12 +46,13 @@ def test_delegated_work_thread_keeps_the_tui_session_directory(tmp_path):
     assert ensure_execution_thread(agent, source.thread_id, "req-1", kind="delegated", source_binding=_BINDING) == thread
 
 
-def test_scheduled_and_unset_sources_keep_the_owner_home(tmp_path):
+def test_scheduled_work_from_the_terminal_keeps_the_directory_of_the_chat(tmp_path):
+    """终端里布置的任务原来就在聊天的目录里跑，换到自己的会话后目录不变；没设目录的照旧落在 owner home。"""
     work = tmp_path / "tui-dir"
     agent, source = _tui_source(tmp_path, work)
-    owner_home = str(agent.home_paths.owner_home_dir)
     scheduled = ensure_execution_thread(agent, source.thread_id, "job-1", kind="scheduled", source_binding=_BINDING)
-    assert scheduled.cwd == owner_home and scheduled.runtime_workspace_roots == (owner_home,)
+    assert scheduled.cwd == str(source.cwd) != str(agent.home_paths.owner_home_dir)
+    assert scheduled.runtime_workspace_roots == source.runtime_workspace_roots
     plain_agent, plain_source = _tui_source(tmp_path / "plain")
     plain = ensure_execution_thread(plain_agent, plain_source.thread_id, "req-2", kind="delegated",
                                     source_binding=_BINDING)

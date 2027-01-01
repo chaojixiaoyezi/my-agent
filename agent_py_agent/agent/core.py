@@ -724,6 +724,7 @@ class SimpleAgent(
         from .conversation.task_run_closeout import settle_terminal_task_run
         from .scheduler.control import cancel_scheduled_task
         from .scheduler.dispatch import settle_unconfirmed_cancellation
+        from .scheduler.execution_policy import schedule_execution_thread
         from .scheduler.monitor_pool import shared_monitor_pool
 
         self.scheduler_service = SchedulerService(
@@ -742,6 +743,7 @@ class SimpleAgent(
             read_bytes_provider=lambda: self.config.retention_scan_slice_bytes,
             task_run_closeout=lambda task_id: settle_terminal_task_run(
                 self.subagents.runtime_db, self.conversation_store, task_id=task_id),
+            own_thread_provider=partial(schedule_execution_thread, self),
         )
         with measure_restart_startup("db_open"):
             self.subagents = _build_subagent_manager(self, paths)
@@ -794,7 +796,7 @@ class SimpleAgent(
             service = self.scheduler_service
             service.skill_snapshot_provider = service.follow_up = None
             service.cancellation_handler = service.cancel_settlement_handler = None
-            service.read_bytes_provider = service.task_run_closeout = None
+            service.read_bytes_provider = service.task_run_closeout = service.own_thread_provider = None
             service._gateway_history_repair = None
             supervision = service.round_supervision
             if supervision.agent is self:

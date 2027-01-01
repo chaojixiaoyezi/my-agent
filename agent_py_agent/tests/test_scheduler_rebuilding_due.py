@@ -53,7 +53,8 @@ def test_new_due_runs_start_and_finish_during_rebuild(rebuilding, monkeypatch, p
         return scan(path, keys, **kwargs)
 
     monkeypatch.setattr(repository, "_history_membership_fallback", observe)
-    for slot in (3040, 3160, 3280):
+    # 网关 3043 才开，1000 起到点的几轮没人跑：合成一轮补上，之后照原来的钟点走。
+    for slot, due in ((3040, 1000), (3160, 3160), (3280, 3280)):
         _advance(service, slot + 3)
         ready = [w for w in service.conversation_store.wakes.pending()
                  if w.metadata.get("scheduler_job_id") == target["job_id"]]
@@ -62,7 +63,7 @@ def test_new_due_runs_start_and_finish_during_rebuild(rebuilding, monkeypatch, p
         claimed = service.claim_wake(wake, now=slot + 4)
         assert claimed.status == "claimed", claimed.reason_code
         claim = claimed.claim
-        assert claim.run["scheduled_for"] == slot
+        assert claim.run["scheduled_for"] == due
         repo.mark_run_running(claim.run_id, claim.claim_id, now=slot + 5)
         repo.finish_run(claim.run_id, claim.claim_id, repository.SchedulerRunFinish(status="done", now=slot + 6))
         service.conversation_store.wakes.mark_handled(wake.wake_signal_id, now=slot + 7)

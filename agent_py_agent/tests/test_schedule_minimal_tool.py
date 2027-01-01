@@ -173,6 +173,28 @@ def test_monitor_update_warning_points_to_supported_script_binding(tmp_path, pro
     assert "pre_script" in warning["detail"] and "uses" not in warning["detail"]
 
 
+def test_update_changes_only_the_settings_that_were_named(tmp_path):
+    """只说“连败 3 次就停”，以前定的每轮时限、失败后调查和固定模型都要留着。"""
+    agent, _home, repo, _store, _thread_id = _agent_for_owner(tmp_path, "feishu", "user", "ou_synth_1")
+    tool = ScheduleTool(agent)
+    created = tool.execute({
+        "action": "create", "name": "日报", "description": "每天整理", "prompt": "整理", "schedule_kind": "every",
+        "every_seconds": 600, "policy": {"run_timeout_seconds": 900, "on_failure": {"investigate": True, "after_failures": 3}},
+    })
+    assert created.ok, created.output
+    job_id = _payload(created)["job"]["job_id"]
+    for change in ({"failure_pause_after": 3}, {"on_failure": {"retry_once": True}}):
+        updated = tool.execute({"action": "update", "job_id": job_id, "description": "每天整理", "policy": change})
+        assert updated.ok, updated.output
+    saved = repo.get_job(job_id)["policy"]
+    assert (saved["run_timeout_seconds"], saved["failure_pause_after"]) == (900, 3)
+    assert saved["on_failure"] == {"investigate": True, "after_failures": 3, "retry_once": True, "prompt": ""}
+
+    fixed = {"mode": "followup", "model_policy": "fixed", "profile_id": "fast"}
+    assert sched_tool_mod._kept_settings(fixed, {"mode": "isolated"}) == {**fixed, "mode": "isolated"}
+    assert sched_tool_mod._kept_settings(fixed, {"model_policy": "inherit"}) == {"mode": "followup", "model_policy": "inherit"}
+
+
 def test_create_and_update_pre_script_existing_and_missing(tmp_path: Path) -> None:
     agent, owner_home, repository, _store, _thread_id = _feishu_agent(tmp_path)
     _save_owner_script(owner_home, "check_inbox")

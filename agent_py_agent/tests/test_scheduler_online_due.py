@@ -94,13 +94,13 @@ def test_online_backlog_keeps_each_due_slot_once_across_start_and_finish(interva
         remove()
 
 
-@pytest.mark.parametrize("policy", ["skip", "coalesce"])
+# 01-01 起：网关没开而错过的，默认开起来后补跑一次；自己定了更短宽限的照旧跳过。
+@pytest.mark.parametrize("policy", ["skip", "coalesce", "strict"])
 def test_restart_keeps_downtime_policy(interval, monkeypatch, policy):
     service, job = interval
     repo = service.repository
-    if policy == "coalesce":
-        job = repo.update_job(job["job_id"], expected_version=job["version"], now=960,
-                              patch={"policy": {"misfire": policy}})
+    patch = {"misfire_grace_seconds": 30} if policy == "strict" else {"policy": {"misfire": policy}}
+    job = repo.update_job(job["job_id"], expected_version=job["version"], now=960, patch=patch)
     stop = _register(repo, 970, monkeypatch)
     stop()
     reopened = SchedulerRepository(repo.root, owner_provider=repo.owner["provider"], owner_kind=repo.owner["kind"],
@@ -110,13 +110,13 @@ def test_restart_keeps_downtime_policy(interval, monkeypatch, policy):
         runs = reopened.reserve_due_runs(now=1061)
         rows, errors = reopened.history(job_id=job["job_id"])
         assert not errors
-        if policy == "skip":
+        if policy == "strict":
             assert not runs
             assert [(row["scheduled_for"], row["error_code"]) for row in rows] == [
                 (1000, "SCHEDULER_MISFIRE_GRACE_EXPIRED"),
             ]
         else:
-            assert [row["scheduled_for"] for row in runs] == [1000]
+            assert [(row["scheduled_for"], row["missed_until"]) for row in runs] == [(1000, 1061)]
             assert not rows
         assert reopened.get_job(job["job_id"])["next_run_at"] == 1120
     finally:

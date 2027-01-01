@@ -364,7 +364,7 @@ def test_shared_dependency_suppresses_makeups_and_escalates_once_after_three_win
     repo.default_timezone = 'UTC'
     start = datetime.now(ZoneInfo('UTC')).replace(hour=9, minute=0, second=0).timestamp() + 86400
     jobs = [repo.create_job(SchedulerJobCreateRequest(name='合成巡检' + str(i), prompt='读取本轮结果',
-            thread_id=anchor['thread_id'], creator=anchor.get('creator'), schedule={'kind': 'every', 'every_seconds': 3600,
+            thread_id=anchor['source_thread_id'], creator=anchor.get('creator'), schedule={'kind': 'every', 'every_seconds': 3600,
             'anchor_at': start + 10 * 86400, 'timezone': 'UTC'}, now=start - 60))[0] for i in range(3)]
     deferred = {}
     supervisor = getattr(agent.scheduler_service, 'round_supervision', None)
@@ -408,7 +408,7 @@ def test_direct_rule_without_dispatched_tool_uses_one_makeup(tmp_path, owner, to
     rule = {'id': 'probe', 'name': '零模型读取', 'use_llm': False, 'prompt': '',
             'tool': {'name': tool, 'arguments': arguments},
             'schedule': {'kind': 'every', 'every_seconds': 3600, 'anchor_at': when + 86400, 'timezone': 'UTC'}}
-    job, _ = repo.create_job(SchedulerJobCreateRequest(name='零模型轮次', prompt='', thread_id=anchor['thread_id'],
+    job, _ = repo.create_job(SchedulerJobCreateRequest(name='零模型轮次', prompt='', thread_id=anchor['source_thread_id'],
                              schedule={}, rules=[rule], creator=anchor.get('creator'), now=when))
     run = _park_manual(agent, job, when, rule='probe')
     assert run['use_llm'] is False and run['tool']['name'] == tool
@@ -456,7 +456,7 @@ def test_next_round_budget_uses_its_successful_durable_rule_sample(tmp_path, own
     rules = [{'id': key, 'name': key, 'use_llm': True, 'prompt': '读取合成数据',
               'schedule': {'kind': 'every', 'every_seconds': 600, 'anchor_at': now + 30 * 86400, 'timezone': 'UTC'}}
              for key in ('first', 'other')]
-    job, _ = repo.create_job(SchedulerJobCreateRequest(name='耗时采样', prompt='', thread_id=anchor['thread_id'],
+    job, _ = repo.create_job(SchedulerJobCreateRequest(name='耗时采样', prompt='', thread_id=anchor['source_thread_id'],
                              creator=anchor.get('creator'), schedule={}, rules=rules, now=now))
     durations = [660, 1150, 860, 900, 1140]
     for seconds in durations:
@@ -631,7 +631,7 @@ def test_effectful_stalls_in_same_observation_window_cross_pages_as_one_decision
     actor = agent._current_run_params
     jobs, runs = [], []
     for n in range(CHECK_PAGE_COUNT + 2):
-        job, _ = repo.create_job(SchedulerJobCreateRequest(name=f'待核实监控{n}', prompt='检查', thread_id=anchor['thread_id'],
+        job, _ = repo.create_job(SchedulerJobCreateRequest(name=f'待核实监控{n}', prompt='检查', thread_id=anchor['source_thread_id'],
             schedule={'kind': 'every', 'every_seconds': 86400, 'anchor_at': at + 3 * 86400, 'timezone': 'UTC'},
             creator=anchor['creator'], now=at))
         old = _park_manual(agent, job, at)
@@ -769,7 +769,7 @@ def test_successful_model_makeup_keeps_result_in_history_without_a_chat_message(
     agent, repo, anchor = _case(tmp_path, owner)
     agent.config.enable_tools = False
     at = time.time()
-    job, _ = repo.create_job(SchedulerJobCreateRequest(name='模型监控', prompt='给出本次检查结果', thread_id=anchor['thread_id'],
+    job, _ = repo.create_job(SchedulerJobCreateRequest(name='模型监控', prompt='给出本次检查结果', thread_id=anchor['source_thread_id'],
         creator=anchor['creator'], execution={'mode': 'isolated'}, delivery={'mode': 'origin'},
         schedule={'kind': 'every', 'every_seconds': 86400, 'anchor_at': at + 3*86400, 'timezone': 'UTC'}, now=at))
     agent.scheduler_service.monitor_jitter_window_seconds = 0

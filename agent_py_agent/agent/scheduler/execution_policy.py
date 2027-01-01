@@ -10,7 +10,6 @@ from dataclasses import asdict, replace
 
 from ..capability.config import CapabilityConfig
 from ..capability.runtime_config_reload import capability_config_for_agent
-from ..conversation.channels import supports_transcript_delivery
 from ..conversation.execution_threads import (
     EXECUTION_ORIGIN_KEY,
     ensure_execution_thread,
@@ -295,11 +294,13 @@ def schedule_source_thread_id(agent, thread_id):
 
 
 # LLM: 物理工作线程仍沿原严格来源与creator绑定创建；caller保存的job source必须同用schedule_source_thread_id，不能记录中间work。
-# 函数用途: 返回计划实际执行的线程，IM计划后台单飞；关闭开关保持原执行位置，来源身份仍单独规范。
+# 函数用途: 返回计划实际执行的线程：每个任务一条自己的，终端和飞书一样，长任务不挡同一聊天里布置的其他任务。关闭开关保持原执行位置。
 # LLM: 创建与控制共用专有 actor resolver；来源缺失/冲突在写执行线程前拒绝，不取最新群成员。
 # 函数用途: 为 IM 监控冻结准确布置人，执行线程不改变 owner、claim 或通知目标。
-def schedule_execution_thread(agent: object, source_thread_id: str, operation_key: str) -> str:
-    actor = resolve_host_actor(agent, source_thread_id)
+def schedule_execution_thread(agent: object, source_thread_id: str, operation_key: str, *, binding: dict | None = None) -> str:
+    if binding is None:
+        actor = resolve_host_actor(agent, source_thread_id)
+        binding = actor.binding() if actor else None
     config = capability_config_for_agent(agent) or CapabilityConfig()
     if not config.im_scheduled_tasks_background:
         return source_thread_id
@@ -307,9 +308,9 @@ def schedule_execution_thread(agent: object, source_thread_id: str, operation_ke
     if error is not None or source is None:
         raise DataCorruptionError("定时任务来源会话不可读")
     source = execution_origin_thread(agent.conversation_store.threads.require, source)
-    if not any(binding.channel and not supports_transcript_delivery(binding.channel) for binding in source.channel_bindings):
+    # 8 月以前建的聊天没写归属，换到自己的会话后对不上来源，结果发不回来；这种照旧在聊天里跑。
+    if not source.channel_bindings or not source.owner_id or not source.owner_home:
         return source_thread_id
-    binding = actor.binding() if actor else None
     return ensure_execution_thread(
         agent, source.thread_id, operation_key or uuid.uuid4().hex, kind="scheduled", source_binding=binding,
     ).thread_id
@@ -511,9 +512,16 @@ def local_execution_origin(service, run):
             == (binding.get('channel'), binding.get('channel_conversation_id'), binding.get('channel_user_id'))
             for row in source.channel_bindings):
         raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
-    return {'source_thread_id': source.thread_id, 'kind': 'scheduled',
-        'operation_key': str(run['run_id']), 'binding': {'channel': binding['channel'],
-            'conversation_id': binding['channel_conversation_id'], 'actor_id': binding['channel_user_id']}}
+    frozen = {'channel': binding['channel'], 'conversation_id': binding['channel_conversation_id'],
+              'actor_id': binding['channel_user_id']}
+    job = service.repository.get_job(run['job_id'], include_deleted=True)
+    planned = service.conversation_store.threads.require(job['thread_id']).metadata.get(EXECUTION_ORIGIN_KEY)
+    if planned is None:
+        return {'source_thread_id': source.thread_id, 'kind': 'scheduled', 'operation_key': str(run['run_id']), 'binding': frozen}
+    # 任务有自己的会话：来源和地址必须就是这一轮冻结的那个聊天。
+    if planned['source_thread_id'] != source.thread_id or planned['binding'] != frozen:
+        raise HostActorError('CHANNEL_ACTOR_IDENTITY_CONFLICT')
+    return planned
 
 
 # LLM: 只迁移尚未开工且与原 run 精确匹配的旧 isolated 线程；来源由冻结 creator/context 提供，原线程锁内再复核，不升级未知或活跃身份。

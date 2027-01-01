@@ -52,6 +52,7 @@ class Case:
     job: dict
     run_id: str = ""
     claim: dict | None = None
+    run_thread: object = None  # 定时任务自己的会话；thread 是布置它的聊天
 
 
 def _agent(config: AgentConfig, workspace: Path) -> SimpleAgent:
@@ -98,12 +99,13 @@ def _start_scheduled_run(case: Case) -> None:
     run_id = repo.reserve_manual_run(case.job["job_id"])["run_id"]
     wake_ids = agent.scheduler_service.enqueue_ready_runs(now=time.time() + 3600)
     signal = agent.conversation_store.wakes.pending_one(wake_ids[0])
+    case.run_thread = agent.conversation_store.threads.require(signal.thread_id)
     claimed = agent.scheduler_service.claim_wake(signal)
     assert claimed.status == "claimed"
     repo.mark_run_running(run_id, claimed.claim.claim_id)
     case.run_id = run_id
     case.claim = agent.conversation_store.claims.acquire(
-        {"thread_id": case.thread.thread_id, "task_id": run_id, "reason": _SCHEDULER_WAKE_REASON}
+        {"thread_id": case.run_thread.thread_id, "task_id": run_id, "reason": _SCHEDULER_WAKE_REASON}
     )
     case.agent._current_run_params = _scheduled_params(case, agent, signal)
 
@@ -111,21 +113,21 @@ def _start_scheduled_run(case: Case) -> None:
 def _scheduled_params(case: Case, agent: SimpleAgent, signal: object | None = None) -> object:
     if signal is None:
         signal = agent.conversation_store.wakes.raise_signal({
-            "thread_id": case.thread.thread_id, "root_task_id": case.run_id, "reason": _SCHEDULER_WAKE_REASON,
+            "thread_id": case.run_thread.thread_id, "root_task_id": case.run_id, "reason": _SCHEDULER_WAKE_REASON,
             "summary": "s", "dedupe_key": f"scheduler-run:{case.run_id}",
             "metadata": {"scheduler_job_id": case.job["job_id"], "scheduler_run_id": case.run_id},
         })
     request = BackgroundRunRequest(
-        thread_id=case.thread.thread_id, task_id=case.run_id,
+        thread_id=case.run_thread.thread_id, task_id=case.run_id,
         reason=_SCHEDULER_WAKE_REASON, wake_signal=signal.to_dict(),
     )
-    return _run_params(case.thread.thread_id, request, agent, thread=case.thread)
+    return _run_params(case.run_thread.thread_id, request, agent, thread=case.run_thread)
 
 
 def _bound(case: Case, agent: SimpleAgent | None = None):
     agent = agent or case.agent
     return bind_claim_execution(ClaimExecutionBinding(
-        agent.conversation_store.claims, case.thread.thread_id, case.claim["claim_id"], case.claim["claim_scope_id"],
+        agent.conversation_store.claims, case.run_thread.thread_id, case.claim["claim_id"], case.claim["claim_scope_id"],
     ))
 
 
@@ -173,6 +175,21 @@ def test_foreground_parent_and_its_scheduled_followup_both_guide_the_child(case)
     entry = case.agent.conversation_store.guidance.pending("agent_run", case.child_id)[-1]
     assert entry.sender == case.parent_task_id
     assert entry.metadata["management_authority"]["scheduler_run_id"] == case.run_id
+
+
+def test_followup_runs_in_its_own_conversation_and_a_changed_source_grants_nothing(case):
+    _start_scheduled_run(case)
+    assert case.run_thread.thread_id != case.thread.thread_id
+    repo, other = case.agent.scheduler_repository, _thread(case.agent, "another-chat")
+    with repo._mutation_scope() as (store, admission):
+        store["jobs"][case.job["job_id"]]["source_thread_id"] = other.thread_id
+        store["runs"][case.run_id].update(source_thread_id=other.thread_id, origin_thread_id=other.thread_id)
+        repo._write_store_unlocked(store, admission, source_changed_job_ids=(case.job["job_id"],))
+    with _bound(case):
+        result, payload = _guide(case.agent, case.child_id, "定时检查补充")
+
+    assert result.ok is False, payload
+    assert _child_messages(case) == []
 
 
 def test_scheduled_followup_without_host_claim_binding_is_denied(case):
@@ -700,7 +717,7 @@ def test_scheduled_guidance_through_the_real_claim_runner(case):
 
     _start_scheduled_run(case)
     case.agent.conversation_store.claims.finish(
-        {"thread_id": case.thread.thread_id, "claim_id": case.claim["claim_id"], "status": "finished"})
+        {"thread_id": case.run_thread.thread_id, "claim_id": case.claim["claim_id"], "status": "finished"})
     results: list[object] = []
 
     def run_once(request):
@@ -708,7 +725,7 @@ def test_scheduled_guidance_through_the_real_claim_runner(case):
         results.append(_guide(case.agent, case.child_id, "真实租约循环里的补充")[0])
 
     claim_module.run_claimed(_background_scheduler(case.agent, run_once), {
-        "thread_id": case.thread.thread_id, "task_id": case.run_id, "reason": _SCHEDULER_WAKE_REASON,
+        "thread_id": case.run_thread.thread_id, "task_id": case.run_id, "reason": _SCHEDULER_WAKE_REASON,
         "now": time.time(),
     })
 
@@ -873,7 +890,7 @@ def test_create_goal_positive_control_scheduled_run_creates_its_own_goal(case):
         result = case.agent.tools.tools["create_goal"].execute({"objective": "定时自身目标"})
 
     assert result.ok is True, result.output
-    assert [(g.task_id, g.objective) for g in case.agent.conversation_store.goals.list(case.thread.thread_id)] == [
+    assert [(g.task_id, g.objective) for g in case.agent.conversation_store.goals.list(case.run_thread.thread_id)] == [
         (case.run_id, "定时自身目标")]
 
 

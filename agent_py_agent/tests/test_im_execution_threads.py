@@ -77,10 +77,13 @@ def test_im_plans_isolate_each_other_and_do_not_replace_chat_binding(tmp_path):
         assert resolve_background_route(dependencies, thread.thread_id) == ("feishu", "ou_a")
 
 
-def test_tui_plan_preserves_original_thread(tmp_path):
+def test_plans_from_one_terminal_chat_each_get_their_own_thread(tmp_path):
+    """长任务不能挡住同一个终端聊天里布置的其他任务；结果仍认准原聊天。"""
     agent, source = fixture_agent(tmp_path, channel="tui")
-    assert create_plan(agent, "a")["execution_mode"] == "current"
-    assert agent.scheduler_repository.list_jobs()[0][0]["thread_id"] == source.thread_id
+    assert [create_plan(agent, key)["execution_mode"] for key in "ab"] == ["background"] * 2
+    jobs = agent.scheduler_repository.list_jobs()[0]
+    assert len({job["thread_id"] for job in jobs} | {source.thread_id}) == 3
+    assert {job["source_thread_id"] for job in jobs} == {source.thread_id}
 
 
 def test_scheduler_claim_uses_execution_thread_and_preserves_origin_snapshot(tmp_path):

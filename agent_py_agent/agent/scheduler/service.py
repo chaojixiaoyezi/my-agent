@@ -218,6 +218,7 @@ class SchedulerService:
         monitor_jitter_window_seconds: int = 30,
         read_bytes_provider: Callable[[], int] | None = None,
         task_run_closeout: Callable[[str], None] | None = None,
+        own_thread_provider: Callable[..., str] | None = None,
     ) -> None:
         self.repository = repository
         self.conversation_store = conversation_store
@@ -234,6 +235,8 @@ class SchedulerService:
             )
         self.read_bytes_provider = read_bytes_provider
         self.task_run_closeout = task_run_closeout
+        # 给以前布置在聊天里跑的任务开一个自己的会话；由组合根接到 execution_policy.schedule_execution_thread。
+        self.own_thread_provider = own_thread_provider
         self._gateway_due_registry = None
         self._dispatch_checks = OrderedDict()
         self._service_idle_state: tuple | None = None
@@ -1131,6 +1134,14 @@ def _wake_metadata(run: dict[str, object]) -> dict[str, object]:
         prompt += (f"\n\n上轮合并检查因达到时限中止，{clock_text(pending['from_at'])} 至 "
                    f"{clock_text(pending['through_at'])} 仍待核对（历史轮次 {pending['run_id']}）。"
                    "先核对已完成的结果，只接续未完成的检查；结果未确认的外部操作不要自动重做。")
+    if missed := run.get('missed_until'):
+        from .monitor_attention import clock_text
+
+        prompt += (f"\n\n这一轮原定 {clock_text(run['scheduled_for'])} 开始，当时网关没开，{clock_text(missed)} 恢复后才补上。"
+                   "先看现在还需不需要做；内容已经过时的，按现在的情况处理，并说明是补跑。")
+    if run.get('left_chat'):
+        prompt += ("\n\n这个任务以前在聊天里跑，从这一轮起单独跑，看不到聊天里的话和前几轮的结果。"
+                   "要跟上次对比或避免重复，先用 schedule 的 history 查前几轮。")
     if run.get('delivery_extras'):
         from .delivery_extras import run_extras_prompt
 

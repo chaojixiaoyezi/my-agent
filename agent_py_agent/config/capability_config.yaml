@@ -1,5 +1,5 @@
 # 能力路由与子代理运行状态配置文件（随包默认模板）
-# IM 创建的定时计划使用独立后台会话，通知另由 job.delivery 决定；TUI 与已存在计划不迁移。修改后重启生效。
+# 定时任务各用一条自己的会话，长任务不挡别的任务，结果仍按 job.delivery 发回原聊天；以前布置在聊天里的，从下一轮起自动换。
 im_scheduled_tasks_background: true
 # 允许 IM 用户通过 /delegate 开启当天委派；默认用户偏好关闭，零点到期，不扩大子代理权限或额度。
 im_task_delegation_enabled: true

@@ -185,7 +185,8 @@ def test_retired_private_callbacks_cannot_keep_the_owner(tmp_path, monkeypatch):
     assert stale.runtime.agent is None and supervision.agent is None
     assert stale._supply_backoff._agent is None and stale._supply_backoff._destination is None
     assert not any((service.cancel_settlement_handler, service.cancellation_handler, service.task_run_closeout,
-                    service.read_bytes_provider, service.follow_up, service.skill_snapshot_provider))
+                    service.read_bytes_provider, service.follow_up, service.skill_snapshot_provider,
+                    service.own_thread_provider))
 
 
 @pytest.mark.parametrize('mode', ('disabled', 'ordinary_pin', 'uncertain', 'failed_close'))

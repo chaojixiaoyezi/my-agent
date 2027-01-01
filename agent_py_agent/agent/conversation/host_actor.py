@@ -397,10 +397,11 @@ def background_host_actor(agent, thread_id: str, task_id: str) -> HostChannelAct
         return _validate_scope(agent, link.thread_id, HostChannelActor.from_record(record))
     thread, source = _origin(agent, link.thread_id)
     reference = thread.metadata.get(EXECUTION_ORIGIN_KEY)
-    if reference is not None:
-        return _validate_scope(agent, link.thread_id, HostChannelActor.from_record({"owner_id": thread.owner_id,
-            "source_thread_id": source.thread_id, "entry_request_id": reference["operation_key"], **reference["binding"]}))
-    return None
+    # 终端里布置的任务换到自己的会话里跑，发起人还是本机用户，和在聊天里跑一样没有外部身份。
+    if reference is None or supports_transcript_delivery(reference["binding"]["channel"]):
+        return None
+    return _validate_scope(agent, link.thread_id, HostChannelActor.from_record({"owner_id": thread.owner_id,
+        "source_thread_id": source.thread_id, "entry_request_id": reference["operation_key"], **reference["binding"]}))
 
 
 # LLM: 首个委派唤醒尚未晋升 TaskLink，只按精确 SessionTask 及目标冻结策略恢复；普通派活不能借目标工作线程的发起人。

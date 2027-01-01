@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2238,
+  "count": 2250,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3946,6 +3946,14 @@
       "unit": "字节",
       "category": "其它",
       "description": "接收 struct kinfo_proc 的缓冲区大小（字节）：64 位 macOS 上该结构 648 字节，这里留足余量，实际长度以内核返回为准。"
+    },
+    {
+      "name": "UNUSED_TASK_DAYS",
+      "file": "agent_py_agent/agent/common/home_paths.py",
+      "value": 90,
+      "unit": "天",
+      "category": "其它",
+      "description": "measured: 01-01 主人定的 90 天。线上 80 天长到 100 多 GB，定 180 天要占满大半块盘。只管没改过保留天数（默认 365）的人，改过的照他的，0 是一直留着。"
     },
     {
       "name": "_JSON_LOCK_IDENTITY_RETRY_COUNT",
@@ -12508,6 +12516,22 @@
       "description": "升级时仅逐条恢复最近一周耗尽重试的旧提醒；新版持续重试不受此限。"
     },
     {
+      "name": "MISSED_NAMES_MAX_COUNT",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 10,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "measured: 线上一个人约 20 个监控，全列出来手机上要翻好几屏；最多点名十个，其余只报总数。"
+    },
+    {
+      "name": "MISSED_NOTICE_DELAY_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 01-01 停六小时再开，错过的任务在一分钟内全部排上；等满这一分钟再说，同一个聊天只收到一条。"
+    },
+    {
       "name": "NOTICE_ATTEMPTS_MAX_COUNT",
       "file": "agent_py_agent/agent/scheduler/monitor_attention.py",
       "value": 9,
@@ -15817,6 +15841,78 @@
       "value": 128,
       "unit": "",
       "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "ENTRIES_PER_CLOCK_COUNT",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 64,
+      "unit": "个",
+      "category": "其它",
+      "description": "measured: 看一项约 5 微秒，64 项不到 1 毫秒；一拍 75 毫秒的时限不会超出多少，又保证每拍都往前走。"
+    },
+    {
+      "name": "LOOK_AGAIN_DAYS",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 30,
+      "unit": "天",
+      "category": "其它",
+      "description": "measured: 本机主账号 58 天攒了 5.3 万个运行记录，天天全部重看太费；还在用的隔 30 天再看一次。"
+    },
+    {
+      "name": "MENTION_FILE_MAX_BYTES",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 2097152,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "measured: 本机 906 个技能和脚本文件最大 31 KB；超过 2 MB 的是数据，不是写着任务路径的说明。"
+    },
+    {
+      "name": "NAMES_IN_NOTICE_COUNT",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 8,
+      "unit": "个",
+      "category": "其它",
+      "description": "measured: 一行提示最多 500 字，8 个名字每个截到 40 字还放得下说明；其余只报总数。"
+    },
+    {
+      "name": "NAMES_PER_BATCH_COUNT",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 1000,
+      "unit": "个",
+      "category": "其它",
+      "description": "measured: 一千个名字 0.09 MB，0.8 毫秒读完；目录里有几十万个文件时也不一下子全读进来。"
+    },
+    {
+      "name": "POSITION_LIMIT_BYTES",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 9000,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "measured: 停下的位置存进维护状态，那里一份最多 16384 字节；给名单和别的字段留出一半，路径更长的文件夹留着不动。"
+    },
+    {
+      "name": "SCHEDULER_STORE_MAX_BYTES",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "measured: 本机的调度账本 1.2 MB，留出 20 多倍；再大就读不了，那时有内容的文件夹一律不动。"
+    },
+    {
+      "name": "TREE_DEPTH_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 60,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "measured: 本机抽看 10 个任务文件夹共 10 万项，最深 26 层；超过 60 层的留着不动，免得递归过深。"
+    },
+    {
+      "name": "_SECONDS_PER_DAY",
+      "file": "agent_py_agent/agent/user_space/old_work.py",
+      "value": 86400,
+      "unit": "",
+      "category": "其它",
       "description": ""
     },
     {

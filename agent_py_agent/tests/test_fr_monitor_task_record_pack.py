@@ -959,7 +959,7 @@ def _real_runs(env, base, count):
             (row["status"], row.get("error_code"), str(row.get("error"))[:300]) for row in rows]
     finally:
         agent.scheduler_service.monitor_pool.shutdown()
-    return agent.conversation_store, thread, [row["run_id"] for row in rows]
+    return agent.conversation_store, {row["run_id"]: row["thread_id"] for row in rows}
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
@@ -970,9 +970,11 @@ def test_real_monitor_runs_pack_their_workspace_store_files_three_to_zero(tmp_pa
     env = _home(tmp_path, channel)
     _activate(env)
     time.sleep(0.01)
-    store, thread, runs = _real_runs(env, tmp_path / "base", 3)
+    store, runs = _real_runs(env, tmp_path / "base", 3)
     assert not list(store.storage.wake_attempts_dir.glob("*.json.lock"))
-    ws = SimpleNamespace(store=store, thread=thread)
+    # 每个任务在自己的会话里跑，会话记录和历史成员按那一轮所在的会话取。
+    spaces = {run: SimpleNamespace(store=store, thread=thread) for run, thread in runs.items()}
+    assert len(set(runs.values())) == 3
     prefix = store.storage.task_path("probe").parent.relative_to(env.root).parts[:4]
     assert prefix[:3] == ("workspace", "runtime", "workspaces") and len(runs) == 3
     for run in runs:
@@ -980,14 +982,15 @@ def test_real_monitor_runs_pack_their_workspace_store_files_three_to_zero(tmp_pa
         link = json.loads(store.storage.task_path(run).read_text())
         assert link["pack_origin"] == "monitor_run.v1" and link["status"] == "completed", link
         assert env.store.tasks.load(run) is None
-    files = _files(ws, runs)
+    files = [path for run, ws in spaces.items() for path in _files(ws, [run])]
     assert len(files) == 9 and all(p.exists() for p in files)
     originals = {p: p.read_bytes() for p in files if not p.name.endswith(".lock")}
-    before = _readers(ws, runs)
+    before = {run: _readers(ws, [run]) for run, ws in spaces.items()}
     step = _maintain(env, time.time() + GRACE + 60)
     assert [p for p in files if p.exists()] == [], step
-    assert _readers(ws, runs) == before
-    assert _heal(ws) == 0 and _readers(ws, runs) == before
+    assert {run: _readers(ws, [run]) for run, ws in spaces.items()} == before
+    assert [_heal(ws) for ws in spaces.values()] == [0, 0, 0]
+    assert {run: _readers(ws, [run]) for run, ws in spaces.items()} == before
     pack = importlib.import_module(PACK)
     found = pack.read_packed_task_files(tuple(originals))
     assert {p: f.data for p, f in found.items()} == originals

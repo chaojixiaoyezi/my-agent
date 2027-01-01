@@ -133,7 +133,8 @@ def _ticker(agent, monkeypatch, *, clock=None):
 def _notices(agent, job):
     if agent.home_paths.owner_kind == "user":
         return [text for text in agent.delivery_service.sent if text.startswith("监控「")]
-    rows = agent.conversation_store.messages.recent(job["thread_id"], limit=200)
+    # 任务在自己的会话里跑，提醒发回布置它的聊天。
+    rows = agent.conversation_store.messages.recent(job.get("source_thread_id", job["thread_id"]), limit=200)
     return [row.content for row in rows if (getattr(row, "metadata", None) or {}).get("monitor_attention_notice")]
 
 

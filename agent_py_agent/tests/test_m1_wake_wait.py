@@ -189,6 +189,8 @@ def test_only_plain_waiters_are_submitted_to_the_normal_runner_gate(scene):
 def test_older_parent_does_not_get_first_slice_ahead_of_due_job(scene, monkeypatch):
     _run_id, signal = _resolution(scene, "gap")
     repo = scene.agent.scheduler_repository
+    # 没写归属的老聊天换不了自己的会话，任务和聊天还排同一条队。
+    scene.agent.scheduler_service.own_thread_provider = None
     job, _ = repo.create_job(SchedulerJobCreateRequest(
         name="合成", prompt="报告进度", thread_id=scene.tid, source_thread_id=scene.tid,
         schedule={"kind": "every", "every_seconds": 120, "anchor_at": 1001, "timezone": "UTC"},

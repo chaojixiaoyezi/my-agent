@@ -392,6 +392,37 @@ def record_pickup(job, scheduled_for, now, *, skipped=False, replacement=None, q
     return {**job, 'attention': attention}
 
 
+# measured: 01-01 停六小时再开，错过的任务在一分钟内全部排上；等满这一分钟再说，同一个聊天只收到一条。
+MISSED_NOTICE_DELAY_SECONDS = 60
+# measured: 线上一个人约 20 个监控，全列出来手机上要翻好几屏；最多点名十个，其余只报总数。
+MISSED_NAMES_MAX_COUNT = 10
+
+
+def record_missed(job, scheduled_for, back_at, now, *, later, made_up):
+    """网关没开时错过的时点要让布置的人知道。同一个聊天里的多个任务在发送时合成一条。"""
+    if not _effective_policy(job)['notify_on_failure']:
+        return job
+    when = (f"{clock_text(scheduled_for)} 起一直没跑" if later is not None and later <= back_at
+            else f"原定 {clock_text(scheduled_for)}")
+    row = {'missed': f"「{monitor_name(job)}」（{when}）", 'made_up': made_up, 'back_at': back_at}
+    notice = _notice('gateway_away', f'{back_at:.0f}', missed_text([row]), now)
+    notice.update(row, retry_at=back_at + MISSED_NOTICE_DELAY_SECONDS)
+    attention = dict(job.get('attention') or {})
+    attention['notices'] = _bounded_notices(job, [*attention.get('notices', ()), notice], now)
+    return {**job, 'attention': attention}
+
+
+def missed_text(rows):
+    """补跑了的和按宽限没补的分开说。"""
+    text = f"网关停过一段时间，{clock_text(max(row['back_at'] for row in rows))} 才恢复。"
+    for made_up, head in ((True, '这期间到点的任务没能按时跑，恢复后已各补跑一次'), (False, '这些任务错过了，按定好的宽限没有补跑')):
+        names = [row['missed'] for row in rows if row['made_up'] is made_up]
+        if names:
+            more = f"等共 {len(names)} 个任务" if len(names) > MISSED_NAMES_MAX_COUNT else ''
+            text += f"{head}：{'、'.join(names[:MISSED_NAMES_MAX_COUNT])}{more}。"
+    return text
+
+
 def record_interval_overrun(job, run, *, next_due, now, shared_delay):
     """只数同代定期轮次实际占住下一时点的成功执行；排队、等待、手动和失败另有自己的处理。"""
     schedule = job.get('schedule') or {}

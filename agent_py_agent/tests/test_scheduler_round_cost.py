@@ -283,7 +283,10 @@ def test_planner_sees_only_free_lanes(tmp_path, kind, monkeypatch):
                 "owner_id": agent.home_paths.owner_id, "owner_home": str(agent.home_paths.owner_home_dir),
             })
             _create(repo, other.thread_id, name="另一个会话")
-            assert len(service.enqueue_ready_runs(now=1010)) == 2
+            # 每个任务排在自己的会话里。
+            service.enqueue_ready_runs(now=1010)
+            lanes = {run["job_id"] == job["job_id"]: run["thread_id"] for run in repo.queued_runs(now=1010)}
+            assert len(lanes) == len(set(lanes.values())) == 2
             supervisor = object.__new__(loops._BackgroundMainSupervisor)
             supervisor._base_agent = agent
             supervisor._lane_retry = loops.BackgroundLaneRetry()
@@ -307,27 +310,27 @@ def test_planner_sees_only_free_lanes(tmp_path, kind, monkeypatch):
             try:
                 # 直接调用和嵌套规划都只排除这一次指定的会话，无需先建立文件观察作用域。
                 assert scheduler.ready_thread_ids(
-                    now=1010, limit=4, active_threads={job["thread_id"]},
-                ) == (other.thread_id,)
-                assert set(scheduler.ready_thread_ids(now=1010, limit=4)) == {job["thread_id"], other.thread_id}
+                    now=1010, limit=4, active_threads={lanes[True]},
+                ) == (lanes[False],)
+                assert set(scheduler.ready_thread_ids(now=1010, limit=4)) == {lanes[True], lanes[False]}
                 with monkeypatch.context() as patch, one_step():
                     patch.setattr(runtime, "_wake_waits_this_tick", observe)
                     patch.setattr(supervisor, "_owner_planner_signature", signature)
                     now = time.monotonic()
                     ready = supervisor._plan_owner_threads(
-                        key, scheduler, 4, active_threads={job["thread_id"]}, active_agents=set(),
+                        key, scheduler, 4, active_threads={lanes[True]}, active_agents=set(),
                         planned_at=1010, planned_mono=now, deadline=now + 2,
                     )
-                    assert ready == [other.thread_id]
+                    assert ready == [lanes[False]]
                 with monkeypatch.context() as patch, one_step():
                     patch.setattr(kept_files, "read_leaf", read)
                     current = store.wakes.planning_revision()
                     assert current == store.wakes.planning_revision()
-                    counts.append((len(signatures), checks.count(job["thread_id"]), len(queries)))
-                    store.wakes.mark_handled(store.wakes.pending(thread_id=other.thread_id)[0].wake_signal_id, now=1012)
+                    counts.append((len(signatures), checks.count(lanes[True]), len(queries)))
+                    store.wakes.mark_handled(store.wakes.pending(thread_id=lanes[False])[0].wake_signal_id, now=1012)
                     assert store.wakes.planning_revision() != current
                 with one_step():
-                    assert scheduler.ready_thread_ids(now=1013, limit=4, deadline=time.monotonic() + 1) == (job["thread_id"],)
+                    assert scheduler.ready_thread_ids(now=1013, limit=4, deadline=time.monotonic() + 1) == (lanes[True],)
                     assert supervisor._owner_plan_backoff_state(key, scheduler, active=False)[2] is not None
             finally:
                 supervisor._drop_owner_planner_scope(key)

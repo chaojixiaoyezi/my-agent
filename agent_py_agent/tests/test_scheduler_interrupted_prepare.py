@@ -44,7 +44,6 @@ def test_failed_preparation_leaves_no_orphan_claim(interval, pending, monkeypatc
         with repo.history_path.open("rb") as stream:
             last = [row for line in stream if (row := json.loads(line))["ended_at"] >= 3000]
         assert [(r["status"], r["error_code"], r["started_at"]) for r in last] == [
-            ("skipped", "SCHEDULER_MISFIRE_GRACE_EXPIRED", 0),
             ("failed", "SCHEDULER_THREAD_UNAVAILABLE", 0),
             ("failed", "SCHEDULER_THREAD_UNAVAILABLE", 0),
         ]

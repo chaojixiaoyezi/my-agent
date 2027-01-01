@@ -410,7 +410,7 @@ def _claim_binds_run(agent: object, *, thread_id: str, run_id: str) -> bool:
 
 
 # LLM: 只读 owner 本地 scheduler 账本与 TaskLink：run 必须正在执行、job 仍 active 且冻结来源一致、
-#   owner 与当前 home 一致、原任务同线程且没有撤销。返回空串表示已撤销/不成立。
+#   owner 与当前 home 一致、原任务就在布置它的那个聊天里且没有撤销。返回空串表示已撤销/不成立。
 # 函数用途: 从持久事实中取出这次定时检查所延续的原父任务编号。
 def _proven_source_task(agent: object, *, job_id: str, run_id: str, thread_id: str) -> str:
     repository = getattr(agent, "scheduler_repository", None)
@@ -429,11 +429,14 @@ def _proven_source_task(agent: object, *, job_id: str, run_id: str, thread_id: s
     source_task_id = _text(run.get("source_task_id"))
     if not source_task_id or source_task_id == run_id:
         return ""
+    # 任务在自己的会话里跑，原父任务留在布置它的聊天里。
+    source_thread_id = _text(run.get("source_thread_id")) or thread_id
     job = repository.get_job(job_id)
     if (
         _text(job.get("status")) != "active"
         or _text(job.get("source_task_id")) != source_task_id
         or _text(job.get("thread_id")) != thread_id
+        or (_text(job.get("source_thread_id")) or thread_id) != source_thread_id
         or _record_owner(job) != owner
     ):
         return ""
@@ -441,7 +444,7 @@ def _proven_source_task(agent: object, *, job_id: str, run_id: str, thread_id: s
     if (
         error is not None
         or link is None
-        or _text(getattr(link, "thread_id", "")) != thread_id
+        or link.thread_id != source_thread_id
         or _text(getattr(link, "status", "")).lower() in _REVOKING_TASK_LINK_STATUSES
     ):
         return ""

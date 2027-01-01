@@ -196,12 +196,12 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "anchor_at": {"description": "every锚点"},
                 "cron": {"type": "string", "description": "五段cron"},
                 "timezone": {"type": "string", "description": "IANA时区"},
-                "misfire_grace_seconds": {"type": "integer", "description": "逾期宽限秒"},
+                "misfire_grace_seconds": {"type": "integer", "description": "过点别补才填，最多晚几秒"},
                 "notice_policy": {"type": "object", "description": "notify_on_failure/notify_on_recovery开关"},
                 "policy": {
                     "type": "object",
                     "additionalProperties": False,
-                    "description": "逾期失败策略，用户明说才填",
+                    "description": "用户明说才填",
                     "properties": {
                         "misfire": {"type": "string", "enum": ["skip", "coalesce"], "description": "逾期策略"},
                         "queue_timeout_seconds": {"type": "integer", "description": "排队超时秒"},
@@ -747,6 +747,9 @@ class ScheduleTool(BaseTool):
             if pre_err is not None:
                 return pre_err
             patch.update(pre_patch)
+        for key in ("policy", "execution"):
+            if isinstance(patch.get(key), dict):
+                patch[key] = _kept_settings(repository.get_job(job_id).get(key), patch[key])
         delivery = delivery_from_params(params)
         if delivery is not None:
             patch["delivery"] = validate_delivery_targets(self.agent, delivery)
@@ -775,6 +778,17 @@ class ScheduleTool(BaseTool):
                 )
             patch["schedule"] = prepared.schedule or _schedule_from_params(self.agent, params, now=time.time())
         return patch
+
+
+# 函数用途: 更新时只改提到的几项，没提到的照旧；不然改一项会把以前定的超时、连败暂停和固定模型都清掉。
+def _kept_settings(saved: object, change: dict[str, object]) -> dict[str, object]:
+    kept = dict(saved or {})
+    if "model_policy" in change:
+        kept.pop("profile_id", None)
+    merged = {**kept, **change}
+    if isinstance(kept.get("on_failure"), dict) and isinstance(change.get("on_failure"), dict):
+        merged["on_failure"] = {**kept["on_failure"], **change["on_failure"]}
+    return merged
 
 
 def _normalize_pre_script_values(script_id: object, inputs: object = None) -> dict[str, object]:

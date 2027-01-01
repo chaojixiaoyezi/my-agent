@@ -70,7 +70,7 @@ def test_disabled_action_keeps_other_failure_and_its_receipt(tmp_path, owner, wo
         assert current['status'] == 'active' and 'precheck_checkpoint' not in current
         states.append(current.get('attention') or {})
         attempts.append(len(channels.sent))
-        rows = store.messages.recent(job['thread_id'], limit=50)
+        rows = store.messages.recent(job['source_thread_id'], limit=50)
         transcripts.append(sum(bool((r.metadata or {}).get('monitor_attention_notice')) for r in rows))
 
     assert calls == ['GET'] * 3 and not agent.backend.prompts

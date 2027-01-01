@@ -287,31 +287,32 @@ def test_delete_stops_descendants_and_waiting_inputs_without_touching_other_tree
     claim = agent.scheduler_service.claim_wake(signal, now=run['dispatch_after']).claim
     repo.mark_run_running(run['run_id'], claim.claim_id)
     agent.scheduler_service.park_waiting(claim)
+    thread_id = repo.get_active_run(run['run_id'])['thread_id']
     agent._current_run_params = RunParams(task_id=run['run_id'], request_id=run['run_id'],
-        task_attributes={'conversation_thread_id': source.thread_id, 'conversation_task_id': run['run_id']})
+        task_attributes={'conversation_thread_id': thread_id, 'conversation_task_id': run['run_id']})
     child = agent.subagents.create_run(goal='子任务合成', thought='测试', plan=['读资料'], parent_id=run['run_id'], root_id=run['run_id'],
-        attributes={'conversation_task_id': run['run_id'], 'conversation_thread_id': source.thread_id})
+        attributes={'conversation_task_id': run['run_id'], 'conversation_thread_id': thread_id})
     grandchild = agent.subagents.create_run(goal='孙任务合成', thought='测试', plan=['读资料'], parent_id=child.id, root_id=run['run_id'],
-        attributes={'conversation_task_id': run['run_id'], 'conversation_thread_id': source.thread_id})
+        attributes={'conversation_task_id': run['run_id'], 'conversation_thread_id': thread_id})
     agent._current_run_params = RunParams(request_id='other', task_attributes={'conversation_thread_id': source.thread_id})
     unrelated = agent.subagents.create_run(goal='无关合成', thought='测试', plan=['读资料'],
         attributes={'conversation_thread_id': source.thread_id})
     # 当前输入登记属于准确scheduler root；没有实际core attempt的旧单次scope仍须明确同run身份。
     agent._current_run_params = RunParams(run_id=run['run_id'], task_id=run['run_id'], request_id=run['run_id'],
-        task_attributes={'conversation_thread_id': source.thread_id, 'conversation_task_id': run['run_id']})
-    background = agent.conversation_store.claims.acquire({'thread_id': source.thread_id, 'task_id': run['run_id'],
+        task_attributes={'conversation_thread_id': thread_id, 'conversation_task_id': run['run_id']})
+    background = agent.conversation_store.claims.acquire({'thread_id': thread_id, 'task_id': run['run_id'],
         'reason': 'scheduled_job_due', 'lease_seconds': 300})
     scope = tool_approval_scope(agent, run['run_id'])
     create_input_dependency(agent, scope, input_id='synthetic-delete-input', provider='test-provider', expires_at=time.time() + 300)
     create_input_dependency(agent, tool_approval_scope(agent, child.id), input_id='synthetic-child-input', provider='test-provider', expires_at=time.time() + 300)
-    agent.conversation_store.claims.finish({'thread_id': source.thread_id, 'task_id': run['run_id'],
+    agent.conversation_store.claims.finish({'thread_id': thread_id, 'task_id': run['run_id'],
         'claim_id': background['claim_id'], 'status': 'finished'})
     from agent_py_agent.agent.conversation.run_claim import detached_task_claim_scope_id
     if agent.conversation_store.tasks.load(run['run_id']).cancellation_scope == 'detached':
-        lane = detached_task_claim_scope_id(source.thread_id, run['run_id'])
-        detached = agent.conversation_store.claims.acquire({'thread_id': source.thread_id, 'task_id': run['run_id'],
+        lane = detached_task_claim_scope_id(thread_id, run['run_id'])
+        detached = agent.conversation_store.claims.acquire({'thread_id': thread_id, 'task_id': run['run_id'],
             'claim_scope_id': lane, 'reason': 'subagent_runner_finished', 'lease_seconds': 300})
-        agent.conversation_store.claims.finish({'thread_id': source.thread_id, 'task_id': run['run_id'],
+        agent.conversation_store.claims.finish({'thread_id': thread_id, 'task_id': run['run_id'],
             'claim_scope_id': lane, 'claim_id': detached['claim_id'], 'status': 'finished'})
     facts = delete_monitor(agent, repo, job['job_id'], repo.get_job(job['job_id'])['version'], actor=actor)
     assert facts['cancellation_status'] == 'stopped', facts

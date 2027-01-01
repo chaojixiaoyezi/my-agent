@@ -6,6 +6,7 @@ import hashlib
 from dataclasses import replace
 from pathlib import Path
 
+from ..contracts.local_channel import supports_transcript_delivery
 from ..gateway_parts.io import locked_file_transition
 from ..runtime_errors import DataCorruptionError
 from .models import ConversationThread
@@ -289,11 +290,12 @@ def ensure_execution_thread(agent: object, source_thread_id: str, operation_key:
 
 # LLM: 委派工作沿来源会话已保存的可信工作目录（TUI/CLI 的 --dir 或 /dir），否则孩子会把“当前目录”落到 owner home；
 #   只复制线程既有事实，不扩展路径权限（外部目录仍由原 Tool Gateway owner/Full Access 门裁决）。
-#   定时线程与来源未设目录时保持原 owner home 形状。
+#   终端里布置的定时任务原来就在聊天的目录里跑，换到自己的线程后目录不变；IM 定时线程与来源未设目录时保持原 owner home 形状。
 # 函数用途: 返回新执行线程的 cwd 与运行工作根。
 def _execution_workspace(source: ConversationThread, kind: str, owner_home: str) -> tuple[str, tuple[str, ...]]:
     cwd = str(source.cwd or "").strip()
-    if kind != "delegated" or not cwd:
+    in_terminal = any(supports_transcript_delivery(row.channel) for row in source.channel_bindings)
+    if not cwd or (kind != "delegated" and not in_terminal):
         return owner_home, (owner_home,)
     roots = tuple(str(root) for root in (source.runtime_workspace_roots or ()) if str(root or "").strip())
     return cwd, roots or (cwd,)

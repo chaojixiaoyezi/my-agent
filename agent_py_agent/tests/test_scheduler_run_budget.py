@@ -87,7 +87,7 @@ def _child(agent, run, goal='已派发'):
 def _notices(agent, job):
     if agent.home_paths.owner_kind == 'user':
         return [t for t in agent.delivery_service.sent if t.startswith('监控「')]
-    rows = agent.conversation_store.messages.recent(job['thread_id'], limit=50)
+    rows = agent.conversation_store.messages.recent(job['source_thread_id'], limit=50)
     return [r.content for r in rows if (r.metadata or {}).get('monitor_attention_notice')]
 
 

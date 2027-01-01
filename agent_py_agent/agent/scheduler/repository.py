@@ -114,6 +114,7 @@ from .monitor_attention import (
     pause_for_missing_model,
     pause_for_retired_space,
     record_interval_overrun,
+    record_missed,
     record_model_choice,
     record_pickup,
     retired_space_monitor,
@@ -1650,6 +1651,7 @@ class _SchedulerReservationOperations:
         reserved, skipped = [], []
         cutoff = self._pickup_cutoff(current, scan_started_at)
         clock_moved_at = (self.due_index.gateway_clock_moved_at() if self.due_index is not None else None) or 0
+        back_at = (self.due_index.gateway_started_at() if self.due_index is not None else None) or 0
         active_jobs = {str(run["job_id"]) for run in active_runs}
         active_rules = {(str(run["job_id"]), str(run.get("rule_id") or "")) for run in active_runs}
         max_selected = max(1, int(limit or 1))
@@ -1669,11 +1671,14 @@ class _SchedulerReservationOperations:
                     grace_start = released
             # 宽限只计未在线或明确退避的时间。运行身份、实际迟到和排队期限仍按原时点与真实当前时间记录。
             pickup = max(cutoff, grace_start, job.get("backoff_until") or 0)
+            slot = _due_pickup_slot(job, pickup, scheduled_for, grace_start, overlap=occurrence is not None)
+            # 到点时网关没开，又等过了宽限：开起来后补跑一次并告诉布置的人。用户自己定过宽限的照他的来。
+            # 因为连续失败还在退避的不算，那段时间开着也不会跑。
+            missed = slot != scheduled_for and pickup == back_at
+            make_up = missed and job["misfire_grace_seconds"] == default_misfire_grace_seconds(job["schedule"])
             # 墙钟跳过的那段时间没有发生过。拨动之前到期的时点合成一轮，不逐个补跑，随后按新时间继续。
-            if normalize_policy(job.get("policy"))["misfire"] == "coalesce" or scheduled_for < clock_moved_at:
+            if normalize_policy(job.get("policy"))["misfire"] == "coalesce" or scheduled_for < clock_moved_at or make_up:
                 slot, pickup = scheduled_for, current
-            else:
-                slot = _due_pickup_slot(job, pickup, scheduled_for, grace_start, overlap=occurrence is not None)
             if slot != scheduled_for:
                 skipped.append(_terminal_misfire_run(job, scheduled_for=scheduled_for, now=current))
             if slot is None:
@@ -1687,6 +1692,8 @@ class _SchedulerReservationOperations:
                     skipped.append(skipped_run)
                 else:
                     run = _reserved_run(job, trigger="due", scheduled_for=scheduled_for, dispatch_after=current, now=current)
+                    if missed:
+                        run["missed_until"] = back_at
                     store["runs"][str(run["run_id"])] = run
                     active_jobs.add(job_id)
                     active_rules.add((job_id, rule_id))
@@ -1697,6 +1704,11 @@ class _SchedulerReservationOperations:
                     view["coalesced_occurrences"] = coalesced
             if slot != job["next_run_at"] and not rule_id:
                 view = record_pickup(view, job["next_run_at"], current, skipped=True, replacement=slot)
+                update_attention_due(store, view, current)
+            if missed and not rule_id:
+                due = float(job["next_run_at"])
+                view = record_missed(view, due, back_at, current, made_up=slot is not None,
+                                     later=compute_next_run(job["schedule"], after=due))
                 update_attention_due(store, view, current)
             store["jobs"][job_id] = merge_rule_view(store["jobs"][job_id], view)
             if len(reserved) + len(skipped) >= max_selected:
@@ -2379,6 +2391,7 @@ class _SchedulerRunOperations:
         import hashlib
 
         from .monitor_attention import (
+            missed_text,
             monitor_name,
             monitor_ref,
             route_notice_pending,
@@ -2444,13 +2457,15 @@ class _SchedulerRunOperations:
             elif first['event'] == 'wake_read_unavailable':
                 item = {**first, 'dispatch_key': first.get('dispatch_key') or f"monitor-attention:{key}:{first['notice_id']}"}
             else:
-                escalations, uncertain, shared = [], [], []
+                escalations, uncertain, shared, missed = [], [], [], []
                 for member, ids in selected.items():
                     job = store['jobs'][member]
                     ref = f"「{monitor_name(job)}」（{monitor_ref(job)}）"
                     for i in ids:
                         row = pending[member][i]
-                        if row['event'] == 'stall_uncertain':
+                        if row['event'] == 'gateway_away':
+                            missed.append(row)
+                        elif row['event'] == 'stall_uncertain':
                             runs = row.get('run_ids') or [row['run_id']]
                             count = int(row.get('count') or len(runs))
                             uncertain.append(f"{ref}（{count} 轮，{'、'.join(runs)}）" if count > 1 else f"{ref} {runs[0]}")
@@ -2462,7 +2477,9 @@ class _SchedulerRunOperations:
                 notice_id = hashlib.sha256(identity.encode()).hexdigest()
                 item = {**first, 'notice_id': notice_id,
                         'dispatch_key': 'monitor-attention:owner:' + notice_id,
-                        'text': stall_decision_text(escalations, uncertain, shared)}
+                        'text': '\n'.join(filter(None, [
+                            missed_text(missed) if missed else '',
+                            stall_decision_text(escalations, uncertain, shared)]))}
             frozen = {'job_id': key, 'notice': item, 'members': selected, 'route': route}
             if frozen != batches.get(route) or legacy:
                 batches[route] = frozen
@@ -6615,12 +6632,12 @@ def _updated_job(
     skill_refs = _normalize_skill_refs(
         patch.get("skill_refs") if "skill_refs" in patch else job.get("skill_refs")
     )
-    grace = _grace_seconds(
-        patch.get("misfire_grace_seconds")
-        if "misfire_grace_seconds" in patch
-        else job.get("misfire_grace_seconds"),
-        schedule,
-    )
+    grace = patch.get("misfire_grace_seconds", job.get("misfire_grace_seconds"))
+    if ("schedule" in patch and "misfire_grace_seconds" not in patch and job["schedule"]
+            and grace == default_misfire_grace_seconds(job["schedule"])):
+        # 没另外定过的，改了时间以后按新时间的默认来，否则会被当成用户自己定的，错过了不补跑。
+        grace = None
+    grace = _grace_seconds(grace, schedule)
     next_run = float(job.get("next_run_at") or 0.0)
     if schedule != job["schedule"]:
         next_run = _initial_next_run(schedule, now)

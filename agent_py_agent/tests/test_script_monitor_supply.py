@@ -49,6 +49,8 @@ def case(tmp_path, request, monkeypatch):
         "workspace_root": str(tmp_path), "now": 900})
     service = agent.scheduler_service
     service.monitor_jitter_window_seconds = 0
+    # 这一组验的是脚本和要用模型的活排在同一个聊天里时互不耽误。8 月以前没写归属的聊天仍是这样跑。
+    service.own_thread_provider = None
     rt = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
     scheduler = BackgroundMainAgentScheduler({"runtime": rt, "store": store, "scheduler_service": service})
     notices, probes, scripts = [], [], []
