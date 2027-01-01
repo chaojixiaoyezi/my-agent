@@ -16,6 +16,11 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.user_space import old_work
+from agent_py_agent.agent.user_space.home_indexes import (
+    RunIndexRef,
+    publish_workspace_refs,
+    register_run_ref,
+)
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
@@ -70,7 +75,7 @@ def task(home, name, text="内容"):
 
 def run_record(home, task_id, status, source="gateway"):
     work = home.owner_runs_dir / OLD / owner_run_storage_key(task_id) / "work"
-    write(work / "state.json", json.dumps({"status": status, "task_id": task_id}))
+    write(work / "state.json", json.dumps({"status": status, "task_id": task_id, "primary_run_id": task_id}))
     write(work / "run_workspace.json", json.dumps({"source": source, "task_id": task_id}))
     return work.parent
 
@@ -201,6 +206,15 @@ def test_a_folder_that_was_moved_back_starts_over(home):
     assert file.exists()
     clean(home)
     assert not file.exists()
+
+
+def test_the_log_gets_one_line_a_day(home, caplog):
+    for n in range(5):
+        run_record(home, f"gwreq-{n}", "DONE")
+    assert len(clean(home, items=1)) >= 5, "分很多拍做"
+    clean(home, LATER + 30 * DAY, items=1)
+    lines = [row.getMessage().split(" ", 2)[2] for row in caplog.records if "OLD_WORK_MOVED" in row.getMessage()]
+    assert lines == ["moved=5 deleted=0", "moved=0 deleted=5"]
 
 
 @pytest.mark.parametrize("used", [False, True])
@@ -342,6 +356,41 @@ def test_the_person_is_told_as_soon_as_there_is_a_chat(home):
     assert "季度报表" in notice.text and "told" not in later["cursor"]
     clean(home, LATER + 2 * DAY, later["cursor"])
     assert len(store.messages.recent(chat.thread_id, limit=5)) == 1, "只说一次"
+
+
+def index_pass(home, now):
+    """总索引核对走完一遍，返回报的错和一共看了几项。"""
+    receipt, errors, items = {"cursor": {}, "complete": False}, [], 0
+    while not receipt["complete"]:
+        receipt = validate_lane_receipt(resolve_storage_lane("global_indexes")(StorageLaneRequest(
+            kind="global_indexes", home=home, now=now, cursor=receipt["cursor"], budget=StorageLaneBudget(128, 8 << 20, None),
+            legal_hold=False, include_global_indexes=True, pressure=None, commit=None)))
+        errors += [(error["code"], error["reason"]) for error in receipt["errors"]]
+        items += receipt["items"]
+    return errors, items
+
+
+def test_the_shared_index_lets_go_of_cleared_records(home):
+    day, other = home.owner_runs_dir / OLD, home.owner_runs_dir / (MADE + timedelta(days=1)).isoformat()
+    records = [run_record(home, "gwreq-1", "DONE"), run_record(home, "srun_2", "RUNNING", "scheduler_precheck")]
+    helper = records[0] / "work" / "agents" / "helper-1"
+    write(helper / "state.json", json.dumps({"status": "DONE", "task_id": "gwreq-1", "run_id": "helper-1"}))
+    register_run_ref(home, RunIndexRef(home.owner_id, "helper-1", "gwreq-1", helper, "DONE"))
+    for record, task_id in zip(records, ("gwreq-1", "srun_2"), strict=True):
+        assert publish_workspace_refs(home, task_id=task_id, run_id=task_id, root=record)["status"] == "published"
+    assert index_pass(home, time.time())[0] == []
+
+    clean(home)
+    assert not day.exists() and index_pass(home, LATER)[0] == [], "收走了的不算出错"
+    other.mkdir()
+    errors, items = index_pass(home, LATER + 9 * DAY)
+    assert errors == [] and items <= 4, "以后每天只看日期，不再逐行去找"
+
+    # 没到天数就不见了的，不是清理收走的，照旧报。
+    lost = run_record(home, "gwreq-3", "DONE")
+    publish_workspace_refs(home, task_id="gwreq-3", run_id="gwreq-3", root=lost)
+    os.rename(lost, home.owner_home_dir / "别处")
+    assert {reason for _code, reason in index_pass(home, time.time())[0]} == {"FileNotFoundError"}
 
 
 def test_a_folder_swapped_at_the_last_moment_is_not_moved(home, monkeypatch):

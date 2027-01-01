@@ -17,11 +17,7 @@ from datetime import date, timedelta
 from itertools import islice
 from pathlib import Path
 
-from ..common.home_paths import (
-    UNUSED_TASK_DAYS,
-    UNUSED_TRASH,
-    owner_run_storage_key,
-)
+from ..common.home_paths import UNUSED_TRASH, owner_run_storage_key
 from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
 
 logger = logging.getLogger(__name__)
@@ -150,16 +146,16 @@ class _Slice:
         status = str(state.get("status") or "").strip().upper()
         if status in _FINISHED:
             return False
-        source = self._json((*parts, "work", "run_workspace.json")).get("source")
-        if status != "RUNNING" or source not in _SCHEDULED_SOURCES:
+        if status != "RUNNING":
             return True
         # 后台跑的任务结束后记录里仍写着 RUNNING：定时的以调度账为准，派出去的以任务登记为准。
         task_id = str(state.get("task_id"))
-        if not task_id.startswith("srun_"):
-            return self._link_open(task_id)
-        if self._busy is None:
-            self._busy = scheduler_busy_run_ids(self.owner)
-        return task_id in self._busy
+        if task_id.startswith("srun_"):
+            if self._busy is None:
+                self._busy = scheduler_busy_run_ids(self.owner)
+            return task_id in self._busy
+        source = self._json((*parts, "work", "run_workspace.json")).get("source")
+        return source not in _SCHEDULED_SOURCES or self._link_open(task_id)
 
     def _link_open(self, task_id: str) -> bool:
         from ..conversation.models import THREAD_TASK_LINK_INACTIVE_STATUSES
@@ -468,8 +464,13 @@ def _one_slice(step: _Slice, cursor: dict, today: date) -> bool:
             return True
         cursor.pop("failed", None)
         cursor["day"] = today.isoformat()
-    if not (_look_through(step, cursor, through) and _delete_retired(step)):
+    finished = _look_through(step, cursor, through) and _delete_retired(step)
+    cursor.update(moved=cursor.get("moved", 0) + step.moved, dropped=cursor.get("dropped", 0) + step.dropped)
+    if not finished:
         return False
+    if cursor["moved"] or cursor["dropped"]:
+        # 网关日志只记警告以上的。以后有人问文件夹去哪了，靠这一行查是哪天收的、哪天删的；分很多拍做，一天只写一行。
+        logger.warning("OLD_WORK_MOVED owner=%s moved=%s deleted=%s", step.home.owner_id, cursor["moved"], cursor["dropped"])
     try:
         told = not cursor.get("told") or _tell(step, cursor)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:  # keep: 聊天库读不了时提示发不出去，清理照常收尾，明天再说。
@@ -483,7 +484,6 @@ def _one_slice(step: _Slice, cursor: dict, today: date) -> bool:
 
 
 def maintain_old_work_lane(request) -> dict:
-    from ..memory_store.retention_models import MemoryRetentionPolicy
     from ..memory_store.retention_scan import _load_policy
 
     idle = {"cursor": request.cursor, "complete": True, "items": 0, "bytes": 0}
@@ -494,9 +494,7 @@ def maintain_old_work_lane(request) -> dict:
         return {**idle, "errors": [{"code": error.error_code}]}
     if request.legal_hold or policy.legal_hold or policy.legal_hold_task_ids:
         return {**idle, "deferred_reason": "legal_hold"}
-    days = policy.completed_task_days
-    if days == MemoryRetentionPolicy.completed_task_days:
-        days = UNUSED_TASK_DAYS
+    days = policy.unused_task_days
     if days <= 0:
         return {**idle, "deferred_reason": "kept_forever"}
     step, today, cursor = _Slice(request, days, policy.trash_days), date.fromtimestamp(request.now), dict(request.cursor)
@@ -506,9 +504,6 @@ def maintain_old_work_lane(request) -> dict:
         step.failed(type(exc).__name__, ("cursor",))
         through = request.cursor.get("through")
         cursor, done = {"through": through if isinstance(through, str) else "", "failed": today.isoformat()}, True
-    if step.moved or step.dropped:
-        # 网关日志只记警告以上的。以后有人问文件夹去哪了，靠这一行查是哪天收的、哪天删的。
-        logger.warning("OLD_WORK_MOVED owner=%s moved=%s deleted=%s", request.home.owner_id, step.moved, step.dropped)
     return {"cursor": cursor, "complete": done, "items": step.items, "bytes": step.bytes,
             "deleted_items": step.emptied, "retired_task_trees": step.moved, "freed_bytes": step.freed,
             "backlog": int(not done), "errors": step.errors}

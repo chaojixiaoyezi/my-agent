@@ -8,6 +8,7 @@ import stat
 import zlib
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,8 @@ from .owner_resolver import OwnerHomeResult, OwnerIdentity, resolve_owner_home
 
 # measured: 210 和 2100 条终态在日期戳未变时连续七天漏查，按约定把全量复核分摊到七天。
 _WORKSPACE_REVIEW_DAYS = 7
+# 整天的目录都被清理收走了的记号。它不再变，不跟着上级目录每天重查，也不必每周复核。
+_CLEARED_DAY = json.dumps(("weekly", "cleared"))
 
 
 @dataclass(frozen=True)
@@ -609,7 +612,7 @@ def _workspace_day(owner_root, location):
 
 
 # 函数用途: 目录时间在粗时钟窗口内不能签收。日期已整组打包时改核父目录，散件重现便重新查。
-def _day_stamp(owner_root, day):
+def _day_stamp(owner_root, day, cleared):
     if day == "-":
         return json.dumps(("weekly", None))
     parts = Path(day).parts
@@ -623,6 +626,8 @@ def _day_stamp(owner_root, day):
         info = folder.lstat()
         present = True
     except FileNotFoundError:
+        if cleared(folder):
+            return _CLEARED_DAY
         info = parent
         present = False
     if not stat.S_ISDIR(info.st_mode):
@@ -665,6 +670,17 @@ class _WorkspaceChecks:
         self.byte_limit = self.budget.max_bytes or STORAGE_LANE_SLICE_BYTES
         self.cursor = dict(request.cursor)
         self.result = dict(items=0, bytes=0, repaired=0, protected=0, unknown=0, errors=[], effect_outcome="not_started")
+        self.policy = None
+
+    # 函数用途: 原件不在了，而它那一天早过了收走的天数，就是清理（old_work）收走的，不是漏读：签收，不天天再找、再报错。
+    def cleared(self, path):
+        from ..memory_store.retention_scan import _load_policy
+
+        if self.policy is None:
+            self.policy = _load_policy(self.home.owner_retention_json)
+        policy, error = self.policy
+        return error is None and policy.past_unused_task_days(
+            path.relative_to(self.owner_root).parts[1], date.fromtimestamp(self.request.now))
 
     # 函数用途: 至少前进一行或一个日期，避免冷开连接用完第一拍后原地打转。
     def spent(self):
@@ -819,8 +835,8 @@ class _WorkspaceChecks:
                 # 状态发布需要锁内重读一次。前片只剩零头时，原位置交给下片。
                 self.result["bytes"] += len(state_raw)
                 return False
-            done = _check_workspace(self.home, phase, ref, location, state_raw, self.budget, self.result,
-                                    True, self.request.run_write)
+            done = (state_raw is None and self.cleared(path)) or _check_workspace(
+                self.home, phase, ref, location, state_raw, self.budget, self.result, True, self.request.run_write)
         except ManagedFileReadLimitExceeded as exc:
             self.result["bytes"] += remaining - length
             if self.result["items"] > 1:
@@ -854,7 +870,7 @@ class _WorkspaceChecks:
             saved = home_indexes.workspace_day_check(conn, group)
             if day != progress.get("day") or "reviewed" not in progress:
                 try:
-                    stamp = _day_stamp(self.owner_root, day)
+                    stamp = _day_stamp(self.owner_root, day, self.cleared)
                 # keep: 原件不动，回执报日期不可核验，本轮也不复用该日签收。
                 except (OSError, ValueError) as exc:
                     self.error("INDEX_DAY_UNAVAILABLE", 0, type(exc).__name__)
@@ -874,7 +890,7 @@ class _WorkspaceChecks:
             if visited and saved != (progress["stamp"], checked):
                 days.append((*group, progress["stamp"], checked))
             # 先处理未结和新行。只复核进入该组时就已签收的前缀，目录变动时本轮已经重查。
-            if progress["checked"] and not paused and not self.spent():
+            if progress["checked"] and progress["stamp"] != _CLEARED_DAY and not paused and not self.spent():
                 # 超长坏行仍留在原排期，续片用到期日和偏移越过它，不能卡住后面的行。
                 due_rows = home_indexes.due_workspace_rows(
                     conn, group, progress["review_day"], (progress["due"], progress["reviewed"]),

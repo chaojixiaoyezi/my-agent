@@ -209,7 +209,7 @@ def test_background_looks_do_not_keep_a_connection_alive(tmp_path, opened, isola
         clock[0] += SQLITE_POOL_IDLE_TIMEOUT_SECONDS / 4
         _in_thread(lambda: _marks(repo))
     assert opened == []
-    clock[0] += SQLITE_POOL_IDLE_TIMEOUT_SECONDS / 4
+    clock[0] += SQLITE_POOL_IDLE_TIMEOUT_SECONDS / 4 + 1  # 四个四分之一加起来有舍入误差，正好卡在时限上时有时无
     _in_thread(lambda: _marks(repo))
     assert len(opened) == 1 and not recovery_guard.parked_runtime_connections_present()
 

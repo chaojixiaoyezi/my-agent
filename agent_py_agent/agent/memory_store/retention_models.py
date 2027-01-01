@@ -7,8 +7,11 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from ..common.home_paths import UNUSED_TASK_DAYS
 
 if TYPE_CHECKING:
     from .retention_scan import ExtractionSwitchRead
@@ -57,6 +60,18 @@ class MemoryRetentionPolicy:
     security_audit_days: int = 180
     task_tmp_idle_days: int = 3
     subagent_thread_days: int = DEFAULT_SUBAGENT_THREAD_DAYS
+
+    # 函数用途: 任务文件夹和运行记录多少天没人用就收走：没改过设置的按 90 天，改过的按本人定的，0 是永久保留。
+    @property
+    def unused_task_days(self) -> int:
+        return UNUSED_TASK_DAYS if self.completed_task_days == type(self).completed_task_days else self.completed_task_days
+
+    # 函数用途: 这一天的任务和记录早过了收走的天数没有。索引里的行找不到原件时，靠它分清是收走了还是漏读了。
+    def past_unused_task_days(self, day: str, today: date) -> bool:
+        try:
+            return 0 < self.unused_task_days <= (today - date.fromisoformat(day)).days
+        except ValueError:  # keep: 不是按天建的目录，清理不碰它。
+            return False
 
     # LLM: 原字段严格必填；新增可选保留期沿各自默认，显式拒绝bool、错类型及负值。
     # 函数用途: 从 retention.json 严格恢复一份可执行策略。
