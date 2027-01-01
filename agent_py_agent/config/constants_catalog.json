@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2237,
+  "count": 2238,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -17754,6 +17754,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "重启交接等待前任进程退出最多 60 秒，超时按异常处理"
+    },
+    {
+      "name": "_SUPERVISOR_ANSWER_SECONDS",
+      "file": "agent_py_agent/cli/gateway_start_command.py",
+      "value": 15.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 值守程序一秒看一次条子，起进程前还要核对配置；容器里一到两秒就能看到新网关，慢盘留足余量。"
     },
     {
       "name": "STOP_BUDGET_SECONDS",

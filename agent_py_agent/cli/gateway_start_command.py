@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from ..agent.common.json_io import write_private_text_file_atomic
 from ..agent.common.process_spawn import (
     AGENT_COMMAND_ENV,
     RUNNER_SUBPROCESS_ENV,
@@ -218,6 +219,44 @@ def _refuse_retired_gateway_replacement(paths) -> bool:
     return False
 
 
+# measured: 值守程序一秒看一次条子，起进程前还要核对配置；容器里一到两秒就能看到新网关，慢盘留足余量。
+_SUPERVISOR_ANSWER_SECONDS = 15.0
+
+
+def _runs_inside_a_service() -> bool:
+    """本命令跑在某个 systemd 服务里（例如 systemd-run 的临时服务）。登录终端属于 scope，不算。"""
+    try:
+        groups = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+    except FileNotFoundError:
+        # absent: 只有 Linux 有这个文件，别的系统也没有“服务结束就清掉里面所有进程”这回事。
+        return False
+    units = [part for part in groups.replace("\n", "/").split("/") if part.endswith((".service", ".scope"))]
+    return bool(units) and units[-1].endswith(".service")
+
+
+def _ask_supervisor_to_start(cli, paths, config) -> None:
+    """命令跑在系统服务里时，请活着的值守程序起网关，等到新网关的登记出现为止。
+
+    服务一结束，系统会清掉它里面的所有进程，由命令自己起的网关也在内。在终端里起的不受影响，
+    仍由命令自己起，带着终端的代理和路径。值守程序没空时收回条子照旧自己起：启动槽保证只会起出一个。
+    """
+    from ..agent.gateway_parts.supervisor import read_maintenance_lock
+
+    if not _runs_inside_a_service():
+        return
+    supervisor = cli.read_pid_record(paths.supervisor_pid) or {}
+    if (supervisor.get("takes_start_request_for") != str(Path(config).expanduser().resolve())
+            or daemon_metadata.process_identity_is_live(supervisor) is not True
+            or read_maintenance_lock(paths) is not None):
+        return
+    write_private_text_file_atomic(paths.start_request, "")
+    deadline = time.monotonic() + _SUPERVISOR_ANSWER_SECONDS
+    while time.monotonic() < deadline and not cli.get_running_pid(paths.pid, cleanup_stale=False):
+        # measured: 只在启动这几秒里看，一次读一个小文件。
+        time.sleep(0.1)
+    paths.start_request.unlink(missing_ok=True)
+
+
 def _report_existing(paths, pid, record):
     status = "正在启动" if record and record.get("status") == "starting" else "已在运行"
     print(f"gateway {status} pid={pid}")
@@ -278,6 +317,7 @@ def run_gateway_start(args, cli) -> int:
                 print("未确认原服务退出，未启动新进程。可继续等待或取消本次重启。", file=sys.stderr)
                 return 2
     command = cli._gateway_start_command(cli._gateway_start_options_from_args(args, workspace_root=agent.root))
+    _ask_supervisor_to_start(cli, paths, args.config)
     with daemon_control.gateway_start_slot(paths.pid) as inspect_slot:
         try:
             existing, publish = inspect_slot()

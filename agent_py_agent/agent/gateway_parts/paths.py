@@ -61,6 +61,12 @@ class GatewayPaths(_GatewayInboxPolicySlot):
     def supervisor_state(self) -> Path:
         return self.root / "supervisor_state.json"
 
+    # LLM: 条子只表示“请值守程序现在起网关”，不带权限也不带命令；值守程序取走即删，开工时清掉旧的。
+    # 函数用途: 返回命令行请值守程序起网关的条子地址。
+    @property
+    def start_request(self) -> Path:
+        return self.root / "gateway_start.request"
+
     # LLM: 维护锁仅从同一Gateway根派生，不创建文件或更改进程权限。
     # 函数用途: 返回维护期间暂停自动恢复的结构化锁地址。
     @property

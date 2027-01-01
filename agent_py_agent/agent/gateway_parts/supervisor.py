@@ -868,7 +868,10 @@ def _wait_for_recorded_supervisor_exit(supervisor, supervisor_pid_path: Path) ->
 # 函数用途: 原子登记本监护进程并安装原退出信号处理器，不覆盖Gateway资料。
 def _prepare_supervisor_run(supervisor, supervisor_pid_path: Path) -> None:
     identity = build_process_identity()
-    write_json_file_atomic(supervisor_pid_path, {**identity, "kind": "my-agent-supervisor", "updated_at": _utc_now_iso()})
+    # 上一任没来得及取的条子作废：本进程开工时自己会看网关在不在。
+    supervisor._paths.start_request.unlink(missing_ok=True)
+    write_json_file_atomic(supervisor_pid_path, {**identity, "kind": "my-agent-supervisor", "updated_at": _utc_now_iso(),
+                                                 "takes_start_request_for": supervisor.config_path})
     signal.signal(signal.SIGTERM, supervisor._handle_signal)
     signal.signal(signal.SIGINT, supervisor._handle_signal)
     _write_supervisor_state(supervisor, identity, "running")
@@ -910,6 +913,13 @@ def _monitor_until_stopped(supervisor) -> None:
     while not supervisor._stop_requested:
         time.sleep(1.0)
         now = time.time()
+        if supervisor._paths.start_request.exists():
+            supervisor._paths.start_request.unlink(missing_ok=True)
+            if not supervisor._is_gateway_healthy(quiet_unconfirmed=True) and not supervisor.gateway_is_still_starting():
+                supervisor._log_info("收到启动网关的请求。")
+                supervisor._start_gateway()
+            last_check, consecutive_failures = time.time(), 0
+            continue
         if now - last_check < supervisor.check_interval:
             continue
         last_check = now
