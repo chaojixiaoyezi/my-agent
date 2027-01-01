@@ -184,7 +184,7 @@ class _Slice:
         for folder in (("skills",), ("scripts",), ("workflows",), ("workspace", ".agents", "skills")):
             files += self._files_below(folder)
         if len(files) > MENTION_FILES_LIMIT_COUNT:
-            self.failed("TOO_MANY_NOTES", ("skills",))
+            self.failed("TooManyNotes", ("skills",))
             raise _InUse
         for parts in files:
             try:

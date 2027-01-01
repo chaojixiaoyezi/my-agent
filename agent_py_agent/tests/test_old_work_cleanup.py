@@ -319,7 +319,7 @@ def test_with_too_many_scripts_to_read_only_empty_shells_go(home, monkeypatch):
     file, shell = task(home, "没人用的"), home.owner_tasks_dir / OLD / "stask-9"
     shell.mkdir()
     last = clean(home)[-1]
-    assert file.exists() and not shell.exists() and last["errors"][0]["code"] == "TOO_MANY_NOTES"
+    assert file.exists() and not shell.exists() and last["errors"][0]["code"] == "TooManyNotes"
     monkeypatch.setattr(old_work, "MENTION_FILES_LIMIT_COUNT", 40)
     clean(home, LATER + 30 * DAY, {"through": date.fromtimestamp(LATER).isoformat()})
     assert not file.exists()
