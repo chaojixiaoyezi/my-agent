@@ -98,7 +98,7 @@ class _Slice:
         self.owner = Path(request.home.owner_home_dir)
         self.budget = request.budget
         self.now, self.days, self.trash_days = request.now, days, trash_days
-        self.looked = self.items = self.bytes = self.files = self.moved = self.emptied = self.freed = 0
+        self.looked = self.items = self.bytes = self.files = self.moved = self.dropped = self.emptied = self.freed = 0
         self.errors: list[dict[str, str]] = []
         self._busy = self._texts = self._programs = None
 
@@ -302,6 +302,7 @@ def _look_at(step: _Slice, shelf: tuple[str, ...], name: str, cursor: dict) -> N
             return
     if in_trash:
         _rename(step.owner, (*shelf, name), ("trash", UNUSED_TRASH, *shelf[:1], *shelf[2:], name), info)
+        step.dropped += 1
         return
     today = date.fromtimestamp(step.now).isoformat()
     _rename(step.owner, (*shelf, name), (top, UNUSED_TRASH, today, day, name), info)
@@ -427,29 +428,34 @@ def _delete_retired(step: _Slice) -> bool:
 def _tell(step: _Slice, cursor: dict) -> bool:
     """在本人最近用的那个聊天里，下一次回复开头告诉他。没有聊天或写不进去返回 False，留到明天再说。"""
     from ..conversation.host_notices import host_notice, queue_host_notice
+    from ..conversation.origin_notice_sync import note_in_window
     from ..conversation.store import ConversationStore
     from .storage_lanes import owner_conversation_roots
 
-    def chat(row) -> bool:
+    def seen_in(row) -> list[str]:
         # 子代理、定时任务、后台委派的会话都带 thread_kind，本人看不到；internal 是底座自己用的。
-        return not row.metadata.get("thread_kind") and any(
-            binding.channel not in ("", "internal", "local") for binding in row.channel_bindings)
+        return [] if row.metadata.get("thread_kind") else [
+            binding.channel for binding in row.channel_bindings if binding.channel not in ("", "internal", "local")]
 
     found = []
     for root in owner_conversation_roots(step.home):
         store = ConversationStore(root, initialize=False)
-        found += [(row.updated_at, row.thread_id, store) for row in store.threads.visible_report(limit=1, include=chat)[0]]
+        found += [(row.updated_at, row, store) for row in store.threads.visible_report(
+            limit=1, include=lambda row: bool(seen_in(row)))[0]]
     if not found:
         return False
     names = cursor.get("names", [])
     others = cursor["told"] - len(names)
     what = "、".join([*names, *([f"另外 {others} 个"] if names and others else [])])
-    then = f"，再过 {step.trash_days} 天还没人用就删除" if step.trash_days > 0 else ""
-    _, thread_id, store = max(found, key=lambda row: row[:2])
-    return queue_host_notice(store, thread_id, host_notice(
-        "old_work", "OLD_WORK_MOVED",
-        f"{cursor['told']} 个任务文件夹很久没用过，已挪到 tasks/{UNUSED_TRASH}{then}"
-        f"{'：' + what if what else ''}。要留哪个，让我把它挪回原处就行。", dedupe_key="old_work:" + cursor["day"]))
+    then, late = (f"，再过 {step.trash_days} 天还没人用就删除", "；只答应不挪，到期照样会删") if step.trash_days > 0 else ("", "")
+    _, thread, store = max(found, key=lambda row: (row[0], row[1].thread_id))
+    key = "old_work:" + cursor["day"]
+    text = (f"{cursor['told']} 个任务文件夹很久没用过，已挪到 tasks/{UNUSED_TRASH}{then}"
+            f"{'：' + what if what else ''}。要留哪个，让我把它挪回原处就行。")
+    # 提示行只给本人看，聊天里的它看不见。不另记一句的话，本人说“留着”，它会满口答应却什么也没挪，到期照删。
+    note_in_window(store, thread.thread_id, seen_in(thread)[0], text, key=key, tail=(
+        f"\n（真把它从 tasks/{UNUSED_TRASH}/收走那天/原日期/ 挪回 tasks/原日期/ 才算留下{late}。）"))
+    return queue_host_notice(store, thread.thread_id, host_notice("old_work", "OLD_WORK_MOVED", text, dedupe_key=key))
 
 
 def _one_slice(step: _Slice, cursor: dict, today: date) -> bool:
@@ -500,8 +506,9 @@ def maintain_old_work_lane(request) -> dict:
         step.failed(type(exc).__name__, ("cursor",))
         through = request.cursor.get("through")
         cursor, done = {"through": through if isinstance(through, str) else "", "failed": today.isoformat()}, True
-    if step.moved:
-        logger.info("OLD_WORK_MOVED owner=%s moved=%s", request.home.owner_id, step.moved)
+    if step.moved or step.dropped:
+        # 网关日志只记警告以上的。以后有人问文件夹去哪了，靠这一行查是哪天收的、哪天删的。
+        logger.warning("OLD_WORK_MOVED owner=%s moved=%s deleted=%s", request.home.owner_id, step.moved, step.dropped)
     return {"cursor": cursor, "complete": done, "items": step.items, "bytes": step.bytes,
             "deleted_items": step.emptied, "retired_task_trees": step.moved, "freed_bytes": step.freed,
             "backlog": int(not done), "errors": step.errors}

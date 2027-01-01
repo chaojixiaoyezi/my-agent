@@ -151,7 +151,7 @@ def test_control_cancel_closes_derived_links_of_cancelled_run(tmp_path):
     agent.scheduler_service.enqueue_ready_runs(now=run["dispatch_after"])
     signal = next(row for row in store.wakes.pending() if row.root_task_id == run["run_id"])
     assert agent.scheduler_service.claim_wake(signal, now=run["dispatch_after"]).claim is not None
-    thread = SimpleNamespace(thread_id=run["thread_id"])
+    thread = SimpleNamespace(thread_id=signal.thread_id)
     other = store.threads.get_or_create({**CHANNELS["tui"], "channel_conversation_id": "rel-cancel-other",
                                          "owner_id": agent.home_paths.owner_id,
                                          "owner_home": str(agent.home_paths.owner_home_dir)})

@@ -3,7 +3,7 @@ import pytest
 
 from agent_py_agent.tests.test_scheduler_pickup_lag import _background_scheduler, _foreground
 from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
-from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import OWNERS, _case
+from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import OWNERS, _case, _lane
 
 
 @pytest.mark.parametrize("owner", OWNERS)
@@ -15,7 +15,7 @@ def test_manual_wake_waits_for_creating_turn_before_leasing(tmp_path, owner):
     agent.delivery_service.status = "sent"
     store = agent.conversation_store
     scheduler = _background_scheduler(agent)
-    thread = job["thread_id"]
+    thread = _lane(agent, job)
     with _foreground(store, thread) as holder:
         run = repo.reserve_manual_run(job["job_id"], now=1000)
         now = run["dispatch_after"]
@@ -77,7 +77,7 @@ def test_second_wake_outlives_exhausted_gateway_prepare_slices(tmp_path, owner, 
         "schedule": {"kind": "every", "every_seconds": 60, "anchor_at": wall, "timezone": "UTC"},
         "pre_script": "check", "misfire_grace_seconds": 60,
     })
-    thread = job["thread_id"]
+    thread = _lane(agent, job)
     agent.scheduler_service.enqueue_ready_runs(now=wall)
     scheduler.tick_thread(thread, now=wall)
     rows, errors = repo.history(job_id=job["job_id"])
@@ -150,7 +150,7 @@ def test_partial_prepare_stays_active_and_expired_wake_settles(tmp_path, owner, 
     job = repo.update_job(job["job_id"], expected_version=job["version"], now=900,
                           patch={"policy": {"queue_timeout_seconds": 20}})
     scheduler = _background_scheduler(agent)
-    store, thread = agent.conversation_store, job["thread_id"]
+    store, thread = agent.conversation_store, _lane(agent, job)
     with _foreground(store, thread) as holder:
         run = repo.reserve_manual_run(job["job_id"], now=1000)
         (wake_id,) = agent.scheduler_service.enqueue_ready_runs(now=run["dispatch_after"])

@@ -121,6 +121,10 @@ def test_unused_folders_wait_in_the_trash_and_then_go(home):
     assert not (home.owner_tasks_dir / OLD).exists()
     [notice] = pending_host_notices(store, chat.thread_id)
     assert "1 个任务文件夹" in notice.text and "季度报表" in notice.text and "再过 30 天还没人用就删除" in notice.text
+    # 提示行模型看不见；聊天里另有一句，它才知道“留着”是要真挪回去。
+    [told] = store.messages.recent(chat.thread_id, limit=5)
+    assert (told.role, told.channel) == ("assistant", "feishu") and notice.text in told.content
+    assert "挪回 tasks/原日期/ 才算留下；只答应不挪，到期照样会删" in told.content
 
     clean(home, LATER + 29 * DAY)
     assert trashed(home).exists()
@@ -336,6 +340,8 @@ def test_the_person_is_told_as_soon_as_there_is_a_chat(home):
     later = clean(home, LATER + DAY, last["cursor"])[-1]
     [notice] = pending_host_notices(store, chat.thread_id)
     assert "季度报表" in notice.text and "told" not in later["cursor"]
+    clean(home, LATER + 2 * DAY, later["cursor"])
+    assert len(store.messages.recent(chat.thread_id, limit=5)) == 1, "只说一次"
 
 
 def test_a_folder_swapped_at_the_last_moment_is_not_moved(home, monkeypatch):

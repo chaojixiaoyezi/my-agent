@@ -11,7 +11,12 @@ from agent_py_agent.tests.test_scheduler_pickup_lag import (
     _interval,
 )
 from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
-from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import OWNERS, _case, _job_runs
+from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import (
+    OWNERS,
+    _case,
+    _job_runs,
+    _lane,
+)
 
 
 @pytest.mark.parametrize("owner", OWNERS)
@@ -23,7 +28,7 @@ def test_idle_wake_before_directory_wrap(tmp_path, owner, monkeypatch):
     agent.delivery_service.status = "sent"
     scheduler = _background_scheduler(agent)
     store = agent.conversation_store
-    thread = job["thread_id"]
+    thread = _lane(agent, job)
     job = _interval(repo, job, 60, 60)
     assert job["execution"]["mode"] == "followup"
     # 老版留下的伴生文件占用枚举页，但不构成可执行任务。正常轮次在 normal 目录。
@@ -122,6 +127,7 @@ def test_schedule_wait_evidence(tmp_path, owner, monkeypatch):
 
     check("awaiting_dispatch")
     (wake_id,) = service.enqueue_ready_runs(now=wall)
+    run = repo.get_active_run(run["run_id"])
     wall = 1104
     check("wake_pending")
     holder = store.claims.acquire({"thread_id": run["thread_id"], "task_id": "setup", "reason": "session_task",

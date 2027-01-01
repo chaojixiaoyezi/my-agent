@@ -64,6 +64,18 @@ def _case(tmp_path, owner):
     return agent, agent.scheduler_repository, job
 
 
+# 函数用途: 这个任务的每一轮在哪个会话里跑。终端里布置的登记在聊天里，跑在它自己的会话里；飞书里布置的本来就登记在自己的会话里。
+def _lane(agent, job):
+    from agent_py_agent.agent.scheduler.execution_policy import own_round_thread
+
+    chat = agent.conversation_store.threads.require(job["source_thread_id"])
+    if job["thread_id"] != chat.thread_id:
+        return job["thread_id"]
+    row = chat.channel_bindings[0]
+    return own_round_thread(agent, chat, job["job_id"], binding={
+        "channel": row.channel, "conversation_id": row.channel_conversation_id, "actor_id": row.channel_user_id})[0]
+
+
 def _job_runs(repo, job_id):
     rows, _errors = repo._valid_runs(repo._store_snapshot())
     return [row for row in rows if row["job_id"] == job_id]

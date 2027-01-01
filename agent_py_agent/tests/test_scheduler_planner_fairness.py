@@ -159,9 +159,10 @@ def test_actual_queued_turn_can_age_but_pinned_claim_still_wins(tmp_path, owner)
     agent, repo, job = _case(tmp_path, owner)
     job = _interval(repo, job, 600, 300)
     scheduler = _background_scheduler(agent)
-    service, thread = agent.scheduler_service, job["thread_id"]
+    service = agent.scheduler_service
     service.enqueue_ready_runs(now=1000.)
     (run,) = _job_runs(repo, job["job_id"])
+    thread = run["thread_id"]
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
     request = paths.inbox / "opening.json"

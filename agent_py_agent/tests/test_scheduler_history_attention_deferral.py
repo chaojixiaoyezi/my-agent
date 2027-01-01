@@ -24,7 +24,7 @@ def test_transient_history_deferrals_do_not_consume_failure_limit(tmp_path, owne
     _clock, current = _commit_settlement(agent, repo, job, run, monkeypatch)
     store, index = agent.conversation_store, repo._history_index
     store.wakes.mark_handled(run["wake_signal_id"])
-    legacy = _publish_legacy_attention(store, job["thread_id"], run["run_id"])
+    legacy = _publish_legacy_attention(store, run["thread_id"], run["run_id"])
     worker = BackgroundMainAgentScheduler({"runtime": SimpleNamespace(agent=agent), "store": store})
     attempts = WAKE_POISON_SAME_CAUSE_LIMIT_COUNT + 1
 
